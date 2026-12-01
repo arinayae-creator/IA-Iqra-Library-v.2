@@ -1,0 +1,3227 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Plus,
+  Printer,
+  FileSpreadsheet,
+  FileDown,
+  PackageCheck,
+  Receipt,
+  Upload,
+  FileText,
+  X,
+  Search,
+  Trash2,
+  ShieldCheck,
+  AlertCircle,
+  Eye,
+  SlidersHorizontal,
+  AlertTriangle,
+  Image as ImageIcon,
+  Pencil
+} from 'lucide-react';
+import * as XLSX from 'xlsx';
+import {
+  AcquisitionProcurementState,
+  ALLOWED_PROOF_MIME_TYPES,
+  DEFAULT_PROCUREMENT_MASTER_SETTINGS,
+  FiscalFundBudget,
+  GoodsReceipt,
+  MAX_PROOF_FILE_SIZE_BYTES,
+  PaymentVoucher,
+  ProcurementMasterSettings,
+  PurchaseOrder,
+  PurchaseOrderItem,
+  PurchaseOrderStatus,
+  SubstituteReceipt,
+  VendorInvoice,
+  formatThb,
+  getTodayIsoDate,
+  nextRunningNumber
+} from '../../types/acquisitionFinance';
+import { TablePagination, useTablePagination } from './TablePagination';
+import {
+  buildLibraryContactLine,
+  getLibraryDocumentSettings,
+  resolvePdfFontStack
+} from '../../utils/libraryDocumentSettings';
+import { BudgetControlRegister } from './BudgetControlRegister';
+import { QuickReceivePayModal } from './QuickReceivePayModal';
+import {
+  SubstituteReceiptEditorModal,
+  SubstituteReceiptPreviewModal
+} from './SubstituteReceiptModal';
+import {
+  buildPurchaseOrderPrintHtml,
+  triggerProcurementIframePrint
+} from '../../utils/procurementDocumentPrint';
+
+interface UploadedFileMeta {
+  fileName: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
+interface ProcurementModuleProps {
+  mode: 'acq_po' | 'fin_budgets' | 'acq_receipt_invoice' | 'acq_reports';
+  procurement: AcquisitionProcurementState;
+  masterSettings?: ProcurementMasterSettings;
+  currentOperator: string;
+  onChangeFiscalYear: (fy: string) => void;
+  onSaveAnnualBudgetCap: (fiscalYear: string, capAmount: number) => void;
+  onSaveFund: (fund: FiscalFundBudget) => void;
+  onDeleteFund: (fundId: string) => void;
+  onCreatePurchaseOrder: (po: PurchaseOrder) => void;
+  onUpdatePurchaseOrder: (po: PurchaseOrder) => void;
+  onDeletePurchaseOrder: (poId: string) => void;
+  onUpdatePoStatus: (poId: string, nextStatus: PurchaseOrderStatus) => void;
+  onAttachPoReceiptImage: (poId: string, file: UploadedFileMeta) => void;
+  onCreateGoodsReceipt: (gr: GoodsReceipt, markPoReceived: boolean) => void;
+  onUpdateGoodsReceipt: (gr: GoodsReceipt, markPoReceived: boolean) => void;
+  onDeleteGoodsReceipt: (grId: string) => void;
+  onAttachGrReceiptImage: (grId: string, file: UploadedFileMeta) => void;
+  onCreateVendorInvoice: (inv: VendorInvoice) => void;
+  onUpdateVendorInvoice: (inv: VendorInvoice) => void;
+  onDeleteVendorInvoice: (invId: string) => void;
+  onCreatePaymentVoucher: (pv: PaymentVoucher) => void;
+  onUpdatePaymentVoucher: (pv: PaymentVoucher) => void;
+  onDeletePaymentVoucher: (pvId: string) => void;
+  onAttachPvSlip: (pvId: string, file: UploadedFileMeta) => void;
+  onCompletePoReceiveAndPay: (payload: {
+    poId: string;
+    goodsReceipt?: GoodsReceipt;
+    markPoReceived?: boolean;
+    vendorInvoice?: VendorInvoice;
+    paymentVoucher?: PaymentVoucher;
+    substituteReceipt?: SubstituteReceipt;
+  }) => void;
+  onSaveSubstituteReceipt: (receipt: SubstituteReceipt) => void;
+  onDeleteSubstituteReceipt: (receiptId: string) => void;
+  onNotify: (msg: string) => void;
+}
+
+const PO_STATUS_LABEL: Record<PurchaseOrderStatus, { text: string; tone: string }> = {
+  draft: { text: 'ฉบับร่าง', tone: 'text-slate-600 dark:text-slate-300' },
+  pending_approval: { text: 'รออนุมัติ', tone: 'text-amber-700 dark:text-amber-300' },
+  approved: { text: 'อนุมัติสั่งซื้อแล้ว', tone: 'text-indigo-700 dark:text-indigo-300' },
+  received: { text: 'ตรวจรับทรัพยากรแล้ว', tone: 'text-emerald-700 dark:text-emerald-300' },
+  cancelled: { text: 'ยกเลิกแล้ว', tone: 'text-rose-600 dark:text-rose-400' }
+};
+
+export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
+  mode,
+  procurement,
+  masterSettings = DEFAULT_PROCUREMENT_MASTER_SETTINGS,
+  currentOperator,
+  onChangeFiscalYear,
+  onSaveAnnualBudgetCap,
+  onSaveFund,
+  onDeleteFund,
+  onCreatePurchaseOrder,
+  onUpdatePurchaseOrder,
+  onDeletePurchaseOrder,
+  onUpdatePoStatus,
+  onAttachPoReceiptImage,
+  onCreateGoodsReceipt,
+  onUpdateGoodsReceipt,
+  onDeleteGoodsReceipt,
+  onAttachGrReceiptImage,
+  onCreateVendorInvoice,
+  onUpdateVendorInvoice,
+  onDeleteVendorInvoice,
+  onCreatePaymentVoucher,
+  onUpdatePaymentVoucher,
+  onDeletePaymentVoucher,
+  onAttachPvSlip,
+  onCompletePoReceiveAndPay,
+  onSaveSubstituteReceipt,
+  onDeleteSubstituteReceipt,
+  onNotify
+}) => {
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | PurchaseOrderStatus>('all');
+  const [workflowTab, setWorkflowTab] = useState<'pipeline' | 'substitute' | 'records'>('pipeline');
+  const [subSection, setSubSection] = useState<'receipt' | 'invoice' | 'payment'>('receipt');
+
+  // Streamlined 1-Stop Receive & Pay + Substitute Receipt Modals
+  const [quickReceivePayPo, setQuickReceivePayPo] = useState<PurchaseOrder | null>(null);
+  const [showSubstituteEditor, setShowSubstituteEditor] = useState(false);
+  const [editingSubstituteReceipt, setEditingSubstituteReceipt] = useState<SubstituteReceipt | null>(null);
+  const [preselectedSubPo, setPreselectedSubPo] = useState<PurchaseOrder | null>(null);
+  const [previewSubstituteReceipt, setPreviewSubstituteReceipt] = useState<SubstituteReceipt | null>(null);
+
+  // Modals: Print PO, Preview Slip, View/Print Retroactive Purchase Receipt
+  const [printingPo, setPrintingPo] = useState<PurchaseOrder | null>(null);
+  const [previewProof, setPreviewProof] = useState<PaymentVoucher | null>(null);
+  const [viewingPurchaseReceiptPo, setViewingPurchaseReceiptPo] = useState<PurchaseOrder | null>(null);
+
+  // Annual Budget Cap Config Modal
+  const [showAnnualCapModal, setShowAnnualCapModal] = useState(false);
+  const [capYearInput, setCapYearInput] = useState(procurement.activeFiscalYear);
+  const [capAmountInput, setCapAmountInput] = useState(315000);
+
+  // Add / Edit Fund Modal
+  const [showFundModal, setShowFundModal] = useState(false);
+  const [editingFund, setEditingFund] = useState<FiscalFundBudget | null>(null);
+  const [fundCode, setFundCode] = useState('');
+  const [fundName, setFundName] = useState('');
+  const [fundCategory, setFundCategory] = useState<FiscalFundBudget['category']>('จัดซื้อหนังสือใหม่');
+  const [fundAllocated, setFundAllocated] = useState(50000);
+  const [fundNotes, setFundNotes] = useState('');
+
+  // Quick Upload Modal (for attaching receipt image to PO/GR or slip to PV)
+  const [attachTarget, setAttachTarget] = useState<{
+    kind: 'po_receipt' | 'gr_receipt' | 'pv_slip';
+    id: string;
+    title: string;
+    existing?: UploadedFileMeta;
+  } | null>(null);
+  const [attachDraft, setAttachDraft] = useState<UploadedFileMeta | null>(null);
+
+  // Delete Confirmation Modal
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
+    kind: 'po' | 'gr' | 'inv' | 'pv' | 'sr';
+    id: string;
+    title: string;
+    detail: string;
+  } | null>(null);
+
+  // Create / Edit PO Modal State
+  const [showPoModal, setShowPoModal] = useState(false);
+  const [editingPo, setEditingPo] = useState<PurchaseOrder | null>(null);
+  const [poVendorName, setPoVendorName] = useState('');
+  const [poVendorContact, setPoVendorContact] = useState('');
+  const [poFundId, setPoFundId] = useState(procurement.funds[0]?.id || '');
+  const [poOrderDate, setPoOrderDate] = useState(getTodayIsoDate());
+  const [poExpectedDate, setPoExpectedDate] = useState(getTodayIsoDate());
+  const [poNotes, setPoNotes] = useState('');
+  const [poApproveImmediately, setPoApproveImmediately] = useState(true);
+  const [poItems, setPoItems] = useState<PurchaseOrderItem[]>([
+    { id: 'item_1', title: '', author: '', isbn: '', quantity: 1, unitPrice: 250, discountPercent: 0, lineTotal: 250 }
+  ]);
+
+  // Goods Receipt Modal State
+  const [showGrModal, setShowGrModal] = useState(false);
+  const [editingGr, setEditingGr] = useState<GoodsReceipt | null>(null);
+  const [grPoId, setGrPoId] = useState('');
+  const [grDeliveryNoteNo, setGrDeliveryNoteNo] = useState('');
+  const [grDate, setGrDate] = useState(getTodayIsoDate());
+  const [grCondition, setGrCondition] = useState<string>('complete');
+  const [grSummary, setGrSummary] = useState('');
+  const [grQty, setGrQty] = useState(1);
+  const [grReceiptFile, setGrReceiptFile] = useState<UploadedFileMeta | null>(null);
+
+  // Vendor Invoice Modal State
+  const [showInvModal, setShowInvModal] = useState(false);
+  const [editingInv, setEditingInv] = useState<VendorInvoice | null>(null);
+  const [invPoId, setInvPoId] = useState('');
+  const [invNo, setInvNo] = useState('');
+  const [invDeliveryNote, setInvDeliveryNote] = useState('');
+  const [invDate, setInvDate] = useState(getTodayIsoDate());
+  const [invDueDate, setInvDueDate] = useState(getTodayIsoDate());
+  const [invAmountBeforeVat, setInvAmountBeforeVat] = useState(0);
+  const [invVatAmount, setInvVatAmount] = useState(0);
+
+  // Payment Voucher Modal State
+  const [showPvModal, setShowPvModal] = useState(false);
+  const [editingPv, setEditingPv] = useState<PaymentVoucher | null>(null);
+  const [pvInvoiceId, setPvInvoiceId] = useState('');
+  const [pvDate, setPvDate] = useState(getTodayIsoDate());
+  const [pvMethod, setPvMethod] = useState<string>('bank_transfer');
+  const [pvRefNo, setPvRefNo] = useState('');
+  const [pvNotes, setPvNotes] = useState('');
+  const [pvSlipFile, setPvSlipFile] = useState<UploadedFileMeta | null>(null);
+
+  const fiscalYears = useMemo(() => {
+    const capKeys = Object.keys(procurement.annualBudgetCaps || {});
+    const set = new Set<string>(['2568', '2569', '2570', ...capKeys, ...procurement.funds.map(f => f.fiscalYear)]);
+    return Array.from(set).sort();
+  }, [procurement.funds, procurement.annualBudgetCaps]);
+
+  const fyFunds = useMemo(
+    () => procurement.funds.filter(f => f.fiscalYear === procurement.activeFiscalYear),
+    [procurement.funds, procurement.activeFiscalYear]
+  );
+
+  const fyPos = useMemo(
+    () =>
+      procurement.purchaseOrders.filter(po => {
+        if (po.fiscalYear !== procurement.activeFiscalYear) return false;
+        if (statusFilter !== 'all' && po.status !== statusFilter) return false;
+        if (searchQuery.trim()) {
+          const q = searchQuery.trim().toLowerCase();
+          return (
+            po.poNumber.toLowerCase().includes(q) ||
+            po.vendorName.toLowerCase().includes(q) ||
+            po.fundName.toLowerCase().includes(q) ||
+            po.items.some(i => i.title.toLowerCase().includes(q) || i.isbn.toLowerCase().includes(q))
+          );
+        }
+        return true;
+      }),
+    [procurement.purchaseOrders, procurement.activeFiscalYear, statusFilter, searchQuery]
+  );
+
+  const fundSummary = useMemo(() => {
+    const allocated = fyFunds.reduce((s, f) => s + f.allocatedAmount, 0);
+    const committed = fyFunds.reduce((s, f) => s + f.committedAmount, 0);
+    const spent = fyFunds.reduce((s, f) => s + f.spentAmount, 0);
+    const annualCap = procurement.annualBudgetCaps?.[procurement.activeFiscalYear] ?? allocated;
+    return {
+      annualCap,
+      allocated,
+      unallocated: annualCap - allocated,
+      committed,
+      spent,
+      remaining: Math.max(0, allocated - committed - spent)
+    };
+  }, [fyFunds, procurement.annualBudgetCaps, procurement.activeFiscalYear]);
+
+  const substituteReceipts = useMemo(
+    () => procurement.substituteReceipts || [],
+    [procurement.substituteReceipts]
+  );
+
+  const fySubstituteReceipts = useMemo(
+    () => substituteReceipts.filter(sr => sr.fiscalYear === procurement.activeFiscalYear),
+    [substituteReceipts, procurement.activeFiscalYear]
+  );
+
+  const pipelinePos = useMemo(
+    () =>
+      procurement.purchaseOrders.filter(
+        po => po.fiscalYear === procurement.activeFiscalYear && po.status !== 'cancelled'
+      ),
+    [procurement.purchaseOrders, procurement.activeFiscalYear]
+  );
+
+  const findSubstituteReceiptForPo = (po: PurchaseOrder): SubstituteReceipt | undefined => {
+    if (po.substituteReceiptId) {
+      const direct = substituteReceipts.find(s => s.id === po.substituteReceiptId);
+      if (direct) return direct;
+    }
+    return substituteReceipts.find(s => s.poId === po.id);
+  };
+
+  const openSubstituteEditor = (opts?: { receipt?: SubstituteReceipt; po?: PurchaseOrder }) => {
+    setEditingSubstituteReceipt(opts?.receipt || null);
+    setPreselectedSubPo(opts?.po || null);
+    setShowSubstituteEditor(true);
+  };
+
+  const poPagination = useTablePagination(fyPos, 10);
+  const pipelinePagination = useTablePagination(pipelinePos, 10);
+  const subReceiptPagination = useTablePagination(fySubstituteReceipts, 10);
+  const grPagination = useTablePagination(procurement.goodsReceipts, 10);
+  const invPagination = useTablePagination(procurement.vendorInvoices, 10);
+  const pvPagination = useTablePagination(procurement.paymentVouchers, 10);
+  const reportPoPagination = useTablePagination(fyPos, 10);
+
+  const validateAndReadFile = (file: File, onLoaded: (meta: UploadedFileMeta) => void) => {
+    if (!ALLOWED_PROOF_MIME_TYPES.includes(file.type)) {
+      onNotify('รองรับเฉพาะไฟล์ภาพ (JPG, PNG, WEBP) หรือเอกสาร PDF เท่านั้น');
+      return;
+    }
+    if (file.size > MAX_PROOF_FILE_SIZE_BYTES) {
+      onNotify('ขนาดไฟล์ต้องไม่เกิน 5 MB');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      onLoaded({
+        fileName: file.name,
+        mimeType: file.type,
+        dataUrl: String(reader.result || '')
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const getReceiptMetaForPo = (po: PurchaseOrder): UploadedFileMeta | null => {
+    if (po.receiptImageDataUrl) {
+      return {
+        fileName: po.receiptImageName || `ใบเสร็จสินค้า_${po.poNumber}`,
+        mimeType: po.receiptImageMimeType || 'image/png',
+        dataUrl: po.receiptImageDataUrl
+      };
+    }
+    const gr = procurement.goodsReceipts.find(g => g.poId === po.id && g.receiptImageDataUrl);
+    if (gr?.receiptImageDataUrl) {
+      return {
+        fileName: gr.receiptImageName || `ใบเสร็จสินค้า_${gr.receiptNo}`,
+        mimeType: gr.receiptImageMimeType || 'image/png',
+        dataUrl: gr.receiptImageDataUrl
+      };
+    }
+    return null;
+  };
+
+  const recalcItem = (item: PurchaseOrderItem): PurchaseOrderItem => {
+    const qty = Math.max(1, Number(item.quantity || 1));
+    const price = Math.max(0, Number(item.unitPrice || 0));
+    const disc = Math.min(100, Math.max(0, Number(item.discountPercent || 0)));
+    const lineTotal = Number((qty * price * (1 - disc / 100)).toFixed(2));
+    return { ...item, quantity: qty, unitPrice: price, discountPercent: disc, lineTotal };
+  };
+
+  const handleOpenAnnualCapModal = () => {
+    setCapYearInput(procurement.activeFiscalYear);
+    setCapAmountInput(
+      procurement.annualBudgetCaps?.[procurement.activeFiscalYear] ??
+        (fyFunds.reduce((s, f) => s + f.allocatedAmount, 0) || 300000)
+    );
+    setShowAnnualCapModal(true);
+  };
+
+  const handleSaveAnnualCapSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanYear = capYearInput.trim();
+    if (!cleanYear || !/^\d{4}$/.test(cleanYear)) {
+      onNotify('กรุณาระบุปีงบประมาณ พ.ศ. เป็นตัวเลข 4 หลัก เช่น 2569');
+      return;
+    }
+    onSaveAnnualBudgetCap(cleanYear, Math.max(0, Number(capAmountInput || 0)));
+    setShowAnnualCapModal(false);
+    onNotify(`บันทึกงบประมาณประจำปี พ.ศ. ${cleanYear} จำนวน ฿${formatThb(capAmountInput)} เรียบร้อย`);
+  };
+
+  const openFundModal = (fund?: FiscalFundBudget) => {
+    if (fund) {
+      setEditingFund(fund);
+      setFundCode(fund.code);
+      setFundName(fund.name);
+      setFundCategory(fund.category);
+      setFundAllocated(fund.allocatedAmount);
+      setFundNotes(fund.notes || '');
+    } else {
+      setEditingFund(null);
+      setFundCode(`BGT-${procurement.activeFiscalYear}-${String(fyFunds.length + 1).padStart(2, '0')}`);
+      setFundName('');
+      setFundCategory(masterSettings.budgetCategories[0] || 'จัดซื้อหนังสือใหม่');
+      setFundAllocated(50000);
+      setFundNotes('');
+    }
+    setShowFundModal(true);
+  };
+
+  const handleSaveFundSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fundCode.trim() || !fundName.trim()) {
+      onNotify('กรุณาระบุรหัสและชื่อหมวดงบประมาณ');
+      return;
+    }
+    const nextFund: FiscalFundBudget = {
+      id: editingFund?.id || `fund_${Date.now()}`,
+      fiscalYear: editingFund?.fiscalYear || procurement.activeFiscalYear,
+      code: fundCode.trim(),
+      name: fundName.trim(),
+      category: fundCategory,
+      allocatedAmount: Math.max(0, Number(fundAllocated || 0)),
+      committedAmount: editingFund?.committedAmount || 0,
+      spentAmount: editingFund?.spentAmount || 0,
+      notes: fundNotes.trim()
+    };
+    onSaveFund(nextFund);
+    setShowFundModal(false);
+    onNotify('บันทึกวงเงินหมวดงบประมาณเรียบร้อย');
+  };
+
+  const handleOpenPoModal = (poToEdit?: PurchaseOrder) => {
+    if (poToEdit) {
+      setEditingPo(poToEdit);
+      setPoVendorName(poToEdit.vendorName);
+      setPoVendorContact(poToEdit.vendorContact || '');
+      setPoFundId(poToEdit.fundId);
+      setPoOrderDate(poToEdit.orderDate);
+      setPoExpectedDate(poToEdit.expectedDate);
+      setPoNotes(poToEdit.notes || '');
+      setPoApproveImmediately(poToEdit.status === 'approved' || poToEdit.status === 'received');
+      setPoItems(poToEdit.items.length > 0 ? poToEdit.items.map(i => ({ ...i })) : [
+        { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 350, discountPercent: 10, lineTotal: 315 }
+      ]);
+    } else {
+      setEditingPo(null);
+      setPoVendorName('');
+      setPoVendorContact('');
+      setPoFundId(fyFunds[0]?.id || procurement.funds[0]?.id || '');
+      setPoOrderDate(getTodayIsoDate());
+      setPoExpectedDate(getTodayIsoDate());
+      setPoNotes('');
+      setPoApproveImmediately(true);
+      setPoItems([
+        { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 350, discountPercent: 10, lineTotal: 315 }
+      ]);
+    }
+    setShowPoModal(true);
+  };
+
+  const handleSavePo = (e: React.FormEvent) => {
+    e.preventDefault();
+    const validItems = poItems.filter(i => i.title.trim() !== '').map(recalcItem);
+    if (!poVendorName.trim() || validItems.length === 0) {
+      onNotify('กรุณาระบุชื่อผู้ขาย/สำนักพิมพ์ และรายการหนังสืออย่างน้อย 1 รายการ');
+      return;
+    }
+    const chosenFund = procurement.funds.find(f => f.id === poFundId) || fyFunds[0];
+    if (!chosenFund) {
+      onNotify('กรุณาเลือกหรือสร้างหมวดงบประมาณในปีนี้ก่อนสร้างใบสั่งซื้อ');
+      return;
+    }
+
+    const subtotal = validItems.reduce((s, i) => s + i.quantity * i.unitPrice, 0);
+    const netTotal = validItems.reduce((s, i) => s + i.lineTotal, 0);
+    const discountTotal = Math.max(0, subtotal - netTotal);
+
+    if (editingPo) {
+      const nextStatus: PurchaseOrderStatus =
+        editingPo.status === 'received'
+          ? 'received'
+          : poApproveImmediately
+          ? 'approved'
+          : editingPo.status === 'cancelled'
+          ? 'cancelled'
+          : 'pending_approval';
+
+      const updatedPo: PurchaseOrder = {
+        ...editingPo,
+        vendorName: poVendorName.trim(),
+        vendorContact: poVendorContact.trim(),
+        fundId: chosenFund.id,
+        fundName: chosenFund.name,
+        orderDate: poOrderDate,
+        expectedDate: poExpectedDate,
+        status: nextStatus,
+        items: validItems,
+        subtotal: Number(subtotal.toFixed(2)),
+        discountTotal: Number(discountTotal.toFixed(2)),
+        netTotal: Number(netTotal.toFixed(2)),
+        notes: poNotes.trim(),
+        ...(nextStatus === 'approved' && !editingPo.approvedBy
+          ? { approvedBy: currentOperator, approvedAt: new Date().toISOString() }
+          : {})
+      };
+      onUpdatePurchaseOrder(updatedPo);
+      setShowPoModal(false);
+      setEditingPo(null);
+      onNotify(`แก้ไขใบสั่งซื้อ ${updatedPo.poNumber} เรียบร้อยแล้ว`);
+      return;
+    }
+
+    const availableBudget = chosenFund.allocatedAmount - chosenFund.committedAmount - chosenFund.spentAmount;
+    if (poApproveImmediately && netTotal > availableBudget) {
+      onNotify(`งบประมาณคงเหลือในหมวด "${chosenFund.name}" ไม่เพียงพอ (คงเหลือ ${formatThb(availableBudget)} บาท)`);
+      return;
+    }
+
+    const poNumber = nextRunningNumber(
+      'PO',
+      procurement.purchaseOrders.map(p => p.poNumber),
+      procurement.activeFiscalYear
+    );
+
+    const newPo: PurchaseOrder = {
+      id: `po_${Date.now()}`,
+      poNumber,
+      fiscalYear: procurement.activeFiscalYear,
+      vendorName: poVendorName.trim(),
+      vendorContact: poVendorContact.trim(),
+      fundId: chosenFund.id,
+      fundName: chosenFund.name,
+      orderDate: poOrderDate,
+      expectedDate: poExpectedDate,
+      status: poApproveImmediately ? 'approved' : 'pending_approval',
+      items: validItems,
+      subtotal: Number(subtotal.toFixed(2)),
+      discountTotal: Number(discountTotal.toFixed(2)),
+      netTotal: Number(netTotal.toFixed(2)),
+      notes: poNotes.trim(),
+      createdBy: currentOperator,
+      ...(poApproveImmediately
+        ? { approvedBy: currentOperator, approvedAt: new Date().toISOString() }
+        : {})
+    };
+
+    onCreatePurchaseOrder(newPo);
+    setShowPoModal(false);
+    onNotify(`สร้างใบสั่งซื้อ ${poNumber} เรียบร้อย${poApproveImmediately ? ' พร้อมผูกพันงบประมาณอัตโนมัติ' : ''}`);
+  };
+
+  const handleOpenGrModal = (preselectedPo?: PurchaseOrder, grToEdit?: GoodsReceipt) => {
+    if (grToEdit) {
+      setEditingGr(grToEdit);
+      setGrPoId(grToEdit.poId);
+      setGrDeliveryNoteNo(grToEdit.deliveryNoteNo);
+      setGrDate(grToEdit.receivedDate);
+      setGrCondition(grToEdit.condition);
+      setGrQty(grToEdit.totalQtyReceived);
+      setGrSummary(grToEdit.itemsSummary);
+      setGrReceiptFile(
+        grToEdit.receiptImageDataUrl
+          ? {
+              fileName: grToEdit.receiptImageName || `${grToEdit.receiptNo}.png`,
+              mimeType: grToEdit.receiptImageMimeType || 'image/png',
+              dataUrl: grToEdit.receiptImageDataUrl
+            }
+          : null
+      );
+      setShowGrModal(true);
+      return;
+    }
+
+    setEditingGr(null);
+    const eligiblePos = procurement.purchaseOrders.filter(p => p.status === 'approved' || p.status === 'received');
+    const targetPo = preselectedPo || eligiblePos[0];
+    setGrPoId(targetPo?.id || '');
+    setGrDeliveryNoteNo('');
+    setGrDate(getTodayIsoDate());
+    setGrCondition(masterSettings.receiptConditions[0]?.code || 'complete');
+    const totalQty = targetPo ? targetPo.items.reduce((s, i) => s + i.quantity, 0) : 1;
+    setGrQty(totalQty);
+    setGrSummary(
+      targetPo ? `ตรวจรับหนังสือตาม ${targetPo.poNumber} จำนวน ${targetPo.items.length} รายการ` : ''
+    );
+    setGrReceiptFile(null);
+    setShowGrModal(true);
+  };
+
+  const handleSaveGr = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetPo = procurement.purchaseOrders.find(p => p.id === grPoId);
+    if (!targetPo || !grDeliveryNoteNo.trim()) {
+      onNotify('กรุณาเลือกใบสั่งซื้อและกรอกเลขที่ใบส่งของ');
+      return;
+    }
+
+    if (editingGr) {
+      const updatedGr: GoodsReceipt = {
+        ...editingGr,
+        poId: targetPo.id,
+        poNumber: targetPo.poNumber,
+        deliveryNoteNo: grDeliveryNoteNo.trim(),
+        vendorName: targetPo.vendorName,
+        receivedDate: grDate,
+        totalQtyReceived: Math.max(1, Number(grQty || 1)),
+        condition: grCondition,
+        itemsSummary: grSummary.trim() || `ตรวจรับตาม ${targetPo.poNumber}`,
+        receiptImageName: grReceiptFile?.fileName,
+        receiptImageMimeType: grReceiptFile?.mimeType,
+        receiptImageDataUrl: grReceiptFile?.dataUrl
+      };
+      onUpdateGoodsReceipt(updatedGr, grCondition === 'complete');
+      setShowGrModal(false);
+      setEditingGr(null);
+      onNotify(`แก้ไขรายการใบตรวจรับ ${updatedGr.receiptNo} เรียบร้อยแล้ว`);
+      return;
+    }
+
+    const receiptNo = nextRunningNumber(
+      'GR',
+      procurement.goodsReceipts.map(g => g.receiptNo),
+      procurement.activeFiscalYear
+    );
+    const gr: GoodsReceipt = {
+      id: `gr_${Date.now()}`,
+      receiptNo,
+      poId: targetPo.id,
+      poNumber: targetPo.poNumber,
+      deliveryNoteNo: grDeliveryNoteNo.trim(),
+      vendorName: targetPo.vendorName,
+      receivedDate: grDate,
+      receivedBy: currentOperator,
+      totalQtyReceived: Math.max(1, Number(grQty || 1)),
+      condition: grCondition,
+      itemsSummary: grSummary.trim() || `ตรวจรับตาม ${targetPo.poNumber}`,
+      receiptImageName: grReceiptFile?.fileName,
+      receiptImageMimeType: grReceiptFile?.mimeType,
+      receiptImageDataUrl: grReceiptFile?.dataUrl
+    };
+    onCreateGoodsReceipt(gr, grCondition === 'complete');
+    setShowGrModal(false);
+    onNotify(`ลงรายการตรวจรับ ${receiptNo} (ใบส่งของ ${gr.deliveryNoteNo}) เรียบร้อย`);
+  };
+
+  const handleOpenInvModal = (preselectedPo?: PurchaseOrder, invToEdit?: VendorInvoice) => {
+    if (invToEdit) {
+      setEditingInv(invToEdit);
+      setInvPoId(invToEdit.poId);
+      setInvNo(invToEdit.invoiceNo);
+      setInvDeliveryNote(invToEdit.deliveryNoteNo);
+      setInvDate(invToEdit.invoiceDate);
+      setInvDueDate(invToEdit.dueDate);
+      setInvAmountBeforeVat(invToEdit.amountBeforeVat);
+      setInvVatAmount(invToEdit.vatAmount);
+      setShowInvModal(true);
+      return;
+    }
+    setEditingInv(null);
+    const eligible = procurement.purchaseOrders.filter(p => p.status === 'approved' || p.status === 'received');
+    const target = preselectedPo || eligible[0];
+    const matchingGr = target ? procurement.goodsReceipts.find(g => g.poId === target.id) : undefined;
+    setInvPoId(target?.id || '');
+    setInvNo('');
+    setInvDeliveryNote(matchingGr?.deliveryNoteNo || '');
+    setInvDate(getTodayIsoDate());
+    setInvDueDate(getTodayIsoDate());
+    setInvAmountBeforeVat(target?.netTotal || 0);
+    setInvVatAmount(0);
+    setShowInvModal(true);
+  };
+
+  const handleSaveInv = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetPo = procurement.purchaseOrders.find(p => p.id === invPoId);
+    if (!targetPo || !invNo.trim()) {
+      onNotify('กรุณาเลือกใบสั่งซื้อและระบุเลขที่ใบแจ้งหนี้ (Invoice No.)');
+      return;
+    }
+    const beforeVat = Math.max(0, Number(invAmountBeforeVat || 0));
+    const vat = Math.max(0, Number(invVatAmount || 0));
+
+    if (editingInv) {
+      const updatedInv: VendorInvoice = {
+        ...editingInv,
+        invoiceNo: invNo.trim(),
+        poId: targetPo.id,
+        poNumber: targetPo.poNumber,
+        deliveryNoteNo: invDeliveryNote.trim() || '-',
+        vendorName: targetPo.vendorName,
+        invoiceDate: invDate,
+        dueDate: invDueDate,
+        amountBeforeVat: beforeVat,
+        vatAmount: vat,
+        netAmount: Number((beforeVat + vat).toFixed(2))
+      };
+      onUpdateVendorInvoice(updatedInv);
+      setShowInvModal(false);
+      setEditingInv(null);
+      onNotify(`แก้ไขใบแจ้งหนี้ ${updatedInv.invoiceNo} เรียบร้อยแล้ว`);
+      return;
+    }
+
+    const inv: VendorInvoice = {
+      id: `vinv_${Date.now()}`,
+      invoiceNo: invNo.trim(),
+      poId: targetPo.id,
+      poNumber: targetPo.poNumber,
+      deliveryNoteNo: invDeliveryNote.trim() || '-',
+      vendorName: targetPo.vendorName,
+      invoiceDate: invDate,
+      dueDate: invDueDate,
+      amountBeforeVat: beforeVat,
+      vatAmount: vat,
+      netAmount: Number((beforeVat + vat).toFixed(2)),
+      status: 'unpaid'
+    };
+    onCreateVendorInvoice(inv);
+    setShowInvModal(false);
+    onNotify(`บันทึกใบแจ้งหนี้ ${inv.invoiceNo} เรียบร้อย`);
+  };
+
+  const handleOpenPvModal = (preselectedInv?: VendorInvoice, pvToEdit?: PaymentVoucher) => {
+    if (pvToEdit) {
+      setEditingPv(pvToEdit);
+      setPvInvoiceId(pvToEdit.invoiceId);
+      setPvDate(pvToEdit.paymentDate);
+      setPvMethod(pvToEdit.method);
+      setPvRefNo(pvToEdit.referenceNo);
+      setPvNotes(pvToEdit.notes || '');
+      setPvSlipFile(
+        pvToEdit.proofDataUrl
+          ? {
+              fileName: pvToEdit.proofFileName || `${pvToEdit.voucherNo}.png`,
+              mimeType: pvToEdit.proofMimeType || 'image/png',
+              dataUrl: pvToEdit.proofDataUrl
+            }
+          : null
+      );
+      setShowPvModal(true);
+      return;
+    }
+    setEditingPv(null);
+    const unpaid = procurement.vendorInvoices.filter(i => i.status === 'unpaid');
+    const target = preselectedInv || unpaid[0];
+    setPvInvoiceId(target?.id || '');
+    setPvDate(getTodayIsoDate());
+    setPvMethod(masterSettings.paymentMethods[0]?.code || 'bank_transfer');
+    setPvRefNo('');
+    setPvNotes('');
+    setPvSlipFile(null);
+    setShowPvModal(true);
+  };
+
+  const handleSavePv = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (editingPv) {
+      if (!pvRefNo.trim()) {
+        onNotify('กรุณากรอกเลขที่อ้างอิงสลิป / เลขที่เช็ค');
+        return;
+      }
+      const updatedPv: PaymentVoucher = {
+        ...editingPv,
+        paymentDate: pvDate,
+        method: pvMethod,
+        referenceNo: pvRefNo.trim(),
+        proofFileName: pvSlipFile?.fileName,
+        proofMimeType: pvSlipFile?.mimeType,
+        proofDataUrl: pvSlipFile?.dataUrl,
+        notes: pvNotes.trim() || undefined
+      };
+      onUpdatePaymentVoucher(updatedPv);
+      setShowPvModal(false);
+      setEditingPv(null);
+      onNotify(`แก้ไขหลักฐานการจ่าย ${updatedPv.voucherNo} เรียบร้อยแล้ว`);
+      return;
+    }
+
+    const inv = procurement.vendorInvoices.find(i => i.id === pvInvoiceId);
+    if (!inv || !pvRefNo.trim()) {
+      onNotify('กรุณาเลือกใบแจ้งหนี้ที่ยังไม่ชำระและกรอกเลขที่อ้างอิงการโอน/เช็ค');
+      return;
+    }
+    const voucherNo = nextRunningNumber(
+      'PV',
+      procurement.paymentVouchers.map(v => v.voucherNo),
+      procurement.activeFiscalYear
+    );
+    const pv: PaymentVoucher = {
+      id: `pv_${Date.now()}`,
+      voucherNo,
+      invoiceId: inv.id,
+      invoiceNo: inv.invoiceNo,
+      poId: inv.poId,
+      poNumber: inv.poNumber,
+      vendorName: inv.vendorName,
+      paymentDate: pvDate,
+      method: pvMethod,
+      referenceNo: pvRefNo.trim(),
+      amount: inv.netAmount,
+      paidBy: currentOperator,
+      proofFileName: pvSlipFile?.fileName,
+      proofMimeType: pvSlipFile?.mimeType,
+      proofDataUrl: pvSlipFile?.dataUrl,
+      notes: pvNotes.trim() || undefined
+    };
+    onCreatePaymentVoucher(pv);
+    setShowPvModal(false);
+    onNotify(`บันทึกหลักฐานการจ่าย ${voucherNo} พร้อมตัดจ่ายงบประมาณและลงรายจ่ายอัตโนมัติเรียบร้อย`);
+  };
+
+  const handleExportAcquisitionExcel = (format: 'xlsx' | 'csv') => {
+    const rows = fyPos.map(po => {
+      const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
+      const inv = procurement.vendorInvoices.find(i => i.poId === po.id);
+      const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
+      const sr = findSubstituteReceiptForPo(po);
+      const receiptMeta = getReceiptMetaForPo(po);
+      return {
+        ปีงบประมาณ: po.fiscalYear,
+        เลขที่ใบสั่งซื้อ_PO: po.poNumber,
+        วันที่สั่งซื้อ: po.orderDate,
+        ผู้ขาย_สำนักพิมพ์: po.vendorName,
+        หมวดงบประมาณ: po.fundName,
+        จำนวนรายการ: po.items.length,
+        จำนวนเล่มรวม: po.items.reduce((s, i) => s + i.quantity, 0),
+        ยอดสุทธิ_บาท: po.netTotal,
+        สถานะ_PO: PO_STATUS_LABEL[po.status].text,
+        เลขที่ใบส่งของ: gr?.deliveryNoteNo || '-',
+        เลขที่ใบตรวจรับ: gr?.receiptNo || '-',
+        ภาพใบเสร็จสินค้าที่แนบ: receiptMeta?.fileName || (sr ? `บิลเงินสด / ใบเสร็จรับเงิน (${sr.receiptNo})` : 'ยังไม่แนบ'),
+        เลขที่บิลเงินสด_ใบเสร็จรับเงิน: sr?.receiptNo || '-',
+        เลขที่ใบแจ้งหนี้_Invoice: inv?.invoiceNo || '-',
+        เลขที่หลักฐานการจ่าย_PV: pv?.voucherNo || '-',
+        วันที่จ่ายเงิน: pv?.paymentDate || '-',
+        สลิปหลักฐานการจ่าย: pv?.proofFileName || (sr ? sr.receiptNo : 'ไม่มีไฟล์แนบ')
+      };
+    });
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, `Acquisition_${procurement.activeFiscalYear}`);
+    if (format === 'xlsx') {
+      XLSX.writeFile(wb, `รายงานการจัดหาทรัพยากร_ปีงบ${procurement.activeFiscalYear}.xlsx`);
+    } else {
+      XLSX.writeFile(wb, `รายงานการจัดหาทรัพยากร_ปีงบ${procurement.activeFiscalYear}.csv`, { bookType: 'csv' });
+    }
+    onNotify(`ส่งออกรายงานการจัดหา (${format.toUpperCase()}) เรียบร้อย`);
+  };
+
+  const renderInlineFilePreview = (file: UploadedFileMeta) => {
+    const isPdf = file.mimeType === 'application/pdf' || file.dataUrl.startsWith('data:application/pdf');
+    return (
+      <div className="mt-2 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 p-2">
+        <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 mb-1.5 px-1">
+          <span className="font-medium truncate max-w-[260px]">{file.fileName}</span>
+          <span className="text-emerald-700 dark:text-emerald-300 font-semibold">พร้อมดูตัวอย่าง</span>
+        </div>
+        {isPdf ? (
+          <iframe src={file.dataUrl} title={file.fileName} className="w-full h-48 rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900" />
+        ) : (
+          <img src={file.dataUrl} alt={file.fileName} className="max-h-48 mx-auto object-contain rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900" />
+        )}
+      </div>
+    );
+  };
+
+  const hasPrintModalOpen = Boolean(printingPo || viewingPurchaseReceiptPo || previewProof);
+
+  return (
+    <>
+      <div className={`space-y-6 ${hasPrintModalOpen ? 'print:hidden' : ''}`}>
+        {/* Top Toolbar */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
+              {mode === 'acq_po' && 'จัดซื้อและใบสั่งซื้อ (Purchase Orders)'}
+              {mode === 'fin_budgets' && `ทะเบียนคุมวงเงินงบประมาณประจำปี (พ.ศ. ${procurement.activeFiscalYear})`}
+              {mode === 'acq_receipt_invoice' && 'ตรวจรับทรัพยากร การชำระเงิน และบิลเงินสด / ใบเสร็จรับเงิน'}
+              {mode === 'acq_reports' && 'รายงานการจัดหาทรัพยากรสารสนเทศและเอกสารหลักฐาน'}
+            </h2>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+              {mode === 'fin_budgets'
+                ? 'ทะเบียนคุมวงเงินงบประมาณประจำปีตามมาตรฐานระบบการเงิน ตรวจสอบยอดจัดสรร ผูกพัน เบิกจ่ายจริง และคงเหลือสุทธิรายหมวด'
+                : 'จัดการใบสั่งซื้อ อนุมัติ/ตัดยอด และออกบิลเงินสด / ใบเสร็จรับเงินกรณีร้านค้าไม่มีใบเสร็จ'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-lg px-3 py-1.5">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">ปีงบประมาณ</span>
+              <select
+                value={procurement.activeFiscalYear}
+                onChange={(e) => onChangeFiscalYear(e.target.value)}
+                className="text-xs font-bold text-slate-900 dark:text-slate-100 bg-transparent focus:outline-none cursor-pointer tabular-nums"
+              >
+                {fiscalYears.map(fy => (
+                  <option key={fy} value={fy}>พ.ศ. {fy}</option>
+                ))}
+              </select>
+            </div>
+
+            {(mode === 'acq_po' || mode === 'fin_budgets') && (
+              <button
+                type="button"
+                onClick={handleOpenAnnualCapModal}
+                className="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <SlidersHorizontal className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <span>ตั้งค่างบประจำปี</span>
+              </button>
+            )}
+
+            {mode === 'fin_budgets' && (
+              <button
+                type="button"
+                onClick={() => openFundModal()}
+                className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>เพิ่มหมวดงบประมาณ</span>
+              </button>
+            )}
+
+            {mode === 'acq_po' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openSubstituteEditor()}
+                  className="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-800 dark:text-slate-100 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileText className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <span>สร้างบิลเงินสด / ใบเสร็จรับเงิน</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPoModal()}
+                  className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>สร้างใบสั่งซื้อ (PO)</span>
+                </button>
+              </>
+            )}
+
+            {mode === 'acq_receipt_invoice' && (
+              <button
+                type="button"
+                onClick={() => openSubstituteEditor()}
+                className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FileText className="w-4 h-4" />
+                <span>สร้างบิลเงินสด / ใบเสร็จรับเงิน</span>
+              </button>
+            )}
+
+            {mode === 'acq_reports' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>พิมพ์รายงาน</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportAcquisitionExcel('xlsx')}
+                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>ส่งออก Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportAcquisitionExcel('csv')}
+                  className="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileDown className="w-4 h-4" />
+                  <span>CSV</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* KPI Strip (Single Elevation Hairline Cards) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">เพดานงบประจำปี {procurement.activeFiscalYear}</span>
+              <button
+                type="button"
+                onClick={handleOpenAnnualCapModal}
+                className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                ปรับตั้งค่า
+              </button>
+            </div>
+            <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
+              ฿{formatThb(fundSummary.annualCap)}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              จัดสรรแล้ว ฿{formatThb(fundSummary.allocated)} ({fyFunds.length} หมวด)
+            </div>
+          </div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">งบผูกพันรอตรวจรับ/จ่าย (PO)</div>
+            <div className="mt-1.5 text-2xl font-bold text-indigo-700 dark:text-indigo-300 font-mono tabular-nums">
+              ฿{formatThb(fundSummary.committed)}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">ตัดยอดอัตโนมัติเมื่ออนุมัติ PO</div>
+          </div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">เบิกจ่ายจริงแล้ว (Paid)</div>
+            <div className="mt-1.5 text-2xl font-bold text-emerald-700 dark:text-emerald-300 font-mono tabular-nums">
+              ฿{formatThb(fundSummary.spent)}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">มีหลักฐานการจ่ายยืนยันแล้ว</div>
+          </div>
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">คงเหลือสุทธิในหมวดงบ</div>
+            <div className="mt-1.5 text-2xl font-bold text-amber-700 dark:text-amber-300 font-mono tabular-nums">
+              ฿{formatThb(fundSummary.remaining)}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              ใช้ไป {fundSummary.allocated > 0 ? Math.round(((fundSummary.committed + fundSummary.spent) / fundSummary.allocated) * 100) : 0}% ของงบจัดสรร
+            </div>
+          </div>
+        </div>
+
+        {/* MODE: ANNUAL BUDGET CONTROL REGISTER */}
+        {mode === 'fin_budgets' && (
+          <BudgetControlRegister
+            fiscalYear={procurement.activeFiscalYear}
+            annualCap={fundSummary.annualCap}
+            funds={fyFunds}
+            purchaseOrders={procurement.purchaseOrders}
+            paymentVouchers={procurement.paymentVouchers}
+            operatorName={currentOperator}
+            onAddFund={() => openFundModal()}
+            onEditFund={(fund) => openFundModal(fund)}
+            onDeleteFund={onDeleteFund}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* MODE 1: PURCHASE ORDERS & BUDGET ALLOCATION */}
+        {mode === 'acq_po' && (
+          <div className="space-y-5">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="ค้นหาเลขที่ PO, ชื่อผู้ขาย, ชื่อเรื่องหนังสือ, ISBN..."
+                  className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white dark:focus:bg-slate-900"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['all', 'pending_approval', 'approved', 'received', 'cancelled'] as const).map(st => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                      statusFilter === st
+                        ? 'bg-slate-900 dark:bg-slate-700 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {st === 'all' ? 'ทั้งหมด' : PO_STATUS_LABEL[st].text}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between bg-slate-50 dark:bg-slate-800/60">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                  รายการใบสั่งซื้อทรัพยากร (Purchase Orders — {fyPos.length} รายการ)
+                </span>
+              </div>
+
+              {fyPos.length === 0 ? (
+                <div className="p-10 text-center text-slate-400 text-sm">
+                  ยังไม่มีใบสั่งซื้อในปีงบประมาณ พ.ศ. {procurement.activeFiscalYear}
+                </div>
+              ) : (
+                <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        <th className="py-3 px-4">เลขที่ PO / วันที่</th>
+                        <th className="py-3 px-4">ผู้ขาย / สำนักพิมพ์</th>
+                        <th className="py-3 px-4">หมวดงบประมาณ & รายการ</th>
+                        <th className="py-3 px-4 text-right">จำนวนเล่ม</th>
+                        <th className="py-3 px-4 text-right">ยอดสุทธิ (฿)</th>
+                        <th className="py-3 px-4">สถานะ</th>
+                        <th className="py-3 px-4 text-right">ดำเนินการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                      {poPagination.paginatedItems.map(po => {
+                        const totalBooks = po.items.reduce((s, i) => s + i.quantity, 0);
+                        const statusMeta = PO_STATUS_LABEL[po.status];
+                        const linkedPv = procurement.paymentVouchers.find(v => v.poId === po.id);
+                        return (
+                          <tr key={po.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70 transition">
+                            <td className="py-3.5 px-4 align-top">
+                              <div className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{po.poNumber}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">{po.orderDate}</div>
+                            </td>
+                            <td className="py-3.5 px-4 align-top">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">{po.vendorName}</div>
+                              {po.vendorContact && <div className="text-[11px] text-slate-500 dark:text-slate-400">{po.vendorContact}</div>}
+                            </td>
+                            <td className="py-3.5 px-4 align-top max-w-xs">
+                              <div className="text-slate-800 dark:text-slate-100 font-medium">{po.fundName}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                {po.items.map(i => i.title).join(', ')}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 text-right align-top font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                              {totalBooks.toLocaleString()}
+                            </td>
+                            <td className="py-3.5 px-4 text-right align-top font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                              {formatThb(po.netTotal)}
+                            </td>
+                            <td className="py-3.5 px-4 align-top">
+                              <span className={`font-semibold ${linkedPv ? 'text-emerald-700 dark:text-emerald-300' : statusMeta.tone}`}>
+                                {linkedPv ? 'ตรวจรับและชำระเงินแล้ว' : statusMeta.text}
+                              </span>
+                              {linkedPv ? (
+                                <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">{linkedPv.voucherNo}</div>
+                              ) : po.approvedBy ? (
+                                <div className="text-[10px] text-slate-400 mt-0.5">โดย {po.approvedBy}</div>
+                              ) : null}
+                            </td>
+                              <td className="py-3.5 px-4 align-top text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  {(po.status === 'draft' || po.status === 'pending_approval') && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onUpdatePoStatus(po.id, 'approved')}
+                                      className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      อนุมัติสั่งซื้อ
+                                    </button>
+                                  )}
+                                  {po.status === 'approved' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setQuickReceivePayPo(po)}
+                                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      อนุมัติ/ตัดยอด
+                                    </button>
+                                  )}
+                                  {po.status === 'received' && !linkedPv && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setQuickReceivePayPo(po)}
+                                      className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      อนุมัติ/ตัดยอด
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setPrintingPo(po)}
+                                    className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                                  >
+                                    <Printer className="w-3 h-3" /> พิมพ์ PO
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenPoModal(po)}
+                                    className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md cursor-pointer shrink-0 transition"
+                                    title="แก้ไขใบสั่งซื้อ"
+                                    aria-label="แก้ไขใบสั่งซื้อ"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  {po.status !== 'received' && po.status !== 'cancelled' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onUpdatePoStatus(po.id, 'cancelled')}
+                                      className="px-2 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md font-medium text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      ยกเลิก
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDeleteConfirmTarget({
+                                        kind: 'po',
+                                        id: po.id,
+                                        title: `ลบใบสั่งซื้อ ${po.poNumber}`,
+                                        detail: `ยืนยันการลบใบสั่งซื้อ ${po.poNumber} (${po.vendorName}) และคืนยอดงบประมาณที่เกี่ยวข้องหรือไม่?`
+                                      })
+                                    }
+                                    className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer shrink-0"
+                                    title="ลบใบสั่งซื้อ"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+                <TablePagination
+                  totalItems={poPagination.totalItems}
+                  currentPage={poPagination.currentPage}
+                  pageSize={poPagination.pageSize}
+                  onPageChange={poPagination.setCurrentPage}
+                  onPageSizeChange={poPagination.setPageSize}
+                />
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* MODE 2: STREAMLINED RECEIVING, PAYMENT & SUBSTITUTE RECEIPT */}
+        {mode === 'acq_receipt_invoice' && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-700/80">
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setWorkflowTab('pipeline')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition ${
+                    workflowTab === 'pipeline'
+                      ? 'bg-slate-900 dark:bg-slate-700 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <PackageCheck className="w-4 h-4" />
+                  <span>ติดตามตรวจรับและชำระเงิน ({pipelinePos.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorkflowTab('substitute')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition ${
+                    workflowTab === 'substitute'
+                      ? 'bg-slate-900 dark:bg-slate-700 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <FileText className="w-4 h-4" />
+                  <span>บิลเงินสด / ใบเสร็จรับเงิน ({fySubstituteReceipts.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorkflowTab('records')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition ${
+                    workflowTab === 'records'
+                      ? 'bg-slate-900 dark:bg-slate-700 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <Receipt className="w-4 h-4" />
+                  <span>ทะเบียนเอกสารย่อย (ตรวจรับ / Invoice / PV)</span>
+                </button>
+              </div>
+
+              {workflowTab === 'records' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSubSection('receipt')}
+                    className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                      subSection === 'receipt'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    ใบตรวจรับ ({procurement.goodsReceipts.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubSection('invoice')}
+                    className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                      subSection === 'invoice'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    ใบแจ้งหนี้ ({procurement.vendorInvoices.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubSection('payment')}
+                    className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                      subSection === 'payment'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    สำคัญจ่าย ({procurement.paymentVouchers.length})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* UNIFIED PIPELINE VIEW (1-STEP STREAMLINED WORKFLOW) */}
+            {workflowTab === 'pipeline' && (
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      ศูนย์ตรวจรับและชำระเงินแบบรวบรัด ปีงบประมาณ พ.ศ. {procurement.activeFiscalYear}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      กดปุ่มเดียวเพื่ออนุมัติ/ตัดยอด บันทึกชำระเงิน และสร้างบิลเงินสด / ใบเสร็จรับเงินกรณีร้านค้าไม่มีใบเสร็จโดยไม่ต้องกรอกซ้ำหลายหน้าจอ
+                    </div>
+                  </div>
+                </div>
+                {pipelinePos.length === 0 ? (
+                  <div className="p-10 text-center text-slate-400 text-sm">
+                    ยังไม่มีใบสั่งซื้อที่ดำเนินการในปีงบประมาณ พ.ศ. {procurement.activeFiscalYear}
+                  </div>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                            <th className="py-3 px-4">ใบสั่งซื้อ (PO)</th>
+                            <th className="py-3 px-4">ผู้ขาย / หมวดงบประมาณ</th>
+                            <th className="py-3 px-4 text-right">ยอดสุทธิ (฿)</th>
+                            <th className="py-3 px-4">1. ตรวจรับทรัพยากร</th>
+                            <th className="py-3 px-4">2. ชำระเงิน & ใบเสร็จ</th>
+                            <th className="py-3 px-4 text-right">ดำเนินการ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                          {pipelinePagination.paginatedItems.map(po => {
+                            const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
+                            const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
+                            const sr = findSubstituteReceiptForPo(po);
+                            const receiptMeta = getReceiptMetaForPo(po);
+                            return (
+                              <tr key={po.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                                <td className="py-3.5 px-4 align-top">
+                                  <div className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{po.poNumber}</div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">{po.orderDate}</div>
+                                </td>
+                                <td className="py-3.5 px-4 align-top">
+                                  <div className="font-semibold text-slate-900 dark:text-slate-100">{po.vendorName}</div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">{po.fundName}</div>
+                                </td>
+                                <td className="py-3.5 px-4 text-right align-top font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                                  {formatThb(po.netTotal)}
+                                </td>
+                                <td className="py-3.5 px-4 align-top">
+                                  {gr ? (
+                                    <div>
+                                      <div className="font-semibold text-emerald-700 dark:text-emerald-300 font-mono">{gr.receiptNo}</div>
+                                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                        รับแล้ว {gr.totalQtyReceived} เล่ม · {gr.receivedDate}
+                                      </div>
+                                    </div>
+                                  ) : po.status === 'pending_approval' || po.status === 'draft' ? (
+                                    <span className="text-amber-700 dark:text-amber-300 font-medium">รออนุมัติ PO</span>
+                                  ) : (
+                                    <span className="text-slate-500 dark:text-slate-400">รอตรวจรับ</span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-4 align-top">
+                                  {pv ? (
+                                    <div className="space-y-1">
+                                      <div className="font-semibold text-emerald-700 dark:text-emerald-300 font-mono">
+                                        ชำระแล้ว · {pv.voucherNo}
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                        {sr ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewSubstituteReceipt(sr)}
+                                            title={`พิมพ์บิลเงินสด / ใบเสร็จรับเงิน (${sr.receiptNo})`}
+                                            aria-label={`พิมพ์บิลเงินสด / ใบเสร็จรับเงิน (${sr.receiptNo})`}
+                                            className="p-1.5 rounded-md border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition cursor-pointer inline-flex items-center justify-center"
+                                          >
+                                            <Printer className="w-3.5 h-3.5" />
+                                          </button>
+                                        ) : receiptMeta ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => setViewingPurchaseReceiptPo(po)}
+                                            title="ดูใบเสร็จสินค้า"
+                                            aria-label="ดูใบเสร็จสินค้า"
+                                            className="p-1.5 rounded-md border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition cursor-pointer inline-flex items-center justify-center"
+                                          >
+                                            <Receipt className="w-3.5 h-3.5" />
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => openSubstituteEditor({ po })}
+                                            title="ออกบิลเงินสด / ใบเสร็จรับเงิน"
+                                            aria-label="ออกบิลเงินสด / ใบเสร็จรับเงิน"
+                                            className="p-1.5 rounded-md border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition cursor-pointer inline-flex items-center justify-center"
+                                          >
+                                            <FileText className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                        {pv.proofDataUrl && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewProof(pv)}
+                                            title="ดูสลิปโอนเงิน"
+                                            aria-label="ดูสลิปโอนเงิน"
+                                            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer inline-flex items-center justify-center"
+                                          >
+                                            <ImageIcon className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-500 dark:text-slate-400">รอชำระเงิน</span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-4 text-right align-top">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    {(po.status === 'draft' || po.status === 'pending_approval') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onUpdatePoStatus(po.id, 'approved')}
+                                        className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                                      >
+                                        อนุมัติ PO
+                                      </button>
+                                    )}
+                                    {(po.status === 'approved' || (po.status === 'received' && !pv)) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setQuickReceivePayPo(po)}
+                                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                                      >
+                                        อนุมัติ/ตัดยอด
+                                      </button>
+                                    )}
+                                    {pv && sr && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewSubstituteReceipt(sr)}
+                                        className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                      >
+                                        <Printer className="w-3 h-3" /> พิมพ์บิลเงินสด
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <TablePagination
+                      totalItems={pipelinePagination.totalItems}
+                      currentPage={pipelinePagination.currentPage}
+                      pageSize={pipelinePagination.pageSize}
+                      onPageChange={pipelinePagination.setCurrentPage}
+                      onPageSizeChange={pipelinePagination.setPageSize}
+                    />
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* SUBSTITUTE RECEIPT REGISTER TAB */}
+            {workflowTab === 'substitute' && (
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      ทะเบียนบิลเงินสด / ใบเสร็จรับเงิน (กรณีร้านค้าไม่มีใบเสร็จ — {fySubstituteReceipts.length} ฉบับ)
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      สามารถกำหนดหัวกระดาษ โลโก้ ชื่อ ที่อยู่ และช่องทางติดต่อร้านค้าเองได้ จัดหน้าพอดีกระดาษ A4 และใช้ฟอนต์ PDF ตามหน้างานดูแลระบบ
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openSubstituteEditor()}
+                    className="px-3 py-1.5 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> ออกบิลเงินสด / ใบเสร็จรับเงินใหม่
+                  </button>
+                </div>
+
+                {fySubstituteReceipts.length === 0 ? (
+                  <div className="p-10 text-center space-y-3">
+                    <p className="text-sm text-slate-500 dark:text-slate-400">
+                      ยังไม่มีบิลเงินสด / ใบเสร็จรับเงินในปีงบประมาณ พ.ศ. {procurement.activeFiscalYear}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => openSubstituteEditor()}
+                      className="px-4 py-2 bg-slate-900 dark:bg-slate-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" /> สร้างบิลเงินสด / ใบเสร็จรับเงินฉบับแรก
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                            <th className="py-3 px-4">เลขที่เอกสาร / วันที่</th>
+                            <th className="py-3 px-4">ผู้รับเงิน / ร้านค้า</th>
+                            <th className="py-3 px-4">อ้างอิงใบสั่งซื้อ (PO)</th>
+                            <th className="py-3 px-4">รายการสินค้า</th>
+                            <th className="py-3 px-4 text-right">จำนวนเงิน (฿)</th>
+                            <th className="py-3 px-4 text-right">จัดการ</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                          {subReceiptPagination.paginatedItems.map(sr => (
+                            <tr key={sr.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                              <td className="py-3 px-4 align-top">
+                                <div className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{sr.receiptNo}</div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">{sr.receiptDate}</div>
+                              </td>
+                              <td className="py-3 px-4 align-top">
+                                <div className="font-semibold text-slate-900 dark:text-slate-100">{sr.vendorHeaderName || sr.payeeName}</div>
+                                {sr.payeeIdCard && (
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                                    เลขบัตร/ผู้เสียภาษี: {sr.payeeIdCard}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 align-top font-mono text-[11px]">
+                                {sr.poNumber ? (
+                                  <div className="text-indigo-700 dark:text-indigo-300 font-semibold">{sr.poNumber}</div>
+                                ) : (
+                                  <span className="text-slate-400">จัดทำอิสระ</span>
+                                )}
+                              </td>
+                              <td className="py-3 px-4 align-top max-w-xs">
+                                <div className="text-slate-700 dark:text-slate-200 truncate">
+                                  {sr.items.map(i => i.description).join(', ')}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {sr.items.length} รายการ · {sr.paymentMethodLabel || sr.paymentMethod}
+                                </div>
+                              </td>
+                              <td className="py-3 px-4 text-right align-top font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                                {formatThb(sr.totalAmount)}
+                              </td>
+                              <td className="py-3 px-4 text-right align-top">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewSubstituteReceipt(sr)}
+                                    className="px-2.5 py-1 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-md font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Printer className="w-3 h-3" /> ดู / พิมพ์ A4
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openSubstituteEditor({ receipt: sr })}
+                                    className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md cursor-pointer"
+                                    title="แก้ไขบิลเงินสด / ใบเสร็จรับเงิน"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDeleteConfirmTarget({
+                                        kind: 'sr',
+                                        id: sr.id,
+                                        title: `ลบบิลเงินสด / ใบเสร็จรับเงิน ${sr.receiptNo}`,
+                                        detail: `ยืนยันการลบบิลเงินสด / ใบเสร็จรับเงิน ${sr.receiptNo} (${sr.vendorHeaderName || sr.payeeName}) ออกจากระบบหรือไม่?`
+                                      })
+                                    }
+                                    className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
+                                    title="ลบบิลเงินสด / ใบเสร็จรับเงิน"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <TablePagination
+                      totalItems={subReceiptPagination.totalItems}
+                      currentPage={subReceiptPagination.currentPage}
+                      pageSize={subReceiptPagination.pageSize}
+                      onPageChange={subReceiptPagination.setCurrentPage}
+                      onPageSizeChange={subReceiptPagination.setPageSize}
+                    />
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* INDIVIDUAL ARCHIVE TABLES (FOR AUDITING / EDITING LEGACY RECORDS) */}
+            {workflowTab === 'records' && (
+              <div className="space-y-4">
+                <div className="flex justify-end">
+                  {subSection === 'receipt' && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenGrModal()}
+                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-4 h-4" /> เพิ่มใบตรวจรับแยก
+                    </button>
+                  )}
+                  {subSection === 'invoice' && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenInvModal()}
+                      className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-4 h-4" /> เพิ่ม Invoice แยก
+                    </button>
+                  )}
+                  {subSection === 'payment' && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPvModal()}
+                      className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-4 h-4" /> เพิ่มหลักฐานการจ่ายแยก
+                    </button>
+                  )}
+                </div>
+
+            {/* 1. Goods Receipts Table */}
+            {subSection === 'receipt' && (
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-xs font-bold text-slate-700 dark:text-slate-200">
+                  ทะเบียนตรวจรับทรัพยากรและภาพใบเสร็จสินค้า ({procurement.goodsReceipts.length} รายการ)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        <th className="py-3 px-4">เลขที่ใบตรวจรับ</th>
+                        <th className="py-3 px-4">อ้างอิง PO / ใบส่งของ</th>
+                        <th className="py-3 px-4">ผู้ขาย</th>
+                        <th className="py-3 px-4">วันที่รับ / ผู้ตรวจรับ</th>
+                        <th className="py-3 px-4 text-right">จำนวนรับ</th>
+                        <th className="py-3 px-4">สภาพการตรวจรับ</th>
+                        <th className="py-3 px-4">ภาพใบเสร็จสินค้าที่สั่งซื้อ</th>
+                        <th className="py-3 px-4 text-right">จัดการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                      {grPagination.paginatedItems.map(gr => {
+                        const parentPo = procurement.purchaseOrders.find(p => p.id === gr.poId);
+                        const hasImage = Boolean(gr.receiptImageDataUrl || parentPo?.receiptImageDataUrl);
+                        return (
+                          <tr key={gr.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                            <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{gr.receiptNo}</td>
+                            <td className="py-3 px-4 font-mono">
+                              <div className="text-indigo-700 dark:text-indigo-300 font-semibold tabular-nums">{gr.poNumber}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">DN: {gr.deliveryNoteNo}</div>
+                            </td>
+                            <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">{gr.vendorName}</td>
+                            <td className="py-3 px-4">
+                              <div className="font-mono tabular-nums text-slate-700 dark:text-slate-200">{gr.receivedDate}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">{gr.receivedBy}</div>
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono font-bold tabular-nums">{gr.totalQtyReceived}</td>
+                            <td className="py-3 px-4">
+                              {(() => {
+                                const condOpt = masterSettings.receiptConditions.find(c => c.code === gr.condition);
+                                const toneClass =
+                                  condOpt?.tone === 'emerald'
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : condOpt?.tone === 'amber'
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : condOpt?.tone === 'rose'
+                                        ? 'text-rose-600 dark:text-rose-400'
+                                        : condOpt?.tone === 'indigo'
+                                          ? 'text-indigo-700 dark:text-indigo-300'
+                                          : condOpt?.tone === 'slate'
+                                            ? 'text-slate-700 dark:text-slate-200'
+                                            : gr.condition === 'complete'
+                                              ? 'text-emerald-700 dark:text-emerald-300'
+                                              : gr.condition === 'partial'
+                                                ? 'text-amber-700 dark:text-amber-300'
+                                                : 'text-rose-600 dark:text-rose-400';
+                                const labelText =
+                                  condOpt?.label ||
+                                  (gr.condition === 'complete'
+                                    ? 'ครบถ้วนสมบูรณ์'
+                                    : gr.condition === 'partial'
+                                      ? 'รับบางส่วน'
+                                      : gr.condition === 'damaged_note'
+                                        ? 'พบหนังสือชำรุด'
+                                        : gr.condition);
+                                return <span className={`font-semibold ${toneClass}`}>{labelText}</span>;
+                              })()}
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-xs">{gr.itemsSummary}</div>
+                            </td>
+                            <td className="py-3 px-4">
+                              <div className="flex flex-col items-start gap-1">
+                                {hasImage && parentPo && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setViewingPurchaseReceiptPo(parentPo)}
+                                    className="px-2.5 py-1 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/45 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70 rounded-md font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Printer className="w-3 h-3" /> ดู / พิมพ์ใบเสร็จย้อนหลัง
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const existing = gr.receiptImageDataUrl
+                                      ? {
+                                          fileName: gr.receiptImageName || `${gr.receiptNo}.png`,
+                                          mimeType: gr.receiptImageMimeType || 'image/png',
+                                          dataUrl: gr.receiptImageDataUrl
+                                        }
+                                      : undefined;
+                                    setAttachDraft(existing || null);
+                                    setAttachTarget({
+                                      kind: 'gr_receipt',
+                                      id: gr.id,
+                                      title: `แนบภาพใบเสร็จสินค้า (${gr.receiptNo} / ${gr.poNumber})`,
+                                      existing
+                                    });
+                                  }}
+                                  className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                  <Upload className="w-3 h-3" /> {hasImage ? 'เปลี่ยนภาพใบเสร็จ' : 'แนบภาพใบเสร็จสินค้า'}
+                                </button>
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenGrModal(parentPo, gr)}
+                                  className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md cursor-pointer transition"
+                                  title="แก้ไขใบตรวจรับ / ใบส่งของ"
+                                  aria-label="แก้ไขใบตรวจรับ / ใบส่งของ"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDeleteConfirmTarget({
+                                      kind: 'gr',
+                                      id: gr.id,
+                                      title: `ลบใบตรวจรับ / ใบส่งของ ${gr.receiptNo}`,
+                                      detail: `ยืนยันการลบรายการตรวจรับ ${gr.receiptNo} (ใบส่งของ ${gr.deliveryNoteNo}) ออกจากระบบหรือไม่?`
+                                    })
+                                  }
+                                  className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
+                                  title="ลบใบตรวจรับ / ใบส่งของ"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <TablePagination
+                  totalItems={grPagination.totalItems}
+                  currentPage={grPagination.currentPage}
+                  pageSize={grPagination.pageSize}
+                  onPageChange={grPagination.setCurrentPage}
+                  onPageSizeChange={grPagination.setPageSize}
+                />
+              </div>
+            )}
+
+            {/* 2. Vendor Invoices Table */}
+            {subSection === 'invoice' && (
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-xs font-bold text-slate-700 dark:text-slate-200">
+                  ทะเบียนใบแจ้งหนี้จากผู้ขาย (Vendor Invoices — {procurement.vendorInvoices.length} รายการ)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        <th className="py-3 px-4">เลขที่ Invoice</th>
+                        <th className="py-3 px-4">อ้างอิง PO / ใบส่งของ</th>
+                        <th className="py-3 px-4">ผู้ขาย</th>
+                        <th className="py-3 px-4">วันที่เอกสาร / ครบกำหนด</th>
+                        <th className="py-3 px-4 text-right">ยอดสุทธิ (฿)</th>
+                        <th className="py-3 px-4">สถานะการชำระ</th>
+                        <th className="py-3 px-4 text-right">จัดการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                      {invPagination.paginatedItems.map(inv => (
+                        <tr key={inv.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                          <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-slate-100">{inv.invoiceNo}</td>
+                          <td className="py-3 px-4">
+                            <div className="font-mono text-indigo-700 dark:text-indigo-300 tabular-nums">{inv.poNumber}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">DN: {inv.deliveryNoteNo}</div>
+                          </td>
+                          <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">{inv.vendorName}</td>
+                          <td className="py-3 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            <div>ออก: {inv.invoiceDate}</div>
+                            <div className="text-[11px] text-slate-400">กำหนด: {inv.dueDate}</div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                            {formatThb(inv.netAmount)}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className={`font-semibold ${inv.status === 'paid' ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                              {inv.status === 'paid' ? 'ชำระแล้ว' : 'รอชำระเงิน'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              {inv.status === 'unpaid' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSubSection('payment');
+                                    handleOpenPvModal(inv);
+                                  }}
+                                  className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                                >
+                                  บันทึกการจ่ายเงิน
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenInvModal(undefined, inv)}
+                                className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md cursor-pointer transition"
+                                title="แก้ไขใบแจ้งหนี้"
+                                aria-label="แก้ไขใบแจ้งหนี้"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeleteConfirmTarget({
+                                    kind: 'inv',
+                                    id: inv.id,
+                                    title: `ลบใบแจ้งหนี้ ${inv.invoiceNo}`,
+                                    detail: `ยืนยันการลบใบแจ้งหนี้ ${inv.invoiceNo} ออกจากระบบหรือไม่?`
+                                  })
+                                }
+                                className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
+                                title="ลบ Invoice"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <TablePagination
+                  totalItems={invPagination.totalItems}
+                  currentPage={invPagination.currentPage}
+                  pageSize={invPagination.pageSize}
+                  onPageChange={invPagination.setCurrentPage}
+                  onPageSizeChange={invPagination.setPageSize}
+                />
+              </div>
+            )}
+
+            {/* 3. Payment Vouchers Table */}
+            {subSection === 'payment' && (
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-xs font-bold text-slate-700 dark:text-slate-200">
+                  ทะเบียนหลักฐานการจ่ายเงินและตัวอย่างสลิป ({procurement.paymentVouchers.length} รายการ)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        <th className="py-3 px-4">เลขที่สำคัญจ่าย</th>
+                        <th className="py-3 px-4">อ้างอิง Invoice / PO</th>
+                        <th className="py-3 px-4">ผู้ขาย</th>
+                        <th className="py-3 px-4">วันที่จ่าย / ช่องทาง</th>
+                        <th className="py-3 px-4 text-right">จำนวนจ่าย (฿)</th>
+                        <th className="py-3 px-4">ตัวอย่างสลิป / หลักฐาน</th>
+                        <th className="py-3 px-4 text-right">จัดการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                      {pvPagination.paginatedItems.map(pv => (
+                        <tr key={pv.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                          <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{pv.voucherNo}</td>
+                          <td className="py-3 px-4 font-mono">
+                            <div className="text-slate-900 dark:text-slate-100 font-semibold">{pv.invoiceNo}</div>
+                            <div className="text-[11px] text-indigo-600 dark:text-indigo-400">{pv.poNumber}</div>
+                          </td>
+                          <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">{pv.vendorName}</td>
+                          <td className="py-3 px-4">
+                            <div className="font-mono tabular-nums text-slate-700 dark:text-slate-200">{pv.paymentDate}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {(masterSettings.paymentMethods.find(m => m.code === pv.method)?.label ||
+                                (pv.method === 'bank_transfer'
+                                  ? 'โอนธนาคาร'
+                                  : pv.method === 'cheque'
+                                    ? 'เช็ค'
+                                    : pv.method === 'cash'
+                                      ? 'เงินสด'
+                                      : pv.method === 'e_payment'
+                                        ? 'e-Payment'
+                                        : pv.method))}{' '}
+                              · {pv.referenceNo}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                            {formatThb(pv.amount)}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {pv.proofDataUrl ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewProof(pv)}
+                                  className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/45 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70 rounded-md font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                >
+                                  <Eye className="w-3.5 h-3.5" /> ดูตัวอย่างสลิป
+                                </button>
+                              ) : (
+                                <span className="text-slate-400">ยังไม่มีไฟล์สลิป</span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const existing = pv.proofDataUrl
+                                    ? {
+                                        fileName: pv.proofFileName || `${pv.voucherNo}.png`,
+                                        mimeType: pv.proofMimeType || 'image/png',
+                                        dataUrl: pv.proofDataUrl
+                                      }
+                                    : undefined;
+                                  setAttachDraft(existing || null);
+                                  setAttachTarget({
+                                    kind: 'pv_slip',
+                                    id: pv.id,
+                                    title: `แนบ / เปลี่ยนสลิปการจ่ายเงิน (${pv.voucherNo})`,
+                                    existing
+                                  });
+                                }}
+                                className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:underline cursor-pointer whitespace-nowrap"
+                              >
+                                {pv.proofDataUrl ? 'เปลี่ยนสลิป' : 'แนบสลิป'}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenPvModal(undefined, pv)}
+                                className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md cursor-pointer transition"
+                                title="แก้ไขหลักฐานการจ่ายเงิน"
+                                aria-label="แก้ไขหลักฐานการจ่ายเงิน"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeleteConfirmTarget({
+                                    kind: 'pv',
+                                    id: pv.id,
+                                    title: `ลบหลักฐานการจ่ายเงิน ${pv.voucherNo}`,
+                                    detail: `ยืนยันการลบ ${pv.voucherNo} (จำนวน ฿${formatThb(pv.amount)}) และคืนสถานะใบแจ้งหนี้กลับเป็นรอชำระหรือไม่?`
+                                  })
+                                }
+                                className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
+                                title="ลบหลักฐานการจ่ายเงิน"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <TablePagination
+                  totalItems={pvPagination.totalItems}
+                  currentPage={pvPagination.currentPage}
+                  pageSize={pvPagination.pageSize}
+                  onPageChange={pvPagination.setCurrentPage}
+                  onPageSizeChange={pvPagination.setPageSize}
+                />
+              </div>
+            )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* MODE 3: ACQUISITION REPORTS */}
+        {mode === 'acq_reports' && (
+          <div className="space-y-5">
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between bg-slate-50 dark:bg-slate-800/60">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    ตารางตรวจสอบเอกสารจัดซื้อจัดจ้างครบวงจร ปีงบประมาณ {procurement.activeFiscalYear}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">เชื่อมโยงข้อมูล PO → ใบส่งของ/ใบเสร็จสินค้า → ใบแจ้งหนี้ → สลิปหลักฐานการจ่ายเงิน</p>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      <th className="py-3 px-4">ใบสั่งซื้อ (PO)</th>
+                      <th className="py-3 px-4">ผู้ขาย</th>
+                      <th className="py-3 px-4 text-right">มูลค่าสุทธิ (฿)</th>
+                      <th className="py-3 px-4">ใบส่งของ / ใบเสร็จสินค้า</th>
+                      <th className="py-3 px-4">Invoice ผู้ขาย</th>
+                      <th className="py-3 px-4">สลิปจ่ายเงิน (PV)</th>
+                      <th className="py-3 px-4">ความสมบูรณ์</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                    {reportPoPagination.paginatedItems.map(po => {
+                      const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
+                      const inv = procurement.vendorInvoices.find(i => i.poId === po.id);
+                      const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
+                      const sr = findSubstituteReceiptForPo(po);
+                      const receiptMeta = getReceiptMetaForPo(po);
+                      const isComplete = Boolean(gr && (inv || sr) && pv);
+                      return (
+                        <tr key={po.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                          <td className="py-3 px-4">
+                            <div className="font-mono font-bold text-slate-900 dark:text-slate-100">{po.poNumber}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">{po.fundName}</div>
+                          </td>
+                          <td className="py-3 px-4 font-medium text-slate-800 dark:text-slate-100">{po.vendorName}</td>
+                          <td className="py-3 px-4 text-right font-mono font-bold tabular-nums">{formatThb(po.netTotal)}</td>
+                          <td className="py-3 px-4 font-mono text-[11px]">
+                            {gr ? (
+                              <div className="space-y-0.5">
+                                <span className="text-emerald-700 dark:text-emerald-300 font-semibold block">{gr.receiptNo} ({gr.deliveryNoteNo})</span>
+                                {sr ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewSubstituteReceipt(sr)}
+                                    className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                                  >
+                                    พิมพ์บิลเงินสด ({sr.receiptNo})
+                                  </button>
+                                ) : receiptMeta ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setViewingPurchaseReceiptPo(po)}
+                                    className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                                  >
+                                    ดู / พิมพ์ใบเสร็จย้อนหลัง
+                                  </button>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">รอรับสินค้า</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-[11px]">
+                            {sr ? (
+                              <span className="text-indigo-700 dark:text-indigo-300 font-semibold">บิลเงินสด {sr.receiptNo}</span>
+                            ) : inv ? (
+                              <span className="text-slate-800 dark:text-slate-100 font-semibold">{inv.invoiceNo}</span>
+                            ) : (
+                              <span className="text-slate-400">ยังไม่ลงบัญชี</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-[11px]">
+                            {pv ? (
+                              <div className="space-y-0.5">
+                                <span className="text-indigo-700 dark:text-indigo-300 font-semibold block">{pv.voucherNo}</span>
+                                {pv.proofDataUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewProof(pv)}
+                                    className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                                  >
+                                    ดูตัวอย่างสลิป
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">รอจ่าย</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4">
+                            {isComplete ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-semibold">
+                                <ShieldCheck className="w-3.5 h-3.5" /> เอกสารครบชุด
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-medium">
+                                <AlertCircle className="w-3.5 h-3.5" /> รอดำเนินการต่อ
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <TablePagination
+                totalItems={reportPoPagination.totalItems}
+                currentPage={reportPoPagination.currentPage}
+                pageSize={reportPoPagination.pageSize}
+                onPageChange={reportPoPagination.setCurrentPage}
+                onPageSizeChange={reportPoPagination.setPageSize}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* MODAL: ANNUAL BUDGET CAP SETUP */}
+      {showAnnualCapModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">ตั้งค่างบประมาณประจำปี (Annual Budget)</h3>
+              <button type="button" onClick={() => setShowAnnualCapModal(false)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveAnnualCapSubmit} className="p-6 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ปีงบประมาณ (พ.ศ.) *</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={4}
+                  value={capYearInput}
+                  onChange={(e) => {
+                    const y = e.target.value;
+                    setCapYearInput(y);
+                    if (procurement.annualBudgetCaps?.[y] !== undefined) {
+                      setCapAmountInput(procurement.annualBudgetCaps[y]);
+                    }
+                  }}
+                  placeholder="เช่น 2569 หรือ 2570"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono font-bold"
+                />
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">สามารถระบุปีงบประมาณใหม่เพื่อเปิดวงเงินล่วงหน้าได้</p>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เพดานงบประมาณรวมทั้งปี (฿) *</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="100"
+                  required
+                  value={capAmountInput}
+                  onChange={(e) => setCapAmountInput(Number(e.target.value))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold text-base"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowAnnualCapModal(false)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
+                  ยกเลิก
+                </button>
+                <button type="submit" className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg font-semibold cursor-pointer">
+                  บันทึกงบประจำปี
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ADD / EDIT FUND BUDGET */}
+      {showFundModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                {editingFund ? 'ปรับปรุงวงเงินหมวดงบประมาณ' : `เพิ่มหมวดงบประมาณ (พ.ศ. ${procurement.activeFiscalYear})`}
+              </h3>
+              <button type="button" onClick={() => setShowFundModal(false)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveFundSubmit} className="p-6 space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รหัสงบประมาณ *</label>
+                  <input type="text" required value={fundCode} onChange={(e) => setFundCode(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">หมวดหมู่งบประมาณ</label>
+                  <select value={fundCategory} onChange={(e) => setFundCategory(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg">
+                    {Array.from(
+                      new Set([
+                        ...masterSettings.budgetCategories,
+                        ...(fundCategory ? [fundCategory] : [])
+                      ])
+                    ).map(cat => (
+                      <option key={cat} value={cat}>{cat}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ชื่อหมวดงบประมาณ *</label>
+                <input type="text" required value={fundName} onChange={(e) => setFundName(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วงเงินจัดสรรประจำปี (฿) *</label>
+                <input type="number" min={0} step="100" required value={fundAllocated} onChange={(e) => setFundAllocated(Number(e.target.value))} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold" />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowFundModal(false)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
+                  ยกเลิก
+                </button>
+                <button type="submit" className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg font-semibold cursor-pointer">
+                  บันทึกงบประมาณ
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ATTACH / REPLACE RECEIPT IMAGE OR SLIP */}
+      {attachTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-lg w-full shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">{attachTarget.title}</h3>
+              <button type="button" onClick={() => setAttachTarget(null)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-xs">
+              <label className="flex flex-col items-center justify-center gap-2 p-5 border border-dashed border-slate-300 dark:border-slate-600 rounded-xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
+                <Upload className="w-5 h-5 text-slate-500 dark:text-slate-400" />
+                <span>{attachDraft?.fileName || 'เลือกไฟล์ภาพ (JPG, PNG, WEBP) หรือ PDF ขนาดไม่เกิน 5MB'}</span>
+                <input
+                  type="file"
+                  accept=".pdf,image/jpeg,image/png,image/webp"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) validateAndReadFile(file, setAttachDraft);
+                  }}
+                  className="hidden"
+                />
+              </label>
+
+              {attachDraft && renderInlineFilePreview(attachDraft)}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setAttachTarget(null)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
+                  ยกเลิก
+                </button>
+                <button
+                  type="button"
+                  disabled={!attachDraft}
+                  onClick={() => {
+                    if (!attachDraft) return;
+                    if (attachTarget.kind === 'po_receipt') {
+                      onAttachPoReceiptImage(attachTarget.id, attachDraft);
+                      onNotify('บันทึกภาพใบเสร็จสินค้าที่สั่งซื้อเรียบร้อย');
+                    } else if (attachTarget.kind === 'gr_receipt') {
+                      onAttachGrReceiptImage(attachTarget.id, attachDraft);
+                      onNotify('บันทึกภาพใบเสร็จสินค้าในใบตรวจรับเรียบร้อย');
+                    } else {
+                      onAttachPvSlip(attachTarget.id, attachDraft);
+                      onNotify('อัปเดตไฟล์ตัวอย่างสลิปการจ่ายเงินเรียบร้อย');
+                    }
+                    setAttachTarget(null);
+                  }}
+                  className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
+                >
+                  บันทึกไฟล์แนบ
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CREATE / EDIT PURCHASE ORDER */}
+      {showPoModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-3xl w-full max-h-[90vh] overflow-y-auto shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between sticky top-0 bg-white dark:bg-slate-900 z-10">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                {editingPo ? `แก้ไขใบสั่งซื้อ (${editingPo.poNumber})` : 'สร้างใบสั่งซื้อทรัพยากรสารสนเทศ (PO)'}
+              </h3>
+              <button type="button" onClick={() => { setShowPoModal(false); setEditingPo(null); }} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSavePo} className="p-6 space-y-5 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ชื่อผู้ขาย / สำนักพิมพ์ *</label>
+                  <input
+                    type="text"
+                    required
+                    value={poVendorName}
+                    onChange={(e) => setPoVendorName(e.target.value)}
+                    placeholder="เช่น ศูนย์หนังสือจุฬาฯ, บมจ.ซีเอ็ดยูเคชั่น"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ข้อมูลติดต่อผู้ขาย</label>
+                  <input
+                    type="text"
+                    value={poVendorContact}
+                    onChange={(e) => setPoVendorContact(e.target.value)}
+                    placeholder="เบอร์โทร / อีเมล"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ตัดยอดจากหมวดงบประมาณ *</label>
+                  <select
+                    value={poFundId}
+                    onChange={(e) => setPoFundId(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  >
+                    {fyFunds.map(f => {
+                      const rem = Math.max(0, f.allocatedAmount - f.committedAmount - f.spentAmount);
+                      return (
+                        <option key={f.id} value={f.id}>
+                          {f.name} (คงเหลือ ฿{formatThb(rem)})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วันที่สั่งซื้อ</label>
+                    <input
+                      type="date"
+                      value={poOrderDate}
+                      onChange={(e) => setPoOrderDate(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">กำหนดส่งมอบ</label>
+                    <input
+                      type="date"
+                      value={poExpectedDate}
+                      onChange={(e) => setPoExpectedDate(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-800 dark:text-slate-100">รายการทรัพยากรที่สั่งซื้อ</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPoItems(prev => [
+                        ...prev,
+                        { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 200, discountPercent: 0, lineTotal: 200 }
+                      ])
+                    }
+                    className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> เพิ่มแถว
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {poItems.map((it, idx) => (
+                    <div key={it.id} className="grid grid-cols-12 gap-2 items-center bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-lg border border-slate-200 dark:border-slate-700/80">
+                      <input
+                        type="text"
+                        placeholder="ชื่อเรื่องหนังสือ *"
+                        value={it.title}
+                        onChange={(e) =>
+                          setPoItems(prev => prev.map((r, i) => (i === idx ? { ...r, title: e.target.value } : r)))
+                        }
+                        className="col-span-4 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md"
+                      />
+                      <input
+                        type="text"
+                        placeholder="ISBN"
+                        value={it.isbn}
+                        onChange={(e) =>
+                          setPoItems(prev => prev.map((r, i) => (i === idx ? { ...r, isbn: e.target.value } : r)))
+                        }
+                        className="col-span-2 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md font-mono"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="จำนวน"
+                        value={it.quantity}
+                        onChange={(e) =>
+                          setPoItems(prev =>
+                            prev.map((r, i) => (i === idx ? recalcItem({ ...r, quantity: Number(e.target.value) }) : r))
+                          )
+                        }
+                        className="col-span-1 px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md font-mono text-right"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        placeholder="ราคา"
+                        value={it.unitPrice}
+                        onChange={(e) =>
+                          setPoItems(prev =>
+                            prev.map((r, i) => (i === idx ? recalcItem({ ...r, unitPrice: Number(e.target.value) }) : r))
+                          )
+                        }
+                        className="col-span-2 px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md font-mono text-right"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        placeholder="ลด%"
+                        value={it.discountPercent}
+                        onChange={(e) =>
+                          setPoItems(prev =>
+                            prev.map((r, i) => (i === idx ? recalcItem({ ...r, discountPercent: Number(e.target.value) }) : r))
+                          )
+                        }
+                        className="col-span-1 px-2 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md font-mono text-right"
+                      />
+                      <div className="col-span-1 text-right font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                        {formatThb(it.lineTotal)}
+                      </div>
+                      <div className="col-span-1 text-right">
+                        {poItems.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setPoItems(prev => prev.filter((_, i) => i !== idx))}
+                            className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-700/80">
+                <label className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={poApproveImmediately}
+                    onChange={(e) => setPoApproveImmediately(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 text-amber-600 dark:text-amber-400 focus:ring-amber-500"
+                  />
+                  <span>อนุมัติสั่งซื้อและตัดยอดผูกพันงบประมาณทันที</span>
+                </label>
+                <div className="text-right">
+                  <span className="text-slate-500 dark:text-slate-400 mr-2">ยอดรวมสุทธิ:</span>
+                  <span className="text-lg font-bold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+                    ฿{formatThb(poItems.reduce((s, i) => s + i.lineTotal, 0))}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => { setShowPoModal(false); setEditingPo(null); }} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-semibold cursor-pointer">
+                  ยกเลิก
+                </button>
+                <button type="submit" className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg font-semibold cursor-pointer">
+                  {editingPo ? 'บันทึกการแก้ไข PO' : 'บันทึกใบสั่งซื้อ (PO)'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: GOODS RECEIPT (CREATE / EDIT WITH PURCHASE RECEIPT IMAGE UPLOAD & PREVIEW) */}
+      {showGrModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-lg w-full max-h-[90vh] overflow-y-auto shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between sticky top-0 bg-white dark:bg-slate-900">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                {editingGr ? `แก้ไขรายการตรวจรับ / ใบส่งของ (${editingGr.receiptNo})` : 'ลงรายการตรวจรับทรัพยากร (Goods Receipt)'}
+              </h3>
+              <button type="button" onClick={() => { setShowGrModal(false); setEditingGr(null); }} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveGr} className="p-6 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">อ้างอิงใบสั่งซื้อ (PO) *</label>
+                <select
+                  value={grPoId}
+                  onChange={(e) => {
+                    setGrPoId(e.target.value);
+                    const p = procurement.purchaseOrders.find(x => x.id === e.target.value);
+                    if (p) setGrQty(p.items.reduce((s, i) => s + i.quantity, 0));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                >
+                  {procurement.purchaseOrders
+                    .filter(p => p.status === 'approved' || p.status === 'received')
+                    .map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.poNumber} · {p.vendorName} (฿{formatThb(p.netTotal)})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เลขที่ใบส่งของ *</label>
+                  <input
+                    type="text"
+                    required
+                    value={grDeliveryNoteNo}
+                    onChange={(e) => setGrDeliveryNoteNo(e.target.value)}
+                    placeholder="เช่น DN-691121"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วันที่ตรวจรับ</label>
+                  <input
+                    type="date"
+                    value={grDate}
+                    onChange={(e) => setGrDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">จำนวนเล่มที่ได้รับ</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={grQty}
+                    onChange={(e) => setGrQty(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">สภาพทรัพยากร</label>
+                  <select
+                    value={grCondition}
+                    onChange={(e) => setGrCondition(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  >
+                    {masterSettings.receiptConditions.map(cond => (
+                      <option key={cond.id || cond.code} value={cond.code}>
+                        {cond.label}
+                      </option>
+                    ))}
+                    {!masterSettings.receiptConditions.some(c => c.code === grCondition) && grCondition && (
+                      <option value={grCondition}>{grCondition}</option>
+                    )}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">สรุปรายการตรวจรับ</label>
+                <textarea
+                  rows={2}
+                  value={grSummary}
+                  onChange={(e) => setGrSummary(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบภาพใบเสร็จสินค้าที่สั่งซื้อ (เพื่อดูข้อมูลและพิมพ์ย้อนหลัง)</label>
+                <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
+                  <Upload className="w-4 h-4" />
+                  <span>{grReceiptFile?.fileName || 'เลือกไฟล์ภาพใบเสร็จสินค้า (JPG, PNG, WEBP, PDF)'}</span>
+                  <input
+                    type="file"
+                    accept=".pdf,image/jpeg,image/png,image/webp"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) validateAndReadFile(file, setGrReceiptFile);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+                {grReceiptFile && renderInlineFilePreview(grReceiptFile)}
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => { setShowGrModal(false); setEditingGr(null); }} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
+                  ยกเลิก
+                </button>
+                <button type="submit" className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-semibold cursor-pointer">
+                  {editingGr ? 'บันทึกการแก้ไขใบตรวจรับ' : 'บันทึกใบตรวจรับ'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: VENDOR INVOICE */}
+      {showInvModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-lg w-full shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                {editingInv ? `แก้ไขใบแจ้งหนี้ผู้ขาย (${editingInv.invoiceNo})` : 'ลงรายการใบแจ้งหนี้จากผู้ขาย (Vendor Invoice)'}
+              </h3>
+              <button type="button" onClick={() => { setShowInvModal(false); setEditingInv(null); }} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveInv} className="p-6 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">อ้างอิงใบสั่งซื้อ (PO) *</label>
+                <select
+                  value={invPoId}
+                  onChange={(e) => {
+                    setInvPoId(e.target.value);
+                    const p = procurement.purchaseOrders.find(x => x.id === e.target.value);
+                    if (p) setInvAmountBeforeVat(p.netTotal);
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                >
+                  {procurement.purchaseOrders
+                    .filter(p => p.status === 'approved' || p.status === 'received')
+                    .map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.poNumber} · {p.vendorName} (฿{formatThb(p.netTotal)})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เลขที่ Invoice ผู้ขาย *</label>
+                  <input
+                    type="text"
+                    required
+                    value={invNo}
+                    onChange={(e) => setInvNo(e.target.value)}
+                    placeholder="เช่น INV-69-0981"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">อ้างอิงเลขที่ใบส่งของ</label>
+                  <input
+                    type="text"
+                    value={invDeliveryNote}
+                    onChange={(e) => setInvDeliveryNote(e.target.value)}
+                    placeholder="DN-..."
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วันที่ใบแจ้งหนี้</label>
+                  <input type="date" value={invDate} onChange={(e) => setInvDate(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วันครบกำหนดชำระ</label>
+                  <input type="date" value={invDueDate} onChange={(e) => setInvDueDate(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">จำนวนเงินก่อน VAT (฿)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    value={invAmountBeforeVat}
+                    onChange={(e) => setInvAmountBeforeVat(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ภาษีมูลค่าเพิ่ม VAT (฿)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    value={invVatAmount}
+                    onChange={(e) => setInvVatAmount(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => { setShowInvModal(false); setEditingInv(null); }} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
+                  ยกเลิก
+                </button>
+                <button type="submit" className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold cursor-pointer">
+                  {editingInv ? 'บันทึกการแก้ไข Invoice' : 'บันทึก Invoice'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: PAYMENT VOUCHER (WITH INLINE SLIP PREVIEW BEFORE SAVE) */}
+      {showPvModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-lg w-full max-h-[90vh] overflow-y-auto shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between sticky top-0 bg-white dark:bg-slate-900">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                {editingPv ? `แก้ไขหลักฐานการจ่ายเงิน (${editingPv.voucherNo})` : 'ลงรายการหลักฐานการจ่ายเงิน (Payment Voucher)'}
+              </h3>
+              <button type="button" onClick={() => { setShowPvModal(false); setEditingPv(null); }} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSavePv} className="p-6 space-y-4 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                  {editingPv ? 'ใบแจ้งหนี้ที่ชำระ' : 'เลือกใบแจ้งหนี้ที่รอชำระ *'}
+                </label>
+                {editingPv ? (
+                  <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg font-mono text-slate-800 dark:text-slate-100">
+                    {editingPv.invoiceNo} · {editingPv.vendorName} (฿{formatThb(editingPv.amount)})
+                  </div>
+                ) : (
+                  <select
+                    value={pvInvoiceId}
+                    onChange={(e) => setPvInvoiceId(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  >
+                    {procurement.vendorInvoices.filter(i => i.status === 'unpaid').length === 0 ? (
+                      <option value="">ไม่มีใบแจ้งหนี้ค้างชำระ</option>
+                    ) : (
+                      procurement.vendorInvoices
+                        .filter(i => i.status === 'unpaid')
+                        .map(i => (
+                          <option key={i.id} value={i.id}>
+                            {i.invoiceNo} · {i.vendorName} (฿{formatThb(i.netAmount)})
+                          </option>
+                        ))
+                    )}
+                  </select>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วันที่จ่ายเงิน</label>
+                  <input type="date" value={pvDate} onChange={(e) => setPvDate(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วิธีชำระเงิน</label>
+                  <select value={pvMethod} onChange={(e) => setPvMethod(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg">
+                    {masterSettings.paymentMethods.map(m => (
+                      <option key={m.id || m.code} value={m.code}>
+                        {m.label}
+                      </option>
+                    ))}
+                    {!masterSettings.paymentMethods.some(m => m.code === pvMethod) && pvMethod && (
+                      <option value={pvMethod}>{pvMethod}</option>
+                    )}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เลขที่อ้างอิงสลิป / เลขที่เช็ค *</label>
+                <input
+                  type="text"
+                  required
+                  value={pvRefNo}
+                  onChange={(e) => setPvRefNo(e.target.value)}
+                  placeholder="เช่น KTB-TR-20261121-0092"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบสลิปโอน / หลักฐานการจ่าย (PDF, JPG, PNG ไม่เกิน 5MB)</label>
+                <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
+                  <Upload className="w-4 h-4" />
+                  <span>{pvSlipFile?.fileName || 'เลือกไฟล์สลิปหลักฐานการจ่ายเงิน'}</span>
+                  <input
+                    type="file"
+                    accept=".pdf,image/jpeg,image/png,image/webp"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) validateAndReadFile(file, setPvSlipFile);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+                {pvSlipFile && renderInlineFilePreview(pvSlipFile)}
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => { setShowPvModal(false); setEditingPv(null); }} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  disabled={!editingPv && !pvInvoiceId}
+                  className="px-5 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
+                >
+                  {editingPv ? 'บันทึกการแก้ไขหลักฐาน' : 'บันทึกหลักฐาน & ตัดจ่ายงบ'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: PRINTABLE PO */}
+      {printingPo && (() => {
+        const docCfg = getLibraryDocumentSettings();
+        const contactLine = buildLibraryContactLine(docCfg, { includeEnglishName: true });
+        return (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-8 space-y-5 shadow-2xl print:shadow-none print:max-w-none max-h-[92vh] overflow-y-auto"
+            style={{ fontFamily: resolvePdfFontStack(docCfg.pdfFontFamily) }}
+          >
+            <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-700/80 pb-4 gap-4">
+              <div className="flex items-start gap-3">
+                {docCfg.headerLogoUrl && (
+                  <img src={docCfg.headerLogoUrl} alt="Logo" className="w-12 h-12 object-contain shrink-0 mt-0.5" />
+                )}
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">ใบสั่งซื้อทรัพยากรสารสนเทศ (Purchase Order)</h3>
+                  <p className="text-xs font-bold text-slate-800 dark:text-slate-200 mt-0.5">{docCfg.institutionName}</p>
+                  <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">{docCfg.libraryDisplayLine}</p>
+                  {docCfg.address && <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{docCfg.address}</p>}
+                  {contactLine && <p className="text-[11px] text-slate-500 dark:text-slate-400">{contactLine}</p>}
+                </div>
+              </div>
+              <div className="text-right font-mono shrink-0">
+                <div className="text-sm font-bold text-slate-900 dark:text-slate-100">{printingPo.poNumber}</div>
+                <div className="text-xs text-slate-500 dark:text-slate-400">วันที่ {printingPo.orderDate}</div>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-4 text-xs">
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">ผู้ขาย / สำนักพิมพ์</div>
+                <div className="font-bold text-slate-900 dark:text-slate-100 mt-0.5">{printingPo.vendorName}</div>
+                <div className="text-slate-600 dark:text-slate-300">{printingPo.vendorContact || '-'}</div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">งบประมาณที่ใช้จัดซื้อ</div>
+                <div className="font-bold text-slate-900 dark:text-slate-100 mt-0.5">{printingPo.fundName}</div>
+                <div className="text-slate-600 dark:text-slate-300">ปีงบประมาณ พ.ศ. {printingPo.fiscalYear}</div>
+              </div>
+            </div>
+            <table className="w-full text-left border-collapse text-xs border border-slate-200 dark:border-slate-700/80">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-slate-800/60 print:bg-white border-b border-slate-200 dark:border-slate-700/80">
+                  <th className="py-2 px-3">รายการหนังสือ</th>
+                  <th className="py-2 px-3 text-right">จำนวน</th>
+                  <th className="py-2 px-3 text-right">ราคา/หน่วย</th>
+                  <th className="py-2 px-3 text-right">ส่วนลด</th>
+                  <th className="py-2 px-3 text-right">รวม (฿)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {printingPo.items.map(it => (
+                  <tr key={it.id}>
+                    <td className="py-2 px-3">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">{it.title}</div>
+                      {it.isbn && <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">ISBN: {it.isbn}</div>}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums">{it.quantity}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums">{formatThb(it.unitPrice)}</td>
+                    <td className="py-2 px-3 text-right font-mono tabular-nums">{it.discountPercent}%</td>
+                    <td className="py-2 px-3 text-right font-mono font-bold tabular-nums">{formatThb(it.lineTotal)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="flex justify-end text-sm font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
+              ยอดสั่งซื้อสุทธิ: ฿{formatThb(printingPo.netTotal)}
+            </div>
+            <div className="flex justify-end gap-2 pt-4 border-t border-slate-200 dark:border-slate-700/80 print:hidden">
+              <button type="button" onClick={() => setPrintingPo(null)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs font-semibold cursor-pointer">
+                ปิดหน้าต่าง
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerProcurementIframePrint(buildPurchaseOrderPrintHtml(printingPo), 'iab-po-print-frame')
+                }
+                className="px-4 py-2 bg-slate-900 dark:bg-slate-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Printer className="w-4 h-4" /> สั่งพิมพ์ใบสั่งซื้อ (A4)
+              </button>
+            </div>
+          </div>
+        </div>
+        );
+      })()}
+
+      {/* MODAL: VIEW & RETROACTIVE PRINT PURCHASE RECEIPT IMAGE + ORDER DETAILS */}
+      {viewingPurchaseReceiptPo && (() => {
+        const po = viewingPurchaseReceiptPo;
+        const docCfg = getLibraryDocumentSettings();
+        const contactLine = buildLibraryContactLine(docCfg, { includeEnglishName: true });
+        const receiptMeta = getReceiptMetaForPo(po);
+        const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
+        const inv = procurement.vendorInvoices.find(i => i.poId === po.id);
+        const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
+        const isPdf = receiptMeta?.mimeType === 'application/pdf' || receiptMeta?.dataUrl.startsWith('data:application/pdf');
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
+            <div
+              className="bg-white dark:bg-slate-900 rounded-2xl max-w-4xl w-full p-7 space-y-5 shadow-2xl print:shadow-none print:max-w-none max-h-[92vh] overflow-y-auto print:overflow-visible"
+              style={{ fontFamily: resolvePdfFontStack(docCfg.pdfFontFamily) }}
+            >
+              <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-700/80 pb-4 gap-4">
+                <div className="flex items-start gap-3">
+                  {docCfg.headerLogoUrl && (
+                    <img src={docCfg.headerLogoUrl} alt="Logo" className="w-12 h-12 object-contain shrink-0 mt-0.5" />
+                  )}
+                  <div>
+                    <div className="text-xs font-bold text-emerald-700 dark:text-emerald-300 uppercase">หลักฐานใบเสร็จสินค้าที่สั่งซื้อ (พิมพ์ย้อนหลังได้)</div>
+                    <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100 mt-0.5">
+                      {po.poNumber} · {po.vendorName}
+                    </h3>
+                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 mt-0.5">
+                      {docCfg.institutionName} · {docCfg.libraryDisplayLine} · ปีงบประมาณ พ.ศ. {po.fiscalYear}
+                    </p>
+                    {docCfg.address && <p className="text-[11px] text-slate-500 dark:text-slate-400">{docCfg.address}</p>}
+                    {contactLine && <p className="text-[11px] text-slate-500 dark:text-slate-400">{contactLine}</p>}
+                  </div>
+                </div>
+                <button type="button" onClick={() => setViewingPurchaseReceiptPo(null)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 print:hidden cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                {/* Left: Attached Receipt Image */}
+                <div className="lg:col-span-6 space-y-2">
+                  <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    ภาพใบเสร็จสินค้าที่แนบ ({receiptMeta?.fileName || 'ไม่มีไฟล์แนบ'})
+                  </div>
+                  <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl bg-slate-50 dark:bg-slate-800/60 print:bg-white p-3 flex items-center justify-center min-h-[280px]">
+                    {receiptMeta ? (
+                      isPdf ? (
+                        <iframe src={receiptMeta.dataUrl} title={receiptMeta.fileName} className="w-full h-[460px] rounded-lg bg-white dark:bg-slate-900" />
+                      ) : (
+                        <img
+                          src={receiptMeta.dataUrl}
+                          alt={receiptMeta.fileName}
+                          className="max-h-[480px] w-auto object-contain rounded-lg"
+                        />
+                      )
+                    ) : (
+                      <span className="text-xs text-slate-400">ยังไม่มีภาพใบเสร็จสินค้าที่แนบ</span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right: Complete Order & Receipt Metadata */}
+                <div className="lg:col-span-6 space-y-4 text-xs">
+                  <div className="bg-slate-50 dark:bg-slate-800/60 print:bg-white rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-2">
+                    <div className="font-bold text-slate-900 dark:text-slate-100">ข้อมูลการสั่งซื้อและการตรวจรับ</div>
+                    <div className="grid grid-cols-2 gap-2 text-slate-600 dark:text-slate-300">
+                      <div>วันที่สั่งซื้อ: <strong className="font-mono text-slate-900 dark:text-slate-100">{po.orderDate}</strong></div>
+                      <div>หมวดงบ: <strong className="text-slate-900 dark:text-slate-100">{po.fundName}</strong></div>
+                      <div>ใบตรวจรับ: <strong className="font-mono text-slate-900 dark:text-slate-100">{gr?.receiptNo || '-'}</strong></div>
+                      <div>ใบส่งของ: <strong className="font-mono text-slate-900 dark:text-slate-100">{gr?.deliveryNoteNo || '-'}</strong></div>
+                      <div>Invoice: <strong className="font-mono text-slate-900 dark:text-slate-100">{inv?.invoiceNo || '-'}</strong></div>
+                      <div>สำคัญจ่าย: <strong className="font-mono text-slate-900 dark:text-slate-100">{pv?.voucherNo || '-'}</strong></div>
+                    </div>
+                  </div>
+
+                  <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl overflow-hidden">
+                    <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/60 print:bg-white border-b border-slate-200 dark:border-slate-700/80 font-bold text-slate-800 dark:text-slate-100">
+                      รายการทรัพยากรที่สั่งซื้อ ({po.items.length} รายการ)
+                    </div>
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-700/80 text-[11px] text-slate-500 dark:text-slate-400">
+                          <th className="py-2 px-3">ชื่อเรื่อง</th>
+                          <th className="py-2 px-3 text-right">จำนวน</th>
+                          <th className="py-2 px-3 text-right">รวม (฿)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {po.items.map(it => (
+                          <tr key={it.id}>
+                            <td className="py-2 px-3">
+                              <div className="font-medium text-slate-900 dark:text-slate-100">{it.title}</div>
+                              {it.isbn && <div className="text-[10px] font-mono text-slate-400">ISBN: {it.isbn}</div>}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">{it.quantity}</td>
+                            <td className="py-2 px-3 text-right font-mono font-bold tabular-nums">{formatThb(it.lineTotal)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/60 print:bg-white border-t border-slate-200 dark:border-slate-700/80 flex justify-between font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                      <span>ยอดสุทธิทั้งสิ้น</span>
+                      <span>฿{formatThb(po.netTotal)}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-700/80 print:hidden">
+                {receiptMeta && (
+                  <a
+                    href={receiptMeta.dataUrl}
+                    download={receiptMeta.fileName}
+                    className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <FileDown className="w-4 h-4" /> ดาวน์โหลดไฟล์ภาพ
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setViewingPurchaseReceiptPo(null)}
+                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  ปิด
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" /> สั่งพิมพ์ใบเสร็จย้อนหลัง
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL: PREVIEW PAYMENT SLIP (IMAGES, SVG & PDF) */}
+      {previewProof && previewProof.proofDataUrl && (() => {
+        const isPdf =
+          previewProof.proofMimeType === 'application/pdf' ||
+          previewProof.proofDataUrl.startsWith('data:application/pdf');
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-6 space-y-4 shadow-2xl print:shadow-none print:max-w-none">
+              <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700/80 pb-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    ตัวอย่างสลิป / หลักฐานการจ่ายเงิน: {previewProof.voucherNo}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {previewProof.vendorName} · ยอดชำระ ฿{formatThb(previewProof.amount)} · {previewProof.proofFileName}
+                  </p>
+                </div>
+                <button type="button" onClick={() => setPreviewProof(null)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 print:hidden cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="max-h-[70vh] overflow-auto bg-slate-50 dark:bg-slate-800/60 print:bg-white print:max-h-none print:overflow-visible rounded-xl p-3 flex items-center justify-center border border-slate-200 dark:border-slate-700/80">
+                {isPdf ? (
+                  <iframe
+                    src={previewProof.proofDataUrl}
+                    title={previewProof.proofFileName || previewProof.voucherNo}
+                    className="w-full h-[60vh] rounded-lg bg-white dark:bg-slate-900"
+                  />
+                ) : (
+                  <img
+                    src={previewProof.proofDataUrl}
+                    alt={previewProof.proofFileName || 'Payment slip preview'}
+                    className="max-h-[62vh] object-contain rounded-lg"
+                  />
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700/80 print:hidden">
+                <a
+                  href={previewProof.proofDataUrl}
+                  download={previewProof.proofFileName || `${previewProof.voucherNo}`}
+                  className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <FileDown className="w-4 h-4" /> ดาวน์โหลดสลิป
+                </a>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" /> พิมพ์หลักฐาน
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL: DELETE CONFIRMATION (PO / GR / INVOICE / PV) */}
+      {deleteConfirmTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl p-6 space-y-4 text-xs">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">{deleteConfirmTarget.title}</h3>
+                <p className="text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">{deleteConfirmTarget.detail}</p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmTarget(null)}
+                className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-semibold cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (deleteConfirmTarget.kind === 'po') {
+                    onDeletePurchaseOrder(deleteConfirmTarget.id);
+                  } else if (deleteConfirmTarget.kind === 'gr') {
+                    onDeleteGoodsReceipt(deleteConfirmTarget.id);
+                  } else if (deleteConfirmTarget.kind === 'inv') {
+                    onDeleteVendorInvoice(deleteConfirmTarget.id);
+                  } else if (deleteConfirmTarget.kind === 'pv') {
+                    onDeletePaymentVoucher(deleteConfirmTarget.id);
+                  } else if (deleteConfirmTarget.kind === 'sr') {
+                    onDeleteSubstituteReceipt(deleteConfirmTarget.id);
+                  }
+                  setDeleteConfirmTarget(null);
+                }}
+                className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-semibold cursor-pointer"
+              >
+                ยืนยันการลบ
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: 1-STEP QUICK RECEIVE & PAY */}
+      <QuickReceivePayModal
+        po={quickReceivePayPo}
+        existingGr={quickReceivePayPo ? procurement.goodsReceipts.find(g => g.poId === quickReceivePayPo.id) : undefined}
+        existingInv={quickReceivePayPo ? procurement.vendorInvoices.find(i => i.poId === quickReceivePayPo.id) : undefined}
+        existingPv={quickReceivePayPo ? procurement.paymentVouchers.find(v => v.poId === quickReceivePayPo.id) : undefined}
+        existingGrNumbers={procurement.goodsReceipts.map(g => g.receiptNo)}
+        existingPvNumbers={procurement.paymentVouchers.map(v => v.voucherNo)}
+        existingSrNumbers={substituteReceipts.map(s => s.receiptNo)}
+        masterSettings={masterSettings}
+        currentOperator={currentOperator}
+        onClose={() => setQuickReceivePayPo(null)}
+        onNotify={onNotify}
+        onComplete={(payload, createdSr) => {
+          onCompletePoReceiveAndPay(payload);
+          setQuickReceivePayPo(null);
+          if (createdSr) {
+            setPreviewSubstituteReceipt(createdSr);
+            onNotify(`อนุมัติ/ตัดยอด และสร้างบิลเงินสด / ใบเสร็จรับเงิน ${createdSr.receiptNo} เรียบร้อยแล้ว`);
+          } else if (payload.paymentVoucher) {
+            onNotify(`บันทึกอนุมัติ/ตัดยอด (${payload.paymentVoucher.voucherNo}) ครบถ้วนเรียบร้อยแล้ว`);
+          } else {
+            onNotify('บันทึกการตรวจรับทรัพยากรเรียบร้อยแล้ว');
+          }
+        }}
+      />
+
+      {/* MODAL: CREATE / EDIT SUBSTITUTE RECEIPT */}
+      <SubstituteReceiptEditorModal
+        open={showSubstituteEditor}
+        fiscalYear={procurement.activeFiscalYear}
+        currentOperator={currentOperator}
+        existingReceipts={substituteReceipts}
+        purchaseOrders={procurement.purchaseOrders}
+        masterSettings={masterSettings}
+        editingReceipt={editingSubstituteReceipt}
+        preselectedPo={preselectedSubPo}
+        onClose={() => {
+          setShowSubstituteEditor(false);
+          setEditingSubstituteReceipt(null);
+          setPreselectedSubPo(null);
+        }}
+        onSave={(receipt, openPreviewAfterSave) => {
+          onSaveSubstituteReceipt(receipt);
+          setShowSubstituteEditor(false);
+          setEditingSubstituteReceipt(null);
+          setPreselectedSubPo(null);
+          onNotify(`บันทึกบิลเงินสด / ใบเสร็จรับเงิน ${receipt.receiptNo} เรียบร้อยแล้ว`);
+          if (openPreviewAfterSave) {
+            setPreviewSubstituteReceipt(receipt);
+          }
+        }}
+      />
+
+      {/* MODAL: LIVE A4 PREVIEW & PRINT SUBSTITUTE RECEIPT */}
+      <SubstituteReceiptPreviewModal
+        receipt={previewSubstituteReceipt}
+        onClose={() => setPreviewSubstituteReceipt(null)}
+        onEdit={(receipt) => {
+          setPreviewSubstituteReceipt(null);
+          openSubstituteEditor({ receipt });
+        }}
+      />
+    </>
+  );
+};

@@ -2,7 +2,10 @@ import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { initThailandTimeDefaults } from './utils/thailandTime';
 import './index.css';
+
+initThailandTimeDefaults();
 
 if (typeof window !== 'undefined') {
   window.addEventListener('error', (event) => {

@@ -1,0 +1,2706 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Plus,
+  Printer,
+  Receipt,
+  RefreshCw,
+  ShieldAlert,
+  CheckCircle2,
+  X,
+  Search,
+  Ban,
+  Percent,
+  BookOpen,
+  Trash2,
+  FileText,
+  AlertCircle,
+  Loader2,
+  Pencil,
+  Mail
+} from 'lucide-react';
+import {
+  BillingNoticeBookItem,
+  BillingNoticeInvoice,
+  BillingPosState,
+  BillingReasonType,
+  DEFAULT_PROCUREMENT_MASTER_SETTINGS,
+  FinancialReceipt,
+  INCOME_CATEGORIES,
+  ProcurementMasterSettings,
+  ReceiptLineItem,
+  formatThb,
+  getTodayIsoDate,
+  nextRunningNumber,
+  normalizeIncomeCategoryList
+} from '../../types/acquisitionFinance';
+import {
+  NOTICE_TEMPLATE_META,
+  addDaysIso,
+  buildBillingEnvelopeHtml,
+  buildBillingNoticeA4Html,
+  buildOfficialReceiptA4Html,
+  printBillingEnvelope,
+  printBillingNoticeA4,
+  printBillingNoticeWithEnvelope,
+  printOfficialReceiptA4
+} from './billingNoticePrint';
+import {
+  FINANCE_REPORT_SETTINGS_EVENT,
+  FinanceReportSettings,
+  loadFinanceReportSettings,
+  loadFinanceReportSettingsSync
+} from '../../types/financeReportSettings';
+import { TablePagination, useTablePagination } from './TablePagination';
+
+interface BillingPosModuleProps {
+  mode: 'pos_notices' | 'pos_receipts' | 'pos_void_waiver';
+  billing: BillingPosState;
+  masterSettings?: ProcurementMasterSettings;
+  activeFiscalYear: string;
+  currentOperator: string;
+  onCreateNotice: (notice: BillingNoticeInvoice) => void;
+  onUpdateNotice: (notice: BillingNoticeInvoice) => void;
+  onDeleteNotice: (noticeId: string) => void;
+  onSyncBackendFines: (notices: BillingNoticeInvoice[]) => void;
+  onIssueReceipt: (receipt: FinancialReceipt, noticeId?: string, backendFineId?: string) => void;
+  onWaiveNotice: (noticeId: string, waiveAmount: number, reason: string, approvedBy: string) => void;
+  onVoidReceipt: (receiptId: string, reason: string, approvedBy: string) => void;
+  onNavigateToReceipts: () => void;
+  onOpenMemberProfile?: (target: { mbrid?: number; barcode?: string; name?: string }) => void | Promise<void>;
+  onNotify: (msg: string) => void;
+}
+
+const REASON_LABELS: Record<BillingReasonType, string> = {
+  overdue_fine: 'ค่าปรับเกินกำหนดคืน',
+  damaged_lost: 'ค่าชดใช้หนังสือชำรุด / สูญหาย',
+  membership_fee: 'ค่าสมัคร / ต่ออายุสมาชิก',
+  printing_service: 'ค่าถ่ายเอกสาร / พิมพ์งาน',
+  other: 'ค่าบริการห้องสมุดอื่นๆ'
+};
+
+interface MemberBillingCandidate {
+  mbrid: number;
+  barcode_nmbr: string;
+  full_name: string;
+  member_class: string;
+  fine_balance: number;
+  charge_count: number;
+  has_lost_or_damaged: boolean;
+  incident_subtype: 'lost' | 'damaged' | null;
+  overdue_count: number;
+  overdue_estimated: number;
+  latest_charge_desc: string;
+  latest_charge_dt: string;
+  suggested_reason_type: BillingReasonType;
+  priority: number;
+}
+
+interface MemberAccountRecord {
+  transid: number;
+  create_dt: string;
+  transaction_type_cd: string;
+  transaction_type_description: string;
+  amount: number;
+  description: string;
+}
+
+interface MemberBillingDetail {
+  member: {
+    mbrid: number;
+    barcode_nmbr: string;
+    full_name: string;
+    member_class: string;
+  };
+  fineBalance: number;
+  accounts: MemberAccountRecord[];
+  detectedReasonType: BillingReasonType;
+  detectedIncidentSubtype: 'lost' | 'damaged';
+  lostDamagedBooks: BillingNoticeBookItem[];
+  overdueBooks: BillingNoticeBookItem[];
+  activeBooks: BillingNoticeBookItem[];
+  overdueDays: number;
+  overdueFineAmount: number;
+  bookReplacementAmount: number;
+  processingFee: number;
+  suggestedTotalAmount: number;
+}
+
+export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
+  mode,
+  billing,
+  masterSettings = DEFAULT_PROCUREMENT_MASTER_SETTINGS,
+  activeFiscalYear,
+  currentOperator,
+  onCreateNotice,
+  onUpdateNotice,
+  onDeleteNotice,
+  onSyncBackendFines,
+  onIssueReceipt,
+  onWaiveNotice,
+  onVoidReceipt,
+  onNavigateToReceipts,
+  onOpenMemberProfile,
+  onNotify
+}) => {
+  const incomeAccountCategories = useMemo(
+    () =>
+      normalizeIncomeCategoryList(
+        masterSettings.accountCategories?.length > 0
+          ? masterSettings.accountCategories
+          : [...INCOME_CATEGORIES]
+      ),
+    [masterSettings.accountCategories]
+  );
+
+  const pickAccountCategoryForReason = useCallback(
+    (reason: BillingReasonType): string => {
+      if (reason === 'damaged_lost') {
+        return (
+          incomeAccountCategories.find(c => /หาย|ชำรุด|ชดใช้/.test(c)) ||
+          'ค่าปรับหนังสือหาย/ชำรุด'
+        );
+      }
+      if (reason === 'overdue_fine') {
+        return (
+          incomeAccountCategories.find(c => /ค้างส่ง|เกินกำหนด/.test(c) && !/หาย|ชำรุด/.test(c)) ||
+          incomeAccountCategories.find(c => /ปรับ/.test(c) && !/หาย|ชำรุด/.test(c)) ||
+          'ค่าปรับเกินกำหนด'
+        );
+      }
+      if (reason === 'membership_fee') {
+        return incomeAccountCategories.find(c => /สมาชิก/.test(c)) || incomeAccountCategories[0] || 'ค่าสมัครและต่ออายุสมาชิก';
+      }
+      if (reason === 'printing_service') {
+        return (
+          incomeAccountCategories.find(c => /ถ่ายเอกสาร|พิมพ์|สแกน/.test(c)) ||
+          incomeAccountCategories[0] ||
+          'ค่าถ่ายเอกสาร/พิมพ์งาน'
+        );
+      }
+      return (
+        incomeAccountCategories.find(c => /อื่น|เบ็ดเตล็ด|บริจาค|ดำเนินการ/.test(c)) ||
+        incomeAccountCategories[incomeAccountCategories.length - 1] ||
+        incomeAccountCategories[0] ||
+        'รายได้เบ็ดเตล็ดอื่นๆ'
+      );
+    },
+    [incomeAccountCategories]
+  );
+
+  const inferReasonTypeFromAccountCategory = useCallback(
+    (category: string, detail: MemberBillingDetail | null): BillingReasonType => {
+      const c = String(category || '');
+      if (/หาย|ชำรุด|ชดใช้/.test(c)) return 'damaged_lost';
+      if (/ปรับ/.test(c)) {
+        return detail?.detectedReasonType === 'damaged_lost' ? 'damaged_lost' : 'overdue_fine';
+      }
+      if (/สมาชิก/.test(c)) return 'membership_fee';
+      if (/ถ่ายเอกสาร|พิมพ์|สแกน/.test(c)) return 'printing_service';
+      return 'other';
+    },
+    []
+  );
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isSyncingFines, setIsSyncingFines] = useState(false);
+  const [memberCandidates, setMemberCandidates] = useState<MemberBillingCandidate[]>([]);
+  const [memberSearchQuery, setMemberSearchQuery] = useState('');
+  const [selectedCandidateMbrid, setSelectedCandidateMbrid] = useState<string>('');
+  const [isLoadingMemberDetail, setIsLoadingMemberDetail] = useState(false);
+  const [memberDetail, setMemberDetail] = useState<MemberBillingDetail | null>(null);
+
+  // Create / Edit Notice Modal
+  const [showNoticeModal, setShowNoticeModal] = useState(false);
+  const [editingNoticeId, setEditingNoticeId] = useState<string | null>(null);
+  const [deletingNoticeTarget, setDeletingNoticeTarget] = useState<BillingNoticeInvoice | null>(null);
+  const [noticeMemberMbrid, setNoticeMemberMbrid] = useState<number | undefined>(undefined);
+  const [noticeMemberCode, setNoticeMemberCode] = useState('');
+  const [noticeMemberName, setNoticeMemberName] = useState('');
+  const [noticeMemberClass, setNoticeMemberClass] = useState('');
+  const [noticeAccountCategory, setNoticeAccountCategory] = useState<string>(
+    incomeAccountCategories[0] || INCOME_CATEGORIES[0]
+  );
+  const [noticeReasonType, setNoticeReasonType] = useState<BillingReasonType>('overdue_fine');
+  const [noticeIncidentSubtype, setNoticeIncidentSubtype] = useState<'lost' | 'damaged'>('lost');
+  const [noticeBooks, setNoticeBooks] = useState<BillingNoticeBookItem[]>([]);
+  const [noticeOverdueDays, setNoticeOverdueDays] = useState<number>(0);
+  const [noticeOverdueFineAmount, setNoticeOverdueFineAmount] = useState<number>(0);
+  const [noticeProcessingFee, setNoticeProcessingFee] = useState<number>(0);
+  const [noticeLibrarianName, setNoticeLibrarianName] = useState<string>(currentOperator || 'บรรณารักษ์ห้องสมุด');
+  const [noticeServiceQty, setNoticeServiceQty] = useState<number>(1);
+  const [noticeServiceUnitPrice, setNoticeServiceUnitPrice] = useState<number>(5);
+  const [noticeServiceUnitLabel, setNoticeServiceUnitLabel] = useState<string>('แผ่น');
+  const [noticeMembershipPeriod, setNoticeMembershipPeriod] = useState<string>(`ปีการศึกษา ${activeFiscalYear}`);
+  const [noticeBookTitle, setNoticeBookTitle] = useState('');
+  const [noticeDesc, setNoticeDesc] = useState('');
+  const [financeSettings, setFinanceSettings] = useState<FinanceReportSettings>(() =>
+    loadFinanceReportSettingsSync()
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    loadFinanceReportSettings().then(loaded => {
+      if (mounted) setFinanceSettings(loaded);
+    });
+    const onSettingsUpdated = () => {
+      setFinanceSettings(loadFinanceReportSettingsSync());
+    };
+    window.addEventListener(FINANCE_REPORT_SETTINGS_EVENT, onSettingsUpdated);
+    return () => {
+      mounted = false;
+      window.removeEventListener(FINANCE_REPORT_SETTINGS_EVENT, onSettingsUpdated);
+    };
+  }, []);
+
+  const [noticeAmount, setNoticeAmount] = useState(20);
+  const [noticeDueDate, setNoticeDueDate] = useState(() =>
+    addDaysIso(getTodayIsoDate(), loadFinanceReportSettingsSync().defaultDueDays)
+  );
+
+  // Print Modal (Notice + Envelope or Receipt)
+  const [printingNotice, setPrintingNotice] = useState<BillingNoticeInvoice | null>(null);
+  const [noticePreviewTab, setNoticePreviewTab] = useState<'notice' | 'envelope'>('notice');
+  const [printingReceipt, setPrintingReceipt] = useState<FinancialReceipt | null>(null);
+
+  // POS Checkout State
+  const [selectedNoticeId, setSelectedNoticeId] = useState<string>('');
+  const [posPayerName, setPosPayerName] = useState('');
+  const [posPayerCode, setPosPayerCode] = useState('');
+  const [posPayerClass, setPosPayerClass] = useState('');
+  const [posAccountCategory, setPosAccountCategory] = useState('');
+  const [posMethod, setPosMethod] = useState<'cash' | 'transfer' | 'qr'>('cash');
+  const [posFormat, setPosFormat] = useState<'paper' | 'e_receipt'>('e_receipt');
+  const [posItems, setPosItems] = useState<ReceiptLineItem[]>([{ description: '', amount: 0 }]);
+
+  // Void / Waiver Modal
+  const [waiveTarget, setWaiveTarget] = useState<BillingNoticeInvoice | null>(null);
+  const [waiveAmount, setWaiveAmount] = useState(0);
+  const [waiveReason, setWaiveReason] = useState('');
+  const [waiveApprover, setWaiveApprover] = useState('อ.ฟารีดา อับดุลเลาะ');
+
+  const [voidTarget, setVoidTarget] = useState<FinancialReceipt | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voidApprover, setVoidApprover] = useState('อ.ฟารีดา อับดุลเลาะ');
+
+  const fetchMemberCandidates = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/fines/member-billing-candidates');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data?.success && Array.isArray(data.candidates)) {
+        setMemberCandidates(data.candidates);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    fetchMemberCandidates();
+    const handleMemberAccountUpdated = () => {
+      fetchMemberCandidates();
+    };
+    window.addEventListener('iab-member-account-updated', handleMemberAccountUpdated);
+    return () => {
+      window.removeEventListener('iab-member-account-updated', handleMemberAccountUpdated);
+    };
+  }, [fetchMemberCandidates]);
+
+  const recalcDamagedLostTotal = useCallback(
+    (books: BillingNoticeBookItem[], overdueFine: number, procFee: number) => {
+      const bookSum = books.reduce((s, b) => s + Number(b.price || 0), 0);
+      return Number((bookSum + Number(overdueFine || 0) + Number(procFee || 0)).toFixed(2));
+    },
+    []
+  );
+
+  const applyReasonTypeDefaults = useCallback(
+    (nextReason: BillingReasonType, detail: MemberBillingDetail | null) => {
+      setNoticeReasonType(nextReason);
+      const today = getTodayIsoDate();
+      if (nextReason === 'damaged_lost') {
+        const fee = 50;
+        setNoticeProcessingFee(fee);
+        setNoticeDueDate(addDaysIso(today, 14));
+        const booksToUse =
+          detail && detail.lostDamagedBooks.length > 0
+            ? detail.lostDamagedBooks
+            : detail && detail.overdueBooks.length > 0
+            ? detail.overdueBooks
+            : noticeBooks;
+        const subtype = detail?.detectedIncidentSubtype || noticeIncidentSubtype || 'lost';
+        setNoticeIncidentSubtype(subtype);
+        if (booksToUse.length > 0) {
+          setNoticeBooks(booksToUse);
+          setNoticeBookTitle(booksToUse.map(b => b.title).join(', '));
+        }
+        const ovDays = detail
+          ? detail.overdueDays
+          : booksToUse.reduce((s, b) => s + Number(b.overdueDays || 0), 0);
+        const ovFine = detail
+          ? detail.overdueFineAmount
+          : booksToUse.reduce((s, b) => s + Number(b.overdueFine || 0), 0);
+        setNoticeOverdueDays(ovDays);
+        setNoticeOverdueFineAmount(ovFine);
+        const total = recalcDamagedLostTotal(booksToUse, ovFine, fee);
+        setNoticeAmount(total > 0 ? total : detail?.fineBalance || 50);
+        setNoticeDesc(
+          `${subtype === 'lost' ? 'แจ้งหนังสือหาย' : 'แจ้งหนังสือชำรุด'} ${Math.max(1, booksToUse.length)} เล่ม${
+            ovDays > 0 ? ` + ค่าปรับเกินกำหนด ${ovDays} วัน` : ''
+          } + ค่าดำเนินการ ${fee} บาท`
+        );
+      } else if (nextReason === 'overdue_fine') {
+        // กรณีค่าปรับเกินกำหนด ไม่ต้องมีค่าดำเนินการ
+        setNoticeProcessingFee(0);
+        setNoticeDueDate(addDaysIso(today, 14));
+        const booksToUse =
+          detail && detail.overdueBooks.length > 0
+            ? detail.overdueBooks
+            : detail && detail.activeBooks.length > 0
+            ? detail.activeBooks
+            : [];
+        setNoticeBooks(booksToUse);
+        if (booksToUse.length > 0) {
+          setNoticeBookTitle(booksToUse.map(b => b.title).join(', '));
+        }
+        const ovDays = detail ? detail.overdueDays : noticeOverdueDays;
+        const ovFine = detail
+          ? detail.overdueFineAmount > 0
+            ? detail.overdueFineAmount
+            : Math.max(0, detail.fineBalance)
+          : noticeOverdueFineAmount;
+        setNoticeOverdueDays(ovDays);
+        setNoticeOverdueFineAmount(ovFine);
+        setNoticeAmount(ovFine > 0 ? ovFine : detail?.fineBalance || 20);
+        setNoticeDesc(
+          ovDays > 0
+            ? `ค่าปรับค้างส่งเกินกำหนด ${ovDays} วัน`
+            : detail?.accounts?.[0]?.description || 'ค่าปรับค้างส่งหนังสือเกินกำหนดคืน'
+        );
+      } else if (nextReason === 'membership_fee') {
+        setNoticeProcessingFee(0);
+        setNoticeBooks([]);
+        setNoticeDueDate(addDaysIso(today, 14));
+        const amt = detail && detail.fineBalance > 0 ? detail.fineBalance : 50;
+        setNoticeAmount(amt);
+        setNoticeDesc(`ค่าธรรมเนียมสมัคร / ต่ออายุสมาชิกห้องสมุด (${noticeMembershipPeriod})`);
+      } else if (nextReason === 'printing_service') {
+        setNoticeProcessingFee(0);
+        setNoticeBooks([]);
+        setNoticeDueDate(addDaysIso(today, 14));
+        const amt = detail && detail.fineBalance > 0 ? detail.fineBalance : Number((noticeServiceQty * noticeServiceUnitPrice).toFixed(2));
+        setNoticeAmount(amt);
+        setNoticeDesc(`ค่าบริการถ่ายเอกสาร / พิมพ์งานสารสนเทศ`);
+      } else {
+        setNoticeProcessingFee(0);
+        setNoticeBooks([]);
+        setNoticeDueDate(addDaysIso(today, 14));
+        setNoticeAmount(detail && detail.fineBalance > 0 ? detail.fineBalance : 20);
+        setNoticeDesc(detail?.accounts?.[0]?.description || 'ค่าบริการห้องสมุดอื่นๆ');
+      }
+    },
+    [
+      noticeBooks,
+      noticeIncidentSubtype,
+      noticeMembershipPeriod,
+      noticeOverdueDays,
+      noticeOverdueFineAmount,
+      noticeServiceQty,
+      noticeServiceUnitPrice,
+      recalcDamagedLostTotal
+    ]
+  );
+
+  const handleSelectMemberCandidate = async (mbridStr: string) => {
+    setSelectedCandidateMbrid(mbridStr);
+    if (!mbridStr) {
+      setMemberDetail(null);
+      setNoticeMemberMbrid(undefined);
+      return;
+    }
+    const cand = memberCandidates.find(c => String(c.mbrid) === mbridStr);
+    if (cand) {
+      setNoticeMemberMbrid(cand.mbrid);
+      setNoticeMemberCode(cand.barcode_nmbr);
+      setNoticeMemberName(cand.full_name);
+      setNoticeMemberClass(cand.member_class || '');
+    }
+
+    setIsLoadingMemberDetail(true);
+    try {
+      const resp = await fetch(`/api/fines/member-billing-detail/${encodeURIComponent(mbridStr)}`);
+      const data = await resp.json();
+      if (resp.ok && data?.success) {
+        const detail: MemberBillingDetail = {
+          member: data.member,
+          fineBalance: Number(data.fineBalance || 0),
+          accounts: Array.isArray(data.accounts) ? data.accounts : [],
+          detectedReasonType: data.detectedReasonType || 'overdue_fine',
+          detectedIncidentSubtype: data.detectedIncidentSubtype || 'lost',
+          lostDamagedBooks: Array.isArray(data.lostDamagedBooks) ? data.lostDamagedBooks : [],
+          overdueBooks: Array.isArray(data.overdueBooks) ? data.overdueBooks : [],
+          activeBooks: Array.isArray(data.activeBooks) ? data.activeBooks : [],
+          overdueDays: Number(data.overdueDays || 0),
+          overdueFineAmount: Number(data.overdueFineAmount || 0),
+          bookReplacementAmount: Number(data.bookReplacementAmount || 0),
+          processingFee: Number(data.processingFee || 0),
+          suggestedTotalAmount: Number(data.suggestedTotalAmount || 0)
+        };
+        setMemberDetail(detail);
+        setNoticeMemberMbrid(detail.member.mbrid);
+        setNoticeMemberCode(detail.member.barcode_nmbr);
+        setNoticeMemberName(detail.member.full_name);
+        setNoticeMemberClass(detail.member.member_class || '');
+        setNoticeAccountCategory(pickAccountCategoryForReason(detail.detectedReasonType));
+        applyReasonTypeDefaults(detail.detectedReasonType, detail);
+      }
+    } catch {
+      onNotify('ไม่สามารถดึงข้อมูลค่าปรับของสมาชิกได้');
+    } finally {
+      setIsLoadingMemberDetail(false);
+    }
+  };
+
+  const handlePullCirculationFines = async () => {
+    setIsSyncingFines(true);
+    try {
+      const resp = await fetch('/api/fines');
+      const data = await resp.json();
+      if (!resp.ok || !data?.success || !Array.isArray(data.fines)) {
+        onNotify('ไม่สามารถดึงข้อมูลค่าปรับจากระบบยืม-คืนได้');
+        return;
+      }
+      const existingBackendIds = new Set(billing.notices.map(n => n.backendFineId).filter(Boolean));
+      const unpaidFines = data.fines.filter((f: any) => f.status === 'unpaid' && !existingBackendIds.has(f.id));
+      if (unpaidFines.length === 0) {
+        onNotify('ข้อมูลค่าปรับค้างชำระจากระบบยืม-คืนเป็นปัจจุบันครบถ้วนแล้ว');
+        return;
+      }
+      const existingNums = billing.notices.map(n => n.noticeNo);
+      const today = getTodayIsoDate();
+      const created: BillingNoticeInvoice[] = unpaidFines.map((f: any) => {
+        const noticeNo = nextRunningNumber(
+          financeSettings.noticePrefix || 'INV',
+          existingNums,
+          activeFiscalYear
+        );
+        existingNums.push(noticeNo);
+        const amt = Number(f.amount || 0);
+        const days = Number(f.overdue_days || 0);
+        const matchedCand = memberCandidates.find(
+          c =>
+            (f.borrower_id &&
+              (String(c.mbrid) === String(f.borrower_id) ||
+                c.barcode_nmbr.toLowerCase() === String(f.borrower_id).trim().toLowerCase())) ||
+            (f.borrower_name && c.full_name.toLowerCase() === String(f.borrower_name).trim().toLowerCase())
+        );
+        return {
+          id: `ntc_sync_${f.id}`,
+          noticeNo,
+          memberBarcode: matchedCand?.barcode_nmbr || String(f.borrower_id || '-'),
+          memberName: String(f.borrower_name || matchedCand?.full_name || 'สมาชิกห้องสมุด'),
+          memberClass: String(f.borrower_grade || matchedCand?.member_class || ''),
+          memberMbrid: matchedCand?.mbrid,
+          reasonType: 'overdue_fine',
+          bookTitle: String(f.book_title || ''),
+          books: [
+            {
+              bookId: String(f.book_id || ''),
+              barcode: String(f.barcode || '-'),
+              coverImage: String(f.cover_image || ''),
+              title: String(f.book_title || 'หนังสือห้องสมุด'),
+              price: 0,
+              dueDate: String(f.due_date || '').slice(0, 10),
+              overdueDays: days,
+              overdueFine: amt
+            }
+          ],
+          overdueDays: days,
+          overdueFineAmount: amt,
+          processingFee: 0,
+          librarianName: currentOperator || 'บรรณารักษ์ห้องสมุด',
+          description: `ค่าปรับเกินกำหนด ${days} วัน (${f.book_title || 'หนังสือห้องสมุด'})`,
+          originalAmount: amt,
+          waivedAmount: 0,
+          netAmount: amt,
+          status: 'unpaid',
+          createdAt: today,
+          dueDate: addDaysIso(today, financeSettings.defaultDueDays || 14),
+          backendFineId: String(f.id)
+        };
+      });
+      onSyncBackendFines(created);
+      onNotify(`ดึงรายการค่าปรับค้างชำระเพิ่ม ${created.length} รายการเรียบร้อย`);
+    } catch {
+      onNotify('เกิดข้อผิดพลาดในการเชื่อมต่อรายการค่าปรับ');
+    } finally {
+      setIsSyncingFines(false);
+    }
+  };
+
+  const lookupBookCoverFromSystem = useCallback(
+    async (book: BillingNoticeBookItem): Promise<Partial<BillingNoticeBookItem> | null> => {
+      const bar = String(book.barcode || '').trim();
+      const ttl = String(book.title || '').trim();
+      const isbn = String(book.isbn || '').trim();
+      if (!bar && !ttl && !isbn) return null;
+      try {
+        const params = new URLSearchParams();
+        if (bar && bar !== '-') params.set('barcode', bar);
+        if (ttl) params.set('title', ttl);
+        if (isbn && isbn !== '-') params.set('isbn', isbn);
+        const resp = await fetch(`/api/fines/lookup-book-cover?${params.toString()}`);
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        if (data?.success && (data.coverImage || data.book)) {
+          return {
+            coverImage: String(data.coverImage || data.book?.coverImage || ''),
+            title: book.title || data.book?.title || '',
+            author: book.author || data.book?.author || '',
+            isbn: book.isbn || data.book?.isbn || '',
+            publisher: book.publisher || data.book?.publisher || '',
+            publicationYear: book.publicationYear || data.book?.publicationYear || '',
+            price: Number(book.price || 0) > 0 ? book.price : Number(data.book?.price || 0)
+          };
+        }
+      } catch {}
+      return null;
+    },
+    []
+  );
+
+  const handleLookupBookRow = async (idx: number) => {
+    const target = noticeBooks[idx];
+    if (!target) return;
+    const hit = await lookupBookCoverFromSystem(target);
+    if (!hit) return;
+    setNoticeBooks(prev =>
+      prev.map((row, i) =>
+        i === idx
+          ? {
+              ...row,
+              coverImage: hit.coverImage || row.coverImage,
+              title: row.title || hit.title || '',
+              author: row.author || hit.author || '',
+              isbn: row.isbn || hit.isbn || '',
+              publisher: row.publisher || hit.publisher || '',
+              publicationYear: row.publicationYear || hit.publicationYear || '',
+              price: Number(row.price || 0) > 0 ? row.price : Number(hit.price || 0)
+            }
+          : row
+      )
+    );
+  };
+
+  const openNoticePreviewWithCovers = async (
+    notice: BillingNoticeInvoice,
+    tab: 'notice' | 'envelope' = 'notice'
+  ) => {
+    setNoticePreviewTab(tab);
+    setPrintingNotice(notice);
+    const hasBooks = Array.isArray(notice.books) && notice.books.length > 0;
+    const needsBookLookup =
+      (hasBooks && notice.books!.some(b => !b.coverImage || b.coverImage === '-')) ||
+      (!hasBooks && Boolean(notice.bookTitle) && (notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_fine'));
+    if (!needsBookLookup) return;
+
+    const sourceBooks: BillingNoticeBookItem[] = hasBooks
+      ? notice.books!
+      : [
+          {
+            barcode: '-',
+            title: notice.bookTitle || notice.description,
+            price: Number(notice.bookReplacementAmount || 0),
+            dueDate: notice.dueDate,
+            overdueDays: Number(notice.overdueDays || 0),
+            overdueFine: Number(notice.overdueFineAmount || 0)
+          }
+        ];
+
+    let changed = false;
+    const enrichedBooks = await Promise.all(
+      sourceBooks.map(async bk => {
+        if (bk.coverImage && bk.coverImage !== '-') return bk;
+        const hit = await lookupBookCoverFromSystem(bk);
+        if (hit?.coverImage) {
+          changed = true;
+          return {
+            ...bk,
+            coverImage: hit.coverImage,
+            author: bk.author || hit.author,
+            isbn: bk.isbn || hit.isbn,
+            publisher: bk.publisher || hit.publisher,
+            publicationYear: bk.publicationYear || hit.publicationYear
+          };
+        }
+        return bk;
+      })
+    );
+    if (changed) {
+      const updatedNotice: BillingNoticeInvoice = { ...notice, books: enrichedBooks };
+      setPrintingNotice(prev => (prev && prev.id === notice.id ? updatedNotice : prev));
+      onUpdateNotice(updatedNotice);
+    }
+  };
+
+  const openEditNoticeModal = (notice: BillingNoticeInvoice) => {
+    fetchMemberCandidates();
+    setEditingNoticeId(notice.id);
+    setSelectedCandidateMbrid(notice.memberMbrid ? String(notice.memberMbrid) : '');
+    setMemberSearchQuery('');
+    setMemberDetail(null);
+    setNoticeMemberMbrid(notice.memberMbrid);
+    setNoticeMemberCode(notice.memberBarcode === '-' ? '' : notice.memberBarcode);
+    setNoticeMemberName(notice.memberName);
+    setNoticeMemberClass(notice.memberClass || '');
+    setNoticeAccountCategory(notice.accountCategory || pickAccountCategoryForReason(notice.reasonType));
+    setNoticeReasonType(notice.reasonType);
+    setNoticeIncidentSubtype(notice.incidentSubtype || 'lost');
+    setNoticeBooks(
+      Array.isArray(notice.books) && notice.books.length > 0
+        ? notice.books.map(b => ({ ...b }))
+        : notice.bookTitle && (notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_fine')
+        ? [
+            {
+              barcode: '',
+              title: notice.bookTitle,
+              price: Number(notice.bookReplacementAmount || 0),
+              dueDate: notice.dueDate,
+              overdueDays: Number(notice.overdueDays || 0),
+              overdueFine: Number(notice.overdueFineAmount || 0)
+            }
+          ]
+        : []
+    );
+    setNoticeOverdueDays(Number(notice.overdueDays || 0));
+    setNoticeOverdueFineAmount(Number(notice.overdueFineAmount || 0));
+    setNoticeProcessingFee(
+      Number(
+        notice.processingFee ??
+          (notice.reasonType === 'damaged_lost' ? financeSettings.defaultProcessingFee : 0)
+      )
+    );
+    setNoticeLibrarianName(notice.librarianName || currentOperator || 'บรรณารักษ์ห้องสมุด');
+    setNoticeServiceQty(Number(notice.serviceQuantity || 1));
+    setNoticeServiceUnitPrice(Number(notice.serviceUnitPrice || 5));
+    setNoticeServiceUnitLabel(notice.serviceUnitLabel || 'แผ่น');
+    setNoticeMembershipPeriod(notice.membershipPeriodLabel || `ปีการศึกษา ${activeFiscalYear}`);
+    setNoticeBookTitle(notice.bookTitle || '');
+    setNoticeDesc(notice.description || '');
+    setNoticeAmount(Number(notice.originalAmount || notice.netAmount || 0));
+    setNoticeDueDate(
+      notice.dueDate || addDaysIso(notice.createdAt || getTodayIsoDate(), financeSettings.defaultDueDays || 14)
+    );
+    setShowNoticeModal(true);
+  };
+
+  const handleSaveNotice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noticeMemberName.trim() || noticeAmount <= 0) {
+      onNotify('กรุณาระบุชื่อสมาชิกและยอดเงินที่ถูกต้อง');
+      return;
+    }
+
+    const existingNotice = editingNoticeId
+      ? billing.notices.find(n => n.id === editingNoticeId)
+      : undefined;
+
+    const rawCleanedBooks = noticeBooks.filter(b => b.title.trim() !== '' || b.barcode.trim() !== '');
+    // Enrich any missing book covers from system DB before saving
+    const cleanedBooks = await Promise.all(
+      rawCleanedBooks.map(async bk => {
+        if (bk.coverImage && bk.coverImage !== '-') return bk;
+        const hit = await lookupBookCoverFromSystem(bk);
+        if (hit?.coverImage) {
+          return {
+            ...bk,
+            coverImage: hit.coverImage,
+            author: bk.author || hit.author,
+            isbn: bk.isbn || hit.isbn,
+            publisher: bk.publisher || hit.publisher,
+            publicationYear: bk.publicationYear || hit.publicationYear
+          };
+        }
+        return bk;
+      })
+    );
+
+    const bookReplacementAmount = Number(
+      cleanedBooks.reduce((s, b) => s + Number(b.price || 0), 0).toFixed(2)
+    );
+    const effectiveProcessingFee = noticeReasonType === 'damaged_lost' ? Number(noticeProcessingFee || 0) : 0;
+
+    if (existingNotice) {
+      const newOriginal = Number(noticeAmount);
+      const keptWaived = Math.min(newOriginal, Number(existingNotice.waivedAmount || 0));
+      const newNet = Math.max(0, Number((newOriginal - keptWaived).toFixed(2)));
+      const updatedNotice: BillingNoticeInvoice = {
+        ...existingNotice,
+        memberBarcode: noticeMemberCode.trim() || '-',
+        memberName: noticeMemberName.trim(),
+        memberClass: noticeMemberClass.trim() || undefined,
+        memberMbrid: noticeMemberMbrid,
+        reasonType: noticeReasonType,
+        accountCategory: noticeAccountCategory || undefined,
+        incidentSubtype: noticeReasonType === 'damaged_lost' ? noticeIncidentSubtype : undefined,
+        bookTitle:
+          cleanedBooks.length > 0
+            ? cleanedBooks.map(b => b.title).join(', ')
+            : noticeBookTitle.trim() || undefined,
+        books: cleanedBooks.length > 0 ? cleanedBooks : undefined,
+        overdueDays:
+          noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine'
+            ? Number(noticeOverdueDays || 0)
+            : undefined,
+        overdueFineAmount:
+          noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine'
+            ? Number(noticeOverdueFineAmount || 0)
+            : undefined,
+        bookReplacementAmount: noticeReasonType === 'damaged_lost' ? bookReplacementAmount : undefined,
+        processingFee: effectiveProcessingFee,
+        librarianName: noticeLibrarianName.trim() || currentOperator || 'บรรณารักษ์ห้องสมุด',
+        serviceQuantity: noticeReasonType === 'printing_service' ? Number(noticeServiceQty || 1) : undefined,
+        serviceUnitPrice: noticeReasonType === 'printing_service' ? Number(noticeServiceUnitPrice || 0) : undefined,
+        serviceUnitLabel: noticeReasonType === 'printing_service' ? noticeServiceUnitLabel.trim() || 'แผ่น' : undefined,
+        membershipPeriodLabel: noticeReasonType === 'membership_fee' ? noticeMembershipPeriod.trim() : undefined,
+        description: noticeDesc.trim() || noticeAccountCategory || REASON_LABELS[noticeReasonType],
+        originalAmount: newOriginal,
+        waivedAmount: keptWaived,
+        netAmount: newNet,
+        dueDate: noticeDueDate
+      };
+      onUpdateNotice(updatedNotice);
+      setShowNoticeModal(false);
+      setEditingNoticeId(null);
+      setNoticePreviewTab('notice');
+      setPrintingNotice(updatedNotice);
+      onNotify(`บันทึกการแก้ไขเอกสารเลขที่ ${updatedNotice.noticeNo} เรียบร้อย`);
+      return;
+    }
+
+    const prefix =
+      noticeReasonType === 'damaged_lost'
+        ? financeSettings.lostNoticePrefix || 'LIB'
+        : financeSettings.noticePrefix || 'INV';
+    const noticeNo = nextRunningNumber(
+      prefix,
+      billing.notices.map(n => n.noticeNo),
+      activeFiscalYear
+    );
+
+    const notice: BillingNoticeInvoice = {
+      id: `ntc_${Date.now()}`,
+      noticeNo,
+      memberBarcode: noticeMemberCode.trim() || '-',
+      memberName: noticeMemberName.trim(),
+      memberClass: noticeMemberClass.trim() || undefined,
+      memberMbrid: noticeMemberMbrid,
+      reasonType: noticeReasonType,
+      accountCategory: noticeAccountCategory || undefined,
+      incidentSubtype: noticeReasonType === 'damaged_lost' ? noticeIncidentSubtype : undefined,
+      bookTitle:
+        cleanedBooks.length > 0
+          ? cleanedBooks.map(b => b.title).join(', ')
+          : noticeBookTitle.trim() || undefined,
+      books: cleanedBooks.length > 0 ? cleanedBooks : undefined,
+      overdueDays: noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine' ? Number(noticeOverdueDays || 0) : undefined,
+      overdueFineAmount:
+        noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine'
+          ? Number(noticeOverdueFineAmount || 0)
+          : undefined,
+      bookReplacementAmount: noticeReasonType === 'damaged_lost' ? bookReplacementAmount : undefined,
+      processingFee: effectiveProcessingFee,
+      compensationOption: noticeReasonType === 'damaged_lost' ? 'undecided' : undefined,
+      librarianName: noticeLibrarianName.trim() || currentOperator || 'บรรณารักษ์ห้องสมุด',
+      serviceQuantity: noticeReasonType === 'printing_service' ? Number(noticeServiceQty || 1) : undefined,
+      serviceUnitPrice: noticeReasonType === 'printing_service' ? Number(noticeServiceUnitPrice || 0) : undefined,
+      serviceUnitLabel: noticeReasonType === 'printing_service' ? noticeServiceUnitLabel.trim() || 'แผ่น' : undefined,
+      membershipPeriodLabel: noticeReasonType === 'membership_fee' ? noticeMembershipPeriod.trim() : undefined,
+      description: noticeDesc.trim() || noticeAccountCategory || REASON_LABELS[noticeReasonType],
+      originalAmount: Number(noticeAmount),
+      waivedAmount: 0,
+      netAmount: Number(noticeAmount),
+      status: 'unpaid',
+      createdAt: getTodayIsoDate(),
+      dueDate: noticeDueDate
+    };
+    onCreateNotice(notice);
+    setShowNoticeModal(false);
+    setNoticePreviewTab('notice');
+    setPrintingNotice(notice);
+    onNotify(`ออก${NOTICE_TEMPLATE_META[noticeReasonType].shortLabel} และใบจ่าหน้าซอง เลขที่ ${noticeNo} เรียบร้อย`);
+  };
+
+  const filteredMemberCandidates = useMemo(() => {
+    const q = memberSearchQuery.trim().toLowerCase();
+    if (!q) return memberCandidates;
+    return memberCandidates.filter(
+      c =>
+        c.full_name.toLowerCase().includes(q) ||
+        c.barcode_nmbr.toLowerCase().includes(q) ||
+        c.member_class.toLowerCase().includes(q) ||
+        c.latest_charge_desc.toLowerCase().includes(q)
+    );
+  }, [memberCandidates, memberSearchQuery]);
+
+  const priorityCandidates = useMemo(
+    () => filteredMemberCandidates.filter(c => c.priority > 0),
+    [filteredMemberCandidates]
+  );
+
+  const regularCandidates = useMemo(
+    () => filteredMemberCandidates.filter(c => c.priority === 0).slice(0, 120),
+    [filteredMemberCandidates]
+  );
+
+  const populatePosFromNotice = useCallback((notice: BillingNoticeInvoice) => {
+    setSelectedNoticeId(notice.id);
+    setPosPayerName(notice.memberName);
+    setPosPayerCode(notice.memberBarcode);
+    setPosPayerClass(notice.memberClass || '');
+    setPosAccountCategory(notice.accountCategory || '');
+
+    const procFee = notice.reasonType === 'damaged_lost' ? Number(notice.processingFee || 0) : 0;
+    if (notice.reasonType === 'damaged_lost' && procFee > 0 && notice.netAmount > procFee) {
+      const finePart = Number((notice.netAmount - procFee).toFixed(2));
+      const incidentLabel = notice.incidentSubtype === 'damaged' ? 'ชำรุด' : 'หาย';
+      setPosItems([
+        {
+          description: `ค่าปรับ/ค่าชดใช้หนังสือ${incidentLabel}${notice.bookTitle ? ` (${notice.bookTitle})` : ''}`,
+          amount: finePart,
+          quantity: 1,
+          unitPrice: finePart,
+          unitLabel: 'รายการ',
+          categoryTag: 'lost_fine'
+        },
+        {
+          description: `ค่าดำเนินการแจ้งหนังสือ${incidentLabel} (อ้างอิง ${notice.noticeNo})`,
+          amount: procFee,
+          quantity: 1,
+          unitPrice: procFee,
+          unitLabel: 'ฉบับ',
+          categoryTag: 'processing_fee'
+        }
+      ]);
+    } else {
+      setPosItems([
+        {
+          description: `${notice.description}${notice.bookTitle ? ` (${notice.bookTitle})` : ''}`,
+          amount: notice.netAmount,
+          quantity: 1,
+          unitPrice: notice.netAmount,
+          unitLabel: 'รายการ',
+          categoryTag: notice.reasonType === 'overdue_fine' ? 'overdue_fine' : 'general'
+        }
+      ]);
+    }
+  }, []);
+
+  const handleProceedToReceiptFromNotice = (notice: BillingNoticeInvoice) => {
+    populatePosFromNotice(notice);
+    onNavigateToReceipts();
+  };
+
+  const nextReceiptNumber = useMemo(
+    () =>
+      nextRunningNumber(
+        financeSettings.receiptPrefix || 'RCP',
+        billing.receipts.map(r => r.receiptNo),
+        activeFiscalYear
+      ),
+    [billing.receipts, activeFiscalYear, financeSettings.receiptPrefix]
+  );
+
+  const handleSubmitReceipt = (e: React.FormEvent) => {
+    e.preventDefault();
+    const validItems = posItems.filter(i => i.description.trim() !== '' && Number(i.amount) > 0);
+    if (!posPayerName.trim() || validItems.length === 0) {
+      onNotify('กรุณากรอกชื่อผู้ชำระและรายการรับเงินอย่างน้อย 1 รายการ');
+      return;
+    }
+    const totalAmount = Number(validItems.reduce((s, i) => s + Number(i.amount), 0).toFixed(2));
+    const linkedNotice = billing.notices.find(n => n.id === selectedNoticeId);
+    const paymentMethodLabel =
+      posMethod === 'cash' ? 'เงินสด' : posMethod === 'qr' ? 'QR Payment' : 'โอนเงินธนาคาร';
+    const newReceipt: FinancialReceipt = {
+      id: `rcp_${Date.now()}`,
+      receiptNo: nextReceiptNumber,
+      noticeId: linkedNotice?.id,
+      noticeNo: linkedNotice?.noticeNo,
+      payerName: posPayerName.trim(),
+      payerCode: posPayerCode.trim() || 'WALKIN',
+      payerClass: posPayerClass.trim() || linkedNotice?.memberClass || undefined,
+      accountCategory: posAccountCategory || linkedNotice?.accountCategory || undefined,
+      items: validItems.map(i => ({
+        description: i.description.trim(),
+        amount: Number(i.amount),
+        quantity: i.quantity ?? 1,
+        unitPrice: i.unitPrice ?? Number(i.amount),
+        unitLabel: i.unitLabel || 'รายการ',
+        categoryTag: i.categoryTag
+      })),
+      totalAmount,
+      paymentMethod: posMethod,
+      paymentMethodLabel,
+      format: posFormat,
+      issuedAt: new Date().toISOString(),
+      issuedBy: currentOperator,
+      status: 'issued'
+    };
+
+    onIssueReceipt(newReceipt, linkedNotice?.id, linkedNotice?.backendFineId);
+    setPrintingReceipt(newReceipt);
+    setSelectedNoticeId('');
+    setPosPayerName('');
+    setPosPayerCode('');
+    setPosPayerClass('');
+    setPosAccountCategory('');
+    setPosItems([{ description: '', amount: 0 }]);
+    onNotify(`ออกใบเสร็จรับเงิน ${newReceipt.receiptNo} เรียบร้อย และบันทึกเข้ารายรับประจำวันแล้ว`);
+  };
+
+  const handleConfirmWaive = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!waiveTarget) return;
+    if (financeSettings.requireApproverForWaiverVoid && (!waiveReason.trim() || !waiveApprover.trim())) {
+      onNotify('กรุณาระบุชื่อผู้อนุมัติและเหตุผลการลดหย่อน/ยกเว้นค่าปรับ');
+      return;
+    }
+    onWaiveNotice(
+      waiveTarget.id,
+      waiveAmount,
+      waiveReason.trim() || 'ลดหย่อนค่าปรับตามดุลยพินิจ',
+      waiveApprover.trim() || currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+    );
+    setWaiveTarget(null);
+    onNotify(`บันทึกลดหย่อนค่าปรับ ${waiveTarget.noticeNo} พร้อมบันทึกประวัติตรวจสอบแล้ว`);
+  };
+
+  const handleConfirmVoid = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!voidTarget) return;
+    if (financeSettings.requireApproverForWaiverVoid && (!voidReason.trim() || !voidApprover.trim())) {
+      onNotify('กรุณาระบุชื่อผู้อนุมัติและเหตุผลการยกเลิกใบเสร็จ');
+      return;
+    }
+    onVoidReceipt(
+      voidTarget.id,
+      voidReason.trim() || 'ยกเลิกใบเสร็จตามคำขอ',
+      voidApprover.trim() || currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+    );
+    setVoidTarget(null);
+    onNotify(`ยกเลิกใบเสร็จ ${voidTarget.receiptNo} และกลับรายการรายรับเรียบร้อยแล้ว`);
+  };
+
+  const unpaidNotices = useMemo(() => billing.notices.filter(n => n.status === 'unpaid'), [billing.notices]);
+
+  const filteredNotices = useMemo(() => {
+    if (!searchQuery.trim()) return billing.notices;
+    const q = searchQuery.trim().toLowerCase();
+    return billing.notices.filter(
+      n =>
+        n.noticeNo.toLowerCase().includes(q) ||
+        n.memberName.toLowerCase().includes(q) ||
+        n.memberBarcode.toLowerCase().includes(q) ||
+        (n.bookTitle || '').toLowerCase().includes(q)
+    );
+  }, [billing.notices, searchQuery]);
+
+  const noticesPagination = useTablePagination(filteredNotices, 10);
+  const receiptsPagination = useTablePagination(billing.receipts, 10);
+  const auditLogsPagination = useTablePagination(billing.auditLogs, 10);
+
+  const unpaidMemberAccounts = useMemo(
+    () => (memberDetail?.accounts || []).filter(acc => Number(acc.amount) > 0.009),
+    [memberDetail]
+  );
+
+  const printingReceiptLinkedNotice = useMemo(
+    () => (printingReceipt?.noticeId ? billing.notices.find(n => n.id === printingReceipt.noticeId) : undefined),
+    [printingReceipt, billing.notices]
+  );
+
+  return (
+    <div>
+      <div className={(printingReceipt || printingNotice) ? 'print:hidden space-y-6' : 'space-y-6'}>
+      {/* Header */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
+            {mode === 'pos_notices' && 'ออกใบแจ้งหนี้ / ใบแจ้งค่าปรับ (Billing Notices)'}
+            {mode === 'pos_receipts' && 'ออกใบเสร็จรับเงิน / e-Receipt (Point of Sale)'}
+            {mode === 'pos_void_waiver' && 'ระบบยกเลิกใบเสร็จ และลดหย่อนค่าปรับ (Void & Waiver)'}
+          </h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+            {mode === 'pos_notices' && 'สร้างใบแจ้งค่าปรับค้างส่ง ค่าหนังสือชำรุด/สูญหาย หรือค่าบริการ พร้อมเชื่อมต่อยอดค้างจากระบบยืม-คืน'}
+            {mode === 'pos_receipts' && 'ออกใบเสร็จรับเงินแบบกระดาษและ e-Receipt พร้อมเลขที่ Running Number อัตโนมัติ'}
+            {mode === 'pos_void_waiver' && 'บันทึกการยกเว้น/ลดหย่อนค่าปรับโดยหัวหน้าบรรณารักษ์ และการยกเลิกใบเสร็จพร้อมประวัติตรวจสอบ'}
+          </p>
+        </div>
+
+        {mode === 'pos_notices' && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handlePullCirculationFines}
+              disabled={isSyncingFines}
+              className="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 ${isSyncingFines ? 'animate-spin' : ''}`} />
+              <span>ดึงยอดค่าปรับจากระบบยืม-คืน</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                fetchMemberCandidates();
+                setEditingNoticeId(null);
+                setSelectedCandidateMbrid('');
+                setMemberSearchQuery('');
+                setMemberDetail(null);
+                setNoticeMemberMbrid(undefined);
+                setNoticeMemberCode('');
+                setNoticeMemberName('');
+                setNoticeMemberClass('');
+                setNoticeAccountCategory(pickAccountCategoryForReason('overdue_fine'));
+                setNoticeReasonType('overdue_fine');
+                setNoticeIncidentSubtype('lost');
+                setNoticeBooks([]);
+                setNoticeOverdueDays(0);
+                setNoticeOverdueFineAmount(0);
+                setNoticeProcessingFee(0);
+                setNoticeLibrarianName(currentOperator || 'บรรณารักษ์ห้องสมุด');
+                setNoticeBookTitle('');
+                setNoticeDesc('');
+                setNoticeAmount(20);
+                setNoticeDueDate(addDaysIso(getTodayIsoDate(), 14));
+                setShowNoticeModal(true);
+              }}
+              className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" /> สร้างใบแจ้งหนี้ / ค่าปรับ
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* VIEW 1: BILLING NOTICES */}
+      {mode === 'pos_notices' && (
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 flex items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="ค้นหาเลขที่ใบแจ้งหนี้, ชื่อสมาชิก, รหัสสมาชิก, ชื่อหนังสือ..."
+                className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white dark:focus:bg-slate-900"
+              />
+            </div>
+            <div className="text-xs font-medium text-slate-600 dark:text-slate-300 font-mono tabular-nums">
+              ค้างชำระ {unpaidNotices.length} รายการ (฿{formatThb(unpaidNotices.reduce((s, n) => s + n.netAmount, 0))})
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    <th className="py-3 px-4">เลขที่ใบแจ้งหนี้ / วันที่</th>
+                    <th className="py-3 px-4">สมาชิกผู้ชำระ</th>
+                    <th className="py-3 px-4">ประเภท / รายละเอียด</th>
+                    <th className="py-3 px-4 text-right">ยอดสุทธิ (฿)</th>
+                    <th className="py-3 px-4">สถานะ</th>
+                    <th className="py-3 px-4 text-right">ดำเนินการ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                  {noticesPagination.paginatedItems.map(n => (
+                    <tr key={n.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                      <td className="py-3 px-4">
+                        <div className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{n.noticeNo}</div>
+                        <div className="text-[11px] text-slate-400 font-mono tabular-nums">ครบกำหนด {n.dueDate}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        {onOpenMemberProfile ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenMemberProfile({
+                                mbrid: n.memberMbrid,
+                                barcode: n.memberBarcode,
+                                name: n.memberName
+                              })
+                            }
+                            className="font-semibold text-indigo-700 dark:text-indigo-300 hover:text-indigo-900 dark:hover:text-indigo-200 hover:underline text-left cursor-pointer transition"
+                            title="คลิกเพื่อเปิดหน้าข้อมูลสมาชิกและบัญชีค่าปรับ"
+                          >
+                            {n.memberName}
+                          </button>
+                        ) : (
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">{n.memberName}</div>
+                        )}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                          {n.memberBarcode}
+                          {n.memberClass ? ` · ${n.memberClass}` : ''}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 max-w-xs">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          {n.accountCategory || NOTICE_TEMPLATE_META[n.reasonType]?.shortLabel || REASON_LABELS[n.reasonType]}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{n.description}</div>
+                        {n.reasonType === 'damaged_lost' && Number(n.processingFee ?? 50) > 0 && (
+                          <div className="text-[10px] text-amber-700 dark:text-amber-300 font-medium">
+                            รวมค่าดำเนินการ ฿{formatThb(Number(n.processingFee ?? 50))} (กรณีชดใช้เป็นเงิน)
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums">
+                        <div className="font-bold text-slate-900 dark:text-slate-100">{formatThb(n.netAmount)}</div>
+                        {n.waivedAmount > 0 && (
+                          <div className="text-[10px] text-amber-700 dark:text-amber-300">ลดหย่อนแล้ว -{formatThb(n.waivedAmount)}</div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={`font-semibold ${
+                            n.status === 'paid'
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : n.status === 'waived'
+                              ? 'text-indigo-700 dark:text-indigo-300'
+                              : n.status === 'voided'
+                              ? 'text-slate-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {n.status === 'paid'
+                            ? `ชำระแล้ว (${n.receiptNo || ''})`
+                            : n.status === 'waived'
+                            ? 'ยกเว้นค่าปรับแล้ว'
+                            : n.status === 'voided'
+                            ? 'ยกเลิกแล้ว'
+                            : 'รอชำระเงิน'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          {n.status === 'unpaid' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleProceedToReceiptFromNotice(n)}
+                                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                รับชำระ / ออกใบเสร็จ
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setWaiveTarget(n);
+                                  setWaiveAmount(n.netAmount);
+                                  setWaiveReason('');
+                                }}
+                                className="px-2 py-1 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 rounded-md font-medium text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                ลดหย่อน
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openNoticePreviewWithCovers(n, 'notice')}
+                            className="p-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md cursor-pointer shrink-0"
+                            title="พิมพ์ใบแจ้งหนี้ (A4)"
+                            aria-label="พิมพ์ใบแจ้งหนี้ (A4)"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openNoticePreviewWithCovers(n, 'envelope')}
+                            className="p-1.5 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/45 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800/70 rounded-md cursor-pointer shrink-0"
+                            title="พิมพ์ใบจ่าหน้าซอง"
+                            aria-label="พิมพ์ใบจ่าหน้าซอง"
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditNoticeModal(n)}
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md cursor-pointer shrink-0"
+                            title="แก้ไขใบแจ้งหนี้"
+                            aria-label="แก้ไขใบแจ้งหนี้"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingNoticeTarget(n)}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer shrink-0"
+                            title="ลบใบแจ้งหนี้"
+                            aria-label="ลบใบแจ้งหนี้"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <TablePagination
+              totalItems={noticesPagination.totalItems}
+              currentPage={noticesPagination.currentPage}
+              pageSize={noticesPagination.pageSize}
+              onPageChange={noticesPagination.setCurrentPage}
+              onPageSizeChange={noticesPagination.setPageSize}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* VIEW 2: POS RECEIPT ISSUING */}
+      {mode === 'pos_receipts' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left: POS Checkout Drawer */}
+          <form onSubmit={handleSubmitReceipt} className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700/80 pb-3">
+              <div className="flex items-center gap-2">
+                <Receipt className="w-5 h-5 text-slate-800 dark:text-slate-100" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">จุดรับชำระเงิน (POS Receipt)</h3>
+              </div>
+              <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 px-2.5 py-1 rounded-md border border-indigo-200 dark:border-indigo-800/70 tabular-nums">
+                {nextReceiptNumber}
+              </span>
+            </div>
+
+            {unpaidNotices.length > 0 && (
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ดึงจากใบแจ้งหนี้ค้างชำระ (ถ้ามี)</label>
+                <select
+                  value={selectedNoticeId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    if (!id) {
+                      setSelectedNoticeId('');
+                      setPosPayerClass('');
+                      setPosAccountCategory('');
+                      return;
+                    }
+                    const n = unpaidNotices.find(x => x.id === id);
+                    if (n) {
+                      populatePosFromNotice(n);
+                    }
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                >
+                  <option value="">-- เลือกใบแจ้งหนี้ หรือกรอกรับชำระใหม่ด้านล่าง --</option>
+                  {unpaidNotices.map(n => (
+                    <option key={n.id} value={n.id}>
+                      {n.noticeNo} · {n.memberName} (฿{formatThb(n.netAmount)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ชื่อผู้ชำระเงิน *</label>
+                <input
+                  type="text"
+                  required
+                  value={posPayerName}
+                  onChange={(e) => setPosPayerName(e.target.value)}
+                  placeholder="ชื่อสมาชิก หรือ บุคคลทั่วไป"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รหัสสมาชิก / อ้างอิง</label>
+                <input
+                  type="text"
+                  value={posPayerCode}
+                  onChange={(e) => setPosPayerCode(e.target.value)}
+                  placeholder="เช่น 691377 หรือ WALKIN"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">รายการรับชำระ</span>
+                <button
+                  type="button"
+                  onClick={() => setPosItems(prev => [...prev, { description: '', amount: 0 }])}
+                  className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                >
+                  + เพิ่มรายการ
+                </button>
+              </div>
+              {posItems.map((it, idx) => (
+                <div key={idx} className="grid grid-cols-12 gap-2">
+                  <input
+                    type="text"
+                    required
+                    placeholder="รายละเอียด (เช่น ค่าปรับ, ถ่ายเอกสาร, ค่าสมาชิก)"
+                    value={it.description}
+                    onChange={(e) =>
+                      setPosItems(prev => prev.map((r, i) => (i === idx ? { ...r, description: e.target.value } : r)))
+                    }
+                    className="col-span-8 px-2.5 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  />
+                  <input
+                    type="number"
+                    required
+                    min={1}
+                    step="0.01"
+                    placeholder="บาท"
+                    value={it.amount}
+                    onChange={(e) =>
+                      setPosItems(prev => prev.map((r, i) => (i === idx ? { ...r, amount: Number(e.target.value) } : r)))
+                    }
+                    className="col-span-4 px-2.5 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold"
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ช่องทางรับเงิน</label>
+                <select value={posMethod} onChange={(e) => setPosMethod(e.target.value as any)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg">
+                  <option value="cash">เงินสด</option>
+                  <option value="transfer">โอนเงินธนาคาร</option>
+                  <option value="qr">QR Payment</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รูปแบบใบเสร็จ</label>
+                <select value={posFormat} onChange={(e) => setPosFormat(e.target.value as any)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg">
+                  <option value="e_receipt">e-Receipt (อิเล็กทรอนิกส์)</option>
+                  <option value="paper">ใบเสร็จกระดาษ (Print)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <span className="font-semibold text-slate-700 dark:text-slate-200">ยอดรับชำระสุทธิ</span>
+              <span className="text-xl font-bold font-mono text-emerald-700 dark:text-emerald-300 tabular-nums">
+                ฿{formatThb(posItems.reduce((s, i) => s + Number(i.amount || 0), 0))}
+              </span>
+            </div>
+
+            <button
+              type="submit"
+              className="w-full py-2.5 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <CheckCircle2 className="w-4 h-4" /> ยืนยันรับเงินและออกใบเสร็จ ({nextReceiptNumber})
+            </button>
+          </form>
+
+          {/* Right: Issued Receipts Table */}
+          <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-xs font-bold text-slate-700 dark:text-slate-200">
+              ทะเบียนใบเสร็จรับเงิน / e-Receipt ล่าสุด ({billing.receipts.length} ฉบับ)
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    <th className="py-3 px-4">เลขที่ใบเสร็จ</th>
+                    <th className="py-3 px-4">ผู้ชำระ / รายการ</th>
+                    <th className="py-3 px-4 text-right">ยอดเงิน (฿)</th>
+                    <th className="py-3 px-4">สถานะ</th>
+                    <th className="py-3 px-4 text-right">ดำเนินการ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                  {receiptsPagination.paginatedItems.map(r => (
+                    <tr key={r.id} className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/70 ${r.status === 'voided' ? 'opacity-60' : ''}`}>
+                      <td className="py-3 px-4">
+                        <div className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{r.receiptNo}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {r.format === 'e_receipt' ? 'e-Receipt' : 'ใบเสร็จกระดาษ'} · {r.paymentMethod === 'cash' ? 'เงินสด' : r.paymentMethod === 'qr' ? 'QR' : 'โอน'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">{r.payerName}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
+                          {r.items.map(i => i.description).join(', ')}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                        {formatThb(r.totalAmount)}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span className={`font-semibold ${r.status === 'issued' ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {r.status === 'issued' ? 'ออกใบเสร็จแล้ว' : 'ยกเลิก (Void)'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPrintingReceipt(r)}
+                            className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Printer className="w-3 h-3" /> พิมพ์
+                          </button>
+                          {r.status === 'issued' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVoidTarget(r);
+                                setVoidReason('');
+                              }}
+                              className="px-2 py-1 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md font-medium text-[11px] cursor-pointer whitespace-nowrap"
+                            >
+                              ยกเลิก (Void)
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <TablePagination
+              totalItems={receiptsPagination.totalItems}
+              currentPage={receiptsPagination.currentPage}
+              pageSize={receiptsPagination.pageSize}
+              onPageChange={receiptsPagination.setCurrentPage}
+              onPageSizeChange={receiptsPagination.setPageSize}
+              itemLabel="ฉบับ"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* VIEW 3: VOID & WAIVER AUDIT */}
+      {mode === 'pos_void_waiver' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Quick Waive Unpaid Notices */}
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                  <Percent className="w-4 h-4 text-amber-600 dark:text-amber-400" /> รายการรอชำระที่สามารถขอลดหย่อน/ยกเว้นค่าปรับ
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto">
+                {unpaidNotices.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">ไม่มีใบแจ้งค่าปรับค้างชำระในขณะนี้</div>
+                ) : (
+                  unpaidNotices.map(n => (
+                    <div key={n.id} className="p-3.5 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-mono font-bold text-slate-900 dark:text-slate-100">{n.noticeNo} · {n.memberName}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{n.description}</div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono font-bold text-rose-600 dark:text-rose-400 tabular-nums">฿{formatThb(n.netAmount)}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWaiveTarget(n);
+                            setWaiveAmount(n.netAmount);
+                            setWaiveReason('');
+                          }}
+                          className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                        >
+                          ลดหย่อน / ยกเว้น
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Quick Void Issued Receipts */}
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                  <Ban className="w-4 h-4 text-rose-600 dark:text-rose-400" /> ใบเสร็จรับเงินที่ออกแล้ว (ทำรายการยกเลิก / Void)
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-64 overflow-y-auto">
+                {billing.receipts.filter(r => r.status === 'issued').length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">ไม่มีใบเสร็จรับเงินที่ใช้งานอยู่</div>
+                ) : (
+                  billing.receipts
+                    .filter(r => r.status === 'issued')
+                    .map(r => (
+                      <div key={r.id} className="p-3.5 flex items-center justify-between gap-3 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-slate-900 dark:text-slate-100">{r.receiptNo} · {r.payerName}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{r.items.map(i => i.description).join(', ')}</div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">฿{formatThb(r.totalAmount)}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVoidTarget(r);
+                              setVoidReason('');
+                            }}
+                            className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                          >
+                            ยกเลิกใบเสร็จ
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Audit Trail Table */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
+              <ShieldAlert className="w-4 h-4 text-slate-700 dark:text-slate-200" />
+              <span>บันทึกประวัติการยกเลิกและลดหย่อน (Immutable Audit Log — {billing.auditLogs.length} รายการ)</span>
+            </div>
+            {billing.auditLogs.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-400">ยังไม่มีรายการยกเลิกใบเสร็จหรือลดหย่อนค่าปรับ</div>
+            ) : (
+              <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      <th className="py-3 px-4">วันเวลาที่อนุมัติ</th>
+                      <th className="py-3 px-4">ประเภทการทำรายการ</th>
+                      <th className="py-3 px-4">เลขที่เอกสาร / ผู้เกี่ยวข้อง</th>
+                      <th className="py-3 px-4 text-right">ยอดเดิม → ยอดปรับปรุง (฿)</th>
+                      <th className="py-3 px-4">เหตุผล</th>
+                      <th className="py-3 px-4">ผู้อนุมัติ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                    {auditLogsPagination.paginatedItems.map(log => (
+                      <tr key={log.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                        <td className="py-3 px-4 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {new Date(log.timestamp).toLocaleString('th-TH')}
+                        </td>
+                        <td className="py-3 px-4 font-semibold">
+                          <span className={log.actionType === 'void_receipt' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-700 dark:text-amber-300'}>
+                            {log.actionType === 'void_receipt' ? 'ยกเลิกใบเสร็จ (Void)' : 'ลดหย่อน / ยกเว้นค่าปรับ'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="font-mono font-bold text-slate-900 dark:text-slate-100">{log.documentNo}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">{log.targetName}</div>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono tabular-nums">
+                          {formatThb(log.originalAmount)} → <span className="font-bold text-slate-900 dark:text-slate-100">{formatThb(log.adjustedAmount)}</span>
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 dark:text-slate-200">{log.reason}</td>
+                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-slate-100">{log.approvedBy}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <TablePagination
+                totalItems={auditLogsPagination.totalItems}
+                currentPage={auditLogsPagination.currentPage}
+                pageSize={auditLogsPagination.pageSize}
+                onPageChange={auditLogsPagination.setCurrentPage}
+                onPageSizeChange={auditLogsPagination.setPageSize}
+              />
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CREATE NOTICE */}
+      {showNoticeModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-3xl w-full shadow-xl my-6 max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between shrink-0">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  {editingNoticeId
+                    ? 'แก้ไขใบแจ้งหนี้ / ใบแจ้งค่าปรับห้องสมุด (ขนาด A4)'
+                    : 'ออกใบแจ้งหนี้ / ใบแจ้งค่าปรับห้องสมุด (ขนาด A4)'}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  ดึงข้อมูลจากรายการค่าปรับ / แจ้งหนังสือหายของสมาชิกและภาพปกหนังสือจากฐานข้อมูลโดยอัตโนมัติ พร้อมสร้างใบจ่าหน้าซอง
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNoticeModal(false);
+                  setEditingNoticeId(null);
+                }}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveNotice} className="p-6 space-y-4 text-xs overflow-y-auto flex-1">
+              {/* 1. Smart Member Selector from member_account & lost/overdue DB */}
+              <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                    <FileText className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    เลือกสมาชิกจากฐานข้อมูล (ดึงจากหน้าค่าปรับ / แจ้งหายของสมาชิก)
+                  </label>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    พบสมาชิกที่มีรายการค่าปรับ/แจ้งหาย/ค้างส่ง {priorityCandidates.length} ราย
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <div className="sm:col-span-5 relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={memberSearchQuery}
+                      onChange={e => setMemberSearchQuery(e.target.value)}
+                      placeholder="ค้นหาชื่อ, รหัส, ชั้น, รายการ..."
+                      className="w-full pl-8 pr-2.5 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-7">
+                    <select
+                      value={selectedCandidateMbrid}
+                      onChange={e => handleSelectMemberCandidate(e.target.value)}
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-medium"
+                    >
+                      <option value="">-- เลือกสมาชิกเพื่อดึงข้อมูลค่าปรับ/หนังสือหายอัตโนมัติ --</option>
+                      {priorityCandidates.length > 0 && (
+                        <optgroup label={`สมาชิกที่มีรายการในหน้าค่าปรับ / แจ้งหาย / ค้างส่ง (${priorityCandidates.length} ราย)`}>
+                          {priorityCandidates.map(c => {
+                            const tags: string[] = [];
+                            if (c.has_lost_or_damaged) {
+                              tags.push(c.incident_subtype === 'damaged' ? 'แจ้งชำรุด' : 'แจ้งหาย');
+                            }
+                            if (c.fine_balance > 0) tags.push(`ค้างชำระ ฿${formatThb(c.fine_balance)}`);
+                            if (c.overdue_count > 0) tags.push(`ค้างส่ง ${c.overdue_count} เล่ม`);
+                            if (tags.length === 0 && c.charge_count > 0) tags.push(`มีประวัติค่าปรับ ${c.charge_count} รายการ`);
+                            return (
+                              <option key={c.mbrid} value={String(c.mbrid)}>
+                                {c.barcode_nmbr} · {c.full_name}
+                                {c.member_class ? ` (${c.member_class})` : ''} — [{tags.join(' / ')}]
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      )}
+                      {regularCandidates.length > 0 && (
+                        <optgroup label="สมาชิกทั่วไปในระบบ">
+                          {regularCandidates.map(c => (
+                            <option key={c.mbrid} value={String(c.mbrid)}>
+                              {c.barcode_nmbr} · {c.full_name}
+                              {c.member_class ? ` (${c.member_class})` : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+                </div>
+
+                {isLoadingMemberDetail && (
+                  <div className="flex items-center gap-2 text-indigo-700 dark:text-indigo-300 font-medium pt-1">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    กำลังดึงข้อมูลรายการค่าปรับและหนังสือที่เกี่ยวข้องจากฐานข้อมูล...
+                  </div>
+                )}
+
+                {memberDetail && !isLoadingMemberDetail && (
+                  <div className="bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/70 rounded-lg p-3 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-indigo-900 dark:text-indigo-200">
+                        ข้อมูลบัญชีค่าปรับค้างชำระของ {memberDetail.member.full_name} ({memberDetail.member.barcode_nmbr})
+                      </span>
+                      <span className={`font-mono font-bold ${memberDetail.fineBalance > 0.009 ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                        ยอดค้างชำระในบัญชี: ฿{formatThb(memberDetail.fineBalance)}
+                      </span>
+                    </div>
+                    {unpaidMemberAccounts.length > 0 && memberDetail.fineBalance > 0.009 ? (
+                      <div className="max-h-28 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-100 dark:border-slate-800 rounded-md">
+                        {unpaidMemberAccounts.slice(0, 10).map(acc => (
+                          <div key={acc.transid} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                            <div className="min-w-0">
+                              <span className="font-semibold text-slate-800 dark:text-slate-100">{acc.transaction_type_description}</span>
+                              <span className="text-slate-500 dark:text-slate-400 ml-1.5">{acc.description || '-'}</span>
+                            </div>
+                            <span className="font-mono font-bold shrink-0 text-rose-600 dark:text-rose-400">
+                              +฿{formatThb(acc.amount)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-md px-2.5 py-1.5">
+                        ไม่มีรายการค่าปรับค้างชำระ (ชำระครบ ฿0.00 แล้ว)
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. Member identity & Income Account Category */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รหัสประจำตัวสมาชิก</label>
+                  <input
+                    type="text"
+                    value={noticeMemberCode}
+                    onChange={e => setNoticeMemberCode(e.target.value)}
+                    placeholder="เช่น 681233"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ชื่อ-สกุลสมาชิก *</label>
+                  <input
+                    type="text"
+                    required
+                    value={noticeMemberName}
+                    onChange={e => setNoticeMemberName(e.target.value)}
+                    placeholder="เช่น เด็กชายนาดีม อายะมะโซ"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ระดับชั้น / หน่วยงาน</label>
+                  <input
+                    type="text"
+                    value={noticeMemberClass}
+                    onChange={e => setNoticeMemberClass(e.target.value)}
+                    placeholder="เช่น ชั้นประถมศึกษาปีที่ 4/3"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">หมวดหมู่บัญชี (รายรับ) *</label>
+                  <select
+                    value={noticeAccountCategory}
+                    onChange={e => {
+                      const nextCat = e.target.value;
+                      setNoticeAccountCategory(nextCat);
+                      const nextReason = inferReasonTypeFromAccountCategory(nextCat, memberDetail);
+                      applyReasonTypeDefaults(nextReason, memberDetail);
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-semibold bg-white dark:bg-slate-900"
+                  >
+                    {Array.from(new Set([...incomeAccountCategories, ...(noticeAccountCategory ? [noticeAccountCategory] : [])])).map(cat => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วันครบกำหนดชำระ</label>
+                  <input
+                    type="date"
+                    value={noticeDueDate}
+                    onChange={e => setNoticeDueDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">บรรณารักษ์ผู้ลงนาม</label>
+                  <input
+                    type="text"
+                    value={noticeLibrarianName}
+                    onChange={e => setNoticeLibrarianName(e.target.value)}
+                    placeholder="เช่น นางสาวอารีนา แยนา"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              {/* Active A4 Template Banner + Quick Template Switcher for Fine Categories */}
+              <div className="px-3.5 py-2.5 rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/80 dark:bg-sky-950/40 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sky-900 dark:text-sky-200">
+                  <Printer className="w-4 h-4 text-sky-700 dark:text-sky-300 shrink-0" />
+                  <span>
+                    รูปแบบเอกสาร A4 ที่จะพิมพ์: <strong>{NOTICE_TEMPLATE_META[noticeReasonType].docTitle}</strong>
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine') && (
+                    <div className="inline-flex rounded-md border border-sky-300 dark:border-sky-700/80 bg-white dark:bg-slate-900 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => applyReasonTypeDefaults('overdue_fine', memberDetail)}
+                        className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                          noticeReasonType === 'overdue_fine' ? 'bg-slate-900 dark:bg-slate-700 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        ค่าปรับเกินกำหนด
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applyReasonTypeDefaults('damaged_lost', memberDetail)}
+                        className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                          noticeReasonType === 'damaged_lost' ? 'bg-amber-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        หนังสือหาย/ชำรุด (+ค่าดำเนินการ)
+                      </button>
+                    </div>
+                  )}
+                  <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">
+                    {noticeReasonType === 'damaged_lost'
+                      ? 'รวมค่าดำเนินการ 50 บาท/ใบแจ้งหนี้'
+                      : 'ไม่มีค่าดำเนินการเพิ่มเติม'}
+                  </span>
+                </div>
+              </div>
+
+              {/* 3A. DAMAGED / LOST BOOK SECTION */}
+              {noticeReasonType === 'damaged_lost' && (
+                <div className="space-y-3 p-4 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      <span className="font-bold text-slate-800 dark:text-slate-100">ลักษณะเหตุการณ์:</span>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
+                        <input
+                          type="radio"
+                          checked={noticeIncidentSubtype === 'lost'}
+                          onChange={() => setNoticeIncidentSubtype('lost')}
+                        />
+                        หนังสือหาย
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
+                        <input
+                          type="radio"
+                          checked={noticeIncidentSubtype === 'damaged'}
+                          onChange={() => setNoticeIncidentSubtype('damaged')}
+                        />
+                        หนังสือชำรุด
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setNoticeBooks(prev => [
+                          ...prev,
+                          {
+                            barcode: '',
+                            title: '',
+                            author: '',
+                            isbn: '',
+                            publisher: '',
+                            publicationYear: '',
+                            price: 0,
+                            dueDate: getTodayIsoDate()
+                          }
+                        ])
+                      }
+                      className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700/80 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-amber-900 dark:text-amber-200 rounded-md font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> เพิ่มรายการหนังสือ
+                    </button>
+                  </div>
+
+                  {noticeBooks.length === 0 ? (
+                    <div className="p-3 bg-white dark:bg-slate-900 border border-dashed border-amber-300 dark:border-amber-700/80 rounded-lg text-center text-slate-500 dark:text-slate-400">
+                      ยังไม่มีรายการหนังสือ — กดปุ่ม &ldquo;+ เพิ่มรายการหนังสือ&rdquo; เพื่อกรอกรายละเอียดหนังสือที่หาย/ชำรุด
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {noticeBooks.map((bk, idx) => (
+                        <div key={idx} className="p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-lg space-y-2">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-2.5">
+                              {bk.coverImage ? (
+                                <img
+                                  src={bk.coverImage}
+                                  alt={bk.title}
+                                  className="w-8 h-11 object-cover rounded border border-slate-200 dark:border-slate-700/80 shrink-0 bg-slate-50 dark:bg-slate-800/60"
+                                />
+                              ) : (
+                                <div className="w-8 h-11 rounded border border-dashed border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-center text-[9px] text-slate-400 shrink-0">
+                                  ปก
+                                </div>
+                              )}
+                              <span className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                                <BookOpen className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" /> เล่มที่ {idx + 1}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleLookupBookRow(idx)}
+                                className="px-2 py-1 text-[10px] font-semibold bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/45 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70 rounded inline-flex items-center gap-1 cursor-pointer"
+                                title="ดึงภาพปกและข้อมูลหนังสือจากระบบ"
+                              >
+                                <Search className="w-3 h-3" /> ดึงปกจากระบบ
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = noticeBooks.filter((_, i) => i !== idx);
+                                  setNoticeBooks(next);
+                                  setNoticeAmount(recalcDamagedLostTotal(next, noticeOverdueFineAmount, noticeProcessingFee));
+                                }}
+                                className="text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded cursor-pointer"
+                                title="ลบเล่มนี้"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">บาร์โค้ด</label>
+                              <input
+                                type="text"
+                                value={bk.barcode}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, barcode: e.target.value } : r))
+                                  )
+                                }
+                                onBlur={() => {
+                                  if (!bk.coverImage && bk.barcode.trim()) handleLookupBookRow(idx);
+                                }}
+                                placeholder="0000003683"
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-4">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">ชื่อเรื่อง *</label>
+                              <input
+                                type="text"
+                                value={bk.title}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, title: e.target.value } : r))
+                                  )
+                                }
+                                onBlur={() => {
+                                  if (!bk.coverImage && bk.title.trim()) handleLookupBookRow(idx);
+                                }}
+                                placeholder="ชื่อหนังสือ"
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">ผู้แต่ง</label>
+                              <input
+                                type="text"
+                                value={bk.author || ''}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, author: e.target.value } : r))
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">ISBN</label>
+                              <input
+                                type="text"
+                                value={bk.isbn || ''}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, isbn: e.target.value } : r))
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">สำนักพิมพ์</label>
+                              <input
+                                type="text"
+                                value={bk.publisher || ''}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, publisher: e.target.value } : r))
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">ปีที่พิมพ์</label>
+                              <input
+                                type="text"
+                                value={bk.publicationYear || ''}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, publicationYear: e.target.value } : r))
+                                  )
+                                }
+                                placeholder="2566"
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">ราคาหนังสือ (บาท)</label>
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                value={bk.price}
+                                onChange={e => {
+                                  const nextPrice = Number(e.target.value || 0);
+                                  const next = noticeBooks.map((r, i) => (i === idx ? { ...r, price: nextPrice } : r));
+                                  setNoticeBooks(next);
+                                  setNoticeAmount(recalcDamagedLostTotal(next, noticeOverdueFineAmount, noticeProcessingFee));
+                                }}
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-right font-bold text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">วันกำหนดส่ง</label>
+                              <input
+                                type="date"
+                                value={bk.dueDate || ''}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, dueDate: e.target.value } : r))
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-[11px]"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Fee Breakdown for Lost/Damaged */}
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-1">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">ค้างส่งเกินกำหนด (วัน)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={noticeOverdueDays}
+                        onChange={e => setNoticeOverdueDays(Number(e.target.value || 0))}
+                        className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">ค่าปรับเกินกำหนด (฿)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={noticeOverdueFineAmount}
+                        onChange={e => {
+                          const v = Number(e.target.value || 0);
+                          setNoticeOverdueFineAmount(v);
+                          setNoticeAmount(recalcDamagedLostTotal(noticeBooks, v, noticeProcessingFee));
+                        }}
+                        className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">ค่าดำเนินการ/ใบแจ้งหนี้ (฿)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={noticeProcessingFee}
+                        onChange={e => {
+                          const v = Number(e.target.value || 0);
+                          setNoticeProcessingFee(v);
+                          setNoticeAmount(recalcDamagedLostTotal(noticeBooks, noticeOverdueFineAmount, v));
+                        }}
+                        className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-amber-400 rounded-lg font-mono text-right font-bold text-amber-900 dark:text-amber-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">ยอดชดใช้เป็นเงินรวม (฿)</label>
+                      <input
+                        type="number"
+                        required
+                        min={1}
+                        step="0.01"
+                        value={noticeAmount}
+                        onChange={e => setNoticeAmount(Number(e.target.value || 0))}
+                        className="w-full px-2.5 py-1.5 bg-amber-100/70 dark:bg-amber-900/45 border border-amber-500 rounded-lg font-mono text-right font-bold text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      รวมราคาหนังสือ ฿{formatThb(noticeBooks.reduce((s, b) => s + Number(b.price || 0), 0))} + ค่าปรับเกินกำหนด ฿{formatThb(noticeOverdueFineAmount)} + ค่าดำเนินการ ฿{formatThb(noticeProcessingFee)} = <strong>฿{formatThb(noticeAmount)}</strong> (กรณีหาหนังสือมาทดแทนเอง ชำระเฉพาะค่าปรับ ฿{formatThb(noticeOverdueFineAmount)})
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* 3B. OVERDUE FINE SECTION (NO processing fee) */}
+              {noticeReasonType === 'overdue_fine' && (
+                <div className="space-y-3 p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/60">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-800 dark:text-slate-100">รายการหนังสือค้างส่งเกินกำหนด (ไม่มีค่าดำเนินการ 50 บาท)</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setNoticeBooks(prev => [
+                          ...prev,
+                          {
+                            barcode: '',
+                            title: '',
+                            author: '',
+                            price: 0,
+                            dueDate: getTodayIsoDate(),
+                            overdueDays: 1,
+                            overdueFine: 1
+                          }
+                        ])
+                      }
+                      className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-md font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> เพิ่มรายการหนังสือ
+                    </button>
+                  </div>
+
+                  {noticeBooks.length > 0 && (
+                    <div className="space-y-2">
+                      {noticeBooks.map((bk, idx) => (
+                        <div key={idx} className="grid grid-cols-12 gap-2 items-end p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-lg">
+                          <div className="col-span-3">
+                            <label className="text-[10px] text-slate-500 dark:text-slate-400 block">บาร์โค้ด</label>
+                            <input
+                              type="text"
+                              value={bk.barcode}
+                              onChange={e =>
+                                setNoticeBooks(prev =>
+                                  prev.map((r, i) => (i === idx ? { ...r, barcode: e.target.value } : r))
+                                )
+                              }
+                              className="w-full px-2 py-1 border border-slate-300 dark:border-slate-600 rounded font-mono text-[11px]"
+                            />
+                          </div>
+                          <div className="col-span-4">
+                            <label className="text-[10px] text-slate-500 dark:text-slate-400 block">ชื่อเรื่อง</label>
+                            <input
+                              type="text"
+                              value={bk.title}
+                              onChange={e =>
+                                setNoticeBooks(prev =>
+                                  prev.map((r, i) => (i === idx ? { ...r, title: e.target.value } : r))
+                                )
+                              }
+                              className="w-full px-2 py-1 border border-slate-300 dark:border-slate-600 rounded text-[11px]"
+                            />
+                          </div>
+                          <div className="col-span-2">
+                            <label className="text-[10px] text-slate-500 dark:text-slate-400 block">เกิน (วัน)</label>
+                            <input
+                              type="number"
+                              min={0}
+                              value={bk.overdueDays || 0}
+                              onChange={e => {
+                                const d = Number(e.target.value || 0);
+                                const next = noticeBooks.map((r, i) => (i === idx ? { ...r, overdueDays: d } : r));
+                                setNoticeBooks(next);
+                                setNoticeOverdueDays(next.reduce((s, x) => s + Number(x.overdueDays || 0), 0));
+                              }}
+                              className="w-full px-2 py-1 border border-slate-300 dark:border-slate-600 rounded font-mono text-right text-[11px]"
+                            />
+                          </div>
+                          <div className="col-span-2">
+                            <label className="text-[10px] text-slate-500 dark:text-slate-400 block">ค่าปรับ (฿)</label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.01"
+                              value={bk.overdueFine || 0}
+                              onChange={e => {
+                                const f = Number(e.target.value || 0);
+                                const next = noticeBooks.map((r, i) => (i === idx ? { ...r, overdueFine: f } : r));
+                                setNoticeBooks(next);
+                                const sumFine = Number(next.reduce((s, x) => s + Number(x.overdueFine || 0), 0).toFixed(2));
+                                setNoticeOverdueFineAmount(sumFine);
+                                if (sumFine > 0) setNoticeAmount(sumFine);
+                              }}
+                              className="w-full px-2 py-1 border border-slate-300 dark:border-slate-600 rounded font-mono text-right font-bold text-[11px]"
+                            />
+                          </div>
+                          <div className="col-span-1 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setNoticeBooks(prev => prev.filter((_, i) => i !== idx))}
+                              className="text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">จำนวนวันเกินกำหนดรวม</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={noticeOverdueDays}
+                        onChange={e => setNoticeOverdueDays(Number(e.target.value || 0))}
+                        className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ค่าดำเนินการ</label>
+                      <input
+                        type="text"
+                        disabled
+                        value="0.00 บาท (ไม่คิดค่าดำเนินการ)"
+                        className="w-full px-3 py-2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700/80 rounded-lg text-slate-500 dark:text-slate-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ยอดค่าปรับสุทธิ (฿) *</label>
+                      <input
+                        type="number"
+                        required
+                        min={1}
+                        step="0.01"
+                        value={noticeAmount}
+                        onChange={e => {
+                          const v = Number(e.target.value || 0);
+                          setNoticeAmount(v);
+                          setNoticeOverdueFineAmount(v);
+                        }}
+                        className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 3C. MEMBERSHIP FEE SECTION */}
+              {noticeReasonType === 'membership_fee' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/40 dark:bg-indigo-950/40">
+                  <div className="sm:col-span-2">
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รอบปีการศึกษา / ระยะเวลาสมาชิก</label>
+                    <input
+                      type="text"
+                      value={noticeMembershipPeriod}
+                      onChange={e => setNoticeMembershipPeriod(e.target.value)}
+                      placeholder="เช่น ปีการศึกษา 2569 (1 ปี)"
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ค่าธรรมเนียมสมาชิก (฿) *</label>
+                    <input
+                      type="number"
+                      required
+                      min={1}
+                      step="0.01"
+                      value={noticeAmount}
+                      onChange={e => setNoticeAmount(Number(e.target.value || 0))}
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* 3D. PRINTING SERVICE SECTION */}
+              {noticeReasonType === 'printing_service' && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/40 dark:bg-emerald-950/40">
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">จำนวน</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={noticeServiceQty}
+                      onChange={e => {
+                        const q = Math.max(1, Number(e.target.value || 1));
+                        setNoticeServiceQty(q);
+                        setNoticeAmount(Number((q * noticeServiceUnitPrice).toFixed(2)));
+                      }}
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">หน่วยนับ</label>
+                    <input
+                      type="text"
+                      value={noticeServiceUnitLabel}
+                      onChange={e => setNoticeServiceUnitLabel(e.target.value)}
+                      placeholder="แผ่น / หน้า / ชุด"
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ราคาต่อหน่วย (฿)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.25"
+                      value={noticeServiceUnitPrice}
+                      onChange={e => {
+                        const p = Number(e.target.value || 0);
+                        setNoticeServiceUnitPrice(p);
+                        setNoticeAmount(Number((noticeServiceQty * p).toFixed(2)));
+                      }}
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รวมเงิน (฿) *</label>
+                    <input
+                      type="number"
+                      required
+                      min={1}
+                      step="0.01"
+                      value={noticeAmount}
+                      onChange={e => setNoticeAmount(Number(e.target.value || 0))}
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* 3E. OTHER SERVICE SECTION */}
+              {noticeReasonType === 'other' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/60">
+                  <div className="sm:col-span-2">
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ทรัพยากร / งานอ้างอิง (ถ้ามี)</label>
+                    <input
+                      type="text"
+                      value={noticeBookTitle}
+                      onChange={e => setNoticeBookTitle(e.target.value)}
+                      placeholder="ระบุชื่อหนังสือหรือบริการอ้างอิง"
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ยอดเงิน (฿) *</label>
+                    <input
+                      type="number"
+                      required
+                      min={1}
+                      step="0.01"
+                      value={noticeAmount}
+                      onChange={e => setNoticeAmount(Number(e.target.value || 0))}
+                      className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Common Description Field */}
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รายละเอียด / หมายเหตุบนใบแจ้งหนี้ *</label>
+                <input
+                  type="text"
+                  required
+                  value={noticeDesc}
+                  onChange={e => setNoticeDesc(e.target.value)}
+                  placeholder="เช่น แจ้งหนังสือหาย 1 เล่ม + ค่าปรับเกินกำหนด 9 วัน + ค่าดำเนินการ 50 บาท"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNoticeModal(false);
+                    setEditingNoticeId(null);
+                  }}
+                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg font-semibold cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />{' '}
+                  {editingNoticeId ? 'บันทึกการแก้ไขและเปิดตัวอย่างพิมพ์' : 'บันทึกและเปิดตัวอย่างใบแจ้ง + ใบจ่าซอง'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: DELETE NOTICE CONFIRMATION */}
+      {deletingNoticeTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <h3 className="text-base font-bold text-rose-700 dark:text-rose-300">ยืนยันการลบใบแจ้งหนี้ ({deletingNoticeTarget.noticeNo})</h3>
+              <button
+                type="button"
+                onClick={() => setDeletingNoticeTarget(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-xs">
+              <div className="p-3 bg-rose-50 dark:bg-rose-950/40 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-900 dark:text-rose-200">
+                ต้องการลบเอกสาร <strong>{deletingNoticeTarget.noticeNo}</strong> ของ{' '}
+                <strong>{deletingNoticeTarget.memberName}</strong> (ยอดสุทธิ ฿{formatThb(deletingNoticeTarget.netAmount)})
+                ออกจากรายการใบแจ้งหนี้หรือไม่?
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDeletingNoticeTarget(null)}
+                  className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg font-semibold cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const num = deletingNoticeTarget.noticeNo;
+                    onDeleteNotice(deletingNoticeTarget.id);
+                    setDeletingNoticeTarget(null);
+                    onNotify(`ลบใบแจ้งหนี้เลขที่ ${num} เรียบร้อยแล้ว`);
+                  }}
+                  className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-semibold cursor-pointer"
+                >
+                  ยืนยันการลบ
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: WAIVE FINE */}
+      {waiveTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">อนุมัติลดหย่อน / ยกเว้นค่าปรับ ({waiveTarget.noticeNo})</h3>
+              <button type="button" onClick={() => setWaiveTarget(null)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmWaive} className="p-6 space-y-4 text-xs">
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-lg border border-slate-200 dark:border-slate-700/80">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">{waiveTarget.memberName}</div>
+                <div className="text-slate-600 dark:text-slate-300 mt-0.5">{waiveTarget.description} · ยอดค้างปัจจุบัน ฿{formatThb(waiveTarget.netAmount)}</div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">จำนวนเงินที่ลดหย่อนให้ (฿)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={waiveTarget.netAmount}
+                  step="0.01"
+                  required
+                  value={waiveAmount}
+                  onChange={(e) => setWaiveAmount(Number(e.target.value))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ผู้อนุมัติ (หัวหน้าบรรณารักษ์ / ผู้บริหาร) *</label>
+                <input type="text" required value={waiveApprover} onChange={(e) => setWaiveApprover(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เหตุผลการลดหย่อน/ยกเว้น *</label>
+                <textarea rows={2} required value={waiveReason} onChange={(e) => setWaiveReason(e.target.value)} placeholder="เช่น กิจกรรมสัปดาห์ห้องสมุด / เหตุสุดวิสัยทางการแพทย์" className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg" />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setWaiveTarget(null)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">ยกเลิก</button>
+                <button type="submit" className="px-5 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg font-semibold cursor-pointer">ยืนยันลดหย่อน</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: VOID RECEIPT */}
+      {voidTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+              <h3 className="text-base font-bold text-rose-700 dark:text-rose-300">ยืนยันการยกเลิกใบเสร็จ ({voidTarget.receiptNo})</h3>
+              <button type="button" onClick={() => setVoidTarget(null)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmVoid} className="p-6 space-y-4 text-xs">
+              <div className="p-3 bg-rose-50 dark:bg-rose-950/40 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-900 dark:text-rose-200">
+                การยกเลิกใบเสร็จจะกลับรายการรายรับจำนวน <strong>฿{formatThb(voidTarget.totalAmount)}</strong> ออกจากกระแสเงินสดและบันทึกประวัติตรวจสอบถาวร
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ผู้อนุมัติการยกเลิก *</label>
+                <input type="text" required value={voidApprover} onChange={(e) => setVoidApprover(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เหตุผลในการยกเลิก *</label>
+                <textarea rows={2} required value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="เช่น ออกยอดเงินผิดพลาด / ชำระซ้ำซ้อน" className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg" />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setVoidTarget(null)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">ปิด</button>
+                <button type="submit" className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-semibold cursor-pointer">ยืนยันยกเลิกใบเสร็จ</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      </div>
+      {/* MODAL: OFFICIAL FORMAL A4 RECEIPT / TAX-INVOICE PREVIEW */}
+      {printingReceipt && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-4xl w-full max-h-[94vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/60 shrink-0">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  ตัวอย่างใบเสร็จรับเงินอย่างเป็นทางการ (ขนาด A4) — {printingReceipt.receiptNo}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  ผู้ชำระ: {printingReceipt.payerName} ({printingReceipt.payerCode}) · ยอดสุทธิ ฿{formatThb(printingReceipt.totalAmount)}
+                  {printingReceipt.status === 'voided' ? ' · [ยกเลิกแล้ว / VOID]' : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => printOfficialReceiptA4(printingReceipt, printingReceiptLinkedNotice)}
+                  className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" /> สั่งพิมพ์ใบเสร็จ (A4)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintingReceipt(null)}
+                  className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-lg cursor-pointer"
+                  aria-label="ปิดตัวอย่างใบเสร็จ"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto bg-slate-200/80 dark:bg-slate-700/80 p-4 sm:p-6 flex justify-center">
+              <div className="bg-white dark:bg-slate-900 shadow-xl border border-slate-300 dark:border-slate-600 w-full max-w-[794px] min-h-[1080px] overflow-hidden">
+                <iframe
+                  title={`Official Receipt A4 ${printingReceipt.receiptNo}`}
+                  srcDoc={buildOfficialReceiptA4Html(printingReceipt, printingReceiptLinkedNotice)}
+                  className="w-full h-[1080px] border-0 bg-white dark:bg-slate-900"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: A4 PRINT PREVIEW FOR BILLING NOTICE + ENVELOPE */}
+      {printingNotice && !printingReceipt && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-4xl w-full max-h-[94vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/60 shrink-0">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  {noticePreviewTab === 'notice'
+                    ? `ตัวอย่างก่อนพิมพ์ (ขนาด A4) — ${NOTICE_TEMPLATE_META[printingNotice.reasonType]?.docTitle || 'ใบแจ้งหนี้ห้องสมุด'}`
+                    : `ใบจ่าหน้าซอง — ${printingNotice.memberName}`}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  เลขที่ {printingNotice.noticeNo} · {printingNotice.memberName} ({printingNotice.memberBarcode})
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setNoticePreviewTab('notice')}
+                    className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      noticePreviewTab === 'notice'
+                        ? 'bg-slate-900 dark:bg-slate-700 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <FileText className="w-3.5 h-3.5" /> ใบแจ้งหนี้ (A4)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNoticePreviewTab('envelope')}
+                    className={`px-3 py-1.5 rounded-md font-semibold inline-flex items-center gap-1.5 cursor-pointer transition ${
+                      noticePreviewTab === 'envelope'
+                        ? 'bg-sky-700 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Mail className="w-3.5 h-3.5" /> ใบจ่าหน้าซอง
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    noticePreviewTab === 'notice'
+                      ? printBillingNoticeA4(printingNotice)
+                      : printBillingEnvelope(printingNotice)
+                  }
+                  className="px-3.5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />
+                  {noticePreviewTab === 'notice' ? 'สั่งพิมพ์ใบแจ้ง (A4)' : 'สั่งพิมพ์ใบจ่าหน้าซอง'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => printBillingNoticeWithEnvelope(printingNotice)}
+                  className="px-3 py-2 bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/45 text-sky-800 dark:text-sky-300 border border-sky-200 dark:border-sky-800/70 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  title="พิมพ์ทั้งใบแจ้งหนี้ (หน้า 1) และใบจ่าหน้าซอง (หน้า 2) พร้อมกัน"
+                >
+                  <Mail className="w-3.5 h-3.5" /> พิมพ์ใบแจ้ง + ซอง
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintingNotice(null)}
+                  className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-lg cursor-pointer"
+                  aria-label="ปิดตัวอย่างพิมพ์"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto bg-slate-200/80 dark:bg-slate-700/80 p-4 sm:p-6 flex justify-center">
+              <div className="bg-white dark:bg-slate-900 shadow-xl border border-slate-300 dark:border-slate-600 w-full max-w-[794px] min-h-[1080px] overflow-hidden">
+                <iframe
+                  title={
+                    noticePreviewTab === 'notice'
+                      ? `A4 Preview ${printingNotice.noticeNo}`
+                      : `Envelope Preview ${printingNotice.noticeNo}`
+                  }
+                  srcDoc={
+                    noticePreviewTab === 'notice'
+                      ? buildBillingNoticeA4Html(printingNotice)
+                      : buildBillingEnvelopeHtml(printingNotice)
+                  }
+                  className="w-full h-[1080px] border-0 bg-white dark:bg-slate-900"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

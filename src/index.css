@@ -1,11 +1,73 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --iab-font-family: 'Prompt', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-sans: var(--iab-font-family);
+  --iab-font-size: 14px;
+  --iab-pdf-font-family: 'Prompt', 'Sarabun', -apple-system, BlinkMacSystemFont, sans-serif;
+  --iab-pdf-font-size: 16pt;
+  --iab-pdf-body-px: 13px;
+  --iab-accent: #d97706;
+  --iab-page-bg: #f8fafc;
+  --iab-surface-bg: #ffffff;
+  --iab-text-primary: #1e293b;
+}
+
+.dark {
+  color-scheme: dark;
+  --iab-page-bg: #0b1120;
+  --iab-surface-bg: #0f172a;
+  --iab-text-primary: #f1f5f9;
+}
 
 @layer base {
+  html {
+    font-size: var(--iab-font-size);
+  }
   body, html {
-    font-family: 'Kanit', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family: var(--iab-font-family);
+    background-color: var(--iab-page-bg);
+    color: var(--iab-text-primary);
+  }
+  .dark input,
+  .dark select,
+  .dark textarea {
+    color-scheme: dark;
+  }
+  .dark option {
+    background-color: #0f172a;
+    color: #f1f5f9;
   }
 }
 
-* {
-  font-family: 'Kanit', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+.font-sans {
+  font-family: var(--iab-font-family);
+}
+
+body, button, input, select, textarea {
+  font-family: var(--iab-font-family);
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+  html, body {
+    color-scheme: light;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    font-family: var(--iab-pdf-font-family) !important;
+    font-size: var(--iab-pdf-body-px) !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  body, table, th, td, p, div, span, h1, h2, h3, h4 {
+    font-family: var(--iab-pdf-font-family) !important;
+  }
+  .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  }
 }

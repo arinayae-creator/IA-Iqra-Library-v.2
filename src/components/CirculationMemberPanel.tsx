@@ -1,0 +1,5840 @@
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import * as XLSX from 'xlsx';
+import {
+  Search,
+  User,
+  Users,
+  UserPlus,
+  UserX,
+  Edit3,
+  Trash2,
+  CreditCard,
+  History,
+  ArrowLeft,
+  RotateCcw,
+  Printer,
+  Bookmark,
+  Upload,
+  GraduationCap,
+  Barcode,
+  BookOpen,
+  CheckCircle2,
+  AlertTriangle,
+  RefreshCw,
+  Download,
+  ChevronDown,
+  ChevronRight,
+  ListFilter,
+  Phone,
+  Mail,
+  MapPin,
+  Calendar,
+  Plus,
+  X,
+  Check,
+  Eye,
+  EyeOff
+} from 'lucide-react';
+import { MEMBER_DETAIL_SUB_IDS } from './MultiLevelSidebar';
+import { isCheckedOutStatus, resolveBiblioStatusDescription, isAvailableBiblioStatus, BiblioStatusItem } from '../utils/systemAdminSqlGenerator';
+import { ReturnBookScanView } from './ReturnBookScanView';
+import {
+  buildLibraryContactLine,
+  getLibraryDocumentSettings,
+  resolvePdfFontStack
+} from '../utils/libraryDocumentSettings';
+import {
+  DEFAULT_PROCUREMENT_MASTER_SETTINGS,
+  PaymentMethodOption,
+  loadProcurementMasterSettings,
+  loadProcurementMasterSettingsSync,
+  mapPaymentMethodCodeToChannel
+} from '../types/acquisitionFinance';
+
+export interface MemberRecord {
+  mbrid: number;
+  barcode_nmbr: string;
+  create_dt?: string;
+  last_change_dt?: string;
+  last_activity_dt?: string;
+  pre_name: string;
+  first_name: string;
+  last_name: string;
+  nickname?: string;
+  sex?: string;
+  age?: string;
+  address?: string;
+  home_phone?: string;
+  work_phone?: string;
+  email?: string;
+  classification: number;
+  class: string;
+  degree: string;
+  academy: string;
+  workplace?: string;
+  is_active: 'Y' | 'N' | string;
+  username?: string;
+  password?: string;
+  password_editable?: string;
+  has_custom_password?: boolean;
+  image_url?: string;
+  expdate?: string | null;
+  nfc?: string;
+  fine_balance?: number;
+  active_loans_count?: number;
+}
+
+export interface MemberAccountRow {
+  mbrid: number;
+  transid: number;
+  create_dt: string;
+  create_userid: number;
+  transaction_type_cd: '+c' | '-p' | '-r' | string;
+  amount: number;
+  description: string;
+}
+
+export interface BiblioHistRow {
+  bibid: number;
+  copyid: number;
+  status_cd: string;
+  status_description?: string;
+  status_begin_dt: string;
+  due_back_dt: string | null;
+  mbrid: number;
+  renewal_count: number;
+  book_id?: string;
+  book_title?: string;
+  book_author?: string;
+  book_barcode?: string;
+  call_number?: string;
+  storage_location?: string;
+  resource_type?: string;
+  operator_name?: string;
+}
+
+export interface MemberPrivileges {
+  classifyCode: number;
+  classifyDescription: string;
+  materialCd?: number;
+  resourceType?: string;
+  maxFines: number;
+  checkoutLimit: number;
+  renewalLimit: number;
+  loanDays: number;
+  finePerDay: number;
+  maxReservations: number;
+  matrix?: PrivilegeMatrixRule[];
+}
+
+export interface PrivilegeMatrixRule {
+  material_cd: number;
+  classification: number;
+  memberType: string;
+  resourceType: string;
+  checkoutLimit: number;
+  loanDays: number;
+  finePerDay: number;
+  renewalLimit: number;
+  maxReservations: number;
+}
+
+export interface BookReservationItem {
+  id: string;
+  holdid?: number;
+  bibid?: number;
+  copyid?: number;
+  user_id?: number | null;
+  mbrid: number;
+  member_name: string;
+  member_barcode: string;
+  member_class: string;
+  book_id: string;
+  barcode: string;
+  title: string;
+  call_number?: string;
+  resource_type: string;
+  material_cd: number;
+  status: 'active' | 'fulfilled' | 'cancelled' | 'expired';
+  reserved_at: string;
+  expires_at: string;
+  operator_name?: string;
+  book_author?: string;
+  storage_location?: string;
+  book_status?: string;
+  book_due_date?: string;
+  is_checked_out?: boolean;
+}
+
+interface CirculationMemberPanelProps {
+  activeSubItemId: string;
+  onSelectSubItemId: (id: string) => void;
+  selectedMember: MemberRecord | null;
+  onSelectMember: (member: MemberRecord | null) => void;
+  books: any[];
+  biblioStatuses: BiblioStatusItem[];
+  branchesList?: string[];
+  currentOperatorUsername?: string;
+  libraryName?: string;
+  onReturnBook?: (codeOrBookId: string) => Promise<any>;
+  onShelveReturnBooks?: (payload: { bookIds?: string[]; logIds?: string[]; shelveAll?: boolean }) => Promise<any>;
+  onQuickCheckoutBook?: (payload: {
+    code: string;
+    borrowerName: string;
+    borrowerGrade: string;
+    borrowerId?: string;
+    dueDate: string;
+    finePerDay?: number;
+  }) => Promise<{ success: boolean; book?: any; error?: string }>;
+  onOpenBookDetail?: (book: any) => void;
+  onBookDataChanged?: () => void;
+}
+
+function getMemberFullName(m: Partial<MemberRecord> | null | undefined): string {
+  if (!m) return '';
+  const pre = m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : '';
+  return `${pre}${m.first_name || ''} ${m.last_name || ''}`.trim();
+}
+
+function getMemberInitials(m: Partial<MemberRecord> | null | undefined): string {
+  if (!m) return '?';
+  const f = String(m.first_name || '').trim().charAt(0);
+  const l = String(m.last_name || '').trim().charAt(0);
+  return `${f}${l}`.trim() || '?';
+}
+
+function isRenderableImageUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const s = String(url).trim();
+  return s.startsWith('http://') || s.startsWith('https://') || s.startsWith('data:') || s.startsWith('/');
+}
+
+function formatThaiDate(dateStr?: string | null): string {
+  if (!dateStr) return '-';
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return String(dateStr).slice(0, 10);
+  return d.toLocaleDateString('th-TH', { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function formatThaiDateTime(dateStr?: string | null): string {
+  if (!dateStr) return '-';
+  const d = new Date(dateStr);
+  if (Number.isNaN(d.getTime())) return String(dateStr);
+  return d.toLocaleString('th-TH', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+function addDaysYmd(days: number): string {
+  const dt = new Date(Date.now() + days * 86400000);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function calcOverdueDays(dueStr?: string | null): number {
+  if (!dueStr) return 0;
+  const clean = String(dueStr).slice(0, 10);
+  const due = new Date(`${clean}T00:00:00`);
+  if (Number.isNaN(due.getTime())) return 0;
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.floor((today.getTime() - due.getTime()) / 86400000);
+  return diff > 0 ? diff : 0;
+}
+
+const MemberAvatar: React.FC<{ member: Partial<MemberRecord>; sizeClass?: string; textClass?: string }> = ({
+  member,
+  sizeClass = 'w-20 h-24',
+  textClass = 'text-xl'
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  const validImg = isRenderableImageUrl(member.image_url) && !imgFailed;
+
+  if (validImg) {
+    return (
+      <img
+        src={member.image_url}
+        alt={getMemberFullName(member)}
+        referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
+        className={`${sizeClass} object-cover rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-100 dark:bg-slate-800 shrink-0`}
+      />
+    );
+  }
+  return (
+    <div
+      className={`${sizeClass} rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex flex-col items-center justify-center font-bold select-none shrink-0`}
+    >
+      <span className={textClass}>{getMemberInitials(member)}</span>
+      <span className="text-[10px] font-mono text-slate-400 mt-0.5 tabular-nums">
+        {member.barcode_nmbr || `#${member.mbrid || ''}`}
+      </span>
+    </div>
+  );
+};
+
+// Native SVG Barcode visual for Member Print Cards (zero external URLs)
+const MiniBarcodeSvg: React.FC<{ code: string }> = ({ code }) => {
+  const clean = String(code || '000000').trim();
+  const bars = useMemo(() => {
+    const out: { x: number; w: number }[] = [];
+    let x = 2;
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean.charCodeAt(i);
+      const widths = [
+        ((ch % 3) + 1) * 1.1,
+        (((ch >> 2) % 2) + 1) * 1.1,
+        (((ch >> 4) % 3) + 1) * 1.1,
+        1.1
+      ];
+      for (let j = 0; j < widths.length; j++) {
+        if (j % 2 === 0) out.push({ x, w: widths[j] });
+        x += widths[j] + 0.9;
+      }
+    }
+    return { bars: out, totalWidth: Math.max(x + 4, 80) };
+  }, [clean]);
+
+  return (
+    <div className="flex flex-col items-center">
+      <svg
+        viewBox={`0 0 ${bars.totalWidth} 26`}
+        className="w-full max-w-[140px] h-7"
+        aria-label={`บาร์โค้ด ${clean}`}
+      >
+        {bars.bars.map((b, idx) => (
+          <rect key={idx} x={b.x} y={0} width={b.w} height={24} fill="#0f172a" />
+        ))}
+      </svg>
+      <span className="text-[10px] font-mono font-bold tracking-widest text-slate-900 dark:text-slate-100 tabular-nums">
+        *{clean}*
+      </span>
+    </div>
+  );
+};
+
+export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
+  activeSubItemId,
+  onSelectSubItemId,
+  selectedMember,
+  onSelectMember,
+  books,
+  biblioStatuses,
+  branchesList,
+  currentOperatorUsername = 'admin.fosiiz',
+  libraryName = 'ห้องสมุด IAB IQRA',
+  onReturnBook,
+  onShelveReturnBooks,
+  onQuickCheckoutBook,
+  onOpenBookDetail,
+  onBookDataChanged
+}) => {
+  // Core server data states
+  const [members, setMembers] = useState<MemberRecord[]>([]);
+  const [isLoadingMembers, setIsLoadingMembers] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string>('');
+  const [metaOptions, setMetaOptions] = useState<{
+    classifications: any[];
+    degrees: any[];
+    materialTypes: any[];
+    checkoutPrivs: any[];
+    staffList: { staffid?: any; username: string; fullName: string; suspended_flg?: any }[];
+    distinctClasses: string[];
+    distinctDegrees: string[];
+    distinctAcademies: string[];
+  }>({
+    classifications: [],
+    degrees: [],
+    materialTypes: [],
+    checkoutPrivs: [],
+    staffList: [],
+    distinctClasses: [],
+    distinctDegrees: [],
+    distinctAcademies: []
+  });
+
+  // Master data synced directly with งานดูแลระบบ (mbr_classify_dm & mbr_degree_dm)
+  const readSavedSysMemberTypes = (): any[] => {
+    try {
+      const raw = localStorage.getItem('iab_sys_member_types');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  };
+  const readSavedSysGradesPositions = (): any[] => {
+    try {
+      const raw = localStorage.getItem('iab_sys_grades_positions');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  };
+  const [sysMemberTypes, setSysMemberTypes] = useState<any[]>(readSavedSysMemberTypes);
+  const [sysGradesPositions, setSysGradesPositions] = useState<any[]>(readSavedSysGradesPositions);
+  const [liveMemberTypesOverride, setLiveMemberTypesOverride] = useState<any[] | null>(null);
+  const [liveGradesOverride, setLiveGradesOverride] = useState<any[] | null>(null);
+
+  // Notice banner
+  const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const showNotice = useCallback((message: string, type: 'success' | 'error' | 'info' = 'success') => {
+    setNotice({ message, type });
+    setTimeout(() => {
+      setNotice(prev => (prev?.message === message ? null : prev));
+    }, 5500);
+  }, []);
+
+  // Member detail states (loaded when a member is selected)
+  const [memberDetailLoading, setMemberDetailLoading] = useState(false);
+  const [activeLoans, setActiveLoans] = useState<any[]>([]);
+  const [memberHistory, setMemberHistory] = useState<BiblioHistRow[]>([]);
+  const [memberAccounts, setMemberAccounts] = useState<MemberAccountRow[]>([]);
+  const [fineBalance, setFineBalance] = useState<number>(0);
+  const [editingAccountTx, setEditingAccountTx] = useState<MemberAccountRow | null>(null);
+  const [editTxType, setEditTxType] = useState<string>('+c');
+  const [editTxAmount, setEditTxAmount] = useState<string>('');
+  const [editTxDesc, setEditTxDesc] = useState<string>('');
+  const [editTxPaymentMethod, setEditTxPaymentMethod] = useState<string>('cash');
+  const [isSavingEditTx, setIsSavingEditTx] = useState(false);
+  const [deletingAccountTx, setDeletingAccountTx] = useState<MemberAccountRow | null>(null);
+  const [isDeletingAccountTx, setIsDeletingAccountTx] = useState(false);
+  const [memberPrivileges, setMemberPrivileges] = useState<MemberPrivileges | null>(null);
+  const [privilegeMatrix, setPrivilegeMatrix] = useState<PrivilegeMatrixRule[]>([]);
+  const [memberReservations, setMemberReservations] = useState<BookReservationItem[]>([]);
+  const [showPrivilegeMatrixTable, setShowPrivilegeMatrixTable] = useState(false);
+
+  // Search states (mbr_search)
+  const [barcodeInput, setBarcodeInput] = useState('');
+  const [keywordField, setKeywordField] = useState('all');
+  const [keywordInput, setKeywordInput] = useState('');
+  const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
+  const [advClass, setAdvClass] = useState('ALL');
+  const [advDegree, setAdvDegree] = useState('ALL');
+  const [advAcademy, setAdvAcademy] = useState('ALL');
+  const [advStatus, setAdvStatus] = useState<'ALL' | 'Y' | 'N'>('ALL');
+  const [advHasLoansOnly, setAdvHasLoansOnly] = useState(false);
+  const [advHasFinesOnly, setAdvHasFinesOnly] = useState(false);
+
+  const [facetClass, setFacetClass] = useState('ALL');
+  const [facetDegree, setFacetDegree] = useState('ALL');
+  const [facetStatus, setFacetStatus] = useState<'ALL' | 'Y' | 'N'>('ALL');
+  const [searchPage, setSearchPage] = useState(1);
+  const searchPageSize = 20;
+
+  // Checkout inside Member Info (mbr_info)
+  const [checkoutBookCode, setCheckoutBookCode] = useState('');
+  const [checkoutDueDate, setCheckoutDueDate] = useState(() => addDaysYmd(7));
+  const [checkoutDueDateManual, setCheckoutDueDateManual] = useState(false);
+  const [isCheckingOut, setIsCheckingOut] = useState(false);
+  const [bookSearchPick, setBookSearchPick] = useState('');
+  const [operatorRefreshTick, setOperatorRefreshTick] = useState(0);
+  const checkoutBarcodeInputRef = useRef<HTMLInputElement>(null);
+  const loadedMemberIdRef = useRef<number | null>(null);
+  const [printSheetType, setPrintSheetType] = useState<'none' | 'active_loans' | 'reservations'>('none');
+
+  // Book reservation inside Member Info (mbr_info)
+  const [reserveBookCode, setReserveBookCode] = useState('');
+  const [reserveBookSearchPick, setReserveBookSearchPick] = useState('');
+  const [isReservingBook, setIsReservingBook] = useState(false);
+
+  // History sub-tab (mbr_history): separate borrow-return history vs reservation history
+  const [historySubTab, setHistorySubTab] = useState<'loans' | 'reservations'>('loans');
+
+  useEffect(() => {
+    const handleAfterPrint = () => setPrintSheetType('none');
+    window.addEventListener('afterprint', handleAfterPrint);
+    return () => window.removeEventListener('afterprint', handleAfterPrint);
+  }, []);
+
+  const triggerPrintSheet = useCallback((sheetType: 'active_loans' | 'reservations') => {
+    setPrintSheetType(sheetType);
+    setTimeout(() => {
+      window.print();
+    }, 90);
+  }, []);
+
+  // Edit Member form (mbr_edit)
+  const [editForm, setEditForm] = useState<Partial<MemberRecord>>({});
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  // Add Member form (mbr_add)
+  const [addForm, setAddForm] = useState({
+    barcode_nmbr: '',
+    pre_name: 'เด็กชาย',
+    first_name: '',
+    last_name: '',
+    nickname: '',
+    sex: 'ชาย',
+    age: '',
+    classification: undefined as number | undefined,
+    class: '',
+    degree: '',
+    workplace: '',
+    home_phone: '',
+    work_phone: '',
+    email: '',
+    address: '',
+    username: '',
+    password: '',
+    nfc: '',
+    expdate: addDaysYmd(365 * 3),
+    image_url: ''
+  });
+  const [addUsernameManual, setAddUsernameManual] = useState(false);
+  const [addPasswordManual, setAddPasswordManual] = useState(false);
+  const [showAddPassword, setShowAddPassword] = useState(false);
+  const [isCreatingMember, setIsCreatingMember] = useState(false);
+
+  // Delete Member state (mbr_delete)
+  const [forceDeleteWithLoans, setForceDeleteWithLoans] = useState(false);
+  const [isDeletingMember, setIsDeletingMember] = useState(false);
+
+  // Account / Fine transaction form (mbr_account)
+  const [transactionTypes, setTransactionTypes] = useState<Array<{ code: string; description: string; default_flg?: string }>>([
+    { code: '-p', description: 'ชำระค่าปรับ', default_flg: 'Y' },
+    { code: '+c', description: 'ค่าปรับ', default_flg: 'N' },
+    { code: '-r', description: 'ลดหนี้ / ยกเว้นค่าปรับ', default_flg: 'N' }
+  ]);
+  const [dbPaymentMethods, setDbPaymentMethods] = useState<PaymentMethodOption[]>(
+    () => loadProcurementMasterSettingsSync().paymentMethods
+  );
+  const [txType, setTxType] = useState<string>('-p');
+  const [txAmount, setTxAmount] = useState('');
+  const [txDesc, setTxDesc] = useState('');
+  const [txPaymentMethod, setTxPaymentMethod] = useState<string>(() => {
+    const list = loadProcurementMasterSettingsSync().paymentMethods;
+    return list.find(m => m.code === 'cash')?.code || list[0]?.code || 'cash';
+  });
+  const [isSubmittingTx, setIsSubmittingTx] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/transaction-types')
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (!active || !data?.success || !Array.isArray(data.types) || data.types.length === 0) return;
+        setTransactionTypes(data.types);
+        const preferred =
+          data.types.find((t: any) => String(t.code).toLowerCase() === '-p') ||
+          data.types.find((t: any) => String(t.default_flg).toUpperCase() === 'Y') ||
+          data.types[0];
+        if (preferred?.code) {
+          setTxType(prev => (data.types.some((t: any) => t.code === prev) ? prev : preferred.code));
+        }
+      })
+      .catch(() => {});
+
+    loadProcurementMasterSettings()
+      .then(ms => {
+        if (!active || !ms?.paymentMethods?.length) return;
+        setDbPaymentMethods(ms.paymentMethods);
+        setTxPaymentMethod(prev =>
+          ms.paymentMethods.some(p => p.code === prev)
+            ? prev
+            : ms.paymentMethods.find(p => p.code === 'cash')?.code || ms.paymentMethods[0].code
+        );
+      })
+      .catch(() => {});
+
+    const onMasterUpdated = (evt?: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      const list: PaymentMethodOption[] =
+        detail?.paymentMethods?.length > 0
+          ? detail.paymentMethods
+          : loadProcurementMasterSettingsSync().paymentMethods;
+      if (list.length > 0) {
+        setDbPaymentMethods(list);
+      }
+    };
+    window.addEventListener('iab_acq_master_settings_updated', onMasterUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('iab_acq_master_settings_updated', onMasterUpdated);
+    };
+  }, []);
+
+  const resolveTxTypeDescription = useCallback(
+    (code?: string) => {
+      const normalized = String(code || '').trim();
+      const matched = transactionTypes.find(
+        t => t.code === normalized || t.code.toLowerCase() === normalized.toLowerCase()
+      );
+      if (matched?.description) return matched.description;
+      if (normalized.toLowerCase() === '+c') return 'ค่าปรับ';
+      if (normalized.toLowerCase() === '-p') return 'ชำระค่าปรับ';
+      if (normalized.toLowerCase() === '-r') return 'ลดหนี้ / ยกเว้นค่าปรับ';
+      return normalized.startsWith('+') ? 'ค่าปรับ' : 'รายการปรับปรุงบัญชี';
+    },
+    [transactionTypes]
+  );
+
+  // Return Resources view (circ_return)
+  const [returnScanCode, setReturnScanCode] = useState('');
+  const [isReturningBook, setIsReturningBook] = useState(false);
+  const [lastReturnOutcome, setLastReturnOutcome] = useState<any>(null);
+  const [returnCartLogs, setReturnCartLogs] = useState<any[]>([]);
+
+  // Print Card view (mbr_print_card)
+  const [cardSearch, setCardSearch] = useState('');
+  const [cardClassFilter, setCardClassFilter] = useState('ALL');
+  const [selectedCardIds, setSelectedCardIds] = useState<Set<number>>(new Set());
+
+  // Import Members view (mbr_import)
+  const [importRows, setImportRows] = useState<any[]>([]);
+  const [importFileName, setImportFileName] = useState('');
+  const [importResult, setImportResult] = useState<any>(null);
+  const [isImporting, setIsImporting] = useState(false);
+  const [importExpdate, setImportExpdate] = useState<string>(() => addDaysYmd(365 * 3));
+  const [isDownloadingTemplate, setIsDownloadingTemplate] = useState(false);
+
+  // Bulk Status / Degree Update view (mbr_bulk_status)
+  const [bulkFilterQuery, setBulkFilterQuery] = useState('');
+  const [bulkFilterClass, setBulkFilterClass] = useState('ALL');
+  const [bulkFilterDegree, setBulkFilterDegree] = useState('ALL');
+  const [bulkSelectedIds, setBulkSelectedIds] = useState<Set<number>>(new Set());
+  const [bulkNewDegree, setBulkNewDegree] = useState('');
+  const [bulkNewActive, setBulkNewActive] = useState<'' | 'Y' | 'N'>('');
+  const [bulkNewExpdate, setBulkNewExpdate] = useState('');
+  const [isBulkSaving, setIsBulkSaving] = useState(false);
+
+  // Cancel Membership view (mbr_cancel)
+  const [cancelQuery, setCancelQuery] = useState('');
+  const [cancelFilterDegree, setCancelFilterDegree] = useState('ALL');
+  const [cancelShowInactive, setCancelShowInactive] = useState(false);
+  const [cancelSelectedIds, setCancelSelectedIds] = useState<Set<number>>(new Set());
+  const [cancelNewDegree, setCancelNewDegree] = useState('จบการศึกษา');
+  const [cancelNewClass, setCancelNewClass] = useState('');
+  const [isCancelling, setIsCancelling] = useState(false);
+
+  // All Members Directory view (mbr_list)
+  const [listSearch, setListSearch] = useState('');
+  const [listClassFilter, setListClassFilter] = useState('ALL');
+  const [listStatusFilter, setListStatusFilter] = useState<'ALL' | 'Y' | 'N'>('ALL');
+  const [listSortBy, setListSortBy] = useState<'mbrid_desc' | 'barcode' | 'name' | 'loans' | 'fines'>('mbrid_desc');
+  const [listPage, setListPage] = useState(1);
+  const listPageSize = 30;
+  const [selectedListMemberIds, setSelectedListMemberIds] = useState<Set<number>>(new Set());
+  const [memberPrintReports, setMemberPrintReports] = useState<any[]>([]);
+  const [isLoadingMemberPrintReports, setIsLoadingMemberPrintReports] = useState(false);
+  const [showMemberPrintPreview, setShowMemberPrintPreview] = useState(false);
+
+  const fetchMembersAndMeta = useCallback(async () => {
+    setIsLoadingMembers(true);
+    setLoadError('');
+    try {
+      const [mRes, metaRes] = await Promise.all([
+        fetch('/api/members'),
+        fetch('/api/members/meta')
+      ]);
+      const mData = await mRes.json();
+      const metaData = await metaRes.json();
+      if (!mRes.ok || !mData.success) {
+        throw new Error(mData.error || 'ไม่สามารถโหลดข้อมูลสมาชิกได้');
+      }
+      setMembers(mData.members || []);
+      if (metaData.success) {
+        setMetaOptions({
+          classifications: metaData.classifications || [],
+          degrees: metaData.degrees || [],
+          materialTypes: metaData.materialTypes || [],
+          checkoutPrivs: metaData.checkoutPrivs || [],
+          staffList: metaData.staffList || [],
+          distinctClasses: metaData.distinctClasses || [],
+          distinctDegrees: metaData.distinctDegrees || [],
+          distinctAcademies: metaData.distinctAcademies || []
+        });
+      }
+    } catch (err: any) {
+      setLoadError(err?.message || 'เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูลสมาชิก');
+    } finally {
+      setIsLoadingMembers(false);
+    }
+  }, []);
+
+  const fetchReturnCartLogs = useCallback(async () => {
+    try {
+      const res = await fetch('/api/return-cart');
+      const data = await res.json();
+      if (data.success && Array.isArray(data.logs)) {
+        setReturnCartLogs(data.logs);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    fetchMembersAndMeta();
+    fetchReturnCartLogs();
+  }, [fetchMembersAndMeta, fetchReturnCartLogs]);
+
+  // Listen to live updates from งานดูแลระบบ (mbr_classify_dm & mbr_degree_dm)
+  useEffect(() => {
+    const handleMemberTypesUpdate = (e: any) => {
+      if (Array.isArray(e?.detail)) {
+        setSysMemberTypes(e.detail);
+        setLiveMemberTypesOverride(e.detail);
+      } else {
+        const saved = readSavedSysMemberTypes();
+        setSysMemberTypes(saved);
+        if (saved.length > 0) setLiveMemberTypesOverride(saved);
+      }
+      setTimeout(() => {
+        fetchMembersAndMeta();
+      }, 450);
+    };
+    const handleGradesUpdate = (e: any) => {
+      if (Array.isArray(e?.detail)) {
+        setSysGradesPositions(e.detail);
+        setLiveGradesOverride(e.detail);
+      } else {
+        const saved = readSavedSysGradesPositions();
+        setSysGradesPositions(saved);
+        if (saved.length > 0) setLiveGradesOverride(saved);
+      }
+      setTimeout(() => {
+        fetchMembersAndMeta();
+      }, 450);
+    };
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'iab_sys_member_types') {
+        const saved = readSavedSysMemberTypes();
+        setSysMemberTypes(saved);
+        if (saved.length > 0) setLiveMemberTypesOverride(saved);
+      }
+      if (e.key === 'iab_sys_grades_positions') {
+        const saved = readSavedSysGradesPositions();
+        setSysGradesPositions(saved);
+        if (saved.length > 0) setLiveGradesOverride(saved);
+      }
+    };
+    const handlePrivilegesUpdate = () => {
+      setTimeout(() => {
+        fetchMembersAndMeta();
+        if (selectedMember?.mbrid) {
+          loadMemberDetail(selectedMember.mbrid);
+        }
+      }, 350);
+    };
+    const handleUsersUpdate = () => {
+      setOperatorRefreshTick(t => t + 1);
+      setTimeout(() => {
+        fetchMembersAndMeta();
+      }, 300);
+    };
+    window.addEventListener('iab_member_types_updated', handleMemberTypesUpdate as EventListener);
+    window.addEventListener('iab_grades_positions_updated', handleGradesUpdate as EventListener);
+    window.addEventListener('iab_privileges_updated', handlePrivilegesUpdate as EventListener);
+    window.addEventListener('iab_resource_types_updated', handlePrivilegesUpdate as EventListener);
+    window.addEventListener('iab_storage_locations_updated', handlePrivilegesUpdate as EventListener);
+    window.addEventListener('iab_system_users_updated', handleUsersUpdate as EventListener);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('iab_member_types_updated', handleMemberTypesUpdate as EventListener);
+      window.removeEventListener('iab_grades_positions_updated', handleGradesUpdate as EventListener);
+      window.removeEventListener('iab_privileges_updated', handlePrivilegesUpdate as EventListener);
+      window.removeEventListener('iab_resource_types_updated', handlePrivilegesUpdate as EventListener);
+      window.removeEventListener('iab_storage_locations_updated', handlePrivilegesUpdate as EventListener);
+      window.removeEventListener('iab_system_users_updated', handleUsersUpdate as EventListener);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [fetchMembersAndMeta, selectedMember?.mbrid]);
+
+  const currentOperatorDisplayName = useMemo(() => {
+    const target = String(currentOperatorUsername || 'admin.fosiiz').trim();
+    const fromStaff = (metaOptions.staffList || []).find(
+      s => String(s.username || '').trim().toLowerCase() === target.toLowerCase()
+    );
+    if (fromStaff?.fullName) return fromStaff.fullName;
+    try {
+      const rawUsers = localStorage.getItem('iab_sys_users');
+      if (rawUsers) {
+        const parsed = JSON.parse(rawUsers);
+        if (Array.isArray(parsed)) {
+          const matched = parsed.find(
+            (u: any) => String(u?.username || '').trim().toLowerCase() === target.toLowerCase()
+          );
+          if (matched?.fullName) return String(matched.fullName).trim();
+        }
+      }
+    } catch {}
+    if (target.toLowerCase() === 'admin.fosiiz') return 'อ.ฟารีดา อับดุลเลาะ';
+    return target || 'เจ้าหน้าที่ห้องสมุด';
+  }, [currentOperatorUsername, metaOptions.staffList, operatorRefreshTick]);
+
+  // Resolved option lists from System Admin (mbr_classify_dm & mbr_degree_dm)
+  const isMemberTypeActive = (statusVal: any): boolean => {
+    const s = String(statusVal ?? '').trim().toLowerCase();
+    if (!s) return true;
+    return !['ระงับชั่วคราว', 'ระงับ', 'ยกเลิก', 'ไม่ใช้งาน', 'inactive', 'suspended', 'n'].includes(s);
+  };
+
+  const systemClassItems = useMemo(() => {
+    const sourceList =
+      liveMemberTypesOverride && liveMemberTypesOverride.length > 0
+        ? liveMemberTypesOverride
+        : metaOptions.classifications && metaOptions.classifications.length > 0
+        ? metaOptions.classifications
+        : sysMemberTypes;
+
+    return (sourceList || [])
+      .filter((item: any) => isMemberTypeActive(item.status))
+      .map((item: any) => ({
+        code: Number(item.dbCode ?? item.code ?? 0),
+        description: String(item.name || item.description || '').trim(),
+        durationDays: Number(item.durationDays ?? item.duration_days ?? 365 * 3)
+      }))
+      .filter(item => Boolean(item.description));
+  }, [liveMemberTypesOverride, metaOptions.classifications, sysMemberTypes]);
+
+  const systemClassOptions = useMemo(
+    () => Array.from(new Set(systemClassItems.map(i => i.description).filter(Boolean))),
+    [systemClassItems]
+  );
+
+  // Map mbr_classify_dm.code -> description (fallback only when member.class is empty)
+  const classifyCodeMap = useMemo(() => {
+    const map = new Map<number, string>();
+    const rawList =
+      liveMemberTypesOverride && liveMemberTypesOverride.length > 0
+        ? liveMemberTypesOverride
+        : metaOptions.classifications && metaOptions.classifications.length > 0
+        ? metaOptions.classifications
+        : sysMemberTypes;
+    for (const item of rawList || []) {
+      const codeNum = Number(item.dbCode ?? item.code ?? 0);
+      const desc = String(item.name || item.description || '').trim();
+      if (codeNum > 0 && desc) map.set(codeNum, desc);
+    }
+    return map;
+  }, [liveMemberTypesOverride, metaOptions.classifications, sysMemberTypes]);
+
+  // Display member's type directly from `member.class`, falling back to `mbr_classify_dm.description` via `member.classification === mbr_classify_dm.code` only if `member.class` is blank
+  const getMemberDisplayClass = useCallback(
+    (m: Partial<MemberRecord> | null | undefined): string => {
+      const direct = String(m?.class || '').trim();
+      if (direct) return direct;
+      const clsCode = Number(m?.classification || 0);
+      if (clsCode > 0 && classifyCodeMap.has(clsCode)) {
+        return classifyCodeMap.get(clsCode) || '';
+      }
+      return '';
+    },
+    [classifyCodeMap]
+  );
+
+  const systemDegreeItems = useMemo(() => {
+    const sourceList =
+      liveGradesOverride && liveGradesOverride.length > 0
+        ? liveGradesOverride
+        : metaOptions.degrees && metaOptions.degrees.length > 0
+        ? metaOptions.degrees
+        : sysGradesPositions;
+
+    return (sourceList || [])
+      .map((item: any) => ({
+        code: Number(item.dbCode ?? item.code ?? 0),
+        description: String(item.name || item.description || '').trim(),
+        mappedMemberType: String(item.mappedMemberType || item.mapped_member_type || '').trim()
+      }))
+      .filter(item => Boolean(item.description));
+  }, [liveGradesOverride, metaOptions.degrees, sysGradesPositions]);
+
+  const systemDegreeOptions = useMemo(
+    () => Array.from(new Set(systemDegreeItems.map(i => i.description).filter(Boolean))),
+    [systemDegreeItems]
+  );
+
+  const allClassOptions = useMemo(
+    () => Array.from(new Set([...systemClassOptions, ...(metaOptions.distinctClasses || [])].filter(Boolean))),
+    [systemClassOptions, metaOptions.distinctClasses]
+  );
+
+  const allDegreeOptions = useMemo(
+    () => Array.from(new Set([...systemDegreeOptions, ...(metaOptions.distinctDegrees || [])].filter(Boolean))),
+    [systemDegreeOptions, metaOptions.distinctDegrees]
+  );
+
+  // Sync default addForm.class to the first member type from งานดูแลระบบ
+  useEffect(() => {
+    if (systemClassItems.length > 0 && !addForm.class) {
+      const first = systemClassItems[0];
+      setAddForm(prev => ({
+        ...prev,
+        classification: first.code || prev.classification,
+        class: first.description,
+        workplace: prev.workplace || first.description,
+        expdate: first.durationDays ? addDaysYmd(first.durationDays) : prev.expdate
+      }));
+    }
+  }, [systemClassItems, addForm.class]);
+
+  const toEditFormState = useCallback((member: MemberRecord): Partial<MemberRecord> => ({
+    ...member,
+    username: String(member.username || member.first_name || '').trim(),
+    password: member.password_editable ?? (member.has_custom_password ? '' : (member.barcode_nmbr || '')),
+    nfc: member.nfc && member.nfc !== '0' ? member.nfc : ''
+  }), []);
+
+  const loadMemberDetail = useCallback(async (mbrid: number) => {
+    loadedMemberIdRef.current = mbrid;
+    setMemberDetailLoading(true);
+    try {
+      const res = await fetch(`/api/members/${mbrid}`);
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'ไม่สามารถโหลดรายละเอียดสมาชิกได้');
+      }
+      onSelectMember(data.member);
+      setEditForm(toEditFormState(data.member));
+      setShowEditPassword(false);
+      setActiveLoans(data.activeLoans || []);
+      setMemberHistory(data.history || []);
+      setMemberAccounts(data.accounts || []);
+      setFineBalance(Number(data.fineBalance || 0));
+      setMemberPrivileges(data.privileges || null);
+      setPrivilegeMatrix(Array.isArray(data.privilegeMatrix) ? data.privilegeMatrix : (data.privileges?.matrix || []));
+      setMemberReservations(Array.isArray(data.reservations) ? data.reservations : []);
+      setCheckoutDueDateManual(false);
+      if (data.privileges?.loanDays !== undefined) {
+        const initialDays = Math.max(0, Number(data.privileges.loanDays || 7));
+        setCheckoutDueDate(addDaysYmd(initialDays > 0 ? initialDays : 7));
+      }
+      if (Number(data.fineBalance || 0) > 0) {
+        setTxAmount(String(Number(data.fineBalance).toFixed(2)));
+      } else {
+        setTxAmount('');
+      }
+    } catch (err: any) {
+      showNotice(err?.message || 'โหลดข้อมูลสมาชิกไม่สำเร็จ', 'error');
+    } finally {
+      setMemberDetailLoading(false);
+    }
+  }, [onSelectMember, showNotice, toEditFormState]);
+
+  // Whenever user clicks a member in search or list -> load full detail & open mbr_info (revealing the 6 hidden tabs)
+  const handleOpenMemberProfile = useCallback(
+    async (member: MemberRecord) => {
+      onSelectMember(member);
+      setEditForm(toEditFormState(member));
+      setShowEditPassword(false);
+      onSelectSubItemId('mbr_info');
+      await loadMemberDetail(member.mbrid);
+    },
+    [onSelectMember, onSelectSubItemId, loadMemberDetail, toEditFormState]
+  );
+
+  // Sync editForm & load member detail if selectedMember was set externally (e.g. from Book History link)
+  useEffect(() => {
+    if (selectedMember && (!editForm || editForm.mbrid !== selectedMember.mbrid)) {
+      setEditForm(toEditFormState(selectedMember));
+      setShowEditPassword(false);
+    }
+    if (
+      activeSubItemId === 'mbr_info' &&
+      selectedMember?.mbrid &&
+      loadedMemberIdRef.current !== selectedMember.mbrid
+    ) {
+      loadMemberDetail(selectedMember.mbrid);
+    }
+  }, [selectedMember, editForm, activeSubItemId, loadMemberDetail, toEditFormState]);
+
+  // Keep primary focus on the barcode / accession number input in mbr_info for rapid scanning
+  useEffect(() => {
+    if (activeSubItemId === 'mbr_info' && selectedMember) {
+      const timer = setTimeout(() => {
+        checkoutBarcodeInputRef.current?.focus();
+      }, 80);
+      return () => clearTimeout(timer);
+    }
+  }, [activeSubItemId, selectedMember?.mbrid]);
+
+  // If user is on a detail sub-tab with no selectedMember, return cleanly to mbr_search
+  useEffect(() => {
+    if (MEMBER_DETAIL_SUB_IDS.includes(activeSubItemId) && !selectedMember) {
+      onSelectSubItemId('mbr_search');
+    }
+  }, [activeSubItemId, selectedMember, onSelectSubItemId]);
+
+  // Filtered members for mbr_search
+  const filteredSearchMembers = useMemo(() => {
+    const barQ = barcodeInput.trim().toLowerCase();
+    const kwQ = keywordInput.trim().toLowerCase();
+
+    return members.filter(m => {
+      if (barQ) {
+        const bar = String(m.barcode_nmbr || '').toLowerCase();
+        const idStr = String(m.mbrid || '');
+        if (!bar.includes(barQ) && idStr !== barQ) return false;
+      }
+      if (kwQ) {
+        const full = `${m.pre_name || ''} ${m.first_name || ''} ${m.last_name || ''}`.toLowerCase();
+        if (keywordField === 'name') {
+          if (!full.includes(kwQ)) return false;
+        } else if (keywordField === 'nickname') {
+          if (!String(m.nickname || '').toLowerCase().includes(kwQ)) return false;
+        } else if (keywordField === 'barcode') {
+          if (!String(m.barcode_nmbr || '').toLowerCase().includes(kwQ) && String(m.mbrid) !== kwQ) return false;
+        } else if (keywordField === 'degree') {
+          if (!`${m.degree || ''} ${m.academy || ''}`.toLowerCase().includes(kwQ)) return false;
+        } else if (keywordField === 'phone') {
+          if (!`${m.home_phone || ''} ${m.work_phone || ''}`.toLowerCase().includes(kwQ)) return false;
+        } else {
+          const hay = `${full} ${m.nickname || ''} ${m.barcode_nmbr || ''} ${m.mbrid} ${m.username || ''} ${m.class || ''} ${m.degree || ''} ${m.academy || ''} ${m.home_phone || ''}`.toLowerCase();
+          if (!hay.includes(kwQ)) return false;
+        }
+      }
+
+      const mDisplayClass = getMemberDisplayClass(m);
+      if (advClass !== 'ALL' && mDisplayClass !== advClass) return false;
+      if (advDegree !== 'ALL' && m.degree !== advDegree) return false;
+      if (advAcademy !== 'ALL' && m.academy !== advAcademy) return false;
+      if (advStatus !== 'ALL' && m.is_active !== advStatus) return false;
+      if (advHasLoansOnly && Number(m.active_loans_count || 0) <= 0) return false;
+      if (advHasFinesOnly && Number(m.fine_balance || 0) <= 0) return false;
+
+      if (facetClass !== 'ALL' && mDisplayClass !== facetClass) return false;
+      if (facetDegree !== 'ALL' && m.degree !== facetDegree) return false;
+      if (facetStatus !== 'ALL' && m.is_active !== facetStatus) return false;
+
+      return true;
+    });
+  }, [
+    members,
+    barcodeInput,
+    keywordField,
+    keywordInput,
+    advClass,
+    advDegree,
+    advAcademy,
+    advStatus,
+    advHasLoansOnly,
+    advHasFinesOnly,
+    facetClass,
+    facetDegree,
+    facetStatus,
+    getMemberDisplayClass
+  ]);
+
+  const searchTotalPages = Math.max(1, Math.ceil(filteredSearchMembers.length / searchPageSize));
+  const paginatedSearchMembers = useMemo(() => {
+    const start = (searchPage - 1) * searchPageSize;
+    return filteredSearchMembers.slice(start, start + searchPageSize);
+  }, [filteredSearchMembers, searchPage]);
+
+  useEffect(() => {
+    setSearchPage(1);
+  }, [barcodeInput, keywordInput, keywordField, advClass, advDegree, advAcademy, advStatus, advHasLoansOnly, advHasFinesOnly, facetClass, facetDegree, facetStatus]);
+
+  // Facet counts for mbr_search right sidebar (uses member.class from member table + fallback via classification->code, plus configured mbr_classify_dm options)
+  const facetCounts = useMemo(() => {
+    const classMap = new Map<string, number>();
+    const degreeMap = new Map<string, number>();
+    for (const cls of systemClassOptions) {
+      if (cls) classMap.set(cls, 0);
+    }
+    for (const deg of systemDegreeOptions) {
+      if (deg) degreeMap.set(deg, 0);
+    }
+    let activeY = 0;
+    let activeN = 0;
+    for (const m of members) {
+      const mClass = getMemberDisplayClass(m);
+      if (mClass) classMap.set(mClass, (classMap.get(mClass) || 0) + 1);
+      if (m.degree) degreeMap.set(m.degree, (degreeMap.get(m.degree) || 0) + 1);
+      if (m.is_active === 'N') activeN++;
+      else activeY++;
+    }
+    return {
+      classes: Array.from(classMap.entries()).sort((a, b) => b[1] - a[1]),
+      degrees: Array.from(degreeMap.entries()).sort((a, b) => b[1] - a[1]),
+      activeY,
+      activeN
+    };
+  }, [members, systemClassOptions, systemDegreeOptions, getMemberDisplayClass]);
+
+  const handleBarcodeSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = barcodeInput.trim().toLowerCase();
+    if (!q) return;
+    const exact = members.find(
+      m => String(m.barcode_nmbr || '').trim().toLowerCase() === q || String(m.mbrid) === q
+    );
+    if (exact) {
+      await handleOpenMemberProfile(exact);
+    } else if (filteredSearchMembers.length === 1) {
+      await handleOpenMemberProfile(filteredSearchMembers[0]);
+    }
+  };
+
+  // Available books lookup for checkout autocomplete
+  const availableBookMatches = useMemo(() => {
+    const q = bookSearchPick.trim().toLowerCase();
+    if (!q) return [];
+    return books
+      .filter(b => {
+        const st = String(b.status || '').trim();
+        if (st.includes('ยืม')) return false;
+        const hay = `${b.accession_no || ''} ${b.barcode || ''} ${b.title || ''} ${b.author || ''}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 8);
+  }, [books, bookSearchPick]);
+
+  const findBookByCodeInput = useCallback(
+    (rawCode: string) => {
+      const q = String(rawCode || '').trim().toLowerCase();
+      if (!q) return null;
+      const stripped = q.replace(/^0+/, '');
+      return (
+        books.find(b => {
+          const bId = String(b.id || '').trim().toLowerCase();
+          const bBar = String(b.barcode || '').trim().toLowerCase();
+          const bAcc = String(b.accession_no || '').trim().toLowerCase();
+          return (
+            bId === q ||
+            bBar === q ||
+            bAcc === q ||
+            (stripped && (bAcc.replace(/^0+/, '') === stripped || bBar.replace(/^0+/, '') === stripped))
+          );
+        }) || null
+      );
+    },
+    [books]
+  );
+
+  const resolveBookMaterialCd = useCallback(
+    (book: any): number => {
+      if (!book) return 0;
+      const mats = metaOptions.materialTypes || [];
+      const rt = String(book.resource_type || '').trim();
+      if (rt) {
+        const exact = mats.find(
+          (m: any) =>
+            String(m.description || '').trim() === rt ||
+            String(m.description || '').trim().toLowerCase() === rt.toLowerCase()
+        );
+        if (exact) return Number(exact.code);
+        const partial = mats.find((m: any) => {
+          const desc = String(m.description || '').trim().toLowerCase();
+          return desc && (rt.toLowerCase().includes(desc) || desc.includes(rt.toLowerCase()));
+        });
+        if (partial) return Number(partial.code);
+      }
+      return 0;
+    },
+    [metaOptions.materialTypes]
+  );
+
+  const resolveRuleForBook = useCallback(
+    (book: any): PrivilegeMatrixRule | null => {
+      if (!book) return null;
+      const rt = String(book.resource_type || '').trim();
+      const matCd = resolveBookMaterialCd(book);
+      const list = privilegeMatrix.length > 0 ? privilegeMatrix : [];
+      if (matCd > 0) {
+        const byCd = list.find(r => Number(r.material_cd) === matCd);
+        if (byCd) return byCd;
+      }
+      if (rt) {
+        const byName = list.find(
+          r =>
+            String(r.resourceType || '').trim() === rt ||
+            String(r.resourceType || '').trim().toLowerCase() === rt.toLowerCase()
+        );
+        if (byName) return byName;
+      }
+      if (selectedMember && metaOptions.checkoutPrivs.length > 0) {
+        const clsCode = Number(selectedMember.classification || 0);
+        const raw = metaOptions.checkoutPrivs.find(
+          (p: any) =>
+            (clsCode > 0 && Number(p.classification) === clsCode && matCd > 0 && Number(p.material_cd) === matCd) ||
+            (clsCode > 0 && Number(p.classification) === clsCode && rt && String(p.resource_type || '').trim() === rt)
+        );
+        if (raw) {
+          return {
+            material_cd: Number(raw.material_cd),
+            classification: Number(raw.classification),
+            memberType: String(raw.member_type || '').trim(),
+            resourceType: String(raw.resource_type || rt).trim(),
+            checkoutLimit: Number(raw.checkout_limit ?? 6),
+            loanDays: Number(raw.loan_days ?? 7),
+            finePerDay: Number(raw.fine_per_day ?? 1),
+            renewalLimit: Number(raw.renewal_limit ?? 3),
+            maxReservations: Number(raw.max_reservations ?? 3)
+          };
+        }
+      }
+      return list[0] || null;
+    },
+    [privilegeMatrix, resolveBookMaterialCd, selectedMember, metaOptions.checkoutPrivs]
+  );
+
+  const matchedCheckoutBook = useMemo(() => findBookByCodeInput(checkoutBookCode), [findBookByCodeInput, checkoutBookCode]);
+  const matchedCheckoutRule = useMemo(() => resolveRuleForBook(matchedCheckoutBook), [resolveRuleForBook, matchedCheckoutBook]);
+
+  const sameTypeActiveLoansCount = useMemo(() => {
+    if (!matchedCheckoutBook) return activeLoans.length;
+    const targetCd = matchedCheckoutRule?.material_cd || resolveBookMaterialCd(matchedCheckoutBook);
+    const targetRt = String(matchedCheckoutRule?.resourceType || matchedCheckoutBook.resource_type || '').trim().toLowerCase();
+    return activeLoans.filter(b => {
+      const bCd = resolveBookMaterialCd(b);
+      if (targetCd > 0 && bCd > 0) return bCd === targetCd;
+      const bRt = String(b.resource_type || '').trim().toLowerCase();
+      return Boolean(targetRt && bRt === targetRt);
+    }).length;
+  }, [activeLoans, matchedCheckoutBook, matchedCheckoutRule, resolveBookMaterialCd]);
+
+  // Auto-update due date based on the matched resource type's loanDays unless manually overridden
+  useEffect(() => {
+    if (checkoutDueDateManual) return;
+    if (matchedCheckoutRule) {
+      if (matchedCheckoutRule.loanDays > 0) {
+        setCheckoutDueDate(addDaysYmd(matchedCheckoutRule.loanDays));
+      }
+    } else if (memberPrivileges?.loanDays && memberPrivileges.loanDays > 0) {
+      setCheckoutDueDate(addDaysYmd(memberPrivileges.loanDays));
+    }
+  }, [matchedCheckoutRule, memberPrivileges?.loanDays, checkoutDueDateManual]);
+
+  const matchedReserveBook = useMemo(() => findBookByCodeInput(reserveBookCode), [findBookByCodeInput, reserveBookCode]);
+  const matchedReserveRule = useMemo(() => resolveRuleForBook(matchedReserveBook), [resolveRuleForBook, matchedReserveBook]);
+
+  const sameTypeActiveHoldsCount = useMemo(() => {
+    if (!matchedReserveBook) return memberReservations.length;
+    const targetCd = matchedReserveRule?.material_cd || resolveBookMaterialCd(matchedReserveBook);
+    const targetRt = String(matchedReserveRule?.resourceType || matchedReserveBook.resource_type || '').trim().toLowerCase();
+    return memberReservations.filter(r => {
+      if (targetCd > 0 && Number(r.material_cd) > 0) return Number(r.material_cd) === targetCd;
+      return Boolean(targetRt && String(r.resource_type || '').trim().toLowerCase() === targetRt);
+    }).length;
+  }, [memberReservations, matchedReserveBook, matchedReserveRule, resolveBookMaterialCd]);
+
+  const reserveBookMatches = useMemo(() => {
+    const q = reserveBookSearchPick.trim().toLowerCase();
+    if (!q) return [];
+    return books
+      .filter(b => {
+        const hay = `${b.accession_no || ''} ${b.barcode || ''} ${b.title || ''} ${b.author || ''}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 8);
+  }, [books, reserveBookSearchPick]);
+
+  // Checkout book to selected member
+  const handleCheckoutToMember = async (e: React.FormEvent, explicitCode?: string) => {
+    e.preventDefault();
+    if (!selectedMember) return;
+    if (fineBalance > 0) {
+      showNotice(
+        `สมาชิกมียอดค่าปรับค้างชำระ ฿${fineBalance.toFixed(2)} ไม่สามารถยืมหนังสือได้จนกว่าจะชำระค่าปรับ`,
+        'error'
+      );
+      return;
+    }
+    const code = (explicitCode ?? checkoutBookCode).trim();
+    if (!code) {
+      showNotice('กรุณาสแกนหรือระบุรหัสบาร์โค้ด / เลขทะเบียนหนังสือ', 'error');
+      checkoutBarcodeInputRef.current?.focus();
+      return;
+    }
+    const targetBook = findBookByCodeInput(code);
+    if (targetBook && isCheckedOutStatus(targetBook.status, biblioStatuses)) {
+      showNotice(`ไม่สามารถยืมได้ เนื่องจากหนังสือ "${targetBook.title}" มีสถานะถูกยืมออกอยู่`, 'error');
+      checkoutBarcodeInputRef.current?.focus();
+      return;
+    }
+    setIsCheckingOut(true);
+    try {
+      const res = await fetch(`/api/members/${selectedMember.mbrid}/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code,
+          dueDate: checkoutDueDate,
+          operatorUsername: currentOperatorUsername,
+          operatorName: currentOperatorDisplayName
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถยืมหนังสือได้', 'error');
+        return;
+      }
+      showNotice(`บันทึกการยืม "${data.book?.title}" ให้ ${getMemberFullName(selectedMember)} เรียบร้อยแล้ว`);
+      setCheckoutBookCode('');
+      setBookSearchPick('');
+      setCheckoutDueDateManual(false);
+      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta()]);
+      onBookDataChanged?.();
+      setTimeout(() => checkoutBarcodeInputRef.current?.focus(), 60);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการยืมหนังสือ', 'error');
+    } finally {
+      setIsCheckingOut(false);
+    }
+  };
+
+  // Reserve book for selected member
+  const handleReserveBook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedMember) return;
+    const code = reserveBookCode.trim();
+    if (!code) {
+      showNotice('กรุณาสแกนหรือระบุรหัสหนังสือที่ต้องการจอง', 'error');
+      return;
+    }
+    setIsReservingBook(true);
+    try {
+      const res = await fetch(`/api/members/${selectedMember.mbrid}/reserve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code,
+          operatorUsername: currentOperatorUsername
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถจองหนังสือได้', 'error');
+        return;
+      }
+      showNotice(`จองหนังสือ "${data.reservation?.title}" สำเร็จ (รับหนังสือภายใน ${formatThaiDate(data.reservation?.expires_at)})`);
+      setReserveBookCode('');
+      setReserveBookSearchPick('');
+      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta()]);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการจองหนังสือ', 'error');
+    } finally {
+      setIsReservingBook(false);
+    }
+  };
+
+  const handleCancelReservation = async (reservationId: string, title?: string) => {
+    if (!selectedMember) return;
+    try {
+      const res = await fetch(`/api/reservations/${encodeURIComponent(reservationId)}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถยกเลิกการจองได้', 'error');
+        return;
+      }
+      showNotice(`ยกเลิกการจอง "${title || reservationId}" เรียบร้อยแล้ว`);
+      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta()]);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการยกเลิกการจอง', 'error');
+    }
+  };
+
+  // Renew book for member
+  const handleRenewBook = async (book: any) => {
+    if (!selectedMember) return;
+    try {
+      const res = await fetch(`/api/members/${selectedMember.mbrid}/renew`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bookId: book.id,
+          operatorUsername: currentOperatorUsername
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถยืมต่อได้', 'error');
+        return;
+      }
+      showNotice(`ต่ออายุการยืม "${book.title}" ถึงวันที่ ${formatThaiDate(data.dueDate)} เรียบร้อยแล้ว`);
+      await loadMemberDetail(selectedMember.mbrid);
+      onBookDataChanged?.();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการยืมต่อ', 'error');
+    }
+  };
+
+  // Return book from member profile
+  const handleReturnFromMemberProfile = async (book: any) => {
+    if (!selectedMember) return;
+    const code = book.accession_no || book.barcode || book.id;
+    try {
+      let result: any;
+      if (onReturnBook) {
+        result = await onReturnBook(code);
+      } else {
+        const resp = await fetch('/api/books/return', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code, operatorUsername: currentOperatorUsername })
+        });
+        result = await resp.json();
+      }
+      if (!result?.success) {
+        showNotice(result?.error || 'ไม่สามารถรับคืนหนังสือได้', 'error');
+        return;
+      }
+      const fineMsg = result.fineAmount > 0 ? ` (บันทึกค่าปรับ ${Number(result.fineAmount).toFixed(2)} บาท)` : '';
+      showNotice(`รับคืนหนังสือ "${book.title}" สำเร็จ${fineMsg}`);
+      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta(), fetchReturnCartLogs()]);
+      onBookDataChanged?.();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการคืนหนังสือ', 'error');
+    }
+  };
+
+  // Save edited member
+  const handleSaveEditMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedMember) return;
+    setIsSavingEdit(true);
+    try {
+      const res = await fetch(`/api/members/${selectedMember.mbrid}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(editForm)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถแก้ไขข้อมูลสมาชิกได้', 'error');
+        return;
+      }
+      showNotice(`บันทึกการแก้ไขข้อมูล ${getMemberFullName(data.member)} เรียบร้อยแล้ว`);
+      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta()]);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการบันทึกข้อมูล', 'error');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  // Delete member
+  const handleConfirmDeleteMember = async () => {
+    if (!selectedMember) return;
+    setIsDeletingMember(true);
+    try {
+      const qs = forceDeleteWithLoans ? '?force=true' : '';
+      const res = await fetch(`/api/members/${selectedMember.mbrid}${qs}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถลบรายการสมาชิกได้', 'error');
+        return;
+      }
+      const deletedName = getMemberFullName(selectedMember);
+      onSelectMember(null);
+      onSelectSubItemId('mbr_search');
+      await fetchMembersAndMeta();
+      showNotice(`ลบสมาชิก "${deletedName}" ออกจากระบบเรียบร้อยแล้ว`);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการลบสมาชิก', 'error');
+    } finally {
+      setIsDeletingMember(false);
+    }
+  };
+
+  // Submit account transaction (+c / -p / -r)
+  const handleSubmitAccountTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedMember) return;
+    const amt = Number(txAmount);
+    if (Number.isNaN(amt) || amt <= 0) {
+      showNotice('กรุณาระบุจำนวนเงินที่มากกว่า 0 บาท', 'error');
+      return;
+    }
+    setIsSubmittingTx(true);
+    try {
+      const isPayment = txType.toLowerCase() === '-p';
+      const selectedPm = dbPaymentMethods.find(m => m.code === txPaymentMethod) || dbPaymentMethods[0];
+      const normalizedChannel = mapPaymentMethodCodeToChannel(selectedPm?.code || txPaymentMethod, selectedPm?.label);
+      const res = await fetch(`/api/members/${selectedMember.mbrid}/account`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transaction_type_cd: txType,
+          amount: amt,
+          description: txDesc.trim(),
+          payment_method: isPayment ? normalizedChannel : undefined,
+          payment_method_label: isPayment ? selectedPm?.label || undefined : undefined,
+          operator_name: currentOperatorUsername || 'เจ้าหน้าที่ห้องสมุด'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถบันทึกรายการค่าปรับได้', 'error');
+        return;
+      }
+      if (isPayment && data.cashflowEntry) {
+        try {
+          const raw = localStorage.getItem('iab_acq_cashflow_data');
+          const parsed = raw ? JSON.parse(raw) : { entries: [], closings: [] };
+          const existingList = Array.isArray(parsed.entries) ? parsed.entries : [];
+          const dup = existingList.some(
+            (x: any) =>
+              x.id === data.cashflowEntry.id ||
+              (x.linkedMemberAccountKey && x.linkedMemberAccountKey === data.cashflowEntry.linkedMemberAccountKey)
+          );
+          if (!dup) {
+            localStorage.setItem(
+              'iab_acq_cashflow_data',
+              JSON.stringify({ ...parsed, entries: [data.cashflowEntry, ...existingList] })
+            );
+          }
+          window.dispatchEvent(new CustomEvent('iab-cashflow-updated', { detail: data.cashflowEntry }));
+        } catch {}
+      }
+      setMemberAccounts(data.accounts || []);
+      setFineBalance(Number(data.fineBalance || 0));
+      setTxDesc('');
+      setTxAmount(Number(data.fineBalance || 0) > 0 ? String(Number(data.fineBalance).toFixed(2)) : '');
+      showNotice(
+        isPayment
+          ? 'บันทึกรับชำระค่าปรับและส่งเข้าบัญชีรายรับ (ค่าปรับหนังสือ) เรียบร้อยแล้ว'
+          : 'บันทึกรายการบัญชีค่าปรับลงฐานข้อมูลเรียบร้อยแล้ว'
+      );
+      await fetchMembersAndMeta();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการบันทึกบัญชีค่าปรับ', 'error');
+    } finally {
+      setIsSubmittingTx(false);
+    }
+  };
+
+  const openEditAccountTx = (acc: MemberAccountRow) => {
+    setEditingAccountTx(acc);
+    setEditTxType(String(acc.transaction_type_cd || '+c').trim());
+    setEditTxAmount(String(Math.abs(Number(acc.amount || 0)).toFixed(2)));
+    setEditTxDesc(String(acc.description || ''));
+    const defaultPm =
+      dbPaymentMethods[0]?.code || DEFAULT_PROCUREMENT_MASTER_SETTINGS.paymentMethods[0]?.code || 'cash';
+    setEditTxPaymentMethod(defaultPm);
+  };
+
+  const handleSaveEditAccountTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedMember || !editingAccountTx) return;
+    const amt = Number(editTxAmount);
+    if (Number.isNaN(amt) || amt <= 0) {
+      showNotice('กรุณาระบุจำนวนเงินที่มากกว่า 0 บาท', 'error');
+      return;
+    }
+    setIsSavingEditTx(true);
+    try {
+      const isPayment = editTxType.toLowerCase() === '-p';
+      const selectedPm = dbPaymentMethods.find(m => m.code === editTxPaymentMethod) || dbPaymentMethods[0];
+      const normalizedChannel = mapPaymentMethodCodeToChannel(selectedPm?.code || editTxPaymentMethod, selectedPm?.label);
+      const res = await fetch(
+        `/api/members/${selectedMember.mbrid}/account/${editingAccountTx.transid}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            transaction_type_cd: editTxType,
+            amount: amt,
+            description: editTxDesc.trim(),
+            payment_method: isPayment ? normalizedChannel : undefined,
+            payment_method_label: isPayment ? selectedPm?.label || undefined : undefined,
+            operator_name: currentOperatorUsername || 'เจ้าหน้าที่ห้องสมุด'
+          })
+        }
+      );
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถแก้ไขรายการค่าปรับได้', 'error');
+        return;
+      }
+      setMemberAccounts(data.accounts || []);
+      setFineBalance(Number(data.fineBalance || 0));
+      setEditingAccountTx(null);
+      window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
+      showNotice(`แก้ไขรายการค่าปรับ #${editingAccountTx.transid} เรียบร้อยแล้ว`);
+      await fetchMembersAndMeta();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการแก้ไขรายการค่าปรับ', 'error');
+    } finally {
+      setIsSavingEditTx(false);
+    }
+  };
+
+  const handleConfirmDeleteAccountTx = async () => {
+    if (!selectedMember || !deletingAccountTx) return;
+    setIsDeletingAccountTx(true);
+    try {
+      const res = await fetch(
+        `/api/members/${selectedMember.mbrid}/account/${deletingAccountTx.transid}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถลบรายการค่าปรับได้', 'error');
+        return;
+      }
+      const deletedId = deletingAccountTx.transid;
+      setMemberAccounts(data.accounts || []);
+      setFineBalance(Number(data.fineBalance || 0));
+      setDeletingAccountTx(null);
+      window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
+      showNotice(`ลบรายการค่าปรับ #${deletedId} เรียบร้อยแล้ว`);
+      await fetchMembersAndMeta();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการลบรายการค่าปรับ', 'error');
+    } finally {
+      setIsDeletingAccountTx(false);
+    }
+  };
+
+  // Create new member
+  const handleCreateMember = async (e: React.FormEvent, openAfter = true) => {
+    e.preventDefault();
+    if (!addForm.barcode_nmbr.trim() || !addForm.first_name.trim()) {
+      showNotice('กรุณากรอกรหัสสมาชิก/บาร์โค้ด และชื่อจริง', 'error');
+      return;
+    }
+    setIsCreatingMember(true);
+    try {
+      const res = await fetch('/api/members', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(addForm)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถเพิ่มสมาชิกได้', 'error');
+        return;
+      }
+      showNotice(`เพิ่มสมาชิก "${getMemberFullName(data.member)}" (รหัส ${data.member.barcode_nmbr}) เรียบร้อยแล้ว`);
+      await fetchMembersAndMeta();
+      setAddForm(prev => ({
+        ...prev,
+        barcode_nmbr: '',
+        first_name: '',
+        last_name: '',
+        nickname: '',
+        home_phone: '',
+        work_phone: '',
+        email: '',
+        address: '',
+        username: '',
+        password: '',
+        nfc: '',
+        image_url: ''
+      }));
+      setAddUsernameManual(false);
+      setAddPasswordManual(false);
+      setShowAddPassword(false);
+      if (openAfter && data.member) {
+        await handleOpenMemberProfile(data.member);
+      }
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการเพิ่มสมาชิก', 'error');
+    } finally {
+      setIsCreatingMember(false);
+    }
+  };
+
+  // Return scan in circ_return
+  const handleReturnScanSubmit = async (codeOverride?: string) => {
+    const code = (codeOverride ?? returnScanCode).trim();
+    if (!code) return;
+    setIsReturningBook(true);
+    setLastReturnOutcome(null);
+    try {
+      let result: any;
+      if (onReturnBook) {
+        result = await onReturnBook(code);
+      } else {
+        const resp = await fetch('/api/books/return', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code, operatorUsername: currentOperatorUsername })
+        });
+        result = await resp.json();
+      }
+      setLastReturnOutcome(result);
+      if (result?.success) {
+        setReturnScanCode('');
+        showNotice(`คืนหนังสือ "${result.book?.title}" สำเร็จ${result.fineAmount > 0 ? ` (ค่าปรับ ${Number(result.fineAmount).toFixed(2)} บาท)` : ''}`);
+        await Promise.all([fetchMembersAndMeta(), fetchReturnCartLogs()]);
+        onBookDataChanged?.();
+      } else {
+        showNotice(result?.error || 'ไม่พบหรือหนังสือยังไม่ถูกยืม', 'error');
+      }
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการสแกนคืนหนังสือ', 'error');
+    } finally {
+      setIsReturningBook(false);
+    }
+  };
+
+  // Excel import parsing (mbr_import)
+  const handleDownloadMemberTemplate = async () => {
+    setIsDownloadingTemplate(true);
+    try {
+      const res = await fetch('/api/members/import-template', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          classOptions: systemClassOptions,
+          degreeOptions: systemDegreeOptions
+        })
+      });
+      if (!res.ok) {
+        throw new Error('ไม่สามารถดาวน์โหลดไฟล์ต้นแบบได้');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'แบบฟอร์มนำเข้าข้อมูลสมาชิก.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการสร้างไฟล์ต้นแบบ Excel', 'error');
+    } finally {
+      setIsDownloadingTemplate(false);
+    }
+  };
+
+  const handleMemberFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportFileName(file.name);
+    setImportResult(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rawJson: any[] = XLSX.utils.sheet_to_json(ws, { defval: '' });
+
+      const pick = (row: any, keys: string[]) => {
+        for (const k of keys) {
+          if (row[k] !== undefined && String(row[k]).trim() !== '') return String(row[k]).trim();
+        }
+        const rowKeys = Object.keys(row);
+        for (const rk of rowKeys) {
+          const low = rk.toLowerCase();
+          if (keys.some(k => low.includes(k.toLowerCase()))) {
+            const val = String(row[rk]).trim();
+            if (val) return val;
+          }
+        }
+        return '';
+      };
+
+      const mapped = rawJson
+        .map(r => ({
+          barcode_nmbr: pick(r, ['barcode_nmbr', 'รหัสสมาชิก', 'บาร์โค้ด', 'barcode']),
+          pre_name: pick(r, ['pre_name', 'คำนำหน้า']) || 'ไม่ระบุ',
+          first_name: pick(r, ['first_name', 'ชื่อจริง', 'ชื่อ']),
+          last_name: pick(r, ['last_name', 'นามสกุล']),
+          nickname: pick(r, ['nickname', 'ชื่อเล่น']),
+          sex: pick(r, ['sex', 'เพศ']),
+          age: pick(r, ['age', 'อายุ']),
+          class: pick(r, ['class', 'ประเภทสมาชิก']) || systemClassOptions[0] || 'นักเรียน',
+          degree: pick(r, ['degree', 'ระดับชั้น', 'ตำแหน่ง']),
+          home_phone: pick(r, ['home_phone', 'เบอร์โทร', 'โทรศัพท์']),
+          email: pick(r, ['email', 'อีเมล']),
+          address: pick(r, ['address', 'ที่อยู่']),
+          image_url: pick(r, ['image_url', 'ลิงก์รูปภาพ', 'รูปภาพ', 'url']),
+          password: pick(r, ['password', 'รหัสผ่าน', 'opac_password']),
+          nfc: pick(r, ['nfc', 'note', 'หมายเหตุ'])
+        }))
+        .filter(r => r.barcode_nmbr || r.first_name || r.last_name);
+
+      setImportRows(mapped);
+    } catch (err: any) {
+      showNotice(`ไม่สามารถอ่านไฟล์ได้: ${err?.message || 'รูปแบบไม่ถูกต้อง'}`, 'error');
+    }
+    e.target.value = '';
+  };
+
+  const handleConfirmMemberImport = async () => {
+    if (importRows.length === 0) return;
+    setIsImporting(true);
+    try {
+      const effectiveExpdate = importExpdate || addDaysYmd(365 * 3);
+      const payloadMembers = importRows.map(r => ({
+        ...r,
+        expdate: effectiveExpdate
+      }));
+      const res = await fetch('/api/members/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ members: payloadMembers, defaultExpdate: effectiveExpdate })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'นำเข้าข้อมูลสมาชิกไม่สำเร็จ', 'error');
+        return;
+      }
+      setImportResult(data);
+      showNotice(`นำเข้าสมาชิกสำเร็จ ${data.imported} รายการ (ข้าม/ไม่สำเร็จ ${data.failed} รายการ)`);
+      await fetchMembersAndMeta();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการนำเข้าสมาชิก', 'error');
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  // Image upload helper (Data URL)
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>, onDone: (dataUrl: string) => void) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') onDone(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Bulk status / degree update
+  const bulkFilteredMembers = useMemo(() => {
+    const q = bulkFilterQuery.trim().toLowerCase();
+    return members.filter(m => {
+      const mClass = getMemberDisplayClass(m);
+      if (bulkFilterClass !== 'ALL' && mClass !== bulkFilterClass) return false;
+      if (bulkFilterDegree !== 'ALL' && m.degree !== bulkFilterDegree) return false;
+      if (q) {
+        const hay = `${getMemberFullName(m)} ${m.barcode_nmbr} ${m.degree} ${m.academy} ${mClass}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [members, bulkFilterQuery, bulkFilterClass, bulkFilterDegree, getMemberDisplayClass]);
+
+  const handleApplyBulkStatusUpdate = async () => {
+    if (bulkSelectedIds.size === 0) {
+      showNotice('กรุณาเลือกสมาชิกที่ต้องการปรับสถานะ/ระดับชั้นอย่างน้อย 1 รายการ', 'error');
+      return;
+    }
+    const updates: Record<string, any> = {};
+    if (bulkNewDegree.trim()) updates.degree = bulkNewDegree.trim();
+    if (bulkNewActive !== '') updates.is_active = bulkNewActive;
+    if (bulkNewExpdate.trim()) updates.expdate = bulkNewExpdate.trim();
+
+    if (Object.keys(updates).length === 0) {
+      showNotice('กรุณาระบุข้อมูลที่ต้องการอัปเดตอย่างน้อย 1 ช่อง', 'error');
+      return;
+    }
+
+    setIsBulkSaving(true);
+    try {
+      const res = await fetch('/api/members/bulk-update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mbrids: Array.from(bulkSelectedIds), updates })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถปรับสถานะสมาชิกได้', 'error');
+        return;
+      }
+      showNotice(`อัปเดตสถานะ/ระดับชั้นสมาชิกจำนวน ${data.updatedCount} รายการเรียบร้อยแล้ว`);
+      setBulkSelectedIds(new Set());
+      await fetchMembersAndMeta();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการปรับสถานะ', 'error');
+    } finally {
+      setIsBulkSaving(false);
+    }
+  };
+
+  // Cancel membership view
+  const cancelFilteredMembers = useMemo(() => {
+    const q = cancelQuery.trim().toLowerCase();
+    return members.filter(m => {
+      if (!cancelShowInactive && m.is_active === 'N') return false;
+      if (cancelFilterDegree !== 'ALL' && m.degree !== cancelFilterDegree) return false;
+      if (q) {
+        const hay = `${getMemberFullName(m)} ${m.barcode_nmbr} ${m.degree} ${m.academy} ${getMemberDisplayClass(m)}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [members, cancelQuery, cancelFilterDegree, cancelShowInactive, getMemberDisplayClass]);
+
+  const handleBulkCancelMembers = async (targetActive: 'N' | 'Y') => {
+    if (cancelSelectedIds.size === 0) {
+      showNotice('กรุณาเลือกสมาชิกอย่างน้อย 1 รายการ', 'error');
+      return;
+    }
+    setIsCancelling(true);
+    try {
+      const updates: Record<string, any> = { is_active: targetActive };
+      if (targetActive === 'N') {
+        if (cancelNewDegree.trim()) updates.degree = cancelNewDegree.trim();
+        if (cancelNewClass.trim()) {
+          updates.class = cancelNewClass.trim();
+          const matched = systemClassItems.find(c => c.description === updates.class);
+          if (matched?.code) updates.classification = matched.code;
+        }
+      }
+      const res = await fetch('/api/members/bulk-update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mbrids: Array.from(cancelSelectedIds), updates })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ดำเนินการไม่สำเร็จ', 'error');
+        return;
+      }
+      showNotice(
+        targetActive === 'N'
+          ? `ยกเลิกการเป็นสมาชิกจำนวน ${data.updatedCount} รายการเรียบร้อยแล้ว`
+          : `เปิดใช้งานสมาชิกคืนจำนวน ${data.updatedCount} รายการเรียบร้อยแล้ว`
+      );
+      setCancelSelectedIds(new Set());
+      await fetchMembersAndMeta();
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาด', 'error');
+    } finally {
+      setIsCancelling(false);
+    }
+  };
+
+  // Print card filtered list
+  const cardFilteredMembers = useMemo(() => {
+    const q = cardSearch.trim().toLowerCase();
+    return members.filter(m => {
+      if (cardClassFilter !== 'ALL' && getMemberDisplayClass(m) !== cardClassFilter) return false;
+      if (q) {
+        const hay = `${getMemberFullName(m)} ${m.barcode_nmbr} ${m.degree} ${m.academy}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [members, cardSearch, cardClassFilter, getMemberDisplayClass]);
+
+  const membersToPrint = useMemo(() => {
+    if (selectedCardIds.size > 0) {
+      return members.filter(m => selectedCardIds.has(m.mbrid));
+    }
+    return cardFilteredMembers.slice(0, 12);
+  }, [members, selectedCardIds, cardFilteredMembers]);
+
+  // All members directory list (mbr_list)
+  const directoryMembers = useMemo(() => {
+    const q = listSearch.trim().toLowerCase();
+    const filtered = members.filter(m => {
+      if (listClassFilter !== 'ALL' && getMemberDisplayClass(m) !== listClassFilter) return false;
+      if (listStatusFilter !== 'ALL' && m.is_active !== listStatusFilter) return false;
+      if (q) {
+        const hay = `${getMemberFullName(m)} ${m.nickname || ''} ${m.barcode_nmbr} ${m.mbrid} ${m.degree} ${m.academy} ${m.home_phone || ''} ${getMemberDisplayClass(m)}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...filtered].sort((a, b) => {
+      if (listSortBy === 'barcode') return String(a.barcode_nmbr).localeCompare(String(b.barcode_nmbr));
+      if (listSortBy === 'name') return getMemberFullName(a).localeCompare(getMemberFullName(b), 'th');
+      if (listSortBy === 'loans') return Number(b.active_loans_count || 0) - Number(a.active_loans_count || 0);
+      if (listSortBy === 'fines') return Number(b.fine_balance || 0) - Number(a.fine_balance || 0);
+      return b.mbrid - a.mbrid;
+    });
+  }, [members, listSearch, listClassFilter, listStatusFilter, listSortBy, getMemberDisplayClass]);
+
+  const listTotalPages = Math.max(1, Math.ceil(directoryMembers.length / listPageSize));
+  const paginatedDirectoryMembers = useMemo(() => {
+    const start = (listPage - 1) * listPageSize;
+    return directoryMembers.slice(start, start + listPageSize);
+  }, [directoryMembers, listPage]);
+
+  const handleExportMembersExcel = () => {
+    const rows = directoryMembers.map((m, idx) => ({
+      'ลำดับ': idx + 1,
+      'mbrid': m.mbrid,
+      'รหัสสมาชิก': m.barcode_nmbr,
+      'คำนำหน้า': m.pre_name,
+      'ชื่อ': m.first_name,
+      'นามสกุล': m.last_name,
+      'ชื่อเล่น': m.nickname || '',
+      'ประเภทสมาชิก': getMemberDisplayClass(m),
+      'ระดับชั้น/ตำแหน่ง': m.degree,
+      'ห้อง/แผนก': m.academy,
+      'เบอร์โทร': m.home_phone || '',
+      'สถานะ': m.is_active === 'N' ? 'ยกเลิก (N)' : 'ใช้งานปกติ (Y)',
+      'กำลังยืม (เล่ม)': m.active_loans_count || 0,
+      'ค่าปรับค้างชำระ (บาท)': m.fine_balance || 0,
+      'วันหมดอายุ': m.expdate || ''
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Members');
+    XLSX.writeFile(wb, `รายชื่อสมาชิก_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  };
+
+  const handleOpenSelectedMembersPrintReport = async () => {
+    if (selectedListMemberIds.size === 0) {
+      showNotice('กรุณาเลือกสมาชิกอย่างน้อย 1 รายการก่อนสั่งพิมพ์', 'error');
+      return;
+    }
+    setIsLoadingMemberPrintReports(true);
+    try {
+      const res = await fetch('/api/members/print-report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mbrids: Array.from(selectedListMemberIds) })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showNotice(data.error || 'ไม่สามารถดึงข้อมูลรายงานสมาชิกได้', 'error');
+        return;
+      }
+      setMemberPrintReports(Array.isArray(data.reports) ? data.reports : []);
+      setShowMemberPrintPreview(true);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการสร้างเอกสารพิมพ์ข้อมูลสมาชิก', 'error');
+    } finally {
+      setIsLoadingMemberPrintReports(false);
+    }
+  };
+
+  // Checked-out books from catalog for circ_return quick list
+  const checkedOutBooks = useMemo(() => {
+    return books.filter(b => {
+      const st = String(b.status || '').trim();
+      return st.includes('ยืม') || biblioStatuses.some(s => s.code === 'out' && s.description === st);
+    });
+  }, [books, biblioStatuses]);
+
+  return (
+    <div className="space-y-5">
+      {/* Persistent Inline Notification */}
+      {notice && (
+        <div
+          className={`px-4 py-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 print:hidden ${
+            notice.type === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/70 text-rose-800 dark:text-rose-300'
+              : notice.type === 'info'
+              ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800/70 text-indigo-800 dark:text-indigo-300'
+              : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {notice.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            )}
+            <span>{notice.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="p-1 rounded hover:bg-black/5 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Selected Member Context Header Banner when viewing member-specific hidden tabs */}
+      {MEMBER_DETAIL_SUB_IDS.includes(activeSubItemId) && selectedMember && (
+        <div className="bg-slate-900 dark:bg-slate-700 text-white rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 print:hidden">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <MemberAvatar member={selectedMember} sizeClass="w-11 h-11" textClass="text-sm" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-base truncate">{getMemberFullName(selectedMember)}</span>
+                {selectedMember.nickname && (
+                  <span className="text-xs text-slate-300">({selectedMember.nickname})</span>
+                )}
+                <span
+                  className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                    selectedMember.is_active === 'N'
+                      ? 'bg-rose-500/20 text-rose-200 border border-rose-400/40'
+                      : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
+                  }`}
+                >
+                  {selectedMember.is_active === 'N' ? 'ยกเลิกการใช้งาน' : 'สมาชิกใช้งานปกติ'}
+                </span>
+              </div>
+              <div className="text-xs text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5 tabular-nums">
+                <span>รหัส: <strong className="text-white font-mono">{selectedMember.barcode_nmbr}</strong></span>
+                <span>·</span>
+                <span>{selectedMember.class || '-'}</span>
+                {selectedMember.degree && (
+                  <>
+                    <span>·</span>
+                    <span>{selectedMember.degree}</span>
+                  </>
+                )}
+                {selectedMember.academy && (
+                  <>
+                    <span>·</span>
+                    <span>ห้อง/แผนก: {selectedMember.academy}</span>
+                  </>
+                )}
+                <span>·</span>
+                <span>ยืมอยู่: <strong className="text-amber-300">{activeLoans.length}</strong> เล่ม</span>
+                <span>·</span>
+                <span>ค่าปรับค้างชำระ: <strong className={fineBalance > 0 ? 'text-rose-300' : 'text-emerald-300'}>฿{fineBalance.toFixed(2)}</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              onSelectMember(null);
+              onSelectSubItemId('mbr_search');
+            }}
+            className="px-3.5 py-1.5 bg-white/10 hover:bg-white/20 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shrink-0"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>ย้อนกลับหน้าค้นหา</span>
+          </button>
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 1: ค้นหาสมาชิก (mbr_search) - Styled like adm_search
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_search' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">ค้นหาสมาชิก (Member Search)</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                สืบค้นข้อมูลสมาชิกจากฐานข้อมูล Supabase (ทั้งหมด {members.length.toLocaleString('th-TH')} คน) · คลิกที่รายชื่อสมาชิกเพื่อยืมหนังสือ จัดการค่าปรับ หรือแก้ไขข้อมูล
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={fetchMembersAndMeta}
+                className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMembers ? 'animate-spin' : ''}`} />
+                <span>รีเฟรช</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectSubItemId('mbr_add')}
+                className="px-3.5 py-1.5 bg-[#5346e0] hover:bg-indigo-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>เพิ่มสมาชิกใหม่</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Box 1: ค้นหาสมาชิกจากบาร์โค้ด / รหัสสมาชิก */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50">
+              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                ค้นหาสมาชิกจากบาร์โค้ด / รหัสสมาชิก:
+              </h3>
+            </div>
+            <form onSubmit={handleBarcodeSearchSubmit} className="p-5 flex flex-wrap items-center gap-3">
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-200">รหัสสมาชิก / บาร์โค้ด:</label>
+              <input
+                type="text"
+                value={barcodeInput}
+                onChange={e => setBarcodeInput(e.target.value)}
+                placeholder="สแกนหรือพิมพ์รหัส เช่น 640506, 0155"
+                className="w-64 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm font-mono focus:outline-none focus:ring-1 focus:ring-red-500"
+              />
+              <button
+                type="submit"
+                className="px-6 py-1.5 bg-gradient-to-b from-[#f85032] to-[#e73827] hover:from-[#e73827] hover:to-[#d62818] text-white font-bold text-xs rounded-full border border-[#c62818] transition cursor-pointer"
+              >
+                ค้นหา / เปิดข้อมูลสมาชิก
+              </button>
+            </form>
+          </div>
+
+          {/* Box 2: ค้นหาสมาชิกโดย ค้นจากคำ */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50">
+              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                ค้นหาสมาชิกโดย ค้นจากคำ:
+              </h3>
+            </div>
+            <form
+              onSubmit={e => e.preventDefault()}
+              className="p-5 flex flex-wrap items-center gap-3"
+            >
+              <select
+                value={keywordField}
+                onChange={e => setKeywordField(e.target.value)}
+                className="px-3 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer min-w-[160px]"
+              >
+                <option value="all">ทุกฟิลด์ข้อมูล</option>
+                <option value="name">ชื่อ - นามสกุล</option>
+                <option value="nickname">ชื่อเล่น</option>
+                <option value="barcode">รหัสสมาชิก / บาร์โค้ด</option>
+                <option value="degree">ระดับชั้น / ห้อง</option>
+                <option value="phone">เบอร์โทรศัพท์</option>
+              </select>
+              <input
+                type="text"
+                value={keywordInput}
+                onChange={e => setKeywordInput(e.target.value)}
+                placeholder="พิมพ์ชื่อสมาชิก เช่น สมชาย, นาอิฟ, ป.6/3..."
+                className="w-full sm:w-80 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500"
+              />
+              <button
+                type="submit"
+                className="px-6 py-1.5 bg-gradient-to-b from-[#f85032] to-[#e73827] hover:from-[#e73827] hover:to-[#d62818] text-white font-bold text-xs rounded-full border border-[#c62818] transition cursor-pointer"
+              >
+                ค้นหา
+              </button>
+            </form>
+          </div>
+
+          {/* Box 3: [+] / [-] การค้นหาขั้นสูง */}
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              onClick={() => setIsAdvancedOpen(prev => !prev)}
+              className="text-base font-extrabold text-[#00008b] dark:text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer"
+            >
+              <span>{isAdvancedOpen ? '[-]' : '[+]'}</span>
+              <span>การค้นหาขั้นสูง</span>
+            </button>
+
+            {isAdvancedOpen && (
+              <div className="bg-white dark:bg-slate-900 p-5 border border-slate-200 dark:border-slate-700/80 rounded-xl space-y-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ประเภทสมาชิก:</label>
+                    <select
+                      value={advClass}
+                      onChange={e => setAdvClass(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-900"
+                    >
+                      <option value="ALL">ทุกประเภท</option>
+                      {allClassOptions.map(c => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ระดับชั้น / ตำแหน่ง:</label>
+                    <select
+                      value={advDegree}
+                      onChange={e => setAdvDegree(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-900"
+                    >
+                      <option value="ALL">ทุกระดับชั้น</option>
+                      {allDegreeOptions.map(d => (
+                        <option key={d} value={d}>{d}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ห้อง / แผนก:</label>
+                    <select
+                      value={advAcademy}
+                      onChange={e => setAdvAcademy(e.target.value)}
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-900"
+                    >
+                      <option value="ALL">ทุกห้อง/แผนก</option>
+                      {metaOptions.distinctAcademies.map(a => (
+                        <option key={a} value={a}>{a}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">สถานะสมาชิก:</label>
+                    <select
+                      value={advStatus}
+                      onChange={e => setAdvStatus(e.target.value as any)}
+                      className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-900"
+                    >
+                      <option value="ALL">ทุกสถานะ</option>
+                      <option value="Y">ใช้งานปกติ (Y)</option>
+                      <option value="N">ยกเลิก / พ้นสภาพ (N)</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-5 pt-1">
+                  <label className="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={advHasLoansOnly}
+                      onChange={e => setAdvHasLoansOnly(e.target.checked)}
+                    />
+                    <span>เฉพาะผู้ที่กำลังยืมหนังสืออยู่</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={advHasFinesOnly}
+                      onChange={e => setAdvHasFinesOnly(e.target.checked)}
+                    />
+                    <span>เฉพาะผู้ที่มีค่าปรับค้างชำระ</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdvClass('ALL');
+                      setAdvDegree('ALL');
+                      setAdvAcademy('ALL');
+                      setAdvStatus('ALL');
+                      setAdvHasLoansOnly(false);
+                      setAdvHasFinesOnly(false);
+                    }}
+                    className="ml-auto text-rose-600 dark:text-rose-400 hover:underline font-bold cursor-pointer"
+                  >
+                    ล้างเงื่อนไขขั้นสูง
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Search Results + Right Facet Filters (hidden until search criteria are entered) */}
+          {(Boolean(barcodeInput.trim()) ||
+            Boolean(keywordInput.trim()) ||
+            advClass !== 'ALL' ||
+            advDegree !== 'ALL' ||
+            advAcademy !== 'ALL' ||
+            advStatus !== 'ALL' ||
+            advHasLoansOnly ||
+            advHasFinesOnly ||
+            facetClass !== 'ALL' ||
+            facetDegree !== 'ALL' ||
+            facetStatus !== 'ALL') && (
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-700/80">
+            <div className="flex flex-col lg:flex-row gap-6">
+              {/* Left: Member Cards */}
+              <div className="flex-1 space-y-4">
+                <div className="flex flex-wrap items-center justify-between text-xs text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/60 px-4 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700/80 gap-2">
+                  <div className="tabular-nums">
+                    แสดงรายการที่{' '}
+                    <strong className="text-slate-900 dark:text-slate-100">
+                      {filteredSearchMembers.length > 0 ? (searchPage - 1) * searchPageSize + 1 : 0} -{' '}
+                      {Math.min(searchPage * searchPageSize, filteredSearchMembers.length)}
+                    </strong>{' '}
+                    จากทั้งหมด <strong className="text-slate-900 dark:text-slate-100">{filteredSearchMembers.length.toLocaleString('th-TH')}</strong> คน
+                  </div>
+
+                  {(barcodeInput || keywordInput || advClass !== 'ALL' || advDegree !== 'ALL' || advAcademy !== 'ALL' || advStatus !== 'ALL' || advHasLoansOnly || advHasFinesOnly || facetClass !== 'ALL' || facetDegree !== 'ALL' || facetStatus !== 'ALL') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBarcodeInput('');
+                        setKeywordInput('');
+                        setAdvClass('ALL');
+                        setAdvDegree('ALL');
+                        setAdvAcademy('ALL');
+                        setAdvStatus('ALL');
+                        setAdvHasLoansOnly(false);
+                        setAdvHasFinesOnly(false);
+                        setFacetClass('ALL');
+                        setFacetDegree('ALL');
+                        setFacetStatus('ALL');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/45 text-rose-700 dark:text-rose-300 font-bold rounded-md border border-rose-200 dark:border-rose-800/70 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>ล้างตัวกรองทั้งหมด</span>
+                    </button>
+                  )}
+                </div>
+
+                {loadError ? (
+                  <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 rounded-xl p-6 text-center text-rose-800 dark:text-rose-300 text-sm">
+                    <p className="font-bold">{loadError}</p>
+                    <button
+                      type="button"
+                      onClick={fetchMembersAndMeta}
+                      className="mt-3 px-4 py-1.5 bg-rose-600 text-white rounded-lg text-xs font-bold cursor-pointer"
+                    >
+                      ลองโหลดใหม่
+                    </button>
+                  </div>
+                ) : isLoadingMembers ? (
+                  <div className="space-y-3">
+                    {Array.from({ length: 4 }).map((_, i) => (
+                      <div key={i} className="h-28 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl animate-pulse" />
+                    ))}
+                  </div>
+                ) : filteredSearchMembers.length === 0 ? (
+                  <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-8 text-center space-y-2">
+                    <Users className="w-10 h-10 text-slate-300 mx-auto" />
+                    <div className="font-bold text-slate-800 dark:text-slate-100">ไม่พบรายชื่อสมาชิกที่ตรงกับเงื่อนไข</div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">ลองปรับคำค้นหาหรือล้างตัวกรองเพื่อแสดงสมาชิกทั้งหมด</p>
+                  </div>
+                ) : (
+                  <div className="space-y-3.5">
+                    {paginatedSearchMembers.map(m => (
+                      <div
+                        key={m.mbrid}
+                        onClick={() => handleOpenMemberProfile(m)}
+                        className="flex flex-col sm:flex-row items-stretch gap-4 cursor-pointer group"
+                      >
+                        <MemberAvatar member={m} sizeClass="w-24 sm:w-28 min-h-[112px]" textClass="text-2xl" />
+
+                        <div className="flex-1 bg-white dark:bg-slate-900 border-2 border-[#5b86e5] group-hover:border-[#36d1dc] rounded-2xl p-4 transition space-y-1.5 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-base font-bold text-slate-900 dark:text-slate-100 group-hover:text-[#2b5876] transition">
+                              {getMemberFullName(m)}
+                              {m.nickname ? <span className="text-sm font-normal text-slate-500 dark:text-slate-400 ml-2">({m.nickname})</span> : null}
+                            </h4>
+                            <span
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded ${
+                                m.is_active === 'N'
+                                  ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                              }`}
+                            >
+                              {m.is_active === 'N' ? 'ยกเลิกการใช้งาน' : 'ใช้งานปกติ'}
+                            </span>
+                          </div>
+
+                          <div className="text-slate-700 dark:text-slate-200 flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+                            <span>
+                              <strong className="text-slate-900 dark:text-slate-100">รหัสสมาชิก / บาร์โค้ด:</strong>{' '}
+                              <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">{m.barcode_nmbr}</span>
+                            </span>
+                            <span>
+                              <strong className="text-slate-900 dark:text-slate-100">ประเภท:</strong> {getMemberDisplayClass(m) || '-'}
+                            </span>
+                            <span>
+                              <strong className="text-slate-900 dark:text-slate-100">ระดับชั้น / ตำแหน่ง:</strong> {m.degree || '-'}
+                            </span>
+                            {m.academy && (
+                              <span>
+                                <strong className="text-slate-900 dark:text-slate-100">ห้อง/แผนก:</strong> {m.academy}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="text-slate-600 dark:text-slate-300 flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
+                            <span>
+                              <strong className="text-slate-800 dark:text-slate-100">โทรศัพท์:</strong> {m.home_phone || m.work_phone || '-'}
+                            </span>
+                            <span>
+                              <strong className="text-slate-800 dark:text-slate-100">วันหมดอายุบัตร:</strong> {formatThaiDate(m.expdate)}
+                            </span>
+                          </div>
+
+                          <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                            <div className="flex items-center gap-4">
+                              <span className={Number(m.active_loans_count || 0) > 0 ? 'font-bold text-amber-700 dark:text-amber-300' : 'text-slate-600 dark:text-slate-300'}>
+                                กำลังยืม: {m.active_loans_count || 0} เล่ม
+                              </span>
+                              <span className={Number(m.fine_balance || 0) > 0 ? 'font-bold text-rose-700 dark:text-rose-300' : 'text-slate-600 dark:text-slate-300'}>
+                                ค่าปรับค้างชำระ: ฿{Number(m.fine_balance || 0).toFixed(2)}
+                              </span>
+                            </div>
+                            <span className="text-indigo-700 dark:text-indigo-300 font-bold group-hover:underline flex items-center gap-1">
+                              <span>คลิกเพื่อดูข้อมูล / ยืม-คืน</span>
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {searchTotalPages > 1 && (
+                  <div className="flex flex-wrap items-center justify-between pt-3 border-t border-slate-200 dark:border-slate-700/80 text-xs gap-2 tabular-nums">
+                    <div className="text-slate-600 dark:text-slate-300">
+                      หน้า <strong className="text-slate-900 dark:text-slate-100">{searchPage}</strong> จาก <strong className="text-slate-900 dark:text-slate-100">{searchTotalPages}</strong>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={searchPage <= 1}
+                        onClick={() => setSearchPage(p => Math.max(1, p - 1))}
+                        className="px-3 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-40 cursor-pointer"
+                      >
+                        ก่อนหน้า
+                      </button>
+                      <button
+                        type="button"
+                        disabled={searchPage >= searchTotalPages}
+                        onClick={() => setSearchPage(p => Math.min(searchTotalPages, p + 1))}
+                        className="px-3 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-40 cursor-pointer"
+                      >
+                        ถัดไป
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Right: Facet Filters Accordion */}
+              <div className="w-full lg:w-72 shrink-0 space-y-3">
+                <div className="flex items-center justify-between bg-slate-900 dark:bg-slate-700 text-white px-3.5 py-2.5 rounded-lg">
+                  <span className="font-bold text-xs flex items-center gap-1.5">
+                    <ListFilter className="w-4 h-4 text-indigo-400" />
+                    <span>ตัวกรองค้นหาสมาชิก</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFacetClass('ALL');
+                      setFacetDegree('ALL');
+                      setFacetStatus('ALL');
+                    }}
+                    className="px-2 py-0.5 bg-white/20 hover:bg-white/30 text-white rounded text-[11px] font-semibold cursor-pointer"
+                  >
+                    ล้างตัวกรอง
+                  </button>
+                </div>
+
+                {/* Status Facet */}
+                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
+                  <div className="px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
+                    สถานะสมาชิก
+                  </div>
+                  <div className="p-2 text-xs space-y-1">
+                    {[
+                      { val: 'ALL', label: `ทั้งหมด (${members.length})` },
+                      { val: 'Y', label: `ใช้งานปกติ (${facetCounts.activeY})` },
+                      { val: 'N', label: `ยกเลิก / จบการศึกษา (${facetCounts.activeN})` }
+                    ].map(opt => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        onClick={() => setFacetStatus(opt.val as any)}
+                        className={`w-full text-left px-2.5 py-1.5 rounded cursor-pointer tabular-nums ${
+                          facetStatus === opt.val
+                            ? 'bg-[#5346e0] text-white font-bold'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Class Facet */}
+                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
+                  <div className="px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
+                    ประเภทสมาชิก
+                  </div>
+                  <div className="p-2 text-xs space-y-1 max-h-48 overflow-y-auto">
+                    <button
+                      type="button"
+                      onClick={() => setFacetClass('ALL')}
+                      className={`w-full text-left px-2.5 py-1.5 rounded cursor-pointer ${
+                        facetClass === 'ALL' ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                      }`}
+                    >
+                      ทุกประเภท
+                    </button>
+                    {facetCounts.classes.map(([cls, count]) => (
+                      <button
+                        key={cls}
+                        type="button"
+                        onClick={() => setFacetClass(facetClass === cls ? 'ALL' : cls)}
+                        className={`w-full text-left px-2.5 py-1.5 rounded flex items-center justify-between cursor-pointer tabular-nums ${
+                          facetClass === cls ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                        }`}
+                      >
+                        <span className="truncate">{cls}</span>
+                        <span className="opacity-75 text-[11px]">{count}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Degree Facet */}
+                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
+                  <div className="px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
+                    ระดับชั้น / ตำแหน่ง
+                  </div>
+                  <div className="p-2 text-xs space-y-1 max-h-56 overflow-y-auto">
+                    <button
+                      type="button"
+                      onClick={() => setFacetDegree('ALL')}
+                      className={`w-full text-left px-2.5 py-1.5 rounded cursor-pointer ${
+                        facetDegree === 'ALL' ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                      }`}
+                    >
+                      ทุกระดับชั้น
+                    </button>
+                    {facetCounts.degrees.map(([deg, count]) => (
+                      <button
+                        key={deg}
+                        type="button"
+                        onClick={() => setFacetDegree(facetDegree === deg ? 'ALL' : deg)}
+                        className={`w-full text-left px-2.5 py-1.5 rounded flex items-center justify-between cursor-pointer tabular-nums ${
+                          facetDegree === deg ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                        }`}
+                      >
+                        <span className="truncate">{deg}</span>
+                        <span className="opacity-75 text-[11px]">{count}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          )}
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 2: ข้อมูลสมาชิก + ยืมหนังสือ (mbr_info)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_info' && selectedMember && (
+        <>
+        <div className={`space-y-6 ${printSheetType !== 'none' ? 'print:hidden' : ''}`}>
+          {/* Fine alert if any */}
+          {fineBalance > 0 && (
+            <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700/80 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-rose-900 dark:text-rose-200 text-sm font-bold">
+                <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span className="tabular-nums">
+                  สมาชิกมียอดค่าปรับค้างชำระ ฿{fineBalance.toFixed(2)} — ไม่สามารถยืมหนังสือได้จนกว่าจะชำระค่าปรับ
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onSelectSubItemId('mbr_account')}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold cursor-pointer"
+              >
+                จัดการ / ชำระค่าปรับ
+              </button>
+            </div>
+          )}
+
+          {/* Member Details & Privilege Summary */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-5">
+            <div className="flex flex-col md:flex-row gap-5">
+              <MemberAvatar member={selectedMember} sizeClass="w-28 h-32" textClass="text-3xl" />
+
+              <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2 text-xs">
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">ชื่อ - นามสกุล:</span>{' '}
+                  <span className="font-bold text-slate-900 dark:text-slate-100 text-sm">{getMemberFullName(selectedMember)}</span>
+                  {selectedMember.nickname && <span className="text-slate-500 dark:text-slate-400 ml-1">({selectedMember.nickname})</span>}
+                </div>
+                <div className="tabular-nums">
+                  <span className="text-slate-500 dark:text-slate-400">รหัสสมาชิก / บาร์โค้ด:</span>{' '}
+                  <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">{selectedMember.barcode_nmbr}</span>
+                  <span className="text-slate-400 ml-2">(ID: {selectedMember.mbrid})</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">ประเภทสมาชิก:</span>{' '}
+                  <span className="font-semibold text-slate-900 dark:text-slate-100">{getMemberDisplayClass(selectedMember) || '-'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">ระดับชั้น / ห้อง:</span>{' '}
+                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                    {selectedMember.degree || '-'} {selectedMember.academy ? `(${selectedMember.academy})` : ''}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">โทรศัพท์:</span>{' '}
+                  <span className="font-mono text-slate-800 dark:text-slate-100">{selectedMember.home_phone || selectedMember.work_phone || '-'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">อีเมล:</span>{' '}
+                  <span className="text-slate-800 dark:text-slate-100">{selectedMember.email || '-'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">Note:</span>{' '}
+                  <span className="text-slate-800 dark:text-slate-100">{selectedMember.nfc && selectedMember.nfc !== '0' ? selectedMember.nfc : '-'}</span>
+                </div>
+                <div className="tabular-nums">
+                  <span className="text-slate-500 dark:text-slate-400">วันหมดอายุบัตร:</span>{' '}
+                  <span className="font-semibold text-slate-900 dark:text-slate-100">{formatThaiDate(selectedMember.expdate)}</span>
+                </div>
+
+                {memberPrivileges && (
+                  <div className="md:col-span-2 mt-2 pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-200 tabular-nums">
+                      <div className="flex flex-wrap gap-x-5 gap-y-1">
+                        <span>
+                          <strong>สิทธิพื้นฐาน:</strong> ยืมสูงสุด {memberPrivileges.checkoutLimit} เล่ม/ประเภท · {memberPrivileges.loanDays} วัน
+                        </span>
+                        <span>
+                          <strong>ยืมต่อได้:</strong> {memberPrivileges.renewalLimit} ครั้ง
+                        </span>
+                        <span>
+                          <strong>จองได้:</strong> {memberPrivileges.maxReservations} เล่ม/ประเภท
+                        </span>
+                        <span>
+                          <strong>ค่าปรับ:</strong> ฿{memberPrivileges.finePerDay.toFixed(2)}/วัน
+                        </span>
+                      </div>
+                      {privilegeMatrix.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPrivilegeMatrixTable(prev => !prev)}
+                          className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 hover:text-indigo-900 dark:hover:text-indigo-200 underline cursor-pointer"
+                        >
+                          {showPrivilegeMatrixTable
+                            ? 'ซ่อนตารางสิทธิแยกตามประเภททรัพยากร'
+                            : `ดูสิทธิแยกตามประเภททรัพยากร (${privilegeMatrix.length} ประเภท)`}
+                        </button>
+                      )}
+                    </div>
+
+                    {showPrivilegeMatrixTable && privilegeMatrix.length > 0 && (
+                      <div className="overflow-x-auto border border-slate-200 dark:border-slate-700/80 rounded-lg bg-slate-50/70 dark:bg-slate-800/60">
+                        <table className="w-full text-left border-collapse text-[11px] tabular-nums">
+                          <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-b border-slate-200 dark:border-slate-700/80">
+                            <tr>
+                              <th className="py-1.5 px-2.5">ประเภททรัพยากรสารสนเทศ</th>
+                              <th className="py-1.5 px-2.5 text-center">ยืมได้สูงสุด</th>
+                              <th className="py-1.5 px-2.5 text-center">ระยะเวลายืม</th>
+                              <th className="py-1.5 px-2.5 text-center">ค่าปรับ/วัน</th>
+                              <th className="py-1.5 px-2.5 text-center">ยืมต่อได้</th>
+                              <th className="py-1.5 px-2.5 text-center">จองได้สูงสุด</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700/80 bg-white dark:bg-slate-900">
+                            {privilegeMatrix.map(rule => {
+                              const blocked = rule.checkoutLimit <= 0 || rule.loanDays <= 0;
+                              return (
+                                <tr key={rule.material_cd} className={blocked ? 'bg-rose-50/50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300' : ''}>
+                                  <td className="py-1.5 px-2.5 font-semibold text-slate-800 dark:text-slate-100">
+                                    {rule.resourceType}
+                                    {blocked && (
+                                      <span className="ml-1.5 text-[10px] font-bold text-rose-600 dark:text-rose-400">(งดยืมออก)</span>
+                                    )}
+                                  </td>
+                                  <td className="py-1.5 px-2.5 text-center font-bold">{rule.checkoutLimit} เล่ม</td>
+                                  <td className="py-1.5 px-2.5 text-center">{rule.loanDays} วัน</td>
+                                  <td className="py-1.5 px-2.5 text-center">฿{rule.finePerDay.toFixed(2)}</td>
+                                  <td className="py-1.5 px-2.5 text-center">{rule.renewalLimit} ครั้ง</td>
+                                  <td className="py-1.5 px-2.5 text-center">{rule.maxReservations} เล่ม</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Checkout Form */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50 flex items-center justify-between flex-wrap gap-2">
+              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                <Barcode className="w-4 h-4 text-emerald-700 dark:text-emerald-300" />
+                <span>ยืมทรัพยากรสารสนเทศ (Check Out)</span>
+              </h3>
+              {matchedCheckoutRule ? (
+                <span
+                  className={`text-xs font-bold tabular-nums ${
+                    matchedCheckoutRule.checkoutLimit <= 0 ||
+                    matchedCheckoutRule.loanDays <= 0 ||
+                    sameTypeActiveLoansCount >= matchedCheckoutRule.checkoutLimit
+                      ? 'text-rose-700 dark:text-rose-300'
+                      : 'text-emerald-800 dark:text-emerald-300'
+                  }`}
+                >
+                  [{matchedCheckoutRule.resourceType}] ยืมอยู่ {sameTypeActiveLoansCount} / {matchedCheckoutRule.checkoutLimit} เล่ม ·{' '}
+                  {matchedCheckoutRule.loanDays} วัน · ค่าปรับ ฿{matchedCheckoutRule.finePerDay.toFixed(2)}/วัน
+                </span>
+              ) : (
+                memberPrivileges && (
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+                    กำลังยืมทั้งหมด {activeLoans.length} เล่ม (สิทธิยืมตรวจสอบตามประเภททรัพยากร)
+                  </span>
+                )
+              )}
+            </div>
+
+            <form onSubmit={handleCheckoutToMember} className="p-5 space-y-4 text-xs">
+              {matchedCheckoutBook && matchedCheckoutRule && (
+                <div
+                  className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    matchedCheckoutRule.checkoutLimit <= 0 || matchedCheckoutRule.loanDays <= 0
+                      ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/80 text-rose-900 dark:text-rose-200'
+                      : sameTypeActiveLoansCount >= matchedCheckoutRule.checkoutLimit
+                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/80 text-amber-900 dark:text-amber-200'
+                      : 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800/70 text-indigo-950 dark:text-indigo-200'
+                  }`}
+                >
+                  <div>
+                    <span className="font-bold">{matchedCheckoutBook.title}</span>{' '}
+                    <span className="text-slate-600 dark:text-slate-300">
+                      (ประเภท: {matchedCheckoutRule.resourceType})
+                    </span>
+                    {(matchedCheckoutRule.checkoutLimit <= 0 || matchedCheckoutRule.loanDays <= 0) && (
+                      <div className="font-bold text-rose-700 dark:text-rose-300 mt-0.5">
+                        ไม่อนุญาตให้สมาชิกประเภท "{getMemberDisplayClass(selectedMember)}" ยืมทรัพยากรประเภทนี้ (งดยืมออก)
+                      </div>
+                    )}
+                    {matchedCheckoutRule.checkoutLimit > 0 &&
+                      sameTypeActiveLoansCount >= matchedCheckoutRule.checkoutLimit && (
+                        <div className="font-bold text-amber-800 dark:text-amber-300 mt-0.5">
+                          สมาชิกยืมทรัพยากรประเภท "{matchedCheckoutRule.resourceType}" ครบโควตาแล้ว ({sameTypeActiveLoansCount}/{matchedCheckoutRule.checkoutLimit} เล่ม)
+                        </div>
+                      )}
+                  </div>
+                  <span className="font-mono font-bold tabular-nums">
+                    ยืมต่อ {matchedCheckoutRule.renewalLimit} ครั้ง · จอง {matchedCheckoutRule.maxReservations} เล่ม
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                <div className="md:col-span-7 space-y-1">
+                  <label className="font-bold text-slate-700 dark:text-slate-200 block">
+                    สแกนบาร์โค้ด / เลขทะเบียนหนังสือ:
+                  </label>
+                  <input
+                    ref={checkoutBarcodeInputRef}
+                    autoFocus
+                    type="text"
+                    value={checkoutBookCode}
+                    onChange={e => setCheckoutBookCode(e.target.value)}
+                    placeholder="สแกนบาร์โค้ดหรือพิมพ์เลขทะเบียน เช่น 0000002546"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+
+                <div className="md:col-span-3 space-y-1">
+                  <label className="font-bold text-slate-700 dark:text-slate-200 block">วันกำหนดส่งคืน:</label>
+                  <input
+                    type="date"
+                    value={checkoutDueDate}
+                    onChange={e => {
+                      setCheckoutDueDate(e.target.value);
+                      setCheckoutDueDateManual(true);
+                    }}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+
+                <div className="md:col-span-2">
+                  <button
+                    type="submit"
+                    disabled={
+                      isCheckingOut ||
+                      fineBalance > 0 ||
+                      selectedMember.is_active === 'N' ||
+                      Boolean(
+                        matchedCheckoutRule &&
+                          (matchedCheckoutRule.checkoutLimit <= 0 || matchedCheckoutRule.loanDays <= 0)
+                      )
+                    }
+                    title={fineBalance > 0 ? 'ไม่สามารถยืมได้จนกว่าจะชำระค่าปรับ' : undefined}
+                    className="w-full py-2 px-4 bg-[#5346e0] hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-lg transition cursor-pointer"
+                  >
+                    {isCheckingOut ? 'กำลังบันทึก...' : 'บันทึกยืมออก'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Optional quick book search picker */}
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                <label className="font-semibold text-slate-600 dark:text-slate-300 block mb-1">
+                  หรือค้นหาจากชื่อเรื่องเพื่อเลือกเลขทะเบียน:
+                </label>
+                <input
+                  type="text"
+                  value={bookSearchPick}
+                  onChange={e => setBookSearchPick(e.target.value)}
+                  placeholder="พิมพ์ชื่อหนังสือหรือชื่อผู้แต่ง..."
+                  className="w-full md:w-96 px-3 py-1.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-600 rounded-lg text-xs"
+                />
+                {availableBookMatches.length > 0 && (
+                  <div className="mt-2 border border-slate-200 dark:border-slate-700/80 rounded-lg divide-y divide-slate-100 dark:divide-slate-800 max-h-44 overflow-y-auto bg-white dark:bg-slate-900">
+                    {availableBookMatches.map(b => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => {
+                          setCheckoutBookCode(b.accession_no || b.barcode || b.id);
+                          setCheckoutDueDateManual(false);
+                          setBookSearchPick('');
+                          setTimeout(() => checkoutBarcodeInputRef.current?.focus(), 40);
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 flex items-center justify-between gap-3 cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 dark:text-slate-100 truncate">{b.title}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {b.author || '-'} · {b.call_number || '-'} · {b.resource_type || 'หนังสือทั่วไป (000-900)'}
+                          </div>
+                        </div>
+                        <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300 shrink-0 tabular-nums">
+                          {b.accession_no || b.barcode}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </form>
+          </div>
+
+          {/* Currently Checked Out Books Table */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                รายการหนังสือที่กำลังยืมอยู่ ({activeLoans.length} เล่ม)
+              </h3>
+              <div className="flex items-center gap-2">
+                {memberDetailLoading && <span className="text-xs text-slate-500 dark:text-slate-400">กำลังโหลด...</span>}
+                <button
+                  type="button"
+                  disabled={activeLoans.length === 0}
+                  onClick={() => triggerPrintSheet('active_loans')}
+                  title="พิมพ์รายการยืมออก"
+                  className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-slate-800 dark:text-slate-100 hover:text-indigo-700 dark:hover:text-indigo-300 border border-slate-300 dark:border-slate-600 rounded-lg text-xs font-bold flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>พิมพ์รายการยืมออก</span>
+                </button>
+              </div>
+            </div>
+
+            {activeLoans.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                สมาชิกยังไม่มีรายการหนังสือที่กำลังยืมอยู่ในขณะนี้
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-2.5 px-3">เลขทะเบียน / บาร์โค้ด</th>
+                      <th className="py-2.5 px-3">ชื่อเรื่อง / ประเภททรัพยากร</th>
+                      <th className="py-2.5 px-3">สถานที่จัดเก็บ</th>
+                      <th className="py-2.5 px-3">วันที่ยืม</th>
+                      <th className="py-2.5 px-3">กำหนดส่งคืน</th>
+                      <th className="py-2.5 px-3">วันเกินกำหนด (ค่าปรับ)</th>
+                      <th className="py-2.5 px-3">ผู้ให้บริการ</th>
+                      <th className="py-2.5 px-3 text-center">ยืมต่อ</th>
+                      <th className="py-2.5 px-3 text-right">จัดการ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                    {activeLoans.map(b => {
+                      const overdue =
+                        typeof b.overdue_days === 'number' ? b.overdue_days : calcOverdueDays(b.due_date);
+                      const loanRule = resolveRuleForBook(b);
+                      const maxRenew = loanRule ? loanRule.renewalLimit : memberPrivileges?.renewalLimit ?? 3;
+                      const dailyRate =
+                        typeof b.daily_rate === 'number'
+                          ? b.daily_rate
+                          : loanRule?.finePerDay ?? Number(b.fine_per_day ?? memberPrivileges?.finePerDay ?? 1);
+                      const estFine =
+                        typeof b.estimated_fine === 'number'
+                          ? b.estimated_fine
+                          : Number((overdue * dailyRate).toFixed(2));
+                      const renewCount = Number(b.renewal_count || 0);
+                      const renewExhausted = maxRenew <= 0 || renewCount >= maxRenew;
+                      const storageLocationText = b.storage_location || b.category || '-';
+                      const operatorDisplay =
+                        b.checked_out_by || currentOperatorDisplayName || currentOperatorUsername || '-';
+
+                      return (
+                        <tr key={b.id} className={overdue > 0 ? 'bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100/70 dark:hover:bg-rose-900/45' : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'}>
+                          <td className="py-2.5 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                            {b.accession_no || b.barcode}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold text-slate-900 dark:text-slate-100">{b.title}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {b.resource_type || loanRule?.resourceType || 'หนังสือทั่วไป (000-900)'}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{storageLocationText}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                            {formatThaiDate(b.checkout_date)}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span className={overdue > 0 ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-slate-700 dark:text-slate-200'}>
+                              {formatThaiDate(b.due_date)}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {overdue > 0 ? (
+                              <div>
+                                <div className="font-bold text-rose-600 dark:text-rose-400">
+                                  {overdue} วัน (฿{estFine.toFixed(2)})
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  ฿{dailyRate.toFixed(2)}/วัน
+                                </div>
+                              </div>
+                            ) : (
+                              <div>
+                                <div className="text-slate-600 dark:text-slate-300">0 วัน (฿0.00)</div>
+                                <div className="text-[10px] text-slate-400">
+                                  ฿{dailyRate.toFixed(2)}/วัน
+                                </div>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{operatorDisplay}</td>
+                          <td className="py-2.5 px-3 text-center font-mono">
+                            <span className={renewExhausted ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-slate-800 dark:text-slate-100'}>
+                              {renewCount} / {maxRenew}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                            <button
+                              type="button"
+                              disabled={renewExhausted}
+                              title={
+                                maxRenew <= 0
+                                  ? 'ไม่อนุญาตให้ยืมต่อทรัพยากรประเภทนี้'
+                                  : renewCount >= maxRenew
+                                  ? `ยืมต่อครบสิทธิ์แล้ว (${renewCount}/${maxRenew})`
+                                  : 'ต่ออายุการยืม'
+                              }
+                              onClick={() => handleRenewBook(b)}
+                              className="px-2.5 py-1 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/45 disabled:opacity-40 disabled:cursor-not-allowed text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/80 rounded font-bold cursor-pointer"
+                            >
+                              ยืมต่อ
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleReturnFromMemberProfile(b)}
+                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded font-bold cursor-pointer"
+                            >
+                              คืนหนังสือ
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Book Reservations / Holds Section (enforces max_reservations from checkout_privs) */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="bg-amber-50/70 dark:bg-amber-950/40 px-4 py-2.5 border-b border-amber-200 dark:border-amber-800/70 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                รายการจองทรัพยากรสารสนเทศ (Reservations / Holds · {memberReservations.length} รายการ)
+              </h3>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                {matchedReserveRule && (
+                  <span
+                    className={`text-xs font-bold tabular-nums ${
+                      matchedReserveRule.maxReservations <= 0 ||
+                      sameTypeActiveHoldsCount >= matchedReserveRule.maxReservations
+                        ? 'text-rose-700 dark:text-rose-300'
+                        : 'text-amber-900 dark:text-amber-200'
+                    }`}
+                  >
+                    [{matchedReserveRule.resourceType}] จองอยู่ {sameTypeActiveHoldsCount} / {matchedReserveRule.maxReservations} เล่ม
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={memberReservations.length === 0}
+                  onClick={() => triggerPrintSheet('reservations')}
+                  title="พิมพ์รายการจองทรัพยากรสารสนเทศ"
+                  className="px-3 py-1 bg-white dark:bg-slate-900 hover:bg-amber-100 dark:hover:bg-amber-900/45 text-slate-800 dark:text-slate-100 border border-amber-300 dark:border-amber-700/80 rounded-lg text-xs font-bold flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>พิมพ์รายการจอง</span>
+                </button>
+              </div>
+            </div>
+
+            <form onSubmit={handleReserveBook} className="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3 text-xs">
+              <div className="flex flex-col sm:flex-row gap-2.5 items-end">
+                <div className="flex-1 w-full space-y-1">
+                  <label className="font-bold text-slate-700 dark:text-slate-200 block">
+                    สแกนบาร์โค้ด / เลขทะเบียนหนังสือที่ต้องการจอง:
+                  </label>
+                  <input
+                    type="text"
+                    value={reserveBookCode}
+                    onChange={e => setReserveBookCode(e.target.value)}
+                    placeholder="กรอกรหัสหนังสือหรือเลขทะเบียน เพื่อจองให้สมาชิก"
+                    className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+                <div className="flex-1 w-full space-y-1">
+                  <label className="font-semibold text-slate-600 dark:text-slate-300 block">หรือค้นหาจากชื่อเรื่อง:</label>
+                  <input
+                    type="text"
+                    value={reserveBookSearchPick}
+                    onChange={e => setReserveBookSearchPick(e.target.value)}
+                    placeholder="พิมพ์ชื่อเรื่องหนังสือ..."
+                    className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={
+                    isReservingBook ||
+                    selectedMember.is_active === 'N' ||
+                    Boolean(matchedReserveRule && matchedReserveRule.maxReservations <= 0)
+                  }
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold rounded-lg cursor-pointer shrink-0"
+                >
+                  {isReservingBook ? 'กำลังจอง...' : 'บันทึกการจอง'}
+                </button>
+              </div>
+
+              {reserveBookMatches.length > 0 && (
+                <div className="border border-slate-200 dark:border-slate-700/80 rounded-lg divide-y divide-slate-100 dark:divide-slate-800 max-h-40 overflow-y-auto bg-white dark:bg-slate-900">
+                  {reserveBookMatches.map(b => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      onClick={() => {
+                        setReserveBookCode(b.accession_no || b.barcode || b.id);
+                        setReserveBookSearchPick('');
+                      }}
+                      className="w-full text-left px-3 py-2 hover:bg-amber-50 dark:hover:bg-amber-950/40 flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 dark:text-slate-100 truncate">{b.title}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {b.resource_type || '-'} · สถานะ: {b.status}
+                        </div>
+                      </div>
+                      <span className="font-mono font-bold text-amber-700 dark:text-amber-300 shrink-0 tabular-nums">
+                        {b.accession_no || b.barcode}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </form>
+
+            {memberReservations.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                สมาชิกยังไม่มีรายการจองหนังสือในขณะนี้
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-2 px-3">เลขทะเบียน</th>
+                      <th className="py-2 px-3">ชื่อเรื่อง / ประเภททรัพยากร</th>
+                      <th className="py-2 px-3">สถานะหนังสือ</th>
+                      <th className="py-2 px-3">กำหนดส่งคืน</th>
+                      <th className="py-2 px-3">วันที่จอง</th>
+                      <th className="py-2 px-3">กำหนดรับหนังสือ</th>
+                      <th className="py-2 px-3 text-right">จัดการ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                    {memberReservations.map(resItem => {
+                      const reservedBook =
+                        books.find(b => String(b.id) === String(resItem.book_id)) ||
+                        findBookByCodeInput(resItem.barcode);
+                      const isBookCurrentlyBorrowed =
+                        Boolean(resItem.is_checked_out) ||
+                        Boolean(reservedBook && isCheckedOutStatus(reservedBook.status, biblioStatuses)) ||
+                        activeLoans.some(a => String(a.id) === String(resItem.book_id));
+                      const bookStatusDisplay = resolveBiblioStatusDescription(
+                        resItem.book_status || reservedBook?.status,
+                        biblioStatuses
+                      );
+                      const bookAvailable = isAvailableBiblioStatus(bookStatusDisplay, biblioStatuses);
+                      const bookDueRaw =
+                        resItem.book_due_date ||
+                        (isBookCurrentlyBorrowed ? reservedBook?.due_date : '') ||
+                        '';
+                      const isBlockedByFine = fineBalance > 0;
+
+                      return (
+                        <tr key={resItem.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                          <td className="py-2 px-3 font-mono font-bold text-amber-800 dark:text-amber-300">{resItem.barcode}</td>
+                          <td className="py-2 px-3">
+                            <div className="font-bold text-slate-900 dark:text-slate-100">{resItem.title}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">{resItem.resource_type}</div>
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                isBookCurrentlyBorrowed
+                                  ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
+                                  : bookAvailable
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                                  : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70'
+                              }`}
+                            >
+                              {bookStatusDisplay}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                            {bookDueRaw ? formatThaiDate(bookDueRaw) : '-'}
+                          </td>
+                          <td className="py-2 px-3 text-slate-600 dark:text-slate-300">{formatThaiDateTime(resItem.reserved_at)}</td>
+                          <td className="py-2 px-3 font-semibold text-slate-800 dark:text-slate-100">{formatThaiDate(resItem.expires_at)}</td>
+                          <td className="py-2 px-3 text-right whitespace-nowrap space-x-1.5">
+                            <button
+                              type="button"
+                              disabled={
+                                isCheckingOut ||
+                                isBlockedByFine ||
+                                selectedMember.is_active === 'N' ||
+                                isBookCurrentlyBorrowed
+                              }
+                              title={
+                                isBlockedByFine
+                                  ? 'ไม่สามารถยืมได้จนกว่าจะชำระค่าปรับ'
+                                  : isBookCurrentlyBorrowed
+                                  ? 'ไม่สามารถยืมได้ เนื่องจากหนังสือมีสถานะถูกยืมอยู่'
+                                  : 'รับหนังสือ (ยืมออก)'
+                              }
+                              onClick={e => handleCheckoutToMember(e as any, resItem.barcode)}
+                              className="px-2.5 py-1 bg-[#5346e0] hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed text-white rounded font-bold cursor-pointer"
+                            >
+                              {isBookCurrentlyBorrowed ? 'กำลังถูกยืม' : 'รับหนังสือ (ยืมออก)'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCancelReservation(resItem.id, resItem.title)}
+                              className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-slate-200 dark:border-slate-700/80 rounded font-bold cursor-pointer"
+                            >
+                              ยกเลิกจอง
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Printable Sheet for Active Loans or Reservations */}
+        {printSheetType !== 'none' && (
+          <div className="hidden print:block p-6 text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-900 space-y-4">
+            <div className="flex items-start justify-between border-b-2 border-slate-800 pb-3">
+              <div>
+                <h1 className="text-lg font-bold">{libraryName}</h1>
+                <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                  {printSheetType === 'active_loans'
+                    ? 'ใบรายการยืมทรัพยากรสารสนเทศ (Active Loans Receipt)'
+                    : 'ใบรายการจองทรัพยากรสารสนเทศ (Reservations List)'}
+                </p>
+              </div>
+              <div className="text-right text-xs">
+                <div>วันที่พิมพ์: {new Date().toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric' })}</div>
+                <div>ผู้ให้บริการ: {currentOperatorDisplayName}</div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-600 rounded p-3">
+              <div><strong>ชื่อ - นามสกุล:</strong> {getMemberFullName(selectedMember)}</div>
+              <div><strong>รหัสสมาชิก / บาร์โค้ด:</strong> {selectedMember.barcode_nmbr} (ID: {selectedMember.mbrid})</div>
+              <div><strong>ประเภทสมาชิก:</strong> {getMemberDisplayClass(selectedMember) || '-'}</div>
+              <div><strong>ระดับชั้น / ห้อง:</strong> {selectedMember.degree || '-'} {selectedMember.academy ? `(${selectedMember.academy})` : ''}</div>
+            </div>
+
+            {printSheetType === 'active_loans' ? (
+              <table className="w-full text-left border-collapse border border-slate-400 text-xs">
+                <thead>
+                  <tr className="bg-slate-100 dark:bg-slate-800">
+                    <th className="border border-slate-400 py-1.5 px-2 text-center">#</th>
+                    <th className="border border-slate-400 py-1.5 px-2">เลขทะเบียน / บาร์โค้ด</th>
+                    <th className="border border-slate-400 py-1.5 px-2">ชื่อเรื่อง</th>
+                    <th className="border border-slate-400 py-1.5 px-2">สถานที่จัดเก็บ</th>
+                    <th className="border border-slate-400 py-1.5 px-2">วันที่ยืม</th>
+                    <th className="border border-slate-400 py-1.5 px-2">กำหนดส่งคืน</th>
+                    <th className="border border-slate-400 py-1.5 px-2 text-right">ค่าปรับประเมิน</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeLoans.map((b, idx) => {
+                    const overdue = typeof b.overdue_days === 'number' ? b.overdue_days : calcOverdueDays(b.due_date);
+                    const loanRule = resolveRuleForBook(b);
+                    const dailyRate = typeof b.daily_rate === 'number' ? b.daily_rate : loanRule?.finePerDay ?? Number(b.fine_per_day ?? memberPrivileges?.finePerDay ?? 1);
+                    const estFine = typeof b.estimated_fine === 'number' ? b.estimated_fine : Number((overdue * dailyRate).toFixed(2));
+                    return (
+                      <tr key={b.id}>
+                        <td className="border border-slate-400 py-1.5 px-2 text-center">{idx + 1}</td>
+                        <td className="border border-slate-400 py-1.5 px-2 font-mono">{b.accession_no || b.barcode}</td>
+                        <td className="border border-slate-400 py-1.5 px-2 font-semibold">{b.title}</td>
+                        <td className="border border-slate-400 py-1.5 px-2">{b.storage_location || b.category || '-'}</td>
+                        <td className="border border-slate-400 py-1.5 px-2">{formatThaiDate(b.checkout_date)}</td>
+                        <td className="border border-slate-400 py-1.5 px-2 font-semibold">{formatThaiDate(b.due_date)}</td>
+                        <td className="border border-slate-400 py-1.5 px-2 text-right">{overdue > 0 ? `฿${estFine.toFixed(2)} (${overdue} วัน)` : '-'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full text-left border-collapse border border-slate-400 text-xs">
+                <thead>
+                  <tr className="bg-slate-100 dark:bg-slate-800">
+                    <th className="border border-slate-400 py-1.5 px-2 text-center">#</th>
+                    <th className="border border-slate-400 py-1.5 px-2">เลขทะเบียน</th>
+                    <th className="border border-slate-400 py-1.5 px-2">ชื่อเรื่อง</th>
+                    <th className="border border-slate-400 py-1.5 px-2">สถานะหนังสือ</th>
+                    <th className="border border-slate-400 py-1.5 px-2">กำหนดส่งคืน</th>
+                    <th className="border border-slate-400 py-1.5 px-2">วันที่จอง</th>
+                    <th className="border border-slate-400 py-1.5 px-2">กำหนดรับหนังสือ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {memberReservations.map((r, idx) => {
+                    const reservedBook = books.find(b => String(b.id) === String(r.book_id)) || findBookByCodeInput(r.barcode);
+                    const bookStatusDisplay = resolveBiblioStatusDescription(r.book_status || reservedBook?.status, biblioStatuses);
+                    const dueRaw = r.book_due_date || reservedBook?.due_date || '';
+                    return (
+                      <tr key={r.id}>
+                        <td className="border border-slate-400 py-1.5 px-2 text-center">{idx + 1}</td>
+                        <td className="border border-slate-400 py-1.5 px-2 font-mono">{r.barcode}</td>
+                        <td className="border border-slate-400 py-1.5 px-2 font-semibold">{r.title}</td>
+                        <td className="border border-slate-400 py-1.5 px-2">{bookStatusDisplay}</td>
+                        <td className="border border-slate-400 py-1.5 px-2">{dueRaw ? formatThaiDate(dueRaw) : '-'}</td>
+                        <td className="border border-slate-400 py-1.5 px-2">{formatThaiDateTime(r.reserved_at)}</td>
+                        <td className="border border-slate-400 py-1.5 px-2 font-semibold">{formatThaiDate(r.expires_at)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+
+            <div className="pt-8 grid grid-cols-2 gap-8 text-xs text-center">
+              <div>
+                <div className="border-t border-slate-500 pt-1 max-w-[200px] mx-auto">ลายมือชื่อผู้ยืม / สมาชิก</div>
+              </div>
+              <div>
+                <div className="border-t border-slate-500 pt-1 max-w-[200px] mx-auto">ลายมือชื่อเจ้าหน้าที่ ({currentOperatorDisplayName})</div>
+              </div>
+            </div>
+          </div>
+        )}
+        </>
+      )}
+
+      {/* ====================================================================
+          VIEW 3: แก้ไขข้อมูลสมาชิก (mbr_edit)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_edit' && selectedMember && (
+        <form onSubmit={handleSaveEditMember} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+          <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-5 py-3 border-b border-[#d5e8e1] dark:border-emerald-900/50 flex items-center justify-between">
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+              แก้ไขข้อมูลสมาชิก: {getMemberFullName(selectedMember)}
+            </h2>
+            <span className="text-xs font-mono text-slate-600 dark:text-slate-300">mbrid: {selectedMember.mbrid}</span>
+          </div>
+
+          <div className="p-6 space-y-5 text-xs">
+            <div className="flex flex-wrap items-center gap-5 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <MemberAvatar member={{ ...selectedMember, ...editForm }} sizeClass="w-24 h-28" textClass="text-2xl" />
+              <div className="space-y-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 block">อัปโหลดรูปโปรไฟล์สมาชิก (หรือระบุ URL รูปภาพ):</label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={e => handlePhotoUpload(e, url => setEditForm(prev => ({ ...prev, image_url: url })))}
+                  className="text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:text-indigo-700 file:font-bold cursor-pointer"
+                />
+                <input
+                  type="text"
+                  value={editForm.image_url || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, image_url: e.target.value }))}
+                  placeholder="https://..."
+                  className="w-full sm:w-80 px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">* รหัสสมาชิก / บาร์โค้ด:</label>
+                <input
+                  type="text"
+                  required
+                  value={editForm.barcode_nmbr || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, barcode_nmbr: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">คำนำหน้า:</label>
+                <select
+                  value={editForm.pre_name || 'ไม่ระบุ'}
+                  onChange={e => setEditForm(prev => ({ ...prev, pre_name: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  {['เด็กชาย', 'เด็กหญิง', 'นาย', 'นางสาว', 'นาง', 'อ.', 'ดร.', 'ไม่ระบุ'].map(p => (
+                    <option key={p} value={p}>{p}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">* ชื่อจริง:</label>
+                <input
+                  type="text"
+                  required
+                  value={editForm.first_name || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, first_name: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">นามสกุล:</label>
+                <input
+                  type="text"
+                  value={editForm.last_name || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, last_name: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ชื่อเล่น:</label>
+                <input
+                  type="text"
+                  value={editForm.nickname || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, nickname: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">เพศ:</label>
+                <select
+                  value={editForm.sex || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, sex: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  <option value="">ไม่ระบุ</option>
+                  <option value="ชาย">ชาย</option>
+                  <option value="หญิง">หญิง</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">อายุ:</label>
+                <input
+                  type="text"
+                  value={editForm.age || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, age: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">สถานะการใช้งาน:</label>
+                <select
+                  value={editForm.is_active === 'N' ? 'N' : 'Y'}
+                  onChange={e => setEditForm(prev => ({ ...prev, is_active: e.target.value as 'Y' | 'N' }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-semibold"
+                >
+                  <option value="Y">ใช้งานปกติ (Y)</option>
+                  <option value="N">ยกเลิก / ระงับใช้งาน (N)</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ประเภทสมาชิก (class):</label>
+                <select
+                  value={editForm.class || getMemberDisplayClass(editForm)}
+                  onChange={e => {
+                    const selectedClass = e.target.value;
+                    const matched = systemClassItems.find(c => c.description === selectedClass);
+                    setEditForm(prev => ({
+                      ...prev,
+                      class: selectedClass,
+                      ...(matched?.code ? { classification: matched.code } : {})
+                    }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  <option value="">-- เลือกประเภทสมาชิก --</option>
+                  {systemClassOptions.map(cls => (
+                    <option key={cls} value={cls}>{cls}</option>
+                  ))}
+                  {(() => {
+                    const currentCls = editForm.class || getMemberDisplayClass(editForm);
+                    return currentCls && !systemClassOptions.includes(currentCls) ? (
+                      <option value={currentCls}>{currentCls}</option>
+                    ) : null;
+                  })()}
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ระดับชั้น / ตำแหน่ง (degree):</label>
+                <select
+                  value={editForm.degree || ''}
+                  onChange={e => {
+                    const degVal = e.target.value;
+                    const degCfg = systemDegreeItems.find(d => d.description === degVal);
+                    const mappedClass =
+                      degCfg?.mappedMemberType && systemClassOptions.includes(degCfg.mappedMemberType)
+                        ? degCfg.mappedMemberType
+                        : '';
+                    const matchedCls = mappedClass ? systemClassItems.find(c => c.description === mappedClass) : null;
+                    setEditForm(prev => ({
+                      ...prev,
+                      degree: degVal,
+                      ...(mappedClass && !prev.class
+                        ? { class: mappedClass, ...(matchedCls?.code ? { classification: matchedCls.code } : {}) }
+                        : {})
+                    }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  <option value="">-- เลือกระดับชั้น / ตำแหน่ง --</option>
+                  {systemDegreeOptions.map(deg => (
+                    <option key={deg} value={deg}>{deg}</option>
+                  ))}
+                  {editForm.degree && !systemDegreeOptions.includes(editForm.degree) && (
+                    <option value={editForm.degree}>{editForm.degree}</option>
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">โทรศัพท์มือถือ/บ้าน:</label>
+                <input
+                  type="text"
+                  value={editForm.home_phone || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, home_phone: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">อีเมล:</label>
+                <input
+                  type="email"
+                  value={editForm.email || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, email: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">วันหมดอายุบัตร:</label>
+                <input
+                  type="date"
+                  value={editForm.expdate ? String(editForm.expdate).slice(0, 10) : ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, expdate: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ชื่อผู้ใช้งาน (Username) OPAC:</label>
+                <input
+                  type="text"
+                  value={editForm.username || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, username: e.target.value }))}
+                  placeholder="อัตโนมัติจากชื่อจริง"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">รหัสผ่าน (Password) OPAC:</label>
+                <div className="relative">
+                  <input
+                    type={showEditPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={editForm.password || ''}
+                    onChange={e => setEditForm(prev => ({ ...prev, password: e.target.value }))}
+                    placeholder={selectedMember?.has_custom_password ? 'เว้นว่างหากใช้รหัสผ่านเดิม' : 'อัตโนมัติจากรหัสสมาชิก'}
+                    className="w-full pl-3 pr-9 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowEditPassword(prev => !prev)}
+                    title={showEditPassword ? 'ซ่อนรหัสผ่าน' : 'เปิดดูรหัสผ่าน'}
+                    aria-label={showEditPassword ? 'ซ่อนรหัสผ่าน' : 'เปิดดูรหัสผ่าน'}
+                    className="absolute inset-y-0 right-0 px-2.5 flex items-center text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                  >
+                    {showEditPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <div className="sm:col-span-2 lg:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">Note:</label>
+                <textarea
+                  rows={2}
+                  value={editForm.nfc || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, nfc: e.target.value }))}
+                  placeholder="บันทึกหมายเหตุเพิ่มเติมของสมาชิก (จัดเก็บในฟิลด์ nfc)"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-2 lg:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ที่อยู่:</label>
+                <textarea
+                  rows={2}
+                  value={editForm.address || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, address: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowEditPassword(false);
+                  onSelectSubItemId('mbr_info');
+                }}
+                className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold rounded-lg cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingEdit}
+                className="px-6 py-2 bg-[#5346e0] hover:bg-indigo-700 text-white font-bold rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {isSavingEdit ? 'กำลังบันทึก...' : 'บันทึกการเปลี่ยนแปลง'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* ====================================================================
+          VIEW 4: ลบรายการสมาชิก (mbr_delete)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_delete' && selectedMember && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-rose-200 dark:border-rose-800/70 p-6 space-y-5 max-w-2xl">
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 rounded-xl bg-rose-100 dark:bg-rose-900/45 text-rose-700 dark:text-rose-300 shrink-0">
+              <Trash2 className="w-6 h-6" />
+            </div>
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">ยืนยันการลบข้อมูลสมาชิก</h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                การลบสมาชิกจะลบข้อมูลออกจากตารางสมาชิกและประวัติการเงินค่าปรับอย่างถาวร หากต้องการเก็บประวัติแนะนำให้ใช้เมนู "ยกเลิกการเป็นสมาชิก" แทน
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl p-4 text-xs space-y-1.5">
+            <div><strong>ชื่อสมาชิก:</strong> {getMemberFullName(selectedMember)}</div>
+            <div><strong>รหัสสมาชิก / บาร์โค้ด:</strong> <span className="font-mono">{selectedMember.barcode_nmbr}</span> (ID: {selectedMember.mbrid})</div>
+            <div><strong>ระดับชั้น/ประเภท:</strong> {getMemberDisplayClass(selectedMember)} · {selectedMember.degree}</div>
+            <div className="tabular-nums">
+              <strong>หนังสือที่ยืมค้างอยู่:</strong>{' '}
+              <span className={activeLoans.length > 0 ? 'text-rose-700 dark:text-rose-300 font-bold' : ''}>{activeLoans.length} เล่ม</span>
+            </div>
+            <div className="tabular-nums">
+              <strong>ค่าปรับค้างชำระ:</strong>{' '}
+              <span className={fineBalance > 0 ? 'text-rose-700 dark:text-rose-300 font-bold' : ''}>฿{fineBalance.toFixed(2)}</span>
+            </div>
+          </div>
+
+          {activeLoans.length > 0 && (
+            <label className="flex items-center gap-2 text-xs text-rose-800 dark:text-rose-300 font-semibold bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 p-3 rounded-lg cursor-pointer">
+              <input
+                type="checkbox"
+                checked={forceDeleteWithLoans}
+                onChange={e => setForceDeleteWithLoans(e.target.checked)}
+              />
+              <span>ยืนยันบังคับลบแม้สมาชิกยังมีหนังสือค้างส่ง {activeLoans.length} เล่ม</span>
+            </label>
+          )}
+
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              disabled={isDeletingMember || (activeLoans.length > 0 && !forceDeleteWithLoans)}
+              onClick={handleConfirmDeleteMember}
+              className="px-5 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs rounded-lg cursor-pointer"
+            >
+              {isDeletingMember ? 'กำลังลบ...' : 'ยืนยันลบสมาชิกถาวร'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onSelectSubItemId('mbr_info')}
+              className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs rounded-lg cursor-pointer"
+            >
+              กลับไปข้อมูลสมาชิก
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 5: ค่าปรับ (mbr_account) - Supabase member_account
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_account' && selectedMember && (
+        <div className="space-y-5">
+          {/* KPI Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl p-4">
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">ยอดค่าปรับค้างชำระสุทธิ</div>
+              <div className={`text-2xl font-black mt-1 ${fineBalance > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                ฿{fineBalance.toFixed(2)}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl p-4">
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">รวมค่าปรับทั้งหมด</div>
+              <div className="text-2xl font-black text-slate-900 dark:text-slate-100 mt-1">
+                ฿{memberAccounts
+                  .filter(a => String(a.transaction_type_cd || '').startsWith('+') || Number(a.amount) > 0)
+                  .reduce((s, a) => s + Math.abs(Number(a.amount || 0)), 0)
+                  .toFixed(2)}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-xl p-4">
+              <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">ยอดชำระ / ยกเว้นแล้ว</div>
+              <div className="text-2xl font-black text-indigo-700 dark:text-indigo-300 mt-1">
+                ฿{memberAccounts
+                  .filter(a => !String(a.transaction_type_cd || '').startsWith('+') && Number(a.amount) < 0)
+                  .reduce((s, a) => s + Math.abs(Number(a.amount || 0)), 0)
+                  .toFixed(2)}
+              </div>
+            </div>
+          </div>
+
+          {/* Account Transaction Form */}
+          <form onSubmit={handleSubmitAccountTx} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">บันทึกรายการค่าปรับ / รับชำระเงิน (member_account)</h3>
+              {txType.toLowerCase() === '-p' && (
+                <span className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                  หมวดหมู่บัญชีรายรับอัตโนมัติ: <strong>ค่าปรับหนังสือ</strong>
+                </span>
+              )}
+            </div>
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end text-xs">
+              <div className="sm:col-span-3 space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-200 block">ประเภทรายการ:</label>
+                <select
+                  value={txType}
+                  onChange={e => setTxType(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-semibold"
+                >
+                  {transactionTypes.map(t => (
+                    <option key={t.code} value={t.code}>
+                      {t.description}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {txType.toLowerCase() === '-p' && (
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="font-bold text-slate-700 dark:text-slate-200 block">ช่องทางการชำระ:</label>
+                  <select
+                    value={txPaymentMethod}
+                    onChange={e => setTxPaymentMethod(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-semibold"
+                  >
+                    {(dbPaymentMethods.length > 0
+                      ? dbPaymentMethods
+                      : DEFAULT_PROCUREMENT_MASTER_SETTINGS.paymentMethods
+                    ).map(pm => (
+                      <option key={pm.id || pm.code} value={pm.code}>
+                        {pm.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className={txType.toLowerCase() === '-p' ? 'sm:col-span-2 space-y-1' : 'sm:col-span-3 space-y-1'}>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block">จำนวนเงิน (บาท):</label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    value={txAmount}
+                    onChange={e => setTxAmount(e.target.value)}
+                    placeholder="0.00"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono tabular-nums"
+                  />
+                  {fineBalance > 0 && txType.toLowerCase() === '-p' && (
+                    <button
+                      type="button"
+                      onClick={() => setTxAmount(fineBalance.toFixed(2))}
+                      className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70 rounded-lg font-bold whitespace-nowrap cursor-pointer"
+                    >
+                      เต็มยอด
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className={txType.toLowerCase() === '-p' ? 'sm:col-span-3 space-y-1' : 'sm:col-span-4 space-y-1'}>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block">รายละเอียด / หมายเหตุ:</label>
+                <input
+                  type="text"
+                  value={txDesc}
+                  onChange={e => setTxDesc(e.target.value)}
+                  placeholder={txType.toLowerCase() === '-p' ? 'เช่น ชำระแล้ว 10 บาท' : txType.startsWith('-') ? 'เช่น คืนก่อนกำหนด' : 'เช่น ค่าปรับหนังสือชำรุด'}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={isSubmittingTx}
+                  className="w-full py-2 px-4 bg-[#5346e0] hover:bg-indigo-700 text-white font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {isSubmittingTx ? 'บันทึก...' : 'บันทึกรายการ'}
+                </button>
+              </div>
+            </div>
+          </form>
+
+          {/* Account Ledger Table */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-700/80 font-bold text-sm text-slate-900 dark:text-slate-100">
+              ประวัติบัญชีค่าปรับ ({memberAccounts.length} รายการ)
+            </div>
+            {memberAccounts.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                ยังไม่มีประวัติรายการค่าปรับสำหรับสมาชิกนี้
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                {(() => {
+                  const ascRows = [...memberAccounts].sort((a, b) => Number(a.transid) - Number(b.transid));
+                  const runningBalanceMap = new Map<number, number>();
+                  let runningSum = 0;
+                  for (const row of ascRows) {
+                    runningSum = Number((runningSum + Number(row.amount || 0)).toFixed(2));
+                    runningBalanceMap.set(Number(row.transid), runningSum);
+                  }
+                  return (
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300">
+                        <tr>
+                          <th className="py-2.5 px-3">Trans ID</th>
+                          <th className="py-2.5 px-3">วันที่ / เวลา</th>
+                          <th className="py-2.5 px-3">ประเภท</th>
+                          <th className="py-2.5 px-3">รายละเอียด</th>
+                          <th className="py-2.5 px-3 text-right">จำนวนเงิน (บาท)</th>
+                          <th className="py-2.5 px-3 text-right">รวมค่าปรับทั้งหมด (บาท)</th>
+                          <th className="py-2.5 px-3 text-right">จัดการ</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                        {memberAccounts.map(acc => {
+                          const runningTotal = runningBalanceMap.get(Number(acc.transid)) ?? 0;
+                          const txCd = String(acc.transaction_type_cd || '').trim();
+                          const txLabel = resolveTxTypeDescription(txCd);
+                          const isDebit = txCd.startsWith('+') || Number(acc.amount) > 0;
+                          const isPayment = txCd.toLowerCase() === '-p';
+                          return (
+                            <tr key={`${acc.mbrid}_${acc.transid}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                              <td className="py-2.5 px-3 font-mono text-slate-500 dark:text-slate-400">#{acc.transid}</td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{formatThaiDateTime(acc.create_dt)}</td>
+                              <td className="py-2.5 px-3 font-bold">
+                                <span
+                                  className={
+                                    isDebit
+                                      ? 'text-rose-700 dark:text-rose-300'
+                                      : isPayment
+                                      ? 'text-emerald-700 dark:text-emerald-300'
+                                      : 'text-indigo-700 dark:text-indigo-300'
+                                  }
+                                >
+                                  {txLabel}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-800 dark:text-slate-100">{acc.description || '-'}</td>
+                              <td
+                                className={`py-2.5 px-3 text-right font-mono font-bold ${
+                                  Number(acc.amount) > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {Number(acc.amount) > 0 ? `+${Number(acc.amount).toFixed(2)}` : Number(acc.amount).toFixed(2)}
+                              </td>
+                              <td
+                                className={`py-2.5 px-3 text-right font-mono font-bold ${
+                                  runningTotal > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-700 dark:text-slate-200'
+                                }`}
+                              >
+                                ฿{runningTotal.toFixed(2)}
+                              </td>
+                              <td className="py-2.5 px-3 text-right">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditAccountTx(acc)}
+                                    className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-md cursor-pointer transition"
+                                    title="แก้ไขรายการนี้"
+                                    aria-label="แก้ไขรายการนี้"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeletingAccountTx(acc)}
+                                    className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md cursor-pointer transition"
+                                    title="ลบรายการนี้"
+                                    aria-label="ลบรายการนี้"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot className="bg-slate-50 dark:bg-slate-800/60 border-t-2 border-slate-200 dark:border-slate-700/80 font-bold tabular-nums">
+                        <tr>
+                          <td colSpan={4} className="py-2.5 px-3 text-right text-slate-700 dark:text-slate-200">
+                            รวมยอดค่าปรับค้างชำระสุทธิทั้งหมด:
+                          </td>
+                          <td colSpan={3} className={`py-2.5 px-3 text-right font-mono text-sm ${fineBalance > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                            ฿{fineBalance.toFixed(2)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
+
+          {/* MODAL: EDIT MEMBER ACCOUNT TRANSACTION */}
+          {editingAccountTx && (
+            <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-lg w-full shadow-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between">
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    แก้ไขรายการค่าปรับ / รับชำระเงิน (#{editingAccountTx.transid})
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setEditingAccountTx(null)}
+                    className="p-1 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <form onSubmit={handleSaveEditAccountTx} className="p-5 space-y-4 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">ประเภทรายการ:</label>
+                      <select
+                        value={editTxType}
+                        onChange={e => setEditTxType(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-semibold"
+                      >
+                        {transactionTypes.map(t => (
+                          <option key={t.code} value={t.code}>
+                            {t.description}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">จำนวนเงิน (บาท) *:</label>
+                      <input
+                        type="number"
+                        min="0.01"
+                        step="0.01"
+                        required
+                        value={editTxAmount}
+                        onChange={e => setEditTxAmount(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold"
+                      />
+                    </div>
+                  </div>
+
+                  {editTxType.toLowerCase() === '-p' && (
+                    <div>
+                      <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">ช่องทางการชำระ:</label>
+                      <select
+                        value={editTxPaymentMethod}
+                        onChange={e => setEditTxPaymentMethod(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-semibold"
+                      >
+                        {(dbPaymentMethods.length > 0
+                          ? dbPaymentMethods
+                          : DEFAULT_PROCUREMENT_MASTER_SETTINGS.paymentMethods
+                        ).map(pm => (
+                          <option key={pm.id || pm.code} value={pm.code}>
+                            {pm.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">รายละเอียด / หมายเหตุ:</label>
+                    <input
+                      type="text"
+                      value={editTxDesc}
+                      onChange={e => setEditTxDesc(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                    />
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700/80">
+                    <button
+                      type="button"
+                      onClick={() => setEditingAccountTx(null)}
+                      className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      ยกเลิก
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSavingEditTx}
+                      className="px-5 py-2 bg-[#5346e0] hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg font-bold cursor-pointer"
+                    >
+                      {isSavingEditTx ? 'กำลังบันทึก...' : 'บันทึกการแก้ไข'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* MODAL: CONFIRM DELETE MEMBER ACCOUNT TRANSACTION */}
+          {deletingAccountTx && (
+            <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 flex items-center justify-between">
+                  <h4 className="text-sm font-bold text-rose-900 dark:text-rose-200 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                    ยืนยันการลบรายการค่าปรับ (#{deletingAccountTx.transid})
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setDeletingAccountTx(null)}
+                    className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/45 text-rose-700 dark:text-rose-300 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="p-5 space-y-4 text-xs">
+                  <div className="p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl space-y-1">
+                    <div className="font-bold text-slate-900 dark:text-slate-100">
+                      {resolveTxTypeDescription(String(deletingAccountTx.transaction_type_cd || ''))}
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300">{deletingAccountTx.description || '-'}</div>
+                    <div className="font-mono font-bold text-rose-700 dark:text-rose-300 pt-1">
+                      จำนวนเงิน: ฿{Math.abs(Number(deletingAccountTx.amount || 0)).toFixed(2)}
+                    </div>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-300">
+                    เมื่อลบรายการนี้ ยอดค่าปรับค้างชำระสุทธิของสมาชิกจะถูกคำนวณใหม่ทันที (และหากเป็นรายการรับชำระเงิน ระบบจะลบรายการที่ซิงค์เข้ากระแสเงินสดให้ด้วย)
+                  </p>
+                  <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700/80">
+                    <button
+                      type="button"
+                      onClick={() => setDeletingAccountTx(null)}
+                      className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      ยกเลิก
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDeletingAccountTx}
+                      onClick={handleConfirmDeleteAccountTx}
+                      className="px-5 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg font-bold cursor-pointer"
+                    >
+                      {isDeletingAccountTx ? 'กำลังลบ...' : 'ยืนยันลบรายการ'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 6: ประวัติการยืม-คืน และประวัติการจอง (mbr_history)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_history' && selectedMember && (() => {
+        const loanHistoryRows = memberHistory.filter(
+          h => String(h.status_cd || '').trim().toLowerCase() !== 'hld'
+        );
+
+        const holdHistRows = memberHistory.filter(
+          h => String(h.status_cd || '').trim().toLowerCase() === 'hld'
+        );
+
+        const activeHoldRows = memberReservations.map(r => {
+          const matchedBook =
+            books.find(b => String(b.id) === String(r.book_id)) ||
+            findBookByCodeInput(r.barcode);
+          return {
+            key: `active_${r.id}`,
+            date: r.reserved_at,
+            isActive: true,
+            holdStatusLabel: 'กำลังจองอยู่',
+            holdStatusClass: 'bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800/70',
+            barcode: r.barcode,
+            title: r.title,
+            author: r.book_author || matchedBook?.author || '',
+            resourceType: r.resource_type,
+            storageLocation: r.storage_location || matchedBook?.storage_location || matchedBook?.category || '-',
+            bookStatus: resolveBiblioStatusDescription(r.book_status || matchedBook?.status, biblioStatuses),
+            expiresAt: r.expires_at,
+            operatorName: r.operator_name || '-',
+            copyid: r.copyid,
+            bookId: r.book_id
+          };
+        });
+
+        const pastHoldRows = holdHistRows
+          .filter(h => {
+            const hTime = new Date(h.status_begin_dt).getTime();
+            return !memberReservations.some(r => {
+              const sameCopy =
+                (r.copyid && Number(r.copyid) === Number(h.copyid)) ||
+                (r.book_id && h.book_id && r.book_id === h.book_id) ||
+                (r.barcode && h.book_barcode && r.barcode === h.book_barcode);
+              if (!sameCopy) return false;
+              const rTime = new Date(r.reserved_at).getTime();
+              if (Number.isNaN(hTime) || Number.isNaN(rTime)) return true;
+              return Math.abs(rTime - hTime) <= 120000;
+            });
+          })
+          .map((h, idx) => {
+            const matchedBook =
+              books.find(b => String(b.id) === String(h.book_id)) ||
+              findBookByCodeInput(h.book_barcode || '');
+            const hTime = new Date(h.status_begin_dt).getTime();
+            const wasPickedUp = memberHistory.some(other => {
+              const cd = String(other.status_cd || '').trim().toLowerCase();
+              if (cd !== 'out' || Number(other.copyid) !== Number(h.copyid)) return false;
+              const oTime = new Date(other.status_begin_dt).getTime();
+              return !Number.isNaN(hTime) && !Number.isNaN(oTime) && oTime >= hTime;
+            });
+            return {
+              key: `hist_${h.bibid}_${h.copyid}_${h.status_begin_dt}_${idx}`,
+              date: h.status_begin_dt,
+              isActive: false,
+              holdStatusLabel: wasPickedUp ? 'รับหนังสือแล้ว (ยืมออก)' : 'ยกเลิก / สิ้นสุดการจอง',
+              holdStatusClass: wasPickedUp
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700/80',
+              barcode: h.book_barcode || String(h.copyid),
+              title: h.book_title || `รายการทรัพยากร #${h.copyid}`,
+              author: h.book_author || '',
+              resourceType: h.resource_type || '-',
+              storageLocation: h.storage_location || matchedBook?.storage_location || matchedBook?.category || '-',
+              bookStatus: matchedBook ? resolveBiblioStatusDescription(matchedBook.status, biblioStatuses) : '-',
+              expiresAt: h.due_back_dt || '',
+              operatorName: h.operator_name || '-',
+              copyid: h.copyid,
+              bookId: h.book_id
+            };
+          });
+
+        const reservationHistoryRows = [...activeHoldRows, ...pastHoldRows].sort((a, b) => {
+          const ta = new Date(a.date || '').getTime() || 0;
+          const tb = new Date(b.date || '').getTime() || 0;
+          return tb - ta;
+        });
+
+        return (
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  {historySubTab === 'loans'
+                    ? `ประวัติการยืม-คืนทรัพยากรสารสนเทศ (${loanHistoryRows.length} รายการ)`
+                    : `ประวัติการจองทรัพยากรสารสนเทศ (${reservationHistoryRows.length} รายการ)`}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {historySubTab === 'loans'
+                    ? 'ดึงข้อมูลรายการยืม ยืมต่อ และส่งคืนจากตาราง biblio_status_hist ในฐานข้อมูล'
+                    : 'ดึงข้อมูลรายการจองปัจจุบันจากตาราง biblio_hold และประวัติการจองจากฐานข้อมูล'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadMemberDetail(selectedMember.mbrid)}
+                className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>รีเฟรช</span>
+              </button>
+            </div>
+
+            {/* Sub-tabs separating Borrow-Return History and Reservation History */}
+            <div className="px-5 pt-2.5 bg-slate-50/80 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setHistorySubTab('loans')}
+                className={`px-4 py-2 text-xs font-bold rounded-t-lg border border-b-0 transition-colors flex items-center gap-2 cursor-pointer ${
+                  historySubTab === 'loans'
+                    ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 border-slate-200 dark:border-slate-700/80 -mb-px pb-2.5 shadow-2xs'
+                    : 'bg-transparent text-slate-600 dark:text-slate-300 border-transparent hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-slate-800/80'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>ประวัติการยืม-คืน</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+                    historySubTab === 'loans' ? 'bg-indigo-100 dark:bg-indigo-900/45 text-indigo-700 dark:text-indigo-300' : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {loanHistoryRows.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setHistorySubTab('reservations')}
+                className={`px-4 py-2 text-xs font-bold rounded-t-lg border border-b-0 transition-colors flex items-center gap-2 cursor-pointer ${
+                  historySubTab === 'reservations'
+                    ? 'bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 border-slate-200 dark:border-slate-700/80 -mb-px pb-2.5 shadow-2xs'
+                    : 'bg-transparent text-slate-600 dark:text-slate-300 border-transparent hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-slate-800/80'
+                }`}
+              >
+                <Bookmark className="w-3.5 h-3.5" />
+                <span>ประวัติการจอง</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+                    historySubTab === 'reservations' ? 'bg-purple-100 dark:bg-purple-900/45 text-purple-700 dark:text-purple-300' : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {reservationHistoryRows.length}
+                </span>
+              </button>
+            </div>
+
+            {historySubTab === 'loans' ? (
+              loanHistoryRows.length === 0 ? (
+                <div className="p-10 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">
+                  <History className="w-10 h-10 text-slate-300 mx-auto" />
+                  <div className="font-bold text-slate-700 dark:text-slate-200">ยังไม่มีประวัติการยืม-คืนในฐานข้อมูล</div>
+                  <p>เมื่อมีการยืมหนังสือ ยืมต่อ หรือคืนหนังสือสำหรับสมาชิกนี้ ระบบจะบันทึกประวัติลงตาราง biblio_status_hist อัตโนมัติ</p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300">
+                      <tr>
+                        <th className="py-2.5 px-3">วัน/เวลาที่ทำรายการ</th>
+                        <th className="py-2.5 px-3">สถานะ</th>
+                        <th className="py-2.5 px-3">เลขทะเบียน / บาร์โค้ด</th>
+                        <th className="py-2.5 px-3">ชื่อทรัพยากรสารสนเทศ</th>
+                        <th className="py-2.5 px-3">สถานที่จัดเก็บ</th>
+                        <th className="py-2.5 px-3">กำหนดส่งคืน</th>
+                        <th className="py-2.5 px-3 text-center">ครั้งที่ยืมต่อ</th>
+                        <th className="py-2.5 px-3">ผู้ให้บริการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                      {loanHistoryRows.map((h, i) => {
+                        const code = String(h.status_cd || '').trim().toLowerCase();
+                        const statusLabel =
+                          h.status_description ||
+                          (code === 'rnw'
+                            ? 'ยืมต่อ'
+                            : resolveBiblioStatusDescription(code, biblioStatuses));
+                        const isCheckedOutOrRenew = code === 'out' || code === 'rnw';
+                        return (
+                          <tr key={`${h.bibid}_${h.copyid}_${h.status_begin_dt}_${i}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">{formatThaiDateTime(h.status_begin_dt)}</td>
+                            <td className="py-2.5 px-3 font-bold">
+                              <span
+                                className={
+                                  code === 'out'
+                                    ? 'text-amber-700 dark:text-amber-300'
+                                    : code === 'rnw'
+                                    ? 'text-indigo-700 dark:text-indigo-300'
+                                    : 'text-emerald-700 dark:text-emerald-300'
+                                }
+                              >
+                                {statusLabel} ({h.status_cd})
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-slate-800 dark:text-slate-100">{h.book_barcode || h.copyid}</td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-bold text-slate-900 dark:text-slate-100">{h.book_title}</div>
+                              {h.book_author && <div className="text-[11px] text-slate-500 dark:text-slate-400">{h.book_author}</div>}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{h.storage_location || '-'}</td>
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                              {isCheckedOutOrRenew && h.due_back_dt ? formatThaiDate(h.due_back_dt) : '-'}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono">{h.renewal_count || 0}</td>
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{h.operator_name || '-'}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : reservationHistoryRows.length === 0 ? (
+              <div className="p-10 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">
+                <Bookmark className="w-10 h-10 text-slate-300 mx-auto" />
+                <div className="font-bold text-slate-700 dark:text-slate-200">ยังไม่มีประวัติการจองทรัพยากรสารสนเทศ</div>
+                <p>เมื่อมีการจองทรัพยากรสารสนเทศสำหรับสมาชิกนี้ ระบบจะจัดเก็บข้อมูลการจองลงตาราง biblio_hold และแสดงในแท็บนี้</p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-2.5 px-3">วัน/เวลาที่จอง</th>
+                      <th className="py-2.5 px-3">สถานะการจอง</th>
+                      <th className="py-2.5 px-3">เลขทะเบียน / บาร์โค้ด</th>
+                      <th className="py-2.5 px-3">ชื่อทรัพยากรสารสนเทศ</th>
+                      <th className="py-2.5 px-3">สถานที่จัดเก็บ</th>
+                      <th className="py-2.5 px-3">สถานะหนังสือปัจจุบัน</th>
+                      <th className="py-2.5 px-3">กำหนดรับหนังสือ</th>
+                      <th className="py-2.5 px-3">ผู้ให้บริการ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                    {reservationHistoryRows.map(item => (
+                      <tr key={item.key} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                        <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">{formatThaiDateTime(item.date)}</td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${item.holdStatusClass}`}>
+                            {item.holdStatusLabel}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-bold text-amber-800 dark:text-amber-300">{item.barcode}</td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">{item.title}</div>
+                          {(item.author || item.resourceType) && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {[item.author, item.resourceType].filter(v => v && v !== '-').join(' · ')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{item.storageLocation || '-'}</td>
+                        <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">{item.bookStatus || '-'}</td>
+                        <td className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap">
+                          {item.expiresAt ? formatThaiDate(item.expiresAt) : '-'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{item.operatorName || '-'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* ====================================================================
+          VIEW 7: เพิ่มสมาชิกใหม่ (mbr_add)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_add' && (
+        <form onSubmit={e => handleCreateMember(e, true)} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+          <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-5 py-3 border-b border-[#d5e8e1] dark:border-emerald-900/50">
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <UserPlus className="w-5 h-5 text-emerald-700 dark:text-emerald-300" />
+              <span>เพิ่มสมาชิกใหม่ (Add New Member)</span>
+            </h2>
+          </div>
+
+          <div className="p-6 space-y-5 text-xs">
+            <div className="flex flex-wrap items-center gap-5 pb-4 border-b border-slate-100 dark:border-slate-800">
+              <MemberAvatar member={addForm} sizeClass="w-24 h-28" textClass="text-2xl" />
+              <div className="space-y-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 block">รูปภาพสมาชิก (ถ้ามี):</label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={e => handlePhotoUpload(e, url => setAddForm(prev => ({ ...prev, image_url: url })))}
+                  className="text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:text-indigo-700 file:font-bold cursor-pointer"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">* รหัสสมาชิก / บาร์โค้ด:</label>
+                <input
+                  type="text"
+                  required
+                  value={addForm.barcode_nmbr}
+                  onChange={e => {
+                    const val = e.target.value;
+                    setAddForm(prev => ({
+                      ...prev,
+                      barcode_nmbr: val,
+                      ...(addPasswordManual ? {} : { password: val.trim() })
+                    }));
+                  }}
+                  placeholder="เช่น 680101"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">คำนำหน้า:</label>
+                <select
+                  value={addForm.pre_name}
+                  onChange={e => setAddForm(prev => ({ ...prev, pre_name: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  {['เด็กชาย', 'เด็กหญิง', 'นาย', 'นางสาว', 'นาง', 'อ.', 'ดร.', 'ไม่ระบุ'].map(p => (
+                    <option key={p} value={p}>{p}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">* ชื่อจริง:</label>
+                <input
+                  type="text"
+                  required
+                  value={addForm.first_name}
+                  onChange={e => {
+                    const val = e.target.value;
+                    setAddForm(prev => ({
+                      ...prev,
+                      first_name: val,
+                      ...(addUsernameManual ? {} : { username: val.trim() })
+                    }));
+                  }}
+                  placeholder="ชื่อจริง"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">นามสกุล:</label>
+                <input
+                  type="text"
+                  value={addForm.last_name}
+                  onChange={e => setAddForm(prev => ({ ...prev, last_name: e.target.value }))}
+                  placeholder="นามสกุล"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ชื่อเล่น:</label>
+                <input
+                  type="text"
+                  value={addForm.nickname}
+                  onChange={e => setAddForm(prev => ({ ...prev, nickname: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">เพศ:</label>
+                <select
+                  value={addForm.sex}
+                  onChange={e => setAddForm(prev => ({ ...prev, sex: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  <option value="ชาย">ชาย</option>
+                  <option value="หญิง">หญิง</option>
+                  <option value="">ไม่ระบุ</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">อายุ:</label>
+                <input
+                  type="text"
+                  value={addForm.age}
+                  onChange={e => setAddForm(prev => ({ ...prev, age: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ประเภทสมาชิก (class):</label>
+                <select
+                  value={addForm.class}
+                  onChange={e => {
+                    const selectedClass = e.target.value;
+                    const matched = systemClassItems.find(c => c.description === selectedClass);
+                    const exp = matched?.durationDays ? addDaysYmd(matched.durationDays) : addForm.expdate;
+                    setAddForm(prev => ({
+                      ...prev,
+                      classification: matched?.code || prev.classification,
+                      class: selectedClass,
+                      workplace: selectedClass,
+                      expdate: exp
+                    }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  <option value="">-- เลือกประเภทสมาชิก --</option>
+                  {systemClassOptions.map(cls => (
+                    <option key={cls} value={cls}>{cls}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ระดับชั้น / ตำแหน่ง (degree):</label>
+                <select
+                  value={addForm.degree}
+                  onChange={e => {
+                    const selectedDeg = e.target.value;
+                    const degCfg = systemDegreeItems.find(d => d.description === selectedDeg);
+                    const mappedClass =
+                      degCfg?.mappedMemberType && systemClassOptions.includes(degCfg.mappedMemberType)
+                        ? degCfg.mappedMemberType
+                        : '';
+                    const matchedCls = mappedClass ? systemClassItems.find(c => c.description === mappedClass) : null;
+                    setAddForm(prev => ({
+                      ...prev,
+                      degree: selectedDeg,
+                      ...(mappedClass ? { class: mappedClass, workplace: mappedClass, ...(matchedCls?.code ? { classification: matchedCls.code } : {}) } : {}),
+                      ...(matchedCls?.durationDays ? { expdate: addDaysYmd(matchedCls.durationDays) } : {})
+                    }));
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  <option value="">-- เลือกระดับชั้น / ตำแหน่ง --</option>
+                  {systemDegreeOptions.map(deg => (
+                    <option key={deg} value={deg}>{deg}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">วันหมดอายุบัตร:</label>
+                <input
+                  type="date"
+                  value={addForm.expdate}
+                  onChange={e => setAddForm(prev => ({ ...prev, expdate: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">เบอร์โทรศัพท์:</label>
+                <input
+                  type="text"
+                  value={addForm.home_phone}
+                  onChange={e => setAddForm(prev => ({ ...prev, home_phone: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">อีเมล:</label>
+                <input
+                  type="email"
+                  value={addForm.email}
+                  onChange={e => setAddForm(prev => ({ ...prev, email: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ชื่อผู้ใช้งาน (Username) OPAC:</label>
+                <input
+                  type="text"
+                  value={addForm.username}
+                  onChange={e => {
+                    const val = e.target.value;
+                    setAddUsernameManual(val.trim().length > 0);
+                    setAddForm(prev => ({ ...prev, username: val }));
+                  }}
+                  placeholder="อัตโนมัติจากชื่อจริง"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">รหัสผ่าน (Password) OPAC:</label>
+                <div className="relative">
+                  <input
+                    type={showAddPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={addForm.password}
+                    onChange={e => {
+                      const val = e.target.value;
+                      setAddPasswordManual(val.trim().length > 0);
+                      setAddForm(prev => ({ ...prev, password: val }));
+                    }}
+                    placeholder="อัตโนมัติจากรหัสสมาชิก"
+                    className="w-full pl-3 pr-9 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAddPassword(prev => !prev)}
+                    title={showAddPassword ? 'ซ่อนรหัสผ่าน' : 'เปิดดูรหัสผ่าน'}
+                    aria-label={showAddPassword ? 'ซ่อนรหัสผ่าน' : 'เปิดดูรหัสผ่าน'}
+                    className="absolute inset-y-0 right-0 px-2.5 flex items-center text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                  >
+                    {showAddPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">Note:</label>
+                <input
+                  type="text"
+                  value={addForm.nfc}
+                  onChange={e => setAddForm(prev => ({ ...prev, nfc: e.target.value }))}
+                  placeholder="บันทึกหมายเหตุเพิ่มเติม (จัดเก็บในฟิลด์ nfc)"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">ที่อยู่:</label>
+                <input
+                  type="text"
+                  value={addForm.address}
+                  onChange={e => setAddForm(prev => ({ ...prev, address: e.target.value }))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={isCreatingMember}
+                onClick={e => handleCreateMember(e as any, false)}
+                className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold rounded-lg cursor-pointer"
+              >
+                บันทึกและเพิ่มคนถัดไป
+              </button>
+              <button
+                type="submit"
+                disabled={isCreatingMember}
+                className="px-6 py-2 bg-[#5346e0] hover:bg-indigo-700 text-white font-bold rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {isCreatingMember ? 'กำลังบันทึก...' : 'บันทึกและเปิดข้อมูลสมาชิก'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* ====================================================================
+          VIEW 8: คืนทรัพยากรสารสนเทศ (circ_return)
+         ==================================================================== */}
+      {activeSubItemId === 'circ_return' && (
+        <ReturnBookScanView
+          headingTitle="คืนทรัพยากรสารสนเทศ (Check In / Return)"
+          books={books}
+          biblioStatuses={biblioStatuses}
+          branchesList={branchesList}
+          gradesSuggestionsList={systemDegreeOptions}
+          currentOperatorUsername={currentOperatorUsername}
+          onReturnBook={onReturnBook}
+          onShelveReturnBooks={onShelveReturnBooks}
+          onQuickCheckoutBook={onQuickCheckoutBook}
+          onViewBookDetail={onOpenBookDetail}
+          onNotice={showNotice}
+          onRefreshData={async () => {
+            await Promise.all([fetchMembersAndMeta(), fetchReturnCartLogs()]);
+            onBookDataChanged?.();
+          }}
+        />
+      )}
+
+      {/* ====================================================================
+          VIEW 9: พิมพ์บัตรสมาชิก (mbr_print_card)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_print_card' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+            <div>
+              <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">พิมพ์บัตรสมาชิกห้องสมุด</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                เลือกสมาชิกที่ต้องการพิมพ์บัตรประจำตัวพร้อมบาร์โค้ด หรือพิมพ์ตัวอย่าง 12 รายการแรกได้ทันที
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="px-5 py-2 bg-[#5346e0] hover:bg-indigo-700 text-white font-bold text-xs rounded-lg flex items-center gap-2 cursor-pointer"
+            >
+              <Printer className="w-4 h-4" />
+              <span>สั่งพิมพ์บัตร ({membersToPrint.length} ใบ)</span>
+            </button>
+          </div>
+
+          {/* Selection Filter Table (hidden during print) */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-3 text-xs print:hidden">
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="text"
+                value={cardSearch}
+                onChange={e => setCardSearch(e.target.value)}
+                placeholder="ค้นหาชื่อหรือรหัสสมาชิก..."
+                className="w-64 px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg"
+              />
+              <select
+                value={cardClassFilter}
+                onChange={e => setCardClassFilter(e.target.value)}
+                className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+              >
+                <option value="ALL">ทุกประเภทสมาชิก</option>
+                {allClassOptions.map(c => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setSelectedCardIds(new Set(cardFilteredMembers.slice(0, 24).map(m => m.mbrid)))}
+                className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg font-semibold cursor-pointer"
+              >
+                เลือก 24 คนแรก
+              </button>
+              {selectedCardIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedCardIds(new Set())}
+                  className="px-3 py-1.5 text-rose-700 dark:text-rose-300 hover:underline font-bold cursor-pointer"
+                >
+                  ล้างที่เลือก ({selectedCardIds.size})
+                </button>
+              )}
+            </div>
+
+            <div className="max-h-44 overflow-y-auto border border-slate-200 dark:border-slate-700/80 rounded-lg divide-y divide-slate-100 dark:divide-slate-800">
+              {cardFilteredMembers.slice(0, 60).map(m => (
+                <label key={m.mbrid} className="flex items-center gap-3 px-3 py-1.5 hover:bg-slate-50 dark:hover:bg-slate-800/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={selectedCardIds.has(m.mbrid)}
+                    onChange={e => {
+                      setSelectedCardIds(prev => {
+                        const next = new Set(prev);
+                        if (e.target.checked) next.add(m.mbrid);
+                        else next.delete(m.mbrid);
+                        return next;
+                      });
+                    }}
+                  />
+                  <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300 w-20">{m.barcode_nmbr}</span>
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 flex-1">{getMemberFullName(m)}</span>
+                  <span className="text-slate-500 dark:text-slate-400">{m.degree || getMemberDisplayClass(m)}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* Printable Member Cards Grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 print:grid-cols-2">
+            {membersToPrint.map(m => (
+              <div
+                key={m.mbrid}
+                className="bg-white dark:bg-slate-900 border-2 border-slate-800 rounded-xl overflow-hidden break-inside-avoid"
+              >
+                <div className="bg-slate-900 dark:bg-slate-700 text-white px-4 py-2 flex items-center justify-between">
+                  <span className="font-bold text-xs tracking-wide">{libraryName}</span>
+                  <span className="text-[10px] text-amber-300 font-semibold">บัตรสมาชิกห้องสมุด</span>
+                </div>
+                <div className="p-3.5 flex items-center gap-3.5">
+                  <MemberAvatar member={m} sizeClass="w-16 h-20" textClass="text-lg" />
+                  <div className="flex-1 min-w-0 text-xs space-y-0.5">
+                    <div className="font-bold text-slate-900 dark:text-slate-100 text-sm truncate">{getMemberFullName(m)}</div>
+                    <div className="text-slate-600 dark:text-slate-300 truncate">ประเภท: {getMemberDisplayClass(m) || '-'}</div>
+                    <div className="text-slate-600 dark:text-slate-300 truncate">ระดับชั้น/ห้อง: {m.degree || m.academy || '-'}</div>
+                    <div className="text-slate-500 dark:text-slate-400 text-[11px] tabular-nums">
+                      หมดอายุ: {formatThaiDate(m.expdate)}
+                    </div>
+                  </div>
+                </div>
+                <div className="px-3.5 pb-2.5 pt-1 border-t border-slate-100 dark:border-slate-800 flex justify-center bg-slate-50 dark:bg-slate-800/60">
+                  <MiniBarcodeSvg code={m.barcode_nmbr || String(m.mbrid)} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 10: นำเข้าข้อมูลสมาชิก (mbr_import)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_import' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">นำเข้าข้อมูลสมาชิก (Excel / CSV)</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                อัปโหลดรายชื่อนักเรียน ครู หรือบุคลากรจากไฟล์ Excel / CSV เพื่อนำเข้าสู่ตาราง member ใน Supabase
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isDownloadingTemplate}
+              onClick={handleDownloadMemberTemplate}
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-4 h-4" />
+              <span>{isDownloadingTemplate ? 'กำลังสร้างไฟล์ต้นแบบ...' : 'ดาวน์โหลดไฟล์ต้นแบบ Excel'}</span>
+            </button>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="px-4 py-2 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/45 text-indigo-800 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70 rounded-lg font-bold cursor-pointer inline-flex items-center gap-2">
+                <Upload className="w-4 h-4" />
+                <span>เลือกไฟล์ Excel / CSV</span>
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  onChange={handleMemberFileUpload}
+                  className="hidden"
+                />
+              </label>
+
+              <div className="flex items-center gap-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg px-3 py-1.5">
+                <Calendar className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <label htmlFor="mbr-import-expdate" className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                  วันหมดอายุบัตร:
+                </label>
+                <input
+                  id="mbr-import-expdate"
+                  type="date"
+                  value={importExpdate}
+                  onChange={e => setImportExpdate(e.target.value)}
+                  className="px-2 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums"
+                />
+              </div>
+
+              {importFileName && (
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  ไฟล์ที่เลือก: <strong className="text-slate-900 dark:text-slate-100">{importFileName}</strong> ({importRows.length} แถว)
+                </span>
+              )}
+              {importRows.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isImporting}
+                  onClick={handleConfirmMemberImport}
+                  className="ml-auto px-5 py-2 bg-[#5346e0] hover:bg-indigo-700 text-white font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {isImporting ? 'กำลังนำเข้า...' : `ยืนยันนำเข้าสมาชิก (${importRows.length} รายการ)`}
+                </button>
+              )}
+            </div>
+
+            {importResult && (
+              <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-xl p-4 space-y-1 text-emerald-900 dark:text-emerald-200">
+                <div className="font-bold text-sm">ผลลัพธ์การนำเข้าข้อมูลสมาชิก</div>
+                <div className="tabular-nums">
+                  นำเข้าสำเร็จ <strong>{importResult.imported}</strong> รายการ · ข้ามรหัสซ้ำ <strong>{importResult.skipped}</strong> รายการ · ไม่สำเร็จ <strong>{importResult.failed}</strong> รายการ
+                </div>
+              </div>
+            )}
+
+            {importRows.length > 0 && (
+              <div className="overflow-x-auto border border-slate-200 dark:border-slate-700/80 rounded-lg">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200">
+                    <tr>
+                      <th className="py-2 px-3">#</th>
+                      <th className="py-2 px-3">รหัสสมาชิก</th>
+                      <th className="py-2 px-3">คำนำหน้า</th>
+                      <th className="py-2 px-3">ชื่อ - นามสกุล</th>
+                      <th className="py-2 px-3">ประเภทสมาชิก</th>
+                      <th className="py-2 px-3">ระดับชั้น / ตำแหน่ง</th>
+                      <th className="py-2 px-3">โทรศัพท์</th>
+                      <th className="py-2 px-3">Note</th>
+                      <th className="py-2 px-3">วันหมดอายุบัตร</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                    {importRows.slice(0, 100).map((r, i) => (
+                      <tr key={i} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                        <td className="py-2 px-3 font-mono text-slate-500 dark:text-slate-400">{i + 1}</td>
+                        <td className="py-2 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">{r.barcode_nmbr || '-'}</td>
+                        <td className="py-2 px-3">{r.pre_name}</td>
+                        <td className="py-2 px-3 font-bold text-slate-900 dark:text-slate-100">{r.first_name} {r.last_name}</td>
+                        <td className="py-2 px-3">{r.class}</td>
+                        <td className="py-2 px-3">{r.degree || '-'}</td>
+                        <td className="py-2 px-3 font-mono">{r.home_phone || '-'}</td>
+                        <td className="py-2 px-3">{r.nfc || '-'}</td>
+                        <td className="py-2 px-3 font-mono text-slate-700 dark:text-slate-200">{formatThaiDate(importExpdate)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 11: ปรับสถานะ/ระดับชั้น (mbr_bulk_status)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_bulk_status' && (
+        <div className="space-y-5">
+          <div>
+            <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">ปรับสถานะ / เลื่อนระดับชั้นสมาชิก</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              กรองรายชื่อสมาชิกตามชั้นเรียนเดิม เลือกสมาชิก แล้วปรับระดับชั้น/ตำแหน่ง สถานะการใช้งาน หรือวันหมดอายุบัตรแบบกลุ่มได้ทันที
+            </p>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-5 space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <input
+                type="text"
+                value={bulkFilterQuery}
+                onChange={e => setBulkFilterQuery(e.target.value)}
+                placeholder="ค้นหาชื่อ / รหัสสมาชิก..."
+                className="px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+              />
+              <select
+                value={bulkFilterClass}
+                onChange={e => setBulkFilterClass(e.target.value)}
+                className="px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+              >
+                <option value="ALL">ทุกประเภทสมาชิก</option>
+                {allClassOptions.map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+              <select
+                value={bulkFilterDegree}
+                onChange={e => setBulkFilterDegree(e.target.value)}
+                className="px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+              >
+                <option value="ALL">ทุกระดับชั้นเดิม</option>
+                {allDegreeOptions.map(d => <option key={d} value={d}>{d}</option>)}
+              </select>
+            </div>
+
+            {/* Bulk update target fields */}
+            <div className="bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/70 rounded-xl p-4 space-y-3">
+              <div className="font-bold text-indigo-950 dark:text-indigo-200">
+                กำหนดค่าใหม่ให้สมาชิกที่เลือก ({bulkSelectedIds.size} คน):
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-indigo-900 dark:text-indigo-200 mb-1">ระดับชั้น/ตำแหน่ง</label>
+                  <select
+                    value={bulkNewDegree}
+                    onChange={e => setBulkNewDegree(e.target.value)}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  >
+                    <option value="">-- ระดับชั้น/ตำแหน่ง (ไม่เปลี่ยน) --</option>
+                    {systemDegreeOptions.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-indigo-900 dark:text-indigo-200 mb-1">สถานะ</label>
+                  <select
+                    value={bulkNewActive}
+                    onChange={e => setBulkNewActive(e.target.value as any)}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  >
+                    <option value="">-- สถานะเดิม --</option>
+                    <option value="Y">ใช้งานปกติ (Y)</option>
+                    <option value="N">ยกเลิกการใช้งาน (N)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-indigo-900 dark:text-indigo-200 mb-1">วันหมดอายุ</label>
+                  <input
+                    type="date"
+                    value={bulkNewExpdate}
+                    onChange={e => setBulkNewExpdate(e.target.value)}
+                    title="วันหมดอายุใหม่"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={isBulkSaving || bulkSelectedIds.size === 0}
+                  onClick={handleApplyBulkStatusUpdate}
+                  className="px-5 py-2 bg-[#5346e0] hover:bg-indigo-700 disabled:opacity-50 text-white font-bold rounded-lg cursor-pointer"
+                >
+                  {isBulkSaving ? 'กำลังอัปเดต...' : `บันทึกปรับระดับชั้น/สถานะ (${bulkSelectedIds.size} คน)`}
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-700/80 rounded-lg max-h-[420px] overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700/80 sticky top-0 text-slate-700 dark:text-slate-200">
+                  <tr>
+                    <th className="py-2 px-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={bulkFilteredMembers.length > 0 && bulkFilteredMembers.every(m => bulkSelectedIds.has(m.mbrid))}
+                        onChange={e => {
+                          if (e.target.checked) setBulkSelectedIds(new Set(bulkFilteredMembers.map(m => m.mbrid)));
+                          else setBulkSelectedIds(new Set());
+                        }}
+                      />
+                    </th>
+                    <th className="py-2 px-3">รหัสสมาชิก</th>
+                    <th className="py-2 px-3">ชื่อ - นามสกุล</th>
+                    <th className="py-2 px-3">ประเภท</th>
+                    <th className="py-2 px-3">ระดับชั้นปัจจุบัน</th>
+                    <th className="py-2 px-3">วันหมดอายุ</th>
+                    <th className="py-2 px-3">สถานะ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                  {bulkFilteredMembers.slice(0, 200).map(m => (
+                    <tr key={m.mbrid} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                      <td className="py-2 px-3">
+                        <input
+                          type="checkbox"
+                          checked={bulkSelectedIds.has(m.mbrid)}
+                          onChange={e => {
+                            setBulkSelectedIds(prev => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(m.mbrid);
+                              else next.delete(m.mbrid);
+                              return next;
+                            });
+                          }}
+                        />
+                      </td>
+                      <td className="py-2 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">{m.barcode_nmbr}</td>
+                      <td className="py-2 px-3 font-semibold text-slate-900 dark:text-slate-100">{getMemberFullName(m)}</td>
+                      <td className="py-2 px-3">{getMemberDisplayClass(m) || '-'}</td>
+                      <td className="py-2 px-3">{m.degree || '-'}</td>
+                      <td className="py-2 px-3 whitespace-nowrap">{formatThaiDate(m.expdate)}</td>
+                      <td className="py-2 px-3 font-bold">
+                        {m.is_active === 'N' ? (
+                          <span className="text-rose-700 dark:text-rose-300">ยกเลิก (N)</span>
+                        ) : (
+                          <span className="text-emerald-700 dark:text-emerald-300">ปกติ (Y)</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 12: ยกเลิกการเป็นสมาชิก (mbr_cancel)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_cancel' && (
+        <div className="space-y-5">
+          <div>
+            <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">ยกเลิกการเป็นสมาชิก (Deactivate Membership)</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              ระงับสิทธิ์การยืมหนังสือของสมาชิกที่จบการศึกษา ลาออก หรือพ้นสภาพโดยยังคงประวัติการยืมและค่าปรับไว้ในฐานข้อมูล
+            </p>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="text"
+                value={cancelQuery}
+                onChange={e => setCancelQuery(e.target.value)}
+                placeholder="ค้นหาชื่อหรือรหัสสมาชิก..."
+                className="w-64 px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+              />
+              <select
+                value={cancelFilterDegree}
+                onChange={e => setCancelFilterDegree(e.target.value)}
+                className="px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+              >
+                <option value="ALL">ทุกระดับชั้น</option>
+                {allDegreeOptions.map(d => <option key={d} value={d}>{d}</option>)}
+              </select>
+              <label className="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cancelShowInactive}
+                  onChange={e => setCancelShowInactive(e.target.checked)}
+                />
+                <span>แสดงสมาชิกที่ถูกยกเลิกไปแล้วด้วย</span>
+              </label>
+            </div>
+
+            <div className="bg-rose-50/70 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 rounded-xl p-4 flex flex-wrap items-end gap-3">
+              <div>
+                <label className="font-bold text-rose-950 dark:text-rose-200 block mb-1">กำหนดระดับชั้นหลังยกเลิก:</label>
+                <select
+                  value={cancelNewDegree}
+                  onChange={e => setCancelNewDegree(e.target.value)}
+                  className="px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                >
+                  <option value="จบการศึกษา">จบการศึกษา</option>
+                  <option value="ศิษย์เก่า">ศิษย์เก่า</option>
+                  {systemDegreeOptions
+                    .filter(d => d !== 'จบการศึกษา' && d !== 'ศิษย์เก่า')
+                    .map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  <option value="">คงระดับชั้นเดิมไว้</option>
+                </select>
+              </div>
+              <div>
+                <label className="font-bold text-rose-950 dark:text-rose-200 block mb-1">ปรับประเภทสมาชิก (ถ้าต้องการ):</label>
+                <select
+                  value={cancelNewClass}
+                  onChange={e => setCancelNewClass(e.target.value)}
+                  className="px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                >
+                  <option value="">คงประเภทเดิม</option>
+                  {Array.from(new Set(['ลาออก', ...systemClassOptions])).map(c => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="ml-auto flex flex-wrap gap-2">
+                {cancelShowInactive && (
+                  <button
+                    type="button"
+                    disabled={isCancelling || cancelSelectedIds.size === 0}
+                    onClick={() => handleBulkCancelMembers('Y')}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-lg cursor-pointer"
+                  >
+                    เปิดใช้งานคืน ({cancelSelectedIds.size})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isCancelling || cancelSelectedIds.size === 0}
+                  onClick={() => handleBulkCancelMembers('N')}
+                  className="px-5 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-lg cursor-pointer"
+                >
+                  {isCancelling ? 'กำลังดำเนินการ...' : `ยืนยันยกเลิกสมาชิก (${cancelSelectedIds.size} คน)`}
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-700/80 rounded-lg max-h-[420px] overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700/80 sticky top-0 text-slate-700 dark:text-slate-200">
+                  <tr>
+                    <th className="py-2 px-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={cancelFilteredMembers.length > 0 && cancelFilteredMembers.every(m => cancelSelectedIds.has(m.mbrid))}
+                        onChange={e => {
+                          if (e.target.checked) setCancelSelectedIds(new Set(cancelFilteredMembers.map(m => m.mbrid)));
+                          else setCancelSelectedIds(new Set());
+                        }}
+                      />
+                    </th>
+                    <th className="py-2 px-3">รหัสสมาชิก</th>
+                    <th className="py-2 px-3">ชื่อ - นามสกุล</th>
+                    <th className="py-2 px-3">ระดับชั้น</th>
+                    <th className="py-2 px-3 text-center">หนังสือค้างส่ง</th>
+                    <th className="py-2 px-3 text-right">ค่าปรับค้าง</th>
+                    <th className="py-2 px-3">สถานะ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                  {cancelFilteredMembers.slice(0, 200).map(m => (
+                    <tr key={m.mbrid} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                      <td className="py-2 px-3">
+                        <input
+                          type="checkbox"
+                          checked={cancelSelectedIds.has(m.mbrid)}
+                          onChange={e => {
+                            setCancelSelectedIds(prev => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(m.mbrid);
+                              else next.delete(m.mbrid);
+                              return next;
+                            });
+                          }}
+                        />
+                      </td>
+                      <td className="py-2 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">{m.barcode_nmbr}</td>
+                      <td className="py-2 px-3 font-semibold text-slate-900 dark:text-slate-100">{getMemberFullName(m)}</td>
+                      <td className="py-2 px-3">{m.degree || m.class}</td>
+                      <td className={`py-2 px-3 text-center font-bold ${Number(m.active_loans_count) > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {m.active_loans_count || 0}
+                      </td>
+                      <td className={`py-2 px-3 text-right font-mono ${Number(m.fine_balance) > 0 ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-slate-500 dark:text-slate-400'}`}>
+                        ฿{Number(m.fine_balance || 0).toFixed(2)}
+                      </td>
+                      <td className="py-2 px-3 font-bold">
+                        {m.is_active === 'N' ? (
+                          <span className="text-rose-700 dark:text-rose-300">ยกเลิกแล้ว (N)</span>
+                        ) : (
+                          <span className="text-emerald-700 dark:text-emerald-300">ใช้งานปกติ (Y)</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          VIEW 13: รายการสมาชิกทั้งหมด (mbr_list)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_list' && (
+        <>
+        <div className="space-y-4 print:hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">รายการสมาชิกทั้งหมด</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                ทั้งหมด {directoryMembers.length.toLocaleString('th-TH')} รายการ จากฐานข้อมูล Supabase · เลือกสมาชิกเพื่อพิมพ์เอกสารข้อมูลหรือคลิกที่รายชื่อเพื่อจัดการสมาชิก
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={selectedListMemberIds.size === 0 || isLoadingMemberPrintReports}
+                onClick={handleOpenSelectedMembersPrintReport}
+                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                <Printer className="w-4 h-4" />
+                <span>
+                  {isLoadingMemberPrintReports
+                    ? 'กำลังเตรียมเอกสาร...'
+                    : `สั่งพิมพ์ข้อมูลสมาชิกที่เลือก${selectedListMemberIds.size > 0 ? ` (${selectedListMemberIds.size})` : ''}`}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportMembersExcel}
+                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>ส่งออก Excel</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectSubItemId('mbr_add')}
+                className="px-3.5 py-2 bg-[#5346e0] hover:bg-indigo-700 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>เพิ่มสมาชิกใหม่</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 flex flex-wrap items-center gap-3 text-xs">
+            <input
+              type="text"
+              value={listSearch}
+              onChange={e => {
+                setListSearch(e.target.value);
+                setListPage(1);
+              }}
+              placeholder="ค้นหาชื่อ นามสกุล รหัสสมาชิก เบอร์โทร..."
+              className="w-full sm:w-72 px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg"
+            />
+            <select
+              value={listClassFilter}
+              onChange={e => {
+                setListClassFilter(e.target.value);
+                setListPage(1);
+              }}
+              className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+            >
+              <option value="ALL">ทุกประเภทสมาชิก</option>
+              {allClassOptions.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+            <select
+              value={listStatusFilter}
+              onChange={e => {
+                setListStatusFilter(e.target.value as any);
+                setListPage(1);
+              }}
+              className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+            >
+              <option value="ALL">ทุกสถานะ</option>
+              <option value="Y">ใช้งานปกติ (Y)</option>
+              <option value="N">ยกเลิก (N)</option>
+            </select>
+            {selectedListMemberIds.size > 0 && (
+              <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200 px-3 py-1 rounded-lg font-semibold tabular-nums">
+                <span>เลือกแล้ว {selectedListMemberIds.size} คน</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedListMemberIds(new Set())}
+                  className="text-rose-700 dark:text-rose-300 hover:underline font-bold cursor-pointer"
+                >
+                  ล้างที่เลือก
+                </button>
+              </div>
+            )}
+            <select
+              value={listSortBy}
+              onChange={e => setListSortBy(e.target.value as any)}
+              className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 ml-auto"
+            >
+              <option value="mbrid_desc">เรียง: สมาชิกล่าสุด</option>
+              <option value="barcode">เรียง: รหัสสมาชิก</option>
+              <option value="name">เรียง: ชื่อ ก-ฮ</option>
+              <option value="loans">เรียง: ยืมอยู่สูงสุด</option>
+              <option value="fines">เรียง: ค่าปรับค้างสูงสุด</option>
+            </select>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="py-2.5 px-3 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={
+                          paginatedDirectoryMembers.length > 0 &&
+                          paginatedDirectoryMembers.every(m => selectedListMemberIds.has(m.mbrid))
+                        }
+                        onChange={e => {
+                          setSelectedListMemberIds(prev => {
+                            const next = new Set(prev);
+                            if (e.target.checked) {
+                              paginatedDirectoryMembers.forEach(m => next.add(m.mbrid));
+                            } else {
+                              paginatedDirectoryMembers.forEach(m => next.delete(m.mbrid));
+                            }
+                            return next;
+                          });
+                        }}
+                        title="เลือกทั้งหมดในหน้านี้"
+                        className="cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-2.5 px-3">รหัสสมาชิก</th>
+                    <th className="py-2.5 px-3">ชื่อ - นามสกุล</th>
+                    <th className="py-2.5 px-3">ประเภท</th>
+                    <th className="py-2.5 px-3">ระดับชั้น / ห้อง</th>
+                    <th className="py-2.5 px-3">โทรศัพท์</th>
+                    <th className="py-2.5 px-3 text-center">ยืมอยู่</th>
+                    <th className="py-2.5 px-3 text-right">ค่าปรับ (฿)</th>
+                    <th className="py-2.5 px-3">สถานะ</th>
+                    <th className="py-2.5 px-3 text-right">จัดการ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                  {paginatedDirectoryMembers.map(m => {
+                    const isChecked = selectedListMemberIds.has(m.mbrid);
+                    return (
+                    <tr
+                      key={m.mbrid}
+                      onClick={() => handleOpenMemberProfile(m)}
+                      className={`hover:bg-indigo-50/50 dark:hover:bg-indigo-950/40 cursor-pointer ${isChecked ? 'bg-amber-50/50 dark:bg-amber-950/40' : ''}`}
+                    >
+                      <td
+                        className="py-2.5 px-3 text-center"
+                        onClick={e => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={e => {
+                            setSelectedListMemberIds(prev => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(m.mbrid);
+                              else next.delete(m.mbrid);
+                              return next;
+                            });
+                          }}
+                          className="cursor-pointer"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">{m.barcode_nmbr}</td>
+                      <td className="py-2.5 px-3 font-bold text-slate-900 dark:text-slate-100">
+                        {getMemberFullName(m)}
+                        {m.nickname ? <span className="font-normal text-slate-500 dark:text-slate-400 ml-1">({m.nickname})</span> : null}
+                      </td>
+                      <td className="py-2.5 px-3">{getMemberDisplayClass(m) || '-'}</td>
+                      <td className="py-2.5 px-3">{m.degree || m.academy || '-'}</td>
+                      <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">{m.home_phone || '-'}</td>
+                      <td className={`py-2.5 px-3 text-center font-bold ${Number(m.active_loans_count) > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {m.active_loans_count || 0}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono font-bold ${Number(m.fine_balance) > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {Number(m.fine_balance || 0).toFixed(2)}
+                      </td>
+                      <td className="py-2.5 px-3 font-bold">
+                        {m.is_active === 'N' ? (
+                          <span className="text-rose-700 dark:text-rose-300">ยกเลิก</span>
+                        ) : (
+                          <span className="text-emerald-700 dark:text-emerald-300">ปกติ</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right">
+                        <span className="text-indigo-700 dark:text-indigo-300 font-bold hover:underline">เปิดข้อมูล</span>
+                      </td>
+                    </tr>
+                  );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {listTotalPages > 1 && (
+              <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-700/80 flex items-center justify-between text-xs tabular-nums">
+                <div className="text-slate-600 dark:text-slate-300">
+                  หน้า <strong className="text-slate-900 dark:text-slate-100">{listPage}</strong> / {listTotalPages}
+                </div>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    disabled={listPage <= 1}
+                    onClick={() => setListPage(p => Math.max(1, p - 1))}
+                    className="px-3 py-1 border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-40 cursor-pointer"
+                  >
+                    ก่อนหน้า
+                  </button>
+                  <button
+                    type="button"
+                    disabled={listPage >= listTotalPages}
+                    onClick={() => setListPage(p => Math.min(listTotalPages, p + 1))}
+                    className="px-3 py-1 border border-slate-300 dark:border-slate-600 rounded hover:bg-slate-50 dark:hover:bg-slate-800/70 disabled:opacity-40 cursor-pointer"
+                  >
+                    ถัดไป
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Printable Member Dossier Preview & Print Document */}
+        {showMemberPrintPreview && memberPrintReports.length > 0 && (
+          <div className="fixed inset-0 z-50 bg-slate-900/70 overflow-y-auto p-4 md:p-8 print:static print:inset-auto print:bg-white print:overflow-visible print:p-0 print:block">
+            <div className="max-w-4xl mx-auto space-y-6 print:max-w-none print:space-y-0">
+              {/* Top Action Bar (hidden on print) */}
+              <div className="sticky top-0 z-10 bg-slate-900 dark:bg-slate-700 text-white rounded-xl px-5 py-3.5 shadow-lg flex flex-wrap items-center justify-between gap-3 print:hidden">
+                <div className="text-xs">
+                  <div className="font-bold text-sm">
+                    ตัวอย่างเอกสารข้อมูลสมาชิกสำหรับสั่งพิมพ์ ({memberPrintReports.length} รายการ)
+                  </div>
+                  <div className="text-slate-300">
+                    แสดงข้อมูลสมาชิกพร้อมรูป ประวัติการยืม ประวัติการชำระค่าปรับ และประวัติแจ้งชำรุด/แจ้งหาย
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 dark:text-slate-50 font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-4 h-4" />
+                    <span>สั่งพิมพ์เอกสาร ({memberPrintReports.length} คน)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMemberPrintPreview(false)}
+                    className="px-4 py-2 bg-white/15 hover:bg-white/25 text-white font-bold text-xs rounded-lg flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                    <span>ปิดหน้าต่าง</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Member Report Sheets (1 member per sheet section with print page breaks) */}
+              {memberPrintReports.map((rep, rIdx) => {
+                const m = rep.member as MemberRecord;
+                const activeLoansList: any[] = rep.activeLoans || [];
+                const loanHistList: any[] = rep.loanHistory || [];
+                const accountList: any[] = rep.accounts || [];
+                const fineSum = rep.fineSummary || {
+                  fineBalance: 0,
+                  totalCharged: 0,
+                  totalPaid: 0,
+                  totalWaived: 0,
+                  estimatedActiveOverdueFine: 0
+                };
+                const dmgList: any[] = rep.damageLostRecords || [];
+                const isLast = rIdx === memberPrintReports.length - 1;
+
+                const docCfg = getLibraryDocumentSettings();
+                const docContactLine = buildLibraryContactLine(docCfg, { includeEnglishName: true });
+                return (
+                  <div
+                    key={m.mbrid}
+                    className={`bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-xl shadow-xl p-6 md:p-8 space-y-5 print:rounded-none print:shadow-none print:p-2 ${
+                      !isLast ? 'print:break-after-page' : ''
+                    }`}
+                    style={{ fontFamily: resolvePdfFontStack(docCfg.pdfFontFamily) }}
+                  >
+                    {/* 1. Document Header */}
+                    <div className="flex items-start justify-between border-b-2 border-slate-800 pb-3 gap-4">
+                      <div className="flex items-start gap-3">
+                        {docCfg.headerLogoUrl && (
+                          <img src={docCfg.headerLogoUrl} alt="Logo" className="w-12 h-12 object-contain shrink-0 mt-0.5" />
+                        )}
+                        <div>
+                          <div className="text-base font-bold text-slate-900 dark:text-slate-100 leading-tight">
+                            {docCfg.institutionName}
+                          </div>
+                          <div className="text-xs font-semibold text-blue-700 dark:text-blue-400 mt-0.5">
+                            {docCfg.libraryDisplayLine}
+                          </div>
+                          {docCfg.address && (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">{docCfg.address}</div>
+                          )}
+                          {docContactLine && (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300">{docContactLine}</div>
+                          )}
+                          <p className="text-sm font-bold text-indigo-900 dark:text-indigo-200 mt-1">
+                            เอกสารข้อมูลสมาชิก ประวัติการยืม ค่าปรับ และการแจ้งชำรุด/สูญหาย
+                          </p>
+                        </div>
+                      </div>
+                      <div className="text-right text-[11px] text-slate-600 dark:text-slate-300 shrink-0 tabular-nums">
+                        <div>
+                          วันที่พิมพ์:{' '}
+                          {new Date().toLocaleDateString('th-TH', {
+                            year: 'numeric',
+                            month: 'long',
+                            day: 'numeric'
+                          })}
+                        </div>
+                        <div>ผู้พิมพ์รายงาน: {currentOperatorDisplayName}</div>
+                        <div className="text-slate-400">
+                          รายการที่ {rIdx + 1} / {memberPrintReports.length}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 2. Member Profile + Photo */}
+                    <div className="border border-slate-300 dark:border-slate-600 rounded-lg p-4 bg-slate-50/60 dark:bg-slate-800/60">
+                      <div className="flex flex-col sm:flex-row gap-4 items-start">
+                        <MemberAvatar member={m} sizeClass="w-24 h-28" textClass="text-2xl" />
+                        <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-1.5 text-xs">
+                          <div className="sm:col-span-2 flex flex-wrap items-center gap-2 pb-1 border-b border-slate-200 dark:border-slate-700/80">
+                            <span className="text-base font-bold text-slate-900 dark:text-slate-100">
+                              {getMemberFullName(m)}
+                            </span>
+                            {m.nickname && (
+                              <span className="text-slate-600 dark:text-slate-300">({m.nickname})</span>
+                            )}
+                            <span
+                              className={`ml-auto px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                                m.is_active === 'N'
+                                  ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700/80'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700/80'
+                              }`}
+                            >
+                              {m.is_active === 'N' ? 'ยกเลิกการใช้งาน (N)' : 'สมาชิกใช้งานปกติ (Y)'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 dark:text-slate-400">รหัสสมาชิก / บาร์โค้ด:</span>{' '}
+                            <strong className="font-mono text-slate-900 dark:text-slate-100">{m.barcode_nmbr || '-'}</strong>{' '}
+                            <span className="text-slate-400">(ID: {m.mbrid})</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 dark:text-slate-400">ประเภทสมาชิก:</span>{' '}
+                            <strong className="text-slate-900 dark:text-slate-100">{getMemberDisplayClass(m) || '-'}</strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 dark:text-slate-400">ระดับชั้น / ตำแหน่ง:</span>{' '}
+                            <strong className="text-slate-900 dark:text-slate-100">{m.degree || '-'}</strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 dark:text-slate-400">วันหมดอายุบัตร:</span>{' '}
+                            <strong className="text-slate-900 dark:text-slate-100">{formatThaiDate(m.expdate)}</strong>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 dark:text-slate-400">โทรศัพท์:</span>{' '}
+                            <span className="font-mono text-slate-800 dark:text-slate-100">{m.home_phone || m.work_phone || '-'}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-500 dark:text-slate-400">อีเมล:</span>{' '}
+                            <span className="text-slate-800 dark:text-slate-100">{m.email || '-'}</span>
+                          </div>
+                          {m.nfc && m.nfc !== '0' && (
+                            <div className="sm:col-span-2">
+                              <span className="text-slate-500 dark:text-slate-400">Note:</span>{' '}
+                              <span className="text-slate-800 dark:text-slate-100">{m.nfc}</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Quick Summary Strip */}
+                      <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-slate-200 dark:border-slate-700/80 text-xs tabular-nums">
+                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded px-3 py-1.5">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">กำลังยืมอยู่ปัจจุบัน</div>
+                          <div className="font-bold text-slate-900 dark:text-slate-100">{activeLoansList.length} เล่ม</div>
+                        </div>
+                        <div
+                          className={`border rounded px-3 py-1.5 ${
+                            fineSum.fineBalance > 0
+                              ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/80 text-rose-900 dark:text-rose-200'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700/80 text-slate-900 dark:text-slate-100'
+                          }`}
+                        >
+                          <div className="text-[11px] opacity-80">สถานะค่าปรับค้างชำระ</div>
+                          <div className={`font-bold ${fineSum.fineBalance > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                            {fineSum.fineBalance > 0
+                              ? `ค้างชำระ ฿${Number(fineSum.fineBalance).toFixed(2)}`
+                              : 'ไม่มีค้างชำระ (฿0.00)'}
+                          </div>
+                        </div>
+                        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded px-3 py-1.5">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">แจ้งชำรุด / แจ้งหาย</div>
+                          <div className={`font-bold ${dmgList.length > 0 ? 'text-amber-800 dark:text-amber-300' : 'text-slate-900 dark:text-slate-100'}`}>
+                            {dmgList.length} รายการ
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 3. Borrowing History (borrow-only, no return rows) */}
+                    <div className="space-y-2">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-slate-800 dark:text-slate-100 border-l-4 border-indigo-600 pl-2">
+                        1. ประวัติการยืมทรัพยากรสารสนเทศ ({loanHistList.length} รายการ)
+                      </h3>
+
+                      {loanHistList.length === 0 ? (
+                        <div className="border border-dashed border-slate-300 dark:border-slate-600 rounded p-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                          ไม่มีประวัติการยืมทรัพยากรสารสนเทศในฐานข้อมูล
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse border border-slate-300 dark:border-slate-600 text-[11px] tabular-nums">
+                          <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                            <tr>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2">วันที่ทำรายการ</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2">รหัสบาร์โค้ด</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2">ชื่อเรื่อง</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2">วันที่คืน</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {loanHistList.slice(0, 60).map((h, idx) => (
+                              <tr key={`${h.bibid}_${h.copyid}_${h.status_begin_dt}_${idx}`}>
+                                <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 whitespace-nowrap">
+                                  {h.status_begin_dt ? formatThaiDateTime(h.status_begin_dt) : '-'}
+                                </td>
+                                <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 font-mono">{h.book_barcode || '-'}</td>
+                                <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 font-semibold">{h.book_title || '-'}</td>
+                                <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 whitespace-nowrap">
+                                  {h.returned_dt ? (
+                                    formatThaiDateTime(h.returned_dt)
+                                  ) : h.is_returned ? (
+                                    <span className="text-slate-600 dark:text-slate-300">คืนแล้ว</span>
+                                  ) : (
+                                    <span className="font-semibold text-amber-800 dark:text-amber-300">
+                                      ยังไม่คืน{h.due_back_dt ? ` (กำหนด ${formatThaiDate(h.due_back_dt)})` : ''}
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                      {loanHistList.length > 60 && (
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 text-right">
+                          * แสดง 60 รายการล่าสุดจากทั้งหมด {loanHistList.length} รายการ
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 4. Fine & Payment History (with Outstanding Fine Indicator) */}
+                    <div className="space-y-2 break-inside-avoid">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-xs font-bold uppercase tracking-wide text-slate-800 dark:text-slate-100 border-l-4 border-emerald-600 pl-2">
+                          2. ประวัติการชำระค่าปรับ ({accountList.length} รายการ)
+                        </h3>
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] tabular-nums">
+                          <span>ค่าปรับรวม: <strong>฿{Number(fineSum.totalCharged || 0).toFixed(2)}</strong></span>
+                          <span>ชำระแล้ว: <strong className="text-emerald-700 dark:text-emerald-300">฿{Number(fineSum.totalPaid || 0).toFixed(2)}</strong></span>
+                          {Number(fineSum.totalWaived || 0) > 0 && (
+                            <span>ยกเว้น: <strong className="text-indigo-700 dark:text-indigo-300">฿{Number(fineSum.totalWaived || 0).toFixed(2)}</strong></span>
+                          )}
+                        </div>
+                      </div>
+
+                      {Number(fineSum.fineBalance || 0) > 0 && (
+                        <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-400 text-rose-900 dark:text-rose-200 rounded px-3 py-2 text-xs font-bold flex items-center justify-between tabular-nums">
+                          <span>⚠ สมาชิกมียอดค่าปรับค้างชำระอยู่ในระบบ</span>
+                          <span className="text-sm text-rose-700 dark:text-rose-300">ค้างชำระสุทธิ: ฿{Number(fineSum.fineBalance).toFixed(2)}</span>
+                        </div>
+                      )}
+
+                      {Number(fineSum.estimatedActiveOverdueFine || 0) > 0 && (
+                        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80 text-amber-900 dark:text-amber-200 rounded px-3 py-1.5 text-[11px] font-semibold flex items-center justify-between tabular-nums">
+                          <span>หมายเหตุ: มีหนังสือที่กำลังยืมเกินกำหนดส่ง (ยังไม่ส่งคืน) ประเมินค่าปรับสะสมปัจจุบัน</span>
+                          <span>฿{Number(fineSum.estimatedActiveOverdueFine).toFixed(2)}</span>
+                        </div>
+                      )}
+
+                      {accountList.length === 0 ? (
+                        <div className="border border-dashed border-slate-300 dark:border-slate-600 rounded p-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                          ไม่มีประวัติรายการค่าปรับและการชำระเงิน (ไม่มียอดค้างชำระ)
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse border border-slate-300 dark:border-slate-600 text-[11px] tabular-nums">
+                          <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                            <tr>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2">วันที่ / เวลา</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2">ชื่อเรื่อง</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2 text-right">จำนวนเงิน (฿)</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2 text-right">ยอดคงเหลือสะสม (฿)</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1.5 px-2">สถานะ</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {accountList.map((acc, idx) => {
+                              const st = String(acc.payment_status || '');
+                              const isPaid = st === 'ชำระแล้ว';
+                              const isUnpaid = st.includes('ค้างชำระ');
+                              return (
+                                <tr key={`${m.mbrid}_acc_${acc.transid}_${idx}`}>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 whitespace-nowrap">{formatThaiDateTime(acc.create_dt)}</td>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2">
+                                    {acc.book_title ? (
+                                      <div>
+                                        <div className="font-semibold text-slate-900 dark:text-slate-100">{acc.book_title}</div>
+                                        {acc.description && (
+                                          <div className="text-[10px] text-slate-500 dark:text-slate-400">{acc.description}</div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="font-semibold text-slate-800 dark:text-slate-100">{acc.description || '-'}</span>
+                                    )}
+                                  </td>
+                                  <td
+                                    className={`border border-slate-300 dark:border-slate-600 py-1 px-2 text-right font-mono font-bold ${
+                                      Number(acc.amount) > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'
+                                    }`}
+                                  >
+                                    {Number(acc.amount) > 0 ? `+${Number(acc.amount).toFixed(2)}` : Number(acc.amount).toFixed(2)}
+                                  </td>
+                                  <td
+                                    className={`border border-slate-300 dark:border-slate-600 py-1 px-2 text-right font-mono font-bold ${
+                                      Number(acc.running_balance || 0) > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-700 dark:text-slate-200'
+                                    }`}
+                                  >
+                                    ฿{Number(acc.running_balance || 0).toFixed(2)}
+                                  </td>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 font-bold whitespace-nowrap">
+                                    <span
+                                      className={
+                                        isPaid
+                                          ? 'text-emerald-700 dark:text-emerald-300'
+                                          : isUnpaid
+                                          ? 'text-rose-700 dark:text-rose-300'
+                                          : 'text-indigo-700 dark:text-indigo-300'
+                                      }
+                                    >
+                                      {st || '-'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                          <tfoot className="bg-slate-50 dark:bg-slate-800/60 font-bold">
+                            <tr>
+                              <td colSpan={3} className="border border-slate-300 dark:border-slate-600 py-1.5 px-2 text-right">
+                                ยอดค่าปรับค้างชำระสุทธิ:
+                              </td>
+                              <td
+                                colSpan={2}
+                                className={`border border-slate-300 dark:border-slate-600 py-1.5 px-2 text-right font-mono ${
+                                  Number(fineSum.fineBalance || 0) > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {Number(fineSum.fineBalance || 0) > 0
+                                  ? `ค้างชำระ ฿${Number(fineSum.fineBalance).toFixed(2)}`
+                                  : '฿0.00 (ไม่มียอดค้างชำระ)'}
+                              </td>
+                            </tr>
+                          </tfoot>
+                        </table>
+                      )}
+                    </div>
+
+                    {/* 5. Damaged / Lost Book Report History (with compensation status & fine amount) */}
+                    <div className="space-y-2 break-inside-avoid">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-slate-800 dark:text-slate-100 border-l-4 border-rose-600 pl-2">
+                        3. ประวัติการแจ้งชำรุด / แจ้งหาย (สถานะการชดใช้และยอดค่าปรับ · {dmgList.length} รายการ)
+                      </h3>
+
+                      {dmgList.length === 0 ? (
+                        <div className="border border-dashed border-slate-300 dark:border-slate-600 rounded p-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                          ไม่มีประวัติการแจ้งชำรุด / แจ้งหาย
+                        </div>
+                      ) : (
+                        <table className="w-full text-left border-collapse border border-slate-300 dark:border-slate-600 text-[11px] tabular-nums">
+                          <thead className="bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
+                            <tr>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1 px-2 text-center w-8">#</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1 px-2">วันที่แจ้ง</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1 px-2">ประเภท</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1 px-2">บาร์โค้ด / รายการหนังสือ</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1 px-2 text-right">ยอดค่าปรับ (฿)</th>
+                              <th className="border border-slate-300 dark:border-slate-600 py-1 px-2">สถานะการชดใช้</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {dmgList.map((d, idx) => {
+                              const settled = String(d.compensation_status || '').includes('ชดใช้แล้ว');
+                              const unpaid = Number(d.unpaid_amount || 0) > 0 || String(d.compensation_status || '').includes('ยังไม่ชดใช้');
+                              return (
+                                <tr key={d.id || idx}>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 text-center">{idx + 1}</td>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 whitespace-nowrap">
+                                    {d.date ? formatThaiDateTime(d.date) : '-'}
+                                  </td>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 font-bold">
+                                    <span className={d.type === 'แจ้งหาย' ? 'text-rose-700 dark:text-rose-300' : 'text-amber-800 dark:text-amber-300'}>
+                                      {d.type}
+                                    </span>
+                                  </td>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2">
+                                    <div className="font-semibold text-slate-900 dark:text-slate-100">{d.book_title || d.description || '-'}</div>
+                                    {d.book_barcode && d.book_barcode !== '-' && (
+                                      <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">รหัส: {d.book_barcode}</div>
+                                    )}
+                                  </td>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 text-right font-mono font-bold">
+                                    ฿{Number(d.fine_amount || 0).toFixed(2)}
+                                  </td>
+                                  <td className="border border-slate-300 dark:border-slate-600 py-1 px-2 font-bold">
+                                    <span
+                                      className={
+                                        settled
+                                          ? 'text-emerald-700 dark:text-emerald-300'
+                                          : unpaid
+                                          ? 'text-rose-700 dark:text-rose-300'
+                                          : 'text-amber-800 dark:text-amber-300'
+                                      }
+                                    >
+                                      {d.compensation_status || '-'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+
+                    {/* Signature Footer */}
+                    <div className="pt-6 grid grid-cols-2 gap-8 text-xs text-center break-inside-avoid">
+                      <div>
+                        <div className="border-t border-slate-500 pt-1 max-w-[220px] mx-auto">
+                          ลายมือชื่อสมาชิก ({getMemberFullName(m)})
+                        </div>
+                      </div>
+                      <div>
+                        <div className="border-t border-slate-500 pt-1 max-w-[220px] mx-auto">
+                          ลายมือชื่อเจ้าหน้าที่ ({currentOperatorDisplayName})
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+        </>
+      )}
+
+      {/* Shared Datalists for class & degree suggestions */}
+      <datalist id="iab-member-classes">
+        {allClassOptions.map(c => <option key={c} value={c} />)}
+      </datalist>
+      <datalist id="iab-member-degrees">
+        {allDegreeOptions.map(d => <option key={d} value={d} />)}
+      </datalist>
+    </div>
+  );
+};

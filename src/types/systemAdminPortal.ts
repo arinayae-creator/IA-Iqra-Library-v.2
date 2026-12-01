@@ -1,0 +1,523 @@
+import { supabase } from '../../supabaseClient';
+
+export type PortalArticleCategory =
+  | 'ข่าวประชาสัมพันธ์'
+  | 'บทความวิชาการ'
+  | 'แนะนำหนังสือใหม่'
+  | 'กิจกรรมห้องสมุด'
+  | 'ประกาศสำคัญ'
+  | string;
+
+export interface LinkedBookRef {
+  id: string;
+  title: string;
+  author?: string;
+  accession_no?: string;
+  call_number?: string;
+  cover_image?: string;
+}
+
+export interface ArticleAttachment {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  mimeType: string;
+  dataUrl: string;
+  uploadedAt: string;
+}
+
+export type ArticlePublishStatus = 'draft' | 'published' | 'scheduled' | 'archived';
+
+export interface ArticleNewsItem {
+  id: string;
+  title: string;
+  category: PortalArticleCategory;
+  tags?: string[];
+  summary: string;
+  content: string;
+  coverImageUrl: string;
+  mediaUrl?: string;
+  attachments?: ArticleAttachment[];
+  linkedBooks?: LinkedBookRef[];
+  author: string;
+  publishedAt: string;
+  publishStatus?: ArticlePublishStatus;
+  scheduledAt?: string;
+  expiresAt?: string;
+  isPublished: boolean;
+  isPinned: boolean;
+  featuredOnOpac?: boolean;
+  views: number;
+  lastViewedAt?: string;
+}
+
+export interface ArticleTaxonomyConfig {
+  categories: string[];
+  tags: string[];
+}
+
+export interface OpacSettingsConfig {
+  opacTitle: string;
+  opacSubtitle: string;
+  opacWelcomeBanner: string;
+  opacUrl: string;
+  defaultSearchScope: 'all' | 'title' | 'author' | 'subject' | 'isbn' | 'call_number';
+  resultsPerPage: number;
+  showSearchBar: boolean;
+  showRecommendedBooks: boolean;
+  showNewArrivals: boolean;
+  newArrivalsDays: number;
+  showPopularBooks: boolean;
+  showNewsSection: boolean;
+  showBookCovers: boolean;
+  showAvailabilityBadge: boolean;
+  allowMemberLoginOnOpac: boolean;
+  allowOnlineReservation: boolean;
+  allowOnlineRenewal: boolean;
+  maxReservationDays: number;
+  opacFooterNote: string;
+}
+
+export type SystemLayoutTemplate =
+  | 'classic_portal'
+  | 'modern_card'
+  | 'minimal_editorial'
+  | 'academic_blue';
+
+export type SystemLandingTabOption =
+  | 'home'
+  | 'catalog'
+  | 'circulation'
+  | 'members'
+  | 'admin'
+  | 'cover_scanner'
+  | 'marc21'
+  | 'acquisition'
+  | 'system_admin'
+  | 'articles_news'
+  | 'opac_settings'
+  | 'system_screen'
+  | 'notifications'
+  | 'procurement_settings'
+  | 'reports';
+
+export type SystemFontFamily =
+  | 'Kanit'
+  | 'Sarabun'
+  | 'Prompt'
+  | 'Noto Sans Thai'
+  | 'IBM Plex Sans Thai';
+
+export interface SystemScreenConfig {
+  layoutTemplate: SystemLayoutTemplate;
+  accentTheme: 'amber' | 'indigo' | 'emerald' | 'slate' | 'custom';
+  customAccentColor: string;
+  sidebarTheme: 'dark_navy' | 'slate_charcoal' | 'indigo_deep' | 'custom';
+  sidebarBgColor: string;
+  utilityBarBgColor: string;
+  bannerOverlayColor: string;
+  headerBgColor: string;
+  pageBgColor: string;
+  surfaceBgColor: string;
+  textPrimaryColor: string;
+  fontFamily: SystemFontFamily;
+  baseFontSize: number;
+  headingScale: 'compact' | 'normal' | 'large';
+  bannerTitle: string;
+  bannerSubtitle: string;
+  bannerBadgeText: string;
+  bannerImageUrl: string;
+  bannerLogoUrl: string;
+  bannerHeightMode: 'compact' | 'standard' | 'tall';
+  displayDensity: 'comfortable' | 'compact';
+  defaultLandingTab: SystemLandingTabOption;
+  showHeaderLogo: boolean;
+  showHeaderTitle: boolean;
+  showMarc21PreviewBadge: boolean;
+  showSupabaseSyncButton: boolean;
+  showRoleSwitcher: boolean;
+  enableAiCoverScanner: boolean;
+  dateDisplayFormat: 'buddhist_th' | 'christian_en';
+  showFooter: boolean;
+  footerText: string;
+}
+
+export type NotificationChannelType = 'line' | 'email';
+
+export interface NotificationTemplate {
+  id: string;
+  eventKey:
+    | 'return_reminder'
+    | 'overdue_notice'
+    | 'checkout_receipt'
+    | 'return_confirmation'
+    | 'reservation_ready'
+    | 'membership_expiry'
+    | 'fine_notice'
+    | 'custom';
+  title: string;
+  description: string;
+  enabled: boolean;
+  channels: NotificationChannelType[];
+  triggerTimingLabel: string;
+  daysOffset: number; // negative = before due date, 0 = immediate, positive = after due date
+  sendTime: string; // HH:mm
+  lineMessage: string;
+  emailSubject: string;
+  emailBody: string;
+}
+
+export interface NotificationSettingsConfig {
+  lineEnabled: boolean;
+  lineProvider: 'messaging_api' | 'line_notify';
+  lineChannelAccessToken: string;
+  lineSenderName: string;
+  lineTestRecipientId: string;
+  emailEnabled: boolean;
+  emailSenderName: string;
+  emailSenderAddress: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpUseTls: boolean;
+  smtpUsername: string;
+  autoSendDailyTime: string;
+  templates: NotificationTemplate[];
+}
+
+export const DEFAULT_ARTICLE_TAXONOMY: ArticleTaxonomyConfig = {
+  categories: [
+    'ข่าวประชาสัมพันธ์',
+    'บทความวิชาการ',
+    'แนะนำหนังสือใหม่',
+    'กิจกรรมห้องสมุด',
+    'ประกาศสำคัญ'
+  ],
+  tags: ['OPAC', 'หนังสือใหม่', 'ภาคเรียนที่ 1/2569', 'ความรู้ทั่วไป', 'บริการยืม-คืน', 'อิสลามศึกษา', 'วิทยาศาสตร์']
+};
+
+export const DEFAULT_ARTICLES_NEWS: ArticleNewsItem[] = [
+  {
+    id: 'art_1',
+    title: 'ประกาศเปิดให้บริการห้องสมุดอัจฉริยะ ภาคเรียนที่ 1/2569',
+    category: 'ประกาศสำคัญ',
+    tags: ['OPAC', 'ภาคเรียนที่ 1/2569', 'บริการยืม-คืน'],
+    summary: 'แจ้งเวลาเปิด-ปิดให้บริการห้องสมุด การยืม-คืนทรัพยากร และการใช้ระบบสืบค้น OPAC ออนไลน์',
+    content:
+      'ห้องสมุดสถาบันการศึกษาอิบนุอับบาส เปิดให้บริการนักเรียน นักศึกษา และบุคลากร วันจันทร์ - ศุกร์ เวลา 08:00 - 17:00 น. และวันเสาร์ เวลา 09:00 - 15:00 น. สมาชิกสามารถตรวจสอบรายการหนังสือและจองหนังสือล่วงหน้าผ่านหน้า OPAC ได้ตลอด 24 ชั่วโมง',
+    coverImageUrl: '',
+    mediaUrl: '',
+    linkedBooks: [],
+    author: 'บรรณารักษ์ห้องสมุด',
+    publishedAt: '2026-11-15',
+    publishStatus: 'published',
+    scheduledAt: '2026-11-15T08:00',
+    expiresAt: '',
+    isPublished: true,
+    isPinned: true,
+    featuredOnOpac: true,
+    views: 342
+  },
+  {
+    id: 'art_2',
+    title: 'แนะนำหนังสือใหม่ประจำเดือน: หมวดวิทยาศาสตร์และเทคโนโลยีสารสนเทศ',
+    category: 'แนะนำหนังสือใหม่',
+    tags: ['หนังสือใหม่', 'วิทยาศาสตร์', 'OPAC'],
+    summary: 'คัดสรรหนังสือใหม่กว่า 45 รายการเข้าสู่คลังบริการ ทั้งภาษาไทย ภาษาอังกฤษ และภาษาอาหรับ',
+    content:
+      'ขอเชิญชวนสมาชิกห้องสมุดเยี่ยมชมชั้นหนังสือแนะนำประจำเดือน บริเวณโซนหน้าทางเข้าห้องสมุด หรือค้นหารายการหนังสือใหม่ได้ผ่านแท็บหนังสือแนะนำในระบบ OPAC โดยสามารถยืมได้สูงสุดตามสิทธิของแต่ละประเภทสมาชิก',
+    coverImageUrl: '',
+    mediaUrl: '',
+    linkedBooks: [],
+    author: 'ฝ่ายพัฒนาทรัพยากรสารสนเทศ',
+    publishedAt: '2026-11-10',
+    publishStatus: 'published',
+    scheduledAt: '2026-11-10T09:00',
+    expiresAt: '',
+    isPublished: true,
+    isPinned: false,
+    featuredOnOpac: false,
+    views: 218
+  },
+  {
+    id: 'art_3',
+    title: 'แนวทางการสืบค้นข้อมูลบรรณานุกรมด้วยเลขหมู่ระบบทศนิยมดิวอี้ (DDC)',
+    category: 'บทความวิชาการ',
+    tags: ['ความรู้ทั่วไป', 'OPAC'],
+    summary: 'ทำความเข้าใจโครงสร้างหมวดหมู่ 000-900 เพื่อค้นหาหนังสือบนชั้นได้อย่างรวดเร็วและแม่นยำ',
+    content:
+      'การจัดหมวดหมู่ระบบทศนิยมดิวอี้ (Dewey Decimal Classification) แบ่งสรรพวิชาออกเป็น 10 หมวดหลัก ตั้งแต่ 000 เบ็ดเตล็ด ถึง 900 ประวัติศาสตร์และภูมิศาสตร์ ผู้ใช้บริการสามารถสังเกตแถบสีสันหนังสือและเลขเรียกหนังสือบน OPAC เพื่อตรงไปยังชั้นวางที่ถูกต้องทันที',
+    coverImageUrl: '',
+    mediaUrl: '',
+    linkedBooks: [],
+    author: 'งานบริการสารสนเทศ',
+    publishedAt: '2026-11-02',
+    publishStatus: 'published',
+    scheduledAt: '2026-11-02T08:30',
+    expiresAt: '',
+    isPublished: true,
+    isPinned: false,
+    featuredOnOpac: false,
+    views: 164
+  }
+];
+
+export const DEFAULT_OPAC_SETTINGS: OpacSettingsConfig = {
+  opacTitle: 'ระบบสืบค้นทรัพยากรสารสนเทศออนไลน์ (OPAC)',
+  opacSubtitle: 'สถาบันการศึกษาอิบนุอับบาส · ค้นหาหนังสือ บทความ และตรวจสอบสถานะบนชั้นแบบเรียลไทม์',
+  opacWelcomeBanner: 'ยินดีต้อนรับสู่ห้องสมุดอัจฉริยะ สืบค้นหนังสือ จองล่วงหน้า และตรวจประวัติการยืมได้ทันที',
+  opacUrl: 'http://192.168.2.19/mylib/opac/index.php',
+  defaultSearchScope: 'all',
+  resultsPerPage: 20,
+  showSearchBar: true,
+  showRecommendedBooks: true,
+  showNewArrivals: true,
+  newArrivalsDays: 30,
+  showPopularBooks: true,
+  showNewsSection: true,
+  showBookCovers: true,
+  showAvailabilityBadge: true,
+  allowMemberLoginOnOpac: true,
+  allowOnlineReservation: true,
+  allowOnlineRenewal: true,
+  maxReservationDays: 7,
+  opacFooterNote: 'ติดต่อสอบถามงานบริการยืม-คืน โทร. 02-529-1919 หรือ library@iabs.ac.th'
+};
+
+export const DEFAULT_SYSTEM_SCREEN_CONFIG: SystemScreenConfig = {
+  layoutTemplate: 'classic_portal',
+  accentTheme: 'amber',
+  customAccentColor: '#d97706',
+  sidebarTheme: 'dark_navy',
+  sidebarBgColor: '#161a2d',
+  utilityBarBgColor: '#2b52a7',
+  bannerOverlayColor: '#121629',
+  headerBgColor: '#ffffff',
+  pageBgColor: '#f8fafc',
+  surfaceBgColor: '#ffffff',
+  textPrimaryColor: '#1e293b',
+  fontFamily: 'Prompt',
+  baseFontSize: 14,
+  headingScale: 'normal',
+  bannerTitle: 'IAB IQRA LIBRARY',
+  bannerSubtitle: 'ระบบสืบค้นหนังสืออัจฉริยะจากหน้าปก · สถาบันการศึกษาอิบนุอับบาส',
+  bannerBadgeText: 'MARC 21 · OPAC · AI Cataloging',
+  bannerImageUrl: '',
+  bannerLogoUrl: '',
+  bannerHeightMode: 'standard',
+  displayDensity: 'comfortable',
+  defaultLandingTab: 'home',
+  showHeaderLogo: true,
+  showHeaderTitle: true,
+  showMarc21PreviewBadge: true,
+  showSupabaseSyncButton: true,
+  showRoleSwitcher: true,
+  enableAiCoverScanner: true,
+  dateDisplayFormat: 'buddhist_th',
+  showFooter: true,
+  footerText: '© 2569 ห้องสมุดสถาบันการศึกษาอิบนุอับบาส · ระบบบริหารจัดการห้องสมุดอัตโนมัติ'
+};
+
+export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
+  {
+    id: 'tpl_return_reminder',
+    eventKey: 'return_reminder',
+    title: 'แจ้งเตือนก่อนครบกำหนดคืนหนังสือ',
+    description: 'ส่งข้อความแจ้งเตือนสมาชิกล่วงหน้าก่อนถึงวันกำหนดคืนหนังสือ เพื่อป้องกันการค้างส่งและค่าปรับ',
+    enabled: true,
+    channels: ['line', 'email'],
+    triggerTimingLabel: 'ก่อนถึงกำหนดคืน 1 วัน',
+    daysOffset: -1,
+    sendTime: '08:30',
+    lineMessage:
+      'แจ้งเตือนกำหนดคืนหนังสือห้องสมุด\nเรียนคุณ {member_name} (รหัส {member_barcode})\nหนังสือ "{book_title}" (บาร์โค้ด {book_barcode})\nจะครบกำหนดส่งคืนในวันที่ {due_date}\nกรุณานำส่งคืนที่ {library_name} เพื่อหลีกเลี่ยงค่าปรับครับ/ค่ะ',
+    emailSubject: '[แจ้งเตือน] หนังสือ "{book_title}" ใกล้ครบกำหนดส่งคืน ({due_date})',
+    emailBody:
+      'เรียนคุณ {member_name} (รหัสสมาชิก {member_barcode})\n\nระบบห้องสมุดขอแจ้งเตือนว่าทรัพยากรสารสนเทศที่ท่านยืมไปใกล้ครบกำหนดส่งคืน โดยมีรายละเอียดดังนี้:\n- ชื่อเรื่อง: {book_title}\n- รหัสบาร์โค้ด: {book_barcode}\n- วันที่ยืม: {checkout_date}\n- วันครบกำหนดส่งคืน: {due_date}\n\nกรุณานำหนังสือมาส่งคืนหรือดำเนินการยืมต่อก่อนวันครบกำหนดที่ {library_name}\nตรวจสอบรายการยืมออนไลน์: {opac_url}\n\nขอแสดงความนับถือ\n{library_name}'
+  },
+  {
+    id: 'tpl_overdue_notice',
+    eventKey: 'overdue_notice',
+    title: 'แจ้งเตือนหนังสือเกินกำหนดคืน (Overdue)',
+    description: 'แจ้งเตือนสมาชิกเมื่อเลยกำหนดส่งคืนหนังสือ พร้อมแจ้งจำนวนวันเกินกำหนดและยอดค่าปรับสะสม',
+    enabled: true,
+    channels: ['line', 'email'],
+    triggerTimingLabel: 'หลังเลยกำหนดคืน 1 วัน',
+    daysOffset: 1,
+    sendTime: '09:00',
+    lineMessage:
+      'แจ้งเตือนหนังสือเกินกำหนดคืน\nเรียนคุณ {member_name} ({member_barcode})\nหนังสือ "{book_title}" (บาร์โค้ด {book_barcode})\nเลยกำหนดคืนแล้ว {overdue_days} วัน (กำหนดเดิม {due_date})\nค่าปรับสะสมปัจจุบัน: {fine_amount} บาท\nกรุณารีบนำส่งคืนที่ {library_name}',
+    emailSubject: '[เกินกำหนดคืน] กรุณานำส่งคืนหนังสือ "{book_title}" (เกินกำหนด {overdue_days} วัน)',
+    emailBody:
+      'เรียนคุณ {member_name} (รหัสสมาชิก {member_barcode})\n\nหนังสือ "{book_title}" (รหัสบาร์โค้ด {book_barcode}) ที่กำหนดส่งคืนวันที่ {due_date} ได้เกินกำหนดส่งคืนแล้วจำนวน {overdue_days} วัน\nยอดค่าปรับสะสมณ ปัจจุบัน: {fine_amount} บาท\n\nกรุณานำทรัพยากรมาส่งคืนและติดต่อชำระค่าปรับได้ที่เคาน์เตอร์บริการ {library_name}\n\nขอแสดงความนับถือ\n{library_name}'
+  },
+  {
+    id: 'tpl_checkout_receipt',
+    eventKey: 'checkout_receipt',
+    title: 'ยืนยันการยืมทรัพยากรสารสนเทศสำเร็จ',
+    description: 'ส่งใบสรุปรายการยืมและวันกำหนดส่งคืนทันทีเมื่อทำรายการยืมเสร็จสิ้น',
+    enabled: true,
+    channels: ['line'],
+    triggerTimingLabel: 'ทันทีหลังทำรายการยืม',
+    daysOffset: 0,
+    sendTime: '08:00',
+    lineMessage:
+      'ยืนยันการยืมหนังสือสำเร็จ\nคุณ {member_name} ({member_barcode})\nยืมเรื่อง: "{book_title}" ({book_barcode})\nวันที่ยืม: {checkout_date}\nกำหนดส่งคืน: {due_date}\nขอบคุณที่ใช้บริการ {library_name}',
+    emailSubject: 'ยืนยันการยืมหนังสือ: {book_title} (กำหนดคืน {due_date})',
+    emailBody:
+      'เรียนคุณ {member_name}\n\nท่านได้ทำรายการยืมหนังสือ "{book_title}" (บาร์โค้ด {book_barcode}) เรียบร้อยแล้วเมื่อวันที่ {checkout_date}\nวันครบกำหนดส่งคืน: {due_date}\n\nขอบคุณที่ใช้บริการ {library_name}'
+  },
+  {
+    id: 'tpl_return_confirmation',
+    eventKey: 'return_confirmation',
+    title: 'ยืนยันการรับคืนหนังสือเรียบร้อย',
+    description: 'ส่งข้อความยืนยันเมื่อบรรณารักษ์สแกนรับคืนทรัพยากรเข้าสู่ระบบ',
+    enabled: true,
+    channels: ['line'],
+    triggerTimingLabel: 'ทันทีหลังสแกนรับคืน',
+    daysOffset: 0,
+    sendTime: '08:00',
+    lineMessage:
+      'รับคืนหนังสือเรียบร้อยแล้ว\nคุณ {member_name} ({member_barcode})\nเรื่อง: "{book_title}" ({book_barcode})\nวันที่คืน: {return_date}\nค่าปรับรายการนี้: {fine_amount} บาท\nขอบคุณที่ใช้บริการ {library_name}',
+    emailSubject: 'ยืนยันการรับคืนหนังสือ: {book_title}',
+    emailBody:
+      'เรียนคุณ {member_name}\n\nห้องสมุดได้รับคืนหนังสือ "{book_title}" (บาร์โค้ด {book_barcode}) เรียบร้อยแล้วเมื่อวันที่ {return_date}\nยอดค่าปรับ: {fine_amount} บาท\n\nขอแสดงความนับถือ\n{library_name}'
+  },
+  {
+    id: 'tpl_reservation_ready',
+    eventKey: 'reservation_ready',
+    title: 'แจ้งหนังสือที่จองพร้อมให้บริการแล้ว',
+    description: 'แจ้งเตือนสมาชิกที่จองหนังสือไว้ให้มารับทรัพยากรภายในจำนวนวันที่กำหนด',
+    enabled: true,
+    channels: ['line', 'email'],
+    triggerTimingLabel: 'ทันทีเมื่อหนังสือจองถูกนำคืน',
+    daysOffset: 0,
+    sendTime: '08:30',
+    lineMessage:
+      'หนังสือที่คุณจองพร้อมให้บริการแล้ว\nเรียนคุณ {member_name} ({member_barcode})\nเรื่อง: "{book_title}"\nกรุณามารับหนังสือที่เคาน์เตอร์ยืม-คืน {library_name} ภายในวันที่ {due_date}',
+    emailSubject: '[พร้อมรับบริการ] หนังสือที่ท่านจอง "{book_title}" พร้อมให้บริการแล้ว',
+    emailBody:
+      'เรียนคุณ {member_name}\n\nหนังสือ "{book_title}" ที่ท่านได้ทำรายการจองไว้พร้อมให้บริการแล้ว กรุณาติดต่อรับหนังสือภายในวันที่ {due_date} ที่ {library_name}\n\nขอแสดงความนับถือ\n{library_name}'
+  },
+  {
+    id: 'tpl_membership_expiry',
+    eventKey: 'membership_expiry',
+    title: 'แจ้งเตือนบัตรสมาชิกใกล้หมดอายุ',
+    description: 'แจ้งเตือนสมาชิกล่วงหน้าก่อนวันหมดอายุบัตรเพื่อติดต่อต่ออายุสมาชิก',
+    enabled: false,
+    channels: ['email'],
+    triggerTimingLabel: 'ก่อนบัตรหมดอายุ 7 วัน',
+    daysOffset: -7,
+    sendTime: '09:00',
+    lineMessage:
+      'แจ้งเตือนต่ออายุบัตรสมาชิก\nเรียนคุณ {member_name} ({member_barcode})\nบัตรสมาชิกของท่านจะหมดอายุในวันที่ {due_date}\nกรุณาติดต่อต่ออายุบัตรที่งานทะเบียนสมาชิก {library_name}',
+    emailSubject: 'แจ้งเตือนการต่ออายุบัตรสมาชิกห้องสมุด (หมดอายุ {due_date})',
+    emailBody:
+      'เรียนคุณ {member_name} (รหัสสมาชิก {member_barcode})\n\nบัตรสมาชิกห้องสมุดของท่านกำลังจะหมดอายุในวันที่ {due_date} กรุณาติดต่อต่ออายุบัตรสมาชิกเพื่อให้สามารถยืม-คืนและใช้งาน OPAC ได้อย่างต่อเนื่อง\n\nขอแสดงความนับถือ\n{library_name}'
+  },
+  {
+    id: 'tpl_fine_notice',
+    eventKey: 'fine_notice',
+    title: 'แจ้งเตือนยอดค้างชำระค่าปรับ / ชดใช้หนังสือชำรุด-สูญหาย',
+    description: 'แจ้งสรุปยอดค่าปรับค้างชำระหรือค่าชดใช้หนังสือชำรุด/สูญหายให้สมาชิกทราบ',
+    enabled: true,
+    channels: ['line', 'email'],
+    triggerTimingLabel: 'ส่งตามรอบหรือเมื่อมีการแจ้งชำรุด/หาย',
+    daysOffset: 0,
+    sendTime: '10:00',
+    lineMessage:
+      'แจ้งยอดค้างชำระค่าบริการห้องสมุด\nเรียนคุณ {member_name} ({member_barcode})\nรายการ: "{book_title}" ({book_barcode})\nยอดค้างชำระสุทธิ: {fine_amount} บาท\nกรุณาติดต่อชำระได้ที่เคาน์เตอร์ {library_name}',
+    emailSubject: '[แจ้งยอดค้างชำระ] รายการค่าปรับ/ชดใช้ทรัพยากรห้องสมุด ({fine_amount} บาท)',
+    emailBody:
+      'เรียนคุณ {member_name} (รหัสสมาชิก {member_barcode})\n\nห้องสมุดขอแจ้งรายการค้างชำระค่าปรับ / ค่าชดใช้ทรัพยากรสำหรับรายการ "{book_title}" (บาร์โค้ด {book_barcode}) เป็นจำนวนเงิน {fine_amount} บาท\nกรุณาติดต่อชำระได้ที่เคาน์เตอร์บริการ {library_name}\n\nขอแสดงความนับถือ\n{library_name}'
+  }
+];
+
+export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettingsConfig = {
+  lineEnabled: true,
+  lineProvider: 'messaging_api',
+  lineChannelAccessToken: '',
+  lineSenderName: 'IAB Library Bot',
+  lineTestRecipientId: '',
+  emailEnabled: true,
+  emailSenderName: 'ห้องสมุดสถาบันการศึกษาอิบนุอับบาส',
+  emailSenderAddress: 'library@iabs.ac.th',
+  smtpHost: 'smtp.gmail.com',
+  smtpPort: 587,
+  smtpUseTls: true,
+  smtpUsername: 'library@iabs.ac.th',
+  autoSendDailyTime: '08:30',
+  templates: DEFAULT_NOTIFICATION_TEMPLATES
+};
+
+export const NOTIFICATION_VARIABLES = [
+  { token: '{member_name}', label: 'ชื่อ-สกุลสมาชิก', sample: 'เด็กหญิง ซุลฮา ยูโซะ' },
+  { token: '{member_barcode}', label: 'รหัสสมาชิก', sample: '691377' },
+  { token: '{book_title}', label: 'ชื่อเรื่องหนังสือ', sample: 'ประวัติศาสตร์อิสลามร่วมสมัย' },
+  { token: '{book_barcode}', label: 'บาร์โค้ดหนังสือ', sample: '00001425' },
+  { token: '{checkout_date}', label: 'วันที่ยืม', sample: '14 พ.ย. 2569' },
+  { token: '{due_date}', label: 'วันกำหนดคืน', sample: '21 พ.ย. 2569' },
+  { token: '{return_date}', label: 'วันที่คืนจริง', sample: '21 พ.ย. 2569' },
+  { token: '{overdue_days}', label: 'วันเกินกำหนด', sample: '2' },
+  { token: '{fine_amount}', label: 'ยอดค่าปรับ (บาท)', sample: '10.00' },
+  { token: '{library_name}', label: 'ชื่อห้องสมุด', sample: 'IAB IQRA LIBRARY' },
+  { token: '{opac_url}', label: 'ลิงก์หน้า OPAC', sample: 'https://library.iabs.ac.th/opac' }
+] as const;
+
+export function interpolateNotificationTemplate(templateText: string, libraryName?: string, opacUrl?: string): string {
+  let result = String(templateText || '');
+  for (const v of NOTIFICATION_VARIABLES) {
+    let val: string = v.sample;
+    if (v.token === '{library_name}' && libraryName) val = libraryName;
+    if (v.token === '{opac_url}' && opacUrl) val = opacUrl;
+    result = result.split(v.token).join(val);
+  }
+  return result;
+}
+
+export async function loadPortalConfigFromDb<T>(configKey: string, localKey: string, fallback: T): Promise<T> {
+  let localVal: T | null = null;
+  try {
+    const raw = localStorage.getItem(localKey);
+    if (raw) localVal = JSON.parse(raw) as T;
+  } catch {}
+
+  try {
+    if (supabase) {
+      const { data, error } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', configKey)
+        .maybeSingle();
+      if (!error && data?.config_value !== undefined && data?.config_value !== null) {
+        const val = data.config_value as T;
+        try {
+          localStorage.setItem(localKey, JSON.stringify(val));
+        } catch {}
+        return val;
+      }
+    }
+  } catch {}
+
+  return localVal !== null ? localVal : fallback;
+}
+
+export async function savePortalConfigToDb<T>(configKey: string, localKey: string, value: T, eventName?: string): Promise<boolean> {
+  try {
+    localStorage.setItem(localKey, JSON.stringify(value));
+    if (eventName) {
+      window.dispatchEvent(new CustomEvent(eventName, { detail: value }));
+    }
+  } catch {}
+
+  try {
+    if (supabase) {
+      const { error } = await supabase.from('system_admin_configs').upsert(
+        [{ config_key: configKey, config_value: value, updated_at: new Date().toISOString() }],
+        { onConflict: 'config_key' }
+      );
+      return !error;
+    }
+  } catch {}
+
+  return false;
+}

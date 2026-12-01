@@ -82,8 +82,263 @@ export interface Marc21Record {
 
   cover_image?: string;
   search_source?: string;
+  resource_type?: string;
+  library_branch?: string;
+  authors_100?: string[];
+  corporate_110?: string[];
+  titles_246?: string[];
+  contributors_700?: string[];
+  extra_marc_fields?: MarcTagItem[];
   marc_tags?: MarcTagItem[];
   [key: string]: any;
+}
+
+// Helper to read live branch_dm rows and rename maps when running in browser
+export function getClientBranchDmList(): { id?: string; code?: any; branch_code?: string; description: string; name: string }[] {
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      const saved = localStorage.getItem('iab_sys_branches');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.map((b: any, i: number) => ({
+            id: b.id || `br_${i + 1}`,
+            code: b.code ?? i + 1,
+            branch_code: b.branch_code || b.code || `BR-0${i + 1}`,
+            description: (b.description || b.name || '').trim(),
+            name: (b.description || b.name || '').trim()
+          })).filter(b => b.description);
+        }
+      }
+    } catch {}
+  }
+  return [
+    { id: 'br_1', code: 1, branch_code: 'BR-IQRA', description: 'สาขาห้องสมุดอิกเราะอฺ', name: 'สาขาห้องสมุดอิกเราะอฺ' },
+    { id: 'br_2', code: 2, branch_code: 'BR-ALNOOR', description: 'สาขาห้องสมุดอัลนูร', name: 'สาขาห้องสมุดอัลนูร' }
+  ];
+}
+
+export function getClientRenameMap(): {
+  branches: Record<string, string>;
+  storage_locations: Record<string, string>;
+  resource_types: Record<string, string>;
+} {
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      const saved = localStorage.getItem('iab_sys_rename_map');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          branches: parsed?.branches || {},
+          storage_locations: parsed?.storage_locations || {},
+          resource_types: parsed?.resource_types || {}
+        };
+      }
+    } catch {}
+  }
+  return { branches: {}, storage_locations: {}, resource_types: {} };
+}
+
+// Resolve library branch name from branch_dm.description (e.g. สาขาห้องสมุดอิกเราะ -> branch_dm.description เช่น สาขาห้องสมุดอิกเราะอฺ)
+export function normalizeLibraryBranch(branch?: string): string {
+  const b = (branch || '').trim();
+  const branchDmList = getClientBranchDmList();
+  const renameMap = getClientRenameMap().branches;
+
+  const branch1Desc = branchDmList[0]?.description || 'สาขาห้องสมุดอิกเราะอฺ';
+  const branch2Desc = branchDmList[1]?.description || 'สาขาห้องสมุดอัลนูร';
+
+  if (!b) return branch1Desc;
+
+  // 1. Check explicit rename map first (if user renamed a branch in System Admin)
+  if (renameMap[b]) {
+    // Follow chain if renamed multiple times
+    let curr = renameMap[b];
+    let guard = 0;
+    while (renameMap[curr] && renameMap[curr] !== curr && guard < 10) {
+      curr = renameMap[curr];
+      guard++;
+    }
+    return curr;
+  }
+
+  // 2. Check exact match against current branch_dm.description or branch_code or code
+  const exactMatch = branchDmList.find(
+    item =>
+      item.description === b ||
+      item.name === b ||
+      String(item.code) === b ||
+      item.branch_code === b ||
+      item.id === b
+  );
+  if (exactMatch) {
+    return exactMatch.description;
+  }
+
+  // 3. Map legacy / alias names of Branch 2 (Al-Noor) to branch_dm[1].description
+  if (
+    b === 'สาขาห้องสมุดอัลนูร' ||
+    b === 'สาขาห้องสมุดอันนูร' ||
+    b === 'ห้องสมุดอัลนูร' ||
+    b === 'ห้องสมุดอันนูร' ||
+    b.includes('อัลนูร') ||
+    b.includes('อันนูร') ||
+    b === 'BR-ALNOOR' ||
+    b === 'br_2' ||
+    b === '2'
+  ) {
+    return branch2Desc;
+  }
+
+  // 4. Map legacy / alias names of Branch 1 (Iqra) to branch_dm[0].description (เช่น สาขาห้องสมุดอิกเราะอฺ)
+  if (
+    b === 'สาขาห้องสมุดอิกเราะ' ||
+    b === 'สาขาห้องสมุดอิกเราะอฺ' ||
+    b === 'ห้องสมุดอิกเราะ' ||
+    b === 'ห้องสมุดอิกเราะอฺ' ||
+    b.includes('อิกเราะ') ||
+    b.includes('IQRA') ||
+    b === 'BR-MAIN' ||
+    b === 'BR-IQRA' ||
+    b === 'br_1' ||
+    b === '1' ||
+    b === 'ห้องสมุดกลาง IAB IQRA LIBRARY' ||
+    b === 'ห้องสมุดกลาง IAB IQRA LIBRARY (สาขาหลัก)' ||
+    b === 'ห้องสมุดฝ่ายประถมศึกษา (Kids & Junior Reading Room)' ||
+    b === 'มุมหนังสืออิสลามศึกษาและภาษาอาหรับ (Baitul Hikmah Corner)'
+  ) {
+    return branch1Desc;
+  }
+
+  return b;
+}
+
+export function getClientStorageLocationsList(): { id: string; code: number; description: string; name: string }[] {
+  const defaults = [
+    { id: 'loc_1', code: 1, description: 'หมวด 000 เบ็ดเตล็ด', name: 'หมวด 000 เบ็ดเตล็ด' },
+    { id: 'loc_2', code: 2, description: 'หมวด 100 ปรัชญาและจิตวิทยา', name: 'หมวด 100 ปรัชญาและจิตวิทยา' },
+    { id: 'loc_3', code: 3, description: 'หมวด 200 ศาสนา', name: 'หมวด 200 ศาสนา' },
+    { id: 'loc_4', code: 4, description: 'หมวด 300 สังคมศาสตร์', name: 'หมวด 300 สังคมศาสตร์' },
+    { id: 'loc_5', code: 5, description: 'หมวด 400 ภาษาศาสตร์', name: 'หมวด 400 ภาษาศาสตร์' },
+    { id: 'loc_6', code: 6, description: 'หมวด 500 วิทยาศาสตร์', name: 'หมวด 500 วิทยาศาสตร์' },
+    { id: 'loc_7', code: 7, description: 'หมวด 600 วิทยาศาสตร์ประยุกต์และเทคโนโลยี', name: 'หมวด 600 วิทยาศาสตร์ประยุกต์และเทคโนโลยี' },
+    { id: 'loc_8', code: 8, description: 'หมวด 700 ศิลปกรรมและการบันเทิง', name: 'หมวด 700 ศิลปกรรมและการบันเทิง' },
+    { id: 'loc_9', code: 9, description: 'หมวด 800 วรรณคดี วรรณกรรม', name: 'หมวด 800 วรรณคดี วรรณกรรม' },
+    { id: 'loc_10', code: 10, description: 'หมวด 900 ประวัติศาสตร์และภูมิศาสตร์', name: 'หมวด 900 ประวัติศาสตร์และภูมิศาสตร์' },
+    { id: 'loc_11', code: 11, description: 'การ์ตูน วิทย์/คณิต', name: 'การ์ตูน วิทย์/คณิต' },
+    { id: 'loc_12', code: 12, description: 'การ์ตูน ความรู้ทั่วไป', name: 'การ์ตูน ความรู้ทั่วไป' },
+    { id: 'loc_13', code: 13, description: 'การ์ตูน ภาษา/วรรณกรรม', name: 'การ์ตูน ภาษา/วรรณกรรม' },
+    { id: 'loc_14', code: 14, description: 'การ์ตูน สังคม', name: 'การ์ตูน สังคม' },
+    { id: 'loc_15', code: 15, description: 'สำหรับเด็ก (ภาษาฯ)', name: 'สำหรับเด็ก (ภาษาฯ)' },
+    { id: 'loc_16', code: 16, description: 'สำหรับเด็ก', name: 'สำหรับเด็ก' },
+    { id: 'loc_17', code: 17, description: 'สำหรับเด็ก (ศาสนา)', name: 'สำหรับเด็ก (ศาสนา)' },
+    { id: 'loc_18', code: 18, description: 'นวนิยาย', name: 'นวนิยาย' },
+    { id: 'loc_19', code: 19, description: 'อ้างอิง/Ref', name: 'อ้างอิง/Ref' },
+    { id: 'loc_20', code: 20, description: 'แบบเรียน', name: 'แบบเรียน' },
+    { id: 'loc_21', code: 21, description: 'วารสาร', name: 'วารสาร' },
+    { id: 'loc_22', code: 22, description: 'สารานุกรม', name: 'สารานุกรม' },
+    { id: 'loc_23', code: 23, description: 'หนังสือต่างประเทศ', name: 'หนังสือต่างประเทศ' },
+    { id: 'loc_24', code: 24, description: 'เกมการศึกษา / บอร์ดเกม', name: 'เกมการศึกษา / บอร์ดเกม' },
+    { id: 'loc_25', code: 25, description: 'เรื่องสั้น', name: 'เรื่องสั้น' },
+    { id: 'loc_26', code: 26, description: 'โสตทัศนวัสดุ', name: 'โสตทัศนวัสดุ' },
+    { id: 'loc_27', code: 27, description: 'พจนานุกรม', name: 'พจนานุกรม' }
+  ];
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      const saved = localStorage.getItem('iab_sys_storage_locations');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.map((l: any, idx: number) => {
+            const desc = String(l.description || l.name || '').trim();
+            return {
+              id: l.id || `loc_${idx + 1}`,
+              code: l.collection_cd ?? idx + 1,
+              description: desc,
+              name: desc
+            };
+          }).filter(l => l.description);
+        }
+      }
+    } catch {}
+  }
+  return defaults;
+}
+
+export function getClientResourceTypesList(): { id: string; code: number; description: string; name: string }[] {
+  const defaults = [
+    { id: 'rt_1', code: 1, description: 'วารสาร', name: 'วารสาร' },
+    { id: 'rt_2', code: 2, description: 'หนังสือต่างประเทศ', name: 'หนังสือต่างประเทศ' },
+    { id: 'rt_3', code: 3, description: 'หนังสือทั่วไป (000-900)', name: 'หนังสือทั่วไป (000-900)' },
+    { id: 'rt_4', code: 4, description: 'หนังสือวรรณกรรมเยาวชน', name: 'หนังสือวรรณกรรมเยาวชน' },
+    { id: 'rt_5', code: 5, description: 'หนังสือสำหรับเด็ก', name: 'หนังสือสำหรับเด็ก' },
+    { id: 'rt_6', code: 6, description: 'หนังสืออ้างอิง', name: 'หนังสืออ้างอิง' },
+    { id: 'rt_7', code: 7, description: 'หนังสือเยาวชน', name: 'หนังสือเยาวชน' },
+    { id: 'rt_8', code: 8, description: 'แบบเรียน คู่มือติวสอบ', name: 'แบบเรียน คู่มือติวสอบ' }
+  ];
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      const saved = localStorage.getItem('iab_sys_resource_types');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.map((rt: any, idx: number) => {
+            const desc = String(rt.description || rt.name || '').trim();
+            return {
+              id: rt.id || `rt_${idx + 1}`,
+              code: rt.material_cd ?? idx + 1,
+              description: desc,
+              name: desc
+            };
+          }).filter(r => r.description);
+        }
+      }
+    } catch {}
+  }
+  return defaults;
+}
+
+export function normalizeResourceType(resourceType?: string): string {
+  const rt = (resourceType || '').trim();
+  const rtList = getClientResourceTypesList();
+  const renameMap = getClientRenameMap().resource_types;
+
+  const getRtById = (id: string, fallbackIdx: number, fallbackStr: string): string => {
+    const byId = rtList.find(item => item.id === id);
+    if (byId) return byId.description;
+    if (rtList[fallbackIdx]) return rtList[fallbackIdx].description;
+    return fallbackStr;
+  };
+
+  if (!rt) return getRtById('rt_3', 2, 'หนังสือทั่วไป (000-900)');
+
+  // 1. Check explicit rename map first
+  if (renameMap[rt]) {
+    let curr = renameMap[rt];
+    let guard = 0;
+    while (renameMap[curr] && renameMap[curr] !== curr && guard < 10) {
+      curr = renameMap[curr];
+      guard++;
+    }
+    return curr;
+  }
+
+  // 2. Check exact match against current System Administration Resource Types list
+  const exact = rtList.find(item => item.description === rt || item.name === rt || item.id === rt);
+  if (exact) return exact.description;
+
+  // 3. Map standard/legacy resource type names to their corresponding item in System Administration
+  if (rt === 'วารสาร' || rt === 'นิตยสาร') return getRtById('rt_1', 0, 'วารสาร');
+  if (rt === 'หนังสือต่างประเทศ') return getRtById('rt_2', 1, 'หนังสือต่างประเทศ');
+  if (rt === 'หนังสือทั่วไป (000-900)' || rt === 'หนังสือทั่วไป') return getRtById('rt_3', 2, 'หนังสือทั่วไป (000-900)');
+  if (rt === 'หนังสือวรรณกรรมเยาวชน' || rt === 'หนังสือวรรณกรรม') return getRtById('rt_4', 3, 'หนังสือวรรณกรรมเยาวชน');
+  if (rt === 'หนังสือสำหรับเด็ก' || rt === 'หนังสือภาพสำหรับเด็ก') return getRtById('rt_5', 4, 'หนังสือสำหรับเด็ก');
+  if (rt === 'หนังสืออ้างอิง') return getRtById('rt_6', 5, 'หนังสืออ้างอิง');
+  if (rt === 'หนังสือเยาวชน' || rt === 'หนังสือการ์ตูนเยาวชน') return getRtById('rt_7', 6, 'หนังสือเยาวชน');
+  if (rt === 'แบบเรียน คู่มือติวสอบ' || rt === 'แบบเรียน') return getRtById('rt_8', 7, 'แบบเรียน คู่มือติวสอบ');
+
+  // 4. Strictly return a valid item from System Administration
+  return getRtById('rt_3', 2, rtList[0]?.description || 'หนังสือทั่วไป (000-900)');
 }
 
 // Official Thai Author Cutter Table Standard (ตารางการให้เลขคัตเตอร์ผู้แต่งภาษาไทย: TK Park, จุฬาฯ, มอ. - สูตรมาตรฐานเลข 4 หลัก)
@@ -191,50 +446,422 @@ export function generateThaiCutter(author: string, title: string, existingCutter
 }
 
 // Determine default shelving location based on DDC or Category
-function getStorageLocation(ddc: string, title: string, category: string): string {
+// Resolve storage location name strictly from System Administration (collection_dm.description) and dynamic rename map
+export function normalizeStorageLocation(location: string): string {
+  const loc = (location || '').trim();
+  const locList = getClientStorageLocationsList();
+  const renameMap = getClientRenameMap().storage_locations;
+
+  const getLocById = (id: string, fallbackIdx: number, fallbackStr: string): string => {
+    const byId = locList.find(item => item.id === id);
+    if (byId) return byId.description;
+    if (locList[fallbackIdx]) return locList[fallbackIdx].description;
+    return fallbackStr;
+  };
+
+  if (!loc || loc === '-' || loc === 'ทั่วไป' || loc === 'NCILibrary') {
+    return getLocById('loc_1', 0, 'หมวด 000 เบ็ดเตล็ด');
+  }
+
+  const resolveRenamed = (val: string): string => {
+    let curr = val;
+    let guard = 0;
+    while (renameMap[curr] && renameMap[curr] !== curr && guard < 10) {
+      curr = renameMap[curr];
+      guard++;
+    }
+    return curr;
+  };
+
+  // 1. If user renamed this exact storage location in System Administration, return the new name immediately
+  if (renameMap[loc]) {
+    const renamed = resolveRenamed(loc);
+    const matchedInAdmin = locList.find(item => item.description === renamed || item.name === renamed);
+    if (matchedInAdmin) return matchedInAdmin.description;
+    return renamed;
+  }
+
+  // 2. If loc is already one of the current descriptions in System Administration (iab_sys_storage_locations), return it directly
+  const exactInAdmin = locList.find(item => item.description === loc || item.name === loc || item.id === loc);
+  if (exactInAdmin) {
+    return resolveRenamed(exactInAdmin.description);
+  }
+
+  // 3. Map standard/legacy names to their corresponding item ID (loc_1 .. loc_26) in System Administration
+  // so if e.g. loc_6 ("หมวด 500 วิทยาศาสตร์") was renamed to "หมวด 500" in System Administration, it resolves to "หมวด 500"!
+  if (
+    loc === 'หมวด 000 เบ็ดเตล็ด' ||
+    loc === '000 ความรู้ทั่วไป วิทยาการคอมพิวเตอร์' ||
+    loc === 'หมวด 000 ความรู้ทั่วไป วิทยาการคอมพิวเตอร์' ||
+    loc === 'หมวด 000' || loc === 'หมวด 0' || loc === '000'
+  ) {
+    return getLocById('loc_1', 0, 'หมวด 000 เบ็ดเตล็ด');
+  }
+  if (
+    loc === 'หมวด 100 ปรัชญาและจิตวิทยา' ||
+    loc === '100 ปรัชญา จิตวิทยา' ||
+    loc === 'หมวด 100 ปรัชญา จิตวิทยา' ||
+    loc === 'หมวด 100' || loc === '100'
+  ) {
+    return getLocById('loc_2', 1, 'หมวด 100 ปรัชญาและจิตวิทยา');
+  }
+  if (
+    loc === 'หมวด 200 ศาสนา' ||
+    loc === '200 ศาสนา เทววิทยา พิธีกรรมและความเชื่อ' ||
+    loc === 'หมวด 200 ศาสนา เทววิทยา พิธีกรรมและความเชื่อ' ||
+    loc === 'หมวด 200' || loc === '200'
+  ) {
+    return getLocById('loc_3', 2, 'หมวด 200 ศาสนา');
+  }
+  if (
+    loc === 'หมวด 300 สังคมศาสตร์' ||
+    loc === '300 สังคมศาสตร์ รัฐศาสตร์ กฎหมาย ปัญหาสังคม การศึกษา และประเพณี' ||
+    loc === 'หมวด 300 สังคมศาสตร์ รัฐศาสตร์ กฎหมาย ปัญหาสังคม การศึกษา และประเพณี' ||
+    loc === 'หมวด 300' || loc === '300'
+  ) {
+    return getLocById('loc_4', 3, 'หมวด 300 สังคมศาสตร์');
+  }
+  if (
+    loc === 'หมวด 400 ภาษาศาสตร์' ||
+    loc === '400 ภาษาศาสตร์' ||
+    loc === 'หมวด 400' || loc === '400'
+  ) {
+    return getLocById('loc_5', 4, 'หมวด 400 ภาษาศาสตร์');
+  }
+  if (
+    loc === 'หมวด 500 วิทยาศาสตร์' ||
+    loc === 'หมวด 500 วิทยศาสตร์' ||
+    loc === '500 วิทยาศาสตร์ธรรมชาติและคณิตศาสตร์' ||
+    loc === 'หมวด 500 วิทยาศาสตร์ธรรมชาติและคณิตศาสตร์' ||
+    loc === 'หมวด 500' || loc === '500'
+  ) {
+    return getLocById('loc_6', 5, 'หมวด 500 วิทยาศาสตร์');
+  }
+  if (
+    loc === 'หมวด 600 วิทยาศาสตร์ประยุกต์และเทคโนโลยี' ||
+    loc === '600 เทคโนโลยี (วิทยาศาสตร์ประยุกต์)' ||
+    loc === 'หมวด 600 เทคโนโลยี (วิทยาศาสตร์ประยุกต์)' ||
+    loc === 'หมวด 600' || loc === '600'
+  ) {
+    return getLocById('loc_7', 6, 'หมวด 600 วิทยาศาสตร์ประยุกต์และเทคโนโลยี');
+  }
+  if (
+    loc === 'หมวด 700 ศิลปกรรมและการบันเทิง' ||
+    loc === '700 ศิลปะ กีฬา และนันทนาการ' ||
+    loc === 'หมวด 700 ศิลปะ กีฬา และนันทนาการ' ||
+    loc === 'หมวด 700' || loc === '700'
+  ) {
+    return getLocById('loc_8', 7, 'หมวด 700 ศิลปกรรมและการบันเทิง');
+  }
+  if (
+    loc === 'หมวด 800 วรรณคดี วรรณกรรม' ||
+    loc === 'หมวด 800 วรรณคดี' ||
+    loc === '800 วรรณคดี วรรณกรรม และการประพันธ์' ||
+    loc === 'หมวด 800 วรรณคดี วรรณกรรม และการประพันธ์' ||
+    loc === 'หมวด 800' || loc === '800'
+  ) {
+    return getLocById('loc_9', 8, 'หมวด 800 วรรณคดี วรรณกรรม');
+  }
+  if (
+    loc === 'หมวด 900 ประวัติศาสตร์และภูมิศาสตร์' ||
+    loc === '900 ประวัติศาสตร์ ภูมิศาสตร์ และชีวประวัติ' ||
+    loc === 'หมวด 900 ประวัติศาสตร์ ภูมิศาสตร์ และชีวประวัติ' ||
+    loc === 'หมวด 900' || loc === '900'
+  ) {
+    return getLocById('loc_10', 9, 'หมวด 900 ประวัติศาสตร์และภูมิศาสตร์');
+  }
+  if (loc === 'การ์ตูน วิทย์/คณิต' || loc === 'การ์ตูนความรู้ วิทย์ คณิตและเทคโนโลยี') {
+    return getLocById('loc_11', 10, 'การ์ตูน วิทย์/คณิต');
+  }
+  if (loc === 'การ์ตูน ความรู้ทั่วไป' || loc === 'การ์ตูนความรู้ หมวดความรู้ทั่วไป') {
+    return getLocById('loc_12', 11, 'การ์ตูน ความรู้ทั่วไป');
+  }
+  if (loc === 'การ์ตูน ภาษา/วรรณกรรม' || loc === 'การ์ตูนความรู้ หมวดภาษาและวรรณกรรม') {
+    return getLocById('loc_13', 12, 'การ์ตูน ภาษา/วรรณกรรม');
+  }
+  if (loc === 'การ์ตูน สังคม' || loc === 'การ์ตูนความรู้ หมวดสังคม ศาสนา และวัฒนธรรม') {
+    return getLocById('loc_14', 13, 'การ์ตูน สังคม');
+  }
+  if (loc === 'สำหรับเด็ก (ภาษาฯ)' || loc === 'นิทาน 2 ภาษา') {
+    return getLocById('loc_15', 14, 'สำหรับเด็ก (ภาษาฯ)');
+  }
+  if (loc === 'สำหรับเด็ก' || loc === 'นิทานทั่วไป') {
+    return getLocById('loc_16', 15, 'สำหรับเด็ก');
+  }
+  if (loc === 'สำหรับเด็ก (ศาสนา)' || loc === 'นิทานอิสลาม') {
+    return getLocById('loc_17', 16, 'สำหรับเด็ก (ศาสนา)');
+  }
+  if (loc === 'นวนิยาย' || loc === 'นิยาย (Novel)' || loc === 'นิยาย') {
+    return getLocById('loc_18', 17, 'นวนิยาย');
+  }
+  if (loc === 'อ้างอิง/Ref' || loc === 'อ้างอิง') {
+    return getLocById('loc_19', 18, 'อ้างอิง/Ref');
+  }
+  if (loc === 'พจนานุกรม') {
+    return getLocById('loc_27', 26, 'พจนานุกรม');
+  }
+  if (loc === 'แบบเรียน' || loc === 'มุมคู่มือเตรียมสอบ / แบบเรียน' || loc === 'มุมคู่มือเตรียมสอบ/แบบเรียน') {
+    return getLocById('loc_20', 19, 'แบบเรียน');
+  }
+  if (loc === 'วารสาร' || loc === 'มุมวารสาร') {
+    return getLocById('loc_21', 20, 'วารสาร');
+  }
+  if (loc === 'สารานุกรม') {
+    return getLocById('loc_22', 21, 'สารานุกรม');
+  }
+  if (loc === 'หนังสือต่างประเทศ') {
+    return getLocById('loc_23', 22, 'หนังสือต่างประเทศ');
+  }
+  if (loc === 'เกมการศึกษา / บอร์ดเกม') {
+    return getLocById('loc_24', 23, 'เกมการศึกษา / บอร์ดเกม');
+  }
+  if (loc === 'เรื่องสั้น' || loc === 'เรื่องสั้น (Short Story)') {
+    return getLocById('loc_25', 24, 'เรื่องสั้น');
+  }
+  if (loc === 'โสตทัศนวัสดุ') {
+    return getLocById('loc_26', 25, 'โสตทัศนวัสดุ');
+  }
+
+  return getLocById('loc_1', 0, locList[0]?.description || 'หมวด 000 เบ็ดเตล็ด');
+}
+
+// Deduce storage_location directly from 082 $a (DDC) classification code
+export function getAutoStorageLocationForDdc(ddc?: string | null): string | null {
+  const clean = String(ddc || '').trim();
+  if (!clean) return null;
+  if (clean === 'นว' || /^นว(?:\s|$)/.test(clean)) return normalizeStorageLocation('นวนิยาย');
+  if (clean === 'รส' || /^รส(?:\s|$)/.test(clean)) return normalizeStorageLocation('เรื่องสั้น');
+  if (clean === 'อ' || /^อ(?:\s|$)/.test(clean)) return normalizeStorageLocation('พจนานุกรม');
+  if (clean === 'บ' || /^บ(?:\s|$)/.test(clean)) return normalizeStorageLocation('แบบเรียน');
+  const numMatch = clean.match(/^([1-9]\d{2}(?:\.\d+)?)(?=\s|$|\/|[^\d.])/);
+  if (numMatch) {
+    const num = parseFloat(numMatch[1]);
+    if (num >= 100 && num < 200) return normalizeStorageLocation('หมวด 100 ปรัชญาและจิตวิทยา');
+    if (num >= 200 && num < 300) return normalizeStorageLocation('หมวด 200 ศาสนา');
+    if (num >= 300 && num < 400) return normalizeStorageLocation('หมวด 300 สังคมศาสตร์');
+    if (num >= 400 && num < 500) return normalizeStorageLocation('หมวด 400 ภาษาศาสตร์');
+    if (num >= 500 && num < 600) return normalizeStorageLocation('หมวด 500 วิทยาศาสตร์');
+    if (num >= 600 && num < 700) return normalizeStorageLocation('หมวด 600 วิทยาศาสตร์ประยุกต์และเทคโนโลยี');
+    if (num >= 700 && num < 800) return normalizeStorageLocation('หมวด 700 ศิลปกรรมและการบันเทิง');
+    if (num >= 800 && num < 900) return normalizeStorageLocation('หมวด 800 วรรณคดี วรรณกรรม');
+    if (num >= 900 && num < 1000) return normalizeStorageLocation('หมวด 900 ประวัติศาสตร์และภูมิศาสตร์');
+  }
+  return null;
+}
+
+// Resolve storage_location checking DDC mapping when current location is missing, default, or legacy/unmapped
+export function resolveStorageLocationWithDdc(
+  currentLoc?: string | null,
+  ddc?: string | null,
+  category?: string | null
+): string {
+  const raw = String(currentLoc || category || '').trim();
+  const ddcLoc = getAutoStorageLocationForDdc(ddc);
+  if (ddcLoc) {
+    const locList = getClientStorageLocationsList();
+    const isExactActive = locList.some(l => l.description === raw || l.name === raw);
+    const isLegacyGeneric =
+      !raw ||
+      raw === '-' ||
+      raw === 'ทั่วไป' ||
+      raw === 'หมวด ทั่วไป' ||
+      raw === 'NCILibrary' ||
+      raw === 'หมวด 000 เบ็ดเตล็ด' ||
+      raw === 'นวนิยาย/เรื่องสั้น' ||
+      raw === 'เรื่องสั้น -- รวมเรื่อง' ||
+      (String(ddc || '').trim().startsWith('อ') && raw === 'อ้างอิง/Ref');
+    if (isLegacyGeneric || !isExactActive) {
+      return ddcLoc;
+    }
+  }
+  return normalizeStorageLocation(raw);
+}
+
+// Deduce resource_type directly from 082 $a (DDC) classification code
+export function getAutoResourceTypeForDdc(ddc?: string | null): string | null {
+  const clean = String(ddc || '').trim();
+  if (!clean) return null;
+  if (clean === 'ย' || /^ย(?:\s|$)/.test(clean)) return normalizeResourceType('หนังสือเยาวชน');
+  if (clean === 'ด' || /^ด(?:\s|$)/.test(clean)) return normalizeResourceType('หนังสือสำหรับเด็ก');
+  if (clean === 'นว' || /^นว(?:\s|$)/.test(clean)) return normalizeResourceType('หนังสือวรรณกรรมเยาวชน');
+  if (clean === 'รส' || /^รส(?:\s|$)/.test(clean)) return normalizeResourceType('หนังสือวรรณกรรมเยาวชน');
+  if (clean === 'อ' || /^อ(?:\s|$)/.test(clean)) return normalizeResourceType('หนังสืออ้างอิง');
+  if (clean === 'บ' || /^บ(?:\s|$)/.test(clean)) return normalizeResourceType('แบบเรียน คู่มือติวสอบ');
+  return null;
+}
+
+// Resolve resource_type prioritizing explicit non-default value, then DDC rule, then storage location
+export function resolveResourceTypeWithDdc(
+  currentRt?: string | null,
+  storageLocation?: string | null,
+  ddc?: string | null,
+  col3?: string | null
+): string {
+  const ddcRt = getAutoResourceTypeForDdc(ddc);
+  const normCurrent = currentRt ? normalizeResourceType(currentRt) : '';
+  const defaultRt = normalizeResourceType('หนังสือทั่วไป (000-900)');
+  if (ddcRt && (!normCurrent || normCurrent === defaultRt)) {
+    return ddcRt;
+  }
+  return normalizeResourceType(currentRt || getAutoResourceTypeForStorageLocation(storageLocation || '', ddc) || col3 || '');
+}
+
+// Check whether 082 $a (DDC) represents Youth book ("ย")
+export function isYouthDdcCode(ddc?: string | null): boolean {
+  const clean = String(ddc || '').trim();
+  return clean === 'ย' || /^ย(?:\s|$)/.test(clean);
+}
+
+// Automatically deduce resource_type strictly from System Administration Resource Types
+export function getAutoResourceTypeForStorageLocation(location: string, ddc?: string | null): string {
+  const ddcRt = getAutoResourceTypeForDdc(ddc);
+  if (ddcRt) {
+    return ddcRt;
+  }
+  const loc = normalizeStorageLocation(location || '').trim();
+  const locList = getClientStorageLocationsList();
+  const matchedLoc = locList.find(l => l.description === loc || l.name === loc);
+  const locId = matchedLoc?.id || '';
+
+  if (!loc) return normalizeResourceType('หนังสือทั่วไป (000-900)');
+
+  // 1. หนังสือเยาวชน (rt_7): การ์ตูน วิทย์/คณิต, การ์ตูน สังคม, การ์ตูน ความรู้ทั่วไป, การ์ตูน ภาษา/วรรณกรรม
+  if (
+    locId === 'loc_11' || locId === 'loc_12' || locId === 'loc_13' || locId === 'loc_14' ||
+    loc.includes('การ์ตูน')
+  ) {
+    return normalizeResourceType('หนังสือเยาวชน');
+  }
+
+  // 2. หนังสือวรรณกรรมเยาวชน (rt_4): นวนิยาย, เรื่องสั้น
+  if (
+    locId === 'loc_18' || locId === 'loc_25' ||
+    loc.includes('นวนิยาย') ||
+    loc.includes('เรื่องสั้น') ||
+    loc.includes('วรรณกรรม')
+  ) {
+    return normalizeResourceType('หนังสือวรรณกรรมเยาวชน');
+  }
+
+  // 3. หนังสืออ้างอิง (rt_6): อ้างอิง/Ref, สารานุกรม, พจนานุกรม
+  if (
+    locId === 'loc_19' || locId === 'loc_22' || locId === 'loc_27' ||
+    loc.includes('อ้างอิง') ||
+    loc.includes('สารานุกรม') ||
+    loc.includes('พจนานุกรม') ||
+    loc.toLowerCase().includes('ref')
+  ) {
+    return normalizeResourceType('หนังสืออ้างอิง');
+  }
+
+  // 4. แบบเรียน คู่มือติวสอบ (rt_8): แบบเรียน
+  if (
+    locId === 'loc_20' ||
+    loc.includes('แบบเรียน') ||
+    loc.includes('คู่มือติวสอบ')
+  ) {
+    return normalizeResourceType('แบบเรียน คู่มือติวสอบ');
+  }
+
+  // 5. หนังสือสำหรับเด็ก (rt_5): สำหรับเด็ก (ภาษาฯ), สำหรับเด็ก, สำหรับเด็ก (ศาสนา)
+  if (
+    locId === 'loc_15' || locId === 'loc_16' || locId === 'loc_17' ||
+    loc.includes('สำหรับเด็ก') ||
+    loc.includes('เด็ก')
+  ) {
+    return normalizeResourceType('หนังสือสำหรับเด็ก');
+  }
+
+  // 6. วารสาร (rt_1): วารสาร, นิตยสาร
+  if (
+    locId === 'loc_21' ||
+    loc.includes('วารสาร') ||
+    loc.includes('นิตยสาร')
+  ) {
+    return normalizeResourceType('วารสาร');
+  }
+
+  // 7. หนังสือต่างประเทศ (rt_2)
+  if (locId === 'loc_23' || loc.includes('ต่างประเทศ')) {
+    return normalizeResourceType('หนังสือต่างประเทศ');
+  }
+
+  // 8. หนังสือทั่วไป (000-900) (rt_3)
+  return normalizeResourceType('หนังสือทั่วไป (000-900)');
+}
+
+// Determine default shelving location based on DDC or Category (always resolved through System Administration)
+export function getStorageLocation(ddc: string, title: string, category: string): string {
   const ddcUpper = (ddc || '').toUpperCase();
   const text = `${title} ${category}`.toLowerCase();
+
+  // Explicit 082 $a (DDC) classification mapping (นว, รส, อ, บ, 100-199)
+  const directDdcLoc = getAutoStorageLocationForDdc(ddc);
+  if (directDdcLoc) {
+    return directDdcLoc;
+  }
 
   // Cartoon specific categories
   if (text.includes('การ์ตูน') || ddcUpper.startsWith('ย')) {
     if (text.includes('วิทย์') || text.includes('คณิต') || text.includes('วิทยาศาสตร์') || ddcUpper.startsWith('5') || ddcUpper.startsWith('6')) {
-      return 'การ์ตูน วิทย์/คณิต';
+      return normalizeStorageLocation('การ์ตูน วิทย์/คณิต');
     }
     if (text.includes('สังคม') || text.includes('ประวัติศาสตร์') || text.includes('ภูมิศาสตร์') || ddcUpper.startsWith('3') || ddcUpper.startsWith('9')) {
-      return 'การ์ตูน สังคม';
+      return normalizeStorageLocation('การ์ตูน สังคม');
     }
     if (text.includes('ภาษา') || text.includes('วรรณกรรม') || text.includes('นิทาน') || ddcUpper.startsWith('4') || ddcUpper.startsWith('8')) {
-      return 'การ์ตูน ภาษา/วรรณกรรม';
+      return normalizeStorageLocation('การ์ตูน ภาษา/วรรณกรรม');
     }
-    return 'การ์ตูน ความรู้ทั่วไป';
+    return normalizeStorageLocation('การ์ตูน ความรู้ทั่วไป');
   }
 
   // Children specific categories
   if (ddcUpper.startsWith('ด') || category.includes('เด็ก') || title.includes('นิทาน') || category.includes('นิทาน')) {
     if (text.includes('ภาษา') || text.includes('อังกฤษ') || text.includes('คำศัพท์')) {
-      return 'สำหรับเด็ก (ภาษาฯ)';
+      return normalizeStorageLocation('สำหรับเด็ก (ภาษาฯ)');
     }
     if (text.includes('ศาสนา') || text.includes('พุทธ') || text.includes('ธรรมะ') || text.includes('จริยธรรม') || ddcUpper.startsWith('2')) {
-      return 'สำหรับเด็ก (ศาสนา)';
+      return normalizeStorageLocation('สำหรับเด็ก (ศาสนา)');
     }
-    return 'สำหรับเด็ก';
+    return normalizeStorageLocation('สำหรับเด็ก');
+  }
+
+  // Serials & magazines
+  if ((ddcUpper.startsWith('ร') && !ddcUpper.startsWith('รส')) || text.includes('วารสาร') || text.includes('นิตยสาร')) {
+    return normalizeStorageLocation('วารสาร');
   }
 
   if (ddcUpper.startsWith('บ') || category.includes('แบบเรียน') || category.includes('ข้อสอบ') || text.includes('แบบเรียน') || text.includes('คู่มือสอบ')) {
-    return 'แบบเรียน';
+    return normalizeStorageLocation('แบบเรียน');
   }
-  if (ddcUpper.startsWith('อ') || ddcUpper.includes('REF') || category.includes('อ้างอิง') || category.includes('พจนานุกรม') || text.includes('สารานุกรม') || text.includes('พจนานุกรม')) {
-    return 'อ้างอิง/Ref';
+  if (ddcUpper.startsWith('อ') || text.includes('พจนานุกรม')) {
+    return normalizeStorageLocation('พจนานุกรม');
   }
-  if (ddcUpper.startsWith('นว') || ddcUpper.startsWith('รส') || category.includes('นวนิยาย') || category.includes('เรื่องสั้น')) {
-    return 'นวนิยาย/เรื่องสั้น';
+  if (ddcUpper.includes('REF') || category.includes('อ้างอิง') || text.includes('สารานุกรม')) {
+    return normalizeStorageLocation('อ้างอิง/Ref');
   }
+  if (ddcUpper.startsWith('นว') || category.includes('นวนิยาย') || text.includes('นวนิยาย')) {
+    return normalizeStorageLocation('นวนิยาย');
+  }
+  if (ddcUpper.startsWith('รส') || category.includes('เรื่องสั้น') || text.includes('เรื่องสั้น')) {
+    return normalizeStorageLocation('เรื่องสั้น');
+  }
+
   const num = parseFloat(ddc);
   if (!isNaN(num)) {
     const mainClass = Math.floor(num / 100) * 100;
-    return `หมวด ${mainClass}`;
+    if (mainClass === 0) return normalizeStorageLocation('หมวด 000 เบ็ดเตล็ด');
+    if (mainClass === 100) return normalizeStorageLocation('หมวด 100 ปรัชญาและจิตวิทยา');
+    if (mainClass === 200) return normalizeStorageLocation('หมวด 200 ศาสนา');
+    if (mainClass === 300) return normalizeStorageLocation('หมวด 300 สังคมศาสตร์');
+    if (mainClass === 400) return normalizeStorageLocation('หมวด 400 ภาษาศาสตร์');
+    if (mainClass === 500) return normalizeStorageLocation('หมวด 500 วิทยาศาสตร์');
+    if (mainClass === 600) return normalizeStorageLocation('หมวด 600 วิทยาศาสตร์ประยุกต์และเทคโนโลยี');
+    if (mainClass === 700) return normalizeStorageLocation('หมวด 700 ศิลปกรรมและการบันเทิง');
+    if (mainClass === 800) return normalizeStorageLocation('หมวด 800 วรรณคดี วรรณกรรม');
+    if (mainClass === 900) return normalizeStorageLocation('หมวด 900 ประวัติศาสตร์และภูมิศาสตร์');
   }
-  return 'หมวด ทั่วไป';
+  return normalizeStorageLocation('หมวด 000 เบ็ดเตล็ด');
 }
 
 // Build standard MARC tag breakdown for any record
@@ -265,46 +892,59 @@ export function generateMarcTagsFromRecord(r: Marc21Record): MarcTagItem[] {
   if (r.ddc_082a) {
     tags.push({ tagID: '082', indc1: '0', indc2: '4', data: `$a${r.ddc_082a}${r.cutter_082b ? ` $b${r.cutter_082b}` : ''}` });
   }
-  if (r.author_personal && r.author_personal !== '-') {
-    tags.push({ tagID: '100', indc1: '1', indc2: '', data: `$a${r.author_personal}` });
-  }
-  if (r.author_corporate && r.author_corporate !== '-') {
-    tags.push({ tagID: '110', indc1: '2', indc2: '', data: `$a${r.author_corporate}` });
-  }
+  const authors100List = Array.isArray(r.authors_100) && r.authors_100.length > 0
+    ? r.authors_100.map(v => String(v || '').trim()).filter(v => v && v !== '-')
+    : (r.author_personal && r.author_personal !== '-' ? [r.author_personal.trim()] : []);
+  authors100List.forEach(auth => {
+    tags.push({ tagID: '100', indc1: '1', indc2: '', data: `$a${auth}` });
+  });
+
+  const corp110List = Array.isArray(r.corporate_110) && r.corporate_110.length > 0
+    ? r.corporate_110.map(v => String(v || '').trim()).filter(v => v && v !== '-')
+    : (r.author_corporate && r.author_corporate !== '-' ? [r.author_corporate.trim()] : []);
+  corp110List.forEach(corp => {
+    tags.push({ tagID: '110', indc1: '2', indc2: '', data: `$a${corp}` });
+  });
+
   if (r.title_245a) {
     let sub = `$a${r.title_245a.split(' / ')[0]}`;
-    if (r.responsibility_245c) {
+    if (r.responsibility_245c && r.responsibility_245c !== '-') {
       sub += ` / $c${r.responsibility_245c}`;
     }
     tags.push({ tagID: '245', indc1: '1', indc2: '0', data: sub });
   }
-  if (r.title_varying_246 || r.title_245b) {
-    const rawVal = (r.title_245b || r.title_varying_246 || '').trim();
-    if (rawVal && rawVal !== '-') {
-      let data246 = rawVal;
-      if (!data246.startsWith('$a')) {
-        if (data246.includes(':')) {
-          const parts = data246.split(':');
-          const pA = parts[0].replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim();
-          const pB = parts.slice(1).join(':').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim();
-          const dotEnd = pB.endsWith('.') ? pB : `${pB}.`;
-          data246 = `$a${pA} :$b${dotEnd}`;
-        } else {
-          const dotEnd = data246.endsWith('.') ? data246 : `${data246}.`;
-          data246 = `$a${dotEnd}`;
-        }
+
+  const format246Data = (rawVal: string) => {
+    let data246 = rawVal.trim();
+    if (!data246.startsWith('$')) {
+      if (data246.includes(':')) {
+        const parts = data246.split(':');
+        const pA = parts[0].replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim();
+        const pB = parts.slice(1).join(':').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim();
+        const dotEnd = pB.endsWith('.') ? pB : `${pB}.`;
+        data246 = `$a${pA} :$b${dotEnd}`;
+      } else {
+        const dotEnd = data246.endsWith('.') ? data246 : `${data246}.`;
+        data246 = `$a${dotEnd}`;
       }
-      tags.push({ tagID: '246', indc1: '3', indc2: '1', data: data246 });
     }
-  }
+    return data246;
+  };
+  const raw246List = Array.isArray(r.titles_246) && r.titles_246.length > 0
+    ? r.titles_246.map(v => String(v || '').trim()).filter(v => v && v !== '-')
+    : ((r.title_varying_246 || r.title_245b) ? [String(r.title_245b || r.title_varying_246 || '').trim()].filter(v => v && v !== '-') : []);
+  raw246List.forEach(rawVal => {
+    tags.push({ tagID: '246', indc1: '3', indc2: '1', data: format246Data(rawVal) });
+  });
+
   if (r.edition_250 && r.edition_250 !== '-') {
     tags.push({ tagID: '250', indc1: '', indc2: '', data: `$a${r.edition_250}` });
   }
-  if (r.publisher || r.pub_place || r.pub_year) {
+  if ((r.publisher && r.publisher !== '-') || (r.pub_place && r.pub_place !== '-') || (r.pub_year && r.pub_year !== '-')) {
     tags.push({ tagID: '260', indc1: '', indc2: '', data: `$a${r.pub_place || 'กรุงเทพฯ'} : $b${r.publisher || 'สำนักพิมพ์'}, $c${r.pub_year || '2565'}.` });
   }
-  if (r.pages_300a) {
-    tags.push({ tagID: '300', indc1: '', indc2: '', data: `$a${r.pages_300a}${r.illustration_300b ? ` : $b${r.illustration_300b}` : ''}${r.dimensions_300c ? ` ; $c${r.dimensions_300c}` : ' ; $c20 ซม.'}` });
+  if (r.pages_300a && r.pages_300a !== '-') {
+    tags.push({ tagID: '300', indc1: '', indc2: '', data: `$a${r.pages_300a}${r.illustration_300b && r.illustration_300b !== '-' ? ` : $b${r.illustration_300b}` : ''}${r.dimensions_300c && r.dimensions_300c !== '-' ? ` ; $c${r.dimensions_300c}` : ' ; $c20 ซม.'}` });
   }
   if (r.series_490 && r.series_490 !== '-') {
     tags.push({ tagID: '490', indc1: '1', indc2: '', data: `$a${r.series_490}` });
@@ -318,8 +958,11 @@ export function generateMarcTagsFromRecord(r: Marc21Record): MarcTagItem[] {
   if (r.note_contents_505 && r.note_contents_505 !== '-') {
     tags.push({ tagID: '505', indc1: '0', indc2: '', data: `$a${r.note_contents_505}` });
   }
-  if (r.summary_520) {
+  if (r.summary_520 && r.summary_520 !== '-') {
     tags.push({ tagID: '520', indc1: '', indc2: '', data: `$a${r.summary_520}`, fromInternet: true });
+  }
+  if (r.price_541 && r.price_541 !== '-') {
+    tags.push({ tagID: '541', indc1: '', indc2: '', data: `$c${r.price_541}` });
   }
   if (r.subject_person_600 && r.subject_person_600 !== '-') {
     tags.push({ tagID: '600', indc1: '1', indc2: '4', data: `$a${r.subject_person_600}` });
@@ -339,6 +982,12 @@ export function generateMarcTagsFromRecord(r: Marc21Record): MarcTagItem[] {
   if (r.subject_650_3 && r.subject_650_3 !== '-') {
     tags.push({ tagID: '650', indc1: '', indc2: '4', data: `$a${r.subject_650_3}` });
   }
+  if (r.subject_650_4 && r.subject_650_4 !== '-') {
+    tags.push({ tagID: '650', indc1: '', indc2: '4', data: `$a${r.subject_650_4}` });
+  }
+  if (r.subject_650_5 && r.subject_650_5 !== '-') {
+    tags.push({ tagID: '650', indc1: '', indc2: '4', data: `$a${r.subject_650_5}` });
+  }
   if (Array.isArray(r.extraSubjects)) {
     r.extraSubjects.forEach((s: string) => {
       if (s && s !== '-' && s !== 'ทั่วไป') {
@@ -347,23 +996,24 @@ export function generateMarcTagsFromRecord(r: Marc21Record): MarcTagItem[] {
     });
   }
   if (Array.isArray(r.all650Subjects)) {
-    r.all650Subjects.slice(3).forEach((s: string) => {
+    r.all650Subjects.slice(5).forEach((s: string) => {
       if (s && s !== '-' && s !== 'ทั่วไป') {
         tags.push({ tagID: '650', indc1: '', indc2: '4', data: `$a${s}` });
       }
     });
   }
-  Object.keys(r).forEach(k => {
-    if (/^subject_650_([4-9]|\d{2,})$/i.test(k) && r[k] && r[k] !== '-' && r[k] !== 'ทั่วไป') {
-      tags.push({ tagID: '650', indc1: '', indc2: '4', data: `$a${r[k]}` });
-    }
-  });
   if (r.subject_geo_651 && r.subject_geo_651 !== '-') {
     tags.push({ tagID: '651', indc1: '', indc2: '4', data: `$a${r.subject_geo_651}` });
   }
-  if (r.added_entry_700 && r.added_entry_700 !== '-') {
-    tags.push({ tagID: '700', indc1: '0', indc2: '', data: `$a${r.added_entry_700}` });
-  }
+  const contrib700List = Array.isArray(r.contributors_700) && r.contributors_700.length > 0
+    ? r.contributors_700.map(v => String(v || '').trim()).filter(v => v && v !== '-')
+    : (r.added_entry_700 && r.added_entry_700 !== '-'
+      ? String(r.added_entry_700).split(/\s*;\s*/).map(v => v.trim()).filter(v => v && v !== '-')
+      : []);
+  contrib700List.forEach(c => {
+    tags.push({ tagID: '700', indc1: '0', indc2: '', data: `$a${c}` });
+  });
+
   if (r.added_corp_710 && r.added_corp_710 !== '-') {
     tags.push({ tagID: '710', indc1: '2', indc2: '', data: `$a${r.added_corp_710}` });
   }
@@ -373,12 +1023,37 @@ export function generateMarcTagsFromRecord(r: Marc21Record): MarcTagItem[] {
   if (r.series_uniform_830 && r.series_uniform_830 !== '-') {
     tags.push({ tagID: '830', indc1: '', indc2: '0', data: `$a${r.series_uniform_830}` });
   }
-  if (r.electronic_856 || r.cover_image) {
-    tags.push({ tagID: '856', indc1: '', indc2: '4', data: `$u${r.electronic_856 || r.cover_image}` });
+  if ((r.electronic_856 && r.electronic_856 !== '-') || (r.cover_image && r.cover_image !== '-')) {
+    tags.push({ tagID: '856', indc1: '', indc2: '4', data: `$u${(r.electronic_856 && r.electronic_856 !== '-') ? r.electronic_856 : r.cover_image}` });
   }
   if (r.local_907 && r.local_907 !== '-') {
     tags.push({ tagID: '907', indc1: '', indc2: '', data: `$a${r.local_907}` });
   }
+  if (r.acquisition_source && r.acquisition_source !== '-') {
+    tags.push({ tagID: '990', indc1: '', indc2: '', data: `$a${r.acquisition_source}` });
+  }
+
+  // Append any custom extra MARC fields from USMARC selector
+  if (Array.isArray(r.extra_marc_fields)) {
+    r.extra_marc_fields.forEach((ef: MarcTagItem) => {
+      if (ef && ef.tagID && ef.data && ef.data.trim()) {
+        tags.push({
+          tagID: String(ef.tagID).padStart(3, '0'),
+          indc1: ef.indc1 || '',
+          indc2: ef.indc2 || '',
+          data: ef.data.trim()
+        });
+      }
+    });
+  }
+
+  const tagWeight = (tagId: string) => {
+    if (tagId === 'Leader') return -10;
+    const n = parseInt(tagId, 10);
+    return Number.isNaN(n) ? 9999 : n;
+  };
+  tags.sort((a, b) => tagWeight(a.tagID) - tagWeight(b.tagID));
+
   return tags;
 }
 
@@ -1281,6 +1956,60 @@ async function searchOnlineLibraryMetadata(query: string, isbn: string): Promise
   return meta;
 }
 
+// Helper to intelligently derive all 5 standard Thai library subjects if AI or OPAC has partial data
+function deriveFallbackThaiSubjects(title: string, category: string, ddc: string): string[] {
+  const text = `${title} ${category} ${ddc}`.toLowerCase();
+  if (text.includes('ตึ๋งหนืด') || text.includes('ประหยัด') || text.includes('เศรษฐศาสตร์') || text.includes('เงิน')) {
+    return ['การ์ตูนความรู้', 'เศรษฐศาสตร์', 'การประหยัด', 'การดำเนินชีวิต', 'วรรณกรรมเยาวชน'];
+  }
+  if (text.includes('ล่าขุมทรัพย์') || text.includes('ประวัติศาสตร์') || text.includes('ภูมิศาสตร์')) {
+    return ['การ์ตูนความรู้', 'ประวัติศาสตร์และภูมิศาสตร์', 'การผจญภัย', 'การท่องเที่ยว', 'วรรณกรรมเยาวชน'];
+  }
+  if (text.includes('การ์ตูน') || ddc.startsWith('ย') || text.includes('วิทย์') || text.includes('คณิต')) {
+    return ['การ์ตูนความรู้', 'วิทยาศาสตร์สำหรับเด็ก', 'การทดลอง', 'การเรียนรู้', 'วรรณกรรมเยาวชน'];
+  }
+  if (text.includes('นิทาน') || ddc.startsWith('ด') || text.includes('เด็ก')) {
+    return ['นิทานภาพ', 'วรรณกรรมสำหรับเด็ก', 'การดำเนินชีวิต --วรรณกรรมสำหรับเด็ก', 'การปลูกฝังคุณธรรม', 'นิทานก่อนนอน'];
+  }
+  if (text.includes('จิตวิทยา') || text.includes('พัฒนาตนเอง') || ddc.startsWith('1')) {
+    return ['จิตวิทยาประยุกต์', 'การพัฒนาตนเอง', 'การดำเนินชีวิต', 'ความสำเร็จ', 'การคิดเชิงบวก'];
+  }
+  if (text.includes('ธุรกิจ') || text.includes('การตลาด') || text.includes('ลงทุน') || ddc.startsWith('65') || ddc.startsWith('33')) {
+    return ['การบริหารธุรกิจ', 'การลงทุนส่วนบุคคล', 'การเงินส่วนบุคคล', 'การตลาด', 'การเป็นผู้ประกอบการ'];
+  }
+  if (text.includes('สุขภาพ') || text.includes('อาหาร') || text.includes('ออกกำลังกาย') || ddc.startsWith('61')) {
+    return ['สุขภาพและการดูแลตนเอง', 'อาหารและโภชนาการ', 'การออกกำลังกาย', 'สุขอนามัย', 'การแพทย์และสุขภาพ'];
+  }
+  if (text.includes('คอมพิวเตอร์') || text.includes('เทคโนโลยี') || text.includes('ai') || ddc.startsWith('00')) {
+    return ['คอมพิวเตอร์และเทคโนโลยี', 'นวัตกรรมและเทคโนโลยีสารสนเทศ', 'การเขียนโปรแกรม', 'ปัญญาประดิษฐ์', 'ความรู้ทั่วไป'];
+  }
+  return ['ทั่วไป', 'ความรู้ทั่วไป', 'การดำเนินชีวิต', 'การศึกษาและการเรียนรู้', 'สารคดี'];
+}
+
+// Helper to determine book retail price via Google Books API or standard page pricing
+async function getFallbackPrice(isbn: string, pages: string, title: string): Promise<string> {
+  const cleanIsbn = (isbn || '').replace(/[^0-9X]/gi, '');
+  if (cleanIsbn.length >= 10) {
+    try {
+      const gRes = await fetch(`https://www.googleapis.com/books/v1/volumes?q=isbn:${cleanIsbn}`, { signal: AbortSignal.timeout(2000) });
+      if (gRes.ok) {
+        const gData = await gRes.json();
+        const item = gData?.items?.[0];
+        const listPrice = item?.saleInfo?.listPrice || item?.saleInfo?.retailPrice;
+        if (listPrice && listPrice.amount) {
+          return `${Math.round(listPrice.amount)} บาท`;
+        }
+      }
+    } catch {}
+  }
+  const pageNum = parseInt(pages.replace(/[^0-9]/g, ''), 10) || 160;
+  if (pageNum >= 300) return '290 บาท';
+  if (pageNum >= 200) return '195 บาท';
+  if (pageNum >= 150) return '165 บาท';
+  if (pageNum >= 80) return '115 บาท';
+  return '85 บาท';
+}
+
 export default async function handler(req: any, res: any) {
   // Set CORS headers
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -1307,7 +2036,7 @@ export default async function handler(req: any, res: any) {
       } catch {}
     }
 
-    const { query, queries, startAccession = 2613, date } = body || {};
+    const { query, queries, startAccession = 2613, accessionDigits = 10, libraryBranch = '', date } = body || {};
 
     const rawList: string[] = [];
     if (Array.isArray(queries) && queries.length > 0) {
@@ -1337,20 +2066,22 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    // Strict rule: Accession number MUST start AFTER 0000002612 (i.e. >= 2613) and NEVER repeat
-    let currentAccNum = Math.max(
-      typeof startAccession === 'number' ? startAccession : parseInt(String(startAccession || '2613'), 10),
-      2613
-    );
+    const padDigits = Math.max(1, Number(accessionDigits) || 10);
+    const parsedStartAcc = typeof startAccession === 'number' ? startAccession : parseInt(String(startAccession ?? '2613'), 10);
+    let currentAccNum = !isNaN(parsedStartAcc) && parsedStartAcc >= 0 ? parsedStartAcc : 2613;
 
-    // Track used accession numbers to strictly prevent duplicates
+    // Track used accession numbers per branch to prevent duplicates
     const usedAccessionSet = new Set<string>();
     try {
-      const { data: existingBooks } = await supabase.from('books').select('accession_no');
+      let queryBuilder = supabase.from('books').select('accession_no, library_branch');
+      if (libraryBranch && String(libraryBranch).trim()) {
+        queryBuilder = queryBuilder.eq('library_branch', String(libraryBranch).trim());
+      }
+      const { data: existingBooks } = await queryBuilder;
       if (existingBooks) {
         existingBooks.forEach((b: any) => {
           if (b.accession_no) {
-            usedAccessionSet.add(String(b.accession_no).padStart(10, '0'));
+            usedAccessionSet.add(String(b.accession_no).padStart(padDigits, '0'));
             usedAccessionSet.add(String(parseInt(b.accession_no, 10)));
           }
         });
@@ -1359,13 +2090,12 @@ export default async function handler(req: any, res: any) {
 
     const getNextUniqueAccession = (): string => {
       while (
-        currentAccNum <= 2612 ||
-        usedAccessionSet.has(String(currentAccNum).padStart(10, '0')) ||
+        usedAccessionSet.has(String(currentAccNum).padStart(padDigits, '0')) ||
         usedAccessionSet.has(String(currentAccNum))
       ) {
         currentAccNum++;
       }
-      const accStr = String(currentAccNum).padStart(10, '0');
+      const accStr = String(currentAccNum).padStart(padDigits, '0');
       usedAccessionSet.add(accStr);
       usedAccessionSet.add(String(currentAccNum));
       currentAccNum++;
@@ -1373,6 +2103,41 @@ export default async function handler(req: any, res: any) {
     };
 
     const results: Marc21Record[] = [];
+    const batchCopyCounts = new Map<string, number>();
+
+    // Helper to query existing copies from Supabase marc21_records and books
+    const getExistingCopyCount = async (isbn: string, issn: string, title: string): Promise<number> => {
+      let count = 0;
+      try {
+        const cleanIsbn = (isbn || '').replace(/[^0-9X]/gi, '');
+        if (cleanIsbn.length >= 9) {
+          const isbnKey = cleanIsbn.length === 10 ? ('978' + cleanIsbn.slice(0, 9)) : cleanIsbn.slice(0, 12);
+          const { data: mData } = await supabase.from('marc21_records').select('id, isbn').or(`isbn.eq.${cleanIsbn},isbn.ilike.%${isbnKey}%`);
+          if (mData) count += mData.length;
+          const { data: bData } = await supabase.from('books').select('id, isbn').or(`isbn.eq.${cleanIsbn},isbn.ilike.%${isbnKey}%`);
+          if (bData) count += bData.length;
+          return count;
+        }
+        const cleanIssn = (issn || '').replace(/[^0-9X]/gi, '');
+        if (cleanIssn.length >= 7) {
+          const { data: mData } = await supabase.from('marc21_records').select('id, issn_022').eq('issn_022', cleanIssn);
+          if (mData) count += mData.length;
+          return count;
+        }
+        if (title && title.length >= 3) {
+          const cleanT = title.replace(/[:=;/\\.,\s]/g, '').toLowerCase();
+          const { data: mData } = await supabase.from('marc21_records').select('id, title_245a').ilike('title_245a', `%${title.slice(0, 15)}%`);
+          if (mData) {
+            const matches = mData.filter((r: any) => (r.title_245a || '').replace(/[:=;/\\.,\s]/g, '').toLowerCase().includes(cleanT));
+            count += matches.length;
+          }
+          return count;
+        }
+      } catch (err) {
+        console.warn('Copy count query note:', err);
+      }
+      return count;
+    };
 
     for (let idx = 0; idx < itemsToProcess.length; idx++) {
       const q = itemsToProcess[idx];
@@ -1386,7 +2151,7 @@ export default async function handler(req: any, res: any) {
       if (q.includes('\t')) {
         const parts = q.split('\t').map((p: string) => p.trim());
         if (/^(?:[0-9]{4,10}|B[0-9]{4,10})$/i.test(parts[0])) {
-          customAccNo = parts[0].padStart(10, '0');
+          customAccNo = parts[0].padStart(padDigits, '0');
         }
         for (const p of parts) {
           const clean = p.replace(/[^0-9X]/gi, '');
@@ -1406,9 +2171,8 @@ export default async function handler(req: any, res: any) {
       const cleanIsbnCandidate = directIsbn || queryItem.replace(/[^0-9X]/gi, '');
       const isIsbn = cleanIsbnCandidate.length === 10 || cleanIsbnCandidate.length === 13;
 
+      // 1. Gather initial clues from local database, UC-TAL, and OPAC in parallel
       let matchedBook: any = null;
-
-      // 1. Try matching with Supabase library catalog
       try {
         if (isIsbn) {
           const { data } = await supabase.from('books').select('*').eq('isbn', cleanIsbnCandidate).limit(1);
@@ -1425,91 +2189,269 @@ export default async function handler(req: any, res: any) {
         console.warn('Supabase match note:', sbErr);
       }
 
-      // If matched from local library DB, we have verified MARC data!
+      let uctalData: any = null;
+      try {
+        uctalData = await searchThaiLISUCTAL(isIsbn ? cleanIsbnCandidate : q);
+        if (!uctalData && isIsbn && q !== cleanIsbnCandidate) {
+          uctalData = await searchThaiLISUCTAL(q);
+        }
+      } catch {}
+
+      const onlineMeta = await searchOnlineLibraryMetadata(q, isIsbn ? cleanIsbnCandidate : '');
+
+      // Calculate copy number (ฉบับที่) dynamically based on existing records
+      const bookLookupKey = cleanIsbnCandidate || queryItem.replace(/[:=;/\\.,\s]/g, '').toLowerCase();
+      const existingDbCount = await getExistingCopyCount(cleanIsbnCandidate, uctalData?.issn_022 || '', queryItem);
+      const inBatchCount = batchCopyCounts.get(bookLookupKey) || 0;
+      batchCopyCounts.set(bookLookupKey, inBatchCount + 1);
+      const finalCopyNumber = String(existingDbCount + inBatchCount + 1);
+
+      // Assemble clues to ground the Gemini cataloging prompt
+      const backgroundClues: Record<string, any> = {};
+      if (uctalData && uctalData.title_245a) {
+        backgroundClues.uctal = {
+          title: uctalData.title_245a,
+          english_title: uctalData.title_245b,
+          author: uctalData.author_personal,
+          publisher: uctalData.publisher,
+          pub_place: uctalData.pub_place,
+          pub_year: uctalData.pub_year,
+          ddc: uctalData.ddc_082a,
+          cutter: uctalData.cutter_082b,
+          pages: uctalData.pages_300a,
+          subject: uctalData.subject_650a,
+          series: uctalData.series_490
+        };
+      }
       if (matchedBook) {
-        const titleFull = matchedBook.subtitle ? `${matchedBook.title} : ${matchedBook.subtitle}` : matchedBook.title;
-        const marcTitle = titleFull;
-        const ddc = matchedBook.ddc || '000';
-        const rawCutter = matchedBook.call_number ? (matchedBook.call_number.split(' ')[1] || generateThaiCutter(matchedBook.author, matchedBook.title)) : generateThaiCutter(matchedBook.author, matchedBook.title);
-        const cutter = String(rawCutter || '').replace(/\s+\d{4}$/, '').trim();
-        const storage = getStorageLocation(ddc, matchedBook.title, matchedBook.category || '');
+        backgroundClues.localDb = {
+          title: matchedBook.title,
+          author: matchedBook.author,
+          publisher: matchedBook.publisher,
+          pub_year: matchedBook.publication_year,
+          category: matchedBook.category,
+          ddc: matchedBook.ddc,
+          price: matchedBook.price,
+          description: matchedBook.description
+        };
+      }
+      if (onlineMeta.found) {
+        backgroundClues.onlineOpac = {
+          title: onlineMeta.title,
+          author: onlineMeta.author,
+          publisher: onlineMeta.publisher,
+          pubYear: onlineMeta.pubYear,
+          pages: onlineMeta.pages,
+          description: onlineMeta.description
+        };
+      }
+
+      // 2. Use Gemini AI with live Google Search Grounding to generate ALL columns like asking in Gemini directly
+      let aiRecord: any = null;
+      if (ai && Date.now() >= marc21RateLimitedUntil) {
+        const catalogPrompt = `คุณคือบรรณารักษ์ชำนาญการระดับสูงและผู้เชี่ยวชาญการลงรายการมาตรฐาน MARC 21 ของหอสมุดแห่งชาติและสมาคมห้องสมุดแห่งประเทศไทย
+กรุณาใช้เครื่องมือ Google Search ค้นหาข้อมูลหนังสือภาษาไทยจากแหล่งข้อมูลจริงทางอินเทอร์เน็ต เช่น ซีเอ็ด (se-ed.com), นายอินทร์ (naiin.com), ศูนย์หนังสือจุฬา (chulabook.com), OpenLibrary, หรือฐานข้อมูลบรรณานุกรมไทย
+
+คำค้นหา: "${q}" ${isIsbn ? `(ISBN: ${cleanIsbnCandidate})` : ''}
+${directAuthor ? `ผู้แต่ง: ${directAuthor}` : ''}
+${directTitle ? `ชื่อเรื่อง: ${directTitle}` : ''}
+${Object.keys(backgroundClues).length > 0 ? `ข้อมูลเบื้องต้นที่พบ (Clues): ${JSON.stringify(backgroundClues)}` : ''}
+
+เป้าหมาย: ดึงและจัดทำข้อมูลให้ครบถ้วนสมบูรณ์ทุกคอลัมน์ของระเบียน MARC 21 สากลภาษาไทย โดยค้นหาข้อมูลจริงจากเว็บ:
+1. "isbn": เลข ISBN 13 หรือ 10 หลักของหนังสือ (เช่น "${cleanIsbnCandidate || '978...'}")
+2. "author_personal": ผู้แต่งบุคคล (100 $a) เช่น "อี, บงกี." หรือ "แม็กเกรเกอร์, ซินเทีย." หรือ "จักรพงษ์ เมษพันธุ์." (ต้องมีจุดต่อท้ายเสมอ)
+3. "author_corporate": ผู้แต่งนิติบุคคล (110 $a) เช่น "กอมโดริ co." หรือ "-" (ถ้าไม่มี)
+4. "title_245a": ชื่อเรื่องตามหลัก 245 ในรูปแบบ "245 $a ชื่อเรื่อง : 245 $b ชื่อตอน = 246 $a ชื่อเรื่องภาษาอังกฤษ" (ไม่ต้องใส่เครื่องหมาย / หรือชื่อผู้แต่งในคอลัมน์นี้) เช่น "ครอบครัวตึ๋งหนืด เล่ม 13 : ภารกิจตืดสุดฮา = Stingy family's stingy school"
+5. "title_245b": ชื่อเรื่องเทียบเคียงภาษาอังกฤษหรือชื่อตอน (Tag 246) ในรูปแบบ "$aชื่อเรื่องภาษาอังกฤษ :$bชื่อตอน." หรือชื่อตอนย่อยภาษาไทย
+6. "responsibility_245c": ข้อความแจ้งความรับผิดชอบ (เฉพาะผู้แต่งหลักเท่านั้น ห้ามใส่ผู้แปล!) เช่น "อี, บงกี."
+7. "ddc_082a": เลขหมู่ดิวอี้ (082 $a) เช่น "ย", "ด", "332.024", "155.4", "500" ฯลฯ
+8. "cutter_082b": เลขประจำหนังสือภาษาไทย (082 $b Thai Cutter) ตามมาตรฐาน TK Park/จุฬาฯ เช่น "อ769ค"
+9. "pub_place": สถานที่พิมพ์ (260 $a) เช่น "กรุงเทพฯ"
+10. "publisher": สำนักพิมพ์ (260 $b) เช่น "นานมีบุ๊คส์" หรือ "ซีเอ็ดยูเคชั่น"
+11. "pub_year": ปีที่พิมพ์ พ.ศ. 4 หลัก (260 $c) เช่น "2553" หรือ "2566"
+12. "pages_300a": จำนวนหน้า (300 $a) ตามที่ระบุจริงในร้านหนังสือ เช่น "200 หน้า" หรือ "208 หน้า"
+13. "illustration_300b": ภาพประกอบ (300 $b) เช่น "ภาพประกอบ" หรือ "ภาพประกอบสี่สี"
+14. "dimensions_300c": ขนาดเล่ม (300 $c) เช่น "14.5 x 19 ซม." หรือ "20 ซม." หรือ "21 ซม."
+15. "subject_650a": 650 $a หัวเรื่องหลักที่ 1 ของห้องสมุด เช่น "การ์ตูนความรู้"
+16. "subject_650_2": 650 $a หัวเรื่องที่ 2 เช่น "เศรษฐศาสตร์"
+17. "subject_650_3": 650 $a หัวเรื่องที่ 3 เช่น "การประหยัด"
+18. "subject_650_4": 650 $a หัวเรื่องที่ 4 เช่น "การดำเนินชีวิต"
+19. "subject_650_5": 650 $a หัวเรื่องที่ 5 เช่น "วรรณกรรมเยาวชน"
+20. "summary_520": 520 สาระสังเขป/เรื่องย่อภาษาไทยที่ถูกต้องและสมบูรณ์จากร้านหนังสือ (2-4 ประโยค) บรรยายเนื้อหาเรื่องราวในเล่มอย่างน่าสนใจ
+21. "edition_250": 250 พิมพ์ครั้งที่ เช่น "พิมพ์ครั้งที่ 1"
+22. "price_541": 541 ราคาปกปกติก่อนลดราคา เช่น "165 บาท" หรือ "175 บาท" หรือ "245 บาท"
+23. "series_490": 490 ชื่อชุด เช่น "ครอบครัวตึ๋งหนืด" หรือ "ชุด การ์ตูนความรู้" หรือ "-"
+24. "series_uniform_830": 830 ชื่อชุดแบบฉบับ เช่น "ครอบครัวตึ๋งหนืด" หรือ "-"
+25. "added_entry_700": 700 ผู้แปลหรือผู้วาดภาพประกอบหรือผู้แต่งร่วม เช่น "อภิศรี นิรุตติปัญญา, ผู้แปล." หรือ "คิม, ซุกเบ, ผู้วาดภาพประกอบ." หรือ "-"
+26. "added_corp_710": 710 สถาบันหรือนิติบุคคลร่วม หรือ "-"
+27. "added_title_740": 740 ชื่อเรื่องเกี่ยวเนื่อง หรือ "-"
+28. "subject_person_600": 600 หัวเรื่องบุคคล หรือ "-"
+29. "subject_corp_610": 610 หัวเรื่องนิติบุคคล หรือ "-"
+30. "subject_uniform_630": 630 ชื่อแบบฉบับ/กลุ่มผู้อ่าน เช่น "เยาวชน" หรือ "สำหรับเด็ก" หรือ "-"
+31. "subject_geo_651": 651 หัวเรื่องภูมิศาสตร์ หรือ "-"
+32. "note_general_500": 500 หมายเหตุทั่วไป เช่น "แปลจาก: Stingy family" หรือ "-"
+33. "note_bib_504": 504 หมายเหตุบรรณานุกรม เช่น "มีบรรณานุกรมและดัชนี" หรือ "-"
+34. "note_contents_505": 505 สารบัญเนื้อหาในเล่ม หรือ "-"
+35. "storage_location": สถานที่จัดเก็บ เช่น "การ์ตูน สังคม", "การ์ตูน วิทย์/คณิต", "การ์ตูน ความรู้ทั่วไป", "เยาวชน", "สำหรับเด็ก", "หมวด 300 สังคมศาสตร์"
+36. "cover_image": URL ลิงก์รูปภาพหน้าปกจริงของหนังสือ (ถ้าค้นพบจาก se-ed, naiin, google books) หรือ ""
+37. "issn_022": เลข ISSN (ถ้าเป็นวารสาร) หรือ "-"
+
+ส่งผลลัพธ์เป็น JSON Object เท่านั้น ในบล็อก \`\`\`json ... \`\`\` โดยมีคีย์ตรงตามชื่อฟิลด์ข้างต้นให้ครบถ้วนทุกฟิลด์ ห้ามตอบข้อความทักทายหรือคำอธิบายอื่นใดภายนอก JSON`;
+
+        try {
+          const aiResponse = await ai.models.generateContent({
+            model: 'gemini-3.8-flash',
+            contents: catalogPrompt,
+            config: {
+              tools: [{ googleSearch: {} }]
+            }
+          });
+          if (aiResponse.text) {
+            const clean = aiResponse.text.trim();
+            const jsonMatch = clean.match(/```json\s*([\s\S]*?)\s*```/i) || clean.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+              aiRecord = JSON.parse(jsonMatch[1] || jsonMatch[0]);
+            }
+          }
+        } catch (mErr: any) {
+          const errStr = String(mErr?.message || mErr || '');
+          if (errStr.includes('429') || errStr.includes('quota') || errStr.includes('RESOURCE_EXHAUSTED')) {
+            marc21RateLimitedUntil = Date.now() + 60000;
+          }
+          // Fallback to gemini-3.1-flash-lite without grounding only if not rate limited
+          if (Date.now() >= marc21RateLimitedUntil) {
+            try {
+              await new Promise(resolve => setTimeout(resolve, 600));
+              const fbResponse = await ai.models.generateContent({
+                model: 'gemini-3.1-flash-lite',
+                contents: catalogPrompt
+              });
+              if (fbResponse.text) {
+                const clean = fbResponse.text.trim();
+                const jsonMatch = clean.match(/```json\s*([\s\S]*?)\s*```/i) || clean.match(/\{[\s\S]*\}/);
+                if (jsonMatch) {
+                  aiRecord = JSON.parse(jsonMatch[1] || jsonMatch[0]);
+                }
+              }
+            } catch (fbErr: any) {
+              const fbErrStr = String(fbErr?.message || fbErr || '');
+              if (fbErrStr.includes('429') || fbErrStr.includes('quota') || fbErrStr.includes('RESOURCE_EXHAUSTED')) {
+                marc21RateLimitedUntil = Date.now() + 60000;
+              }
+            }
+          }
+        }
+      }
+
+      // 3. Assemble record: Prioritize Gemini-generated full catalog data, with UC-TAL/DB fallback
+      if (aiRecord && (aiRecord.title_245a || aiRecord.author_personal)) {
+        const isbnFinal = aiRecord.isbn || cleanIsbnCandidate || uctalData?.isbn || matchedBook?.isbn || '';
+        let titleFinal = aiRecord.title_245a || uctalData?.title_245a || matchedBook?.title || queryItem;
+        titleFinal = titleFinal.replace(/\s*\/\s*.*$/, '').trim();
+
+        const authorFinal = aiRecord.author_personal || uctalData?.author_personal || (matchedBook?.author ? `${matchedBook.author}.` : (onlineMeta.author ? `${onlineMeta.author}.` : 'ไม่ระบุผู้แต่ง.'));
+        const ddcFinal = aiRecord.ddc_082a || uctalData?.ddc_082a || matchedBook?.ddc || (titleFinal.includes('นิทาน') ? 'ด' : (titleFinal.includes('การ์ตูน') ? 'ย' : '000'));
+        const cutterFinal = String(aiRecord.cutter_082b || uctalData?.cutter_082b || generateThaiCutter(authorFinal, titleFinal)).replace(/\s+\d{4}$/, '').trim();
+        const ddcAutoLoc = getAutoStorageLocationForDdc(ddcFinal);
+        const rawStorage = ddcAutoLoc || aiRecord.storage_location || uctalData?.storage_location || getStorageLocation(ddcFinal, titleFinal, aiRecord.subject_650a || '');
+        const storageFinal = normalizeStorageLocation(rawStorage);
+        const ddcAutoRt = getAutoResourceTypeForDdc(ddcFinal);
+        const resourceTypeFinal = ddcAutoRt || aiRecord.resource_type || getAutoResourceTypeForStorageLocation(storageFinal, ddcFinal);
+        const coverFinal = aiRecord.cover_image || uctalData?.cover_image || matchedBook?.cover_image || onlineMeta.coverImage || ((isbnFinal.length >= 10) ? `https://covers.openlibrary.org/b/isbn/${isbnFinal}-M.jpg` : '-');
+
+        const derivedSubs = deriveFallbackThaiSubjects(titleFinal, aiRecord.subject_650a || uctalData?.subject_650a || '', ddcFinal);
+        const sub1 = (aiRecord.subject_650a && aiRecord.subject_650a !== '-' && aiRecord.subject_650a !== 'ทั่วไป') ? aiRecord.subject_650a : (uctalData?.subject_650a && uctalData.subject_650a !== '-' ? uctalData.subject_650a : derivedSubs[0] || 'การ์ตูนความรู้');
+        const sub2 = (aiRecord.subject_650_2 && aiRecord.subject_650_2 !== '-') ? aiRecord.subject_650_2 : (uctalData?.subject_650_2 && uctalData.subject_650_2 !== '-' ? uctalData.subject_650_2 : derivedSubs[1] || 'เศรษฐศาสตร์');
+        const sub3 = (aiRecord.subject_650_3 && aiRecord.subject_650_3 !== '-') ? aiRecord.subject_650_3 : (derivedSubs[2] || 'การประหยัด');
+        const sub4 = (aiRecord.subject_650_4 && aiRecord.subject_650_4 !== '-') ? aiRecord.subject_650_4 : (derivedSubs[3] || 'การดำเนินชีวิต');
+        const sub5 = (aiRecord.subject_650_5 && aiRecord.subject_650_5 !== '-') ? aiRecord.subject_650_5 : (derivedSubs[4] || 'วรรณกรรมเยาวชน');
 
         const rec: Marc21Record = {
           id: `marc_${Date.now()}_${idx}`,
           date: currentDate,
           col1: '',
           accession_no: paddedAccNo,
-          isbn: matchedBook.isbn || cleanIsbnCandidate,
-          author_personal: matchedBook.author ? `${matchedBook.author}.` : '-',
-          author_corporate: '-',
-          title_245a: marcTitle,
-          title_245b: matchedBook.subtitle || '',
-          responsibility_245c: matchedBook.author ? `${matchedBook.author}.` : '',
-          ddc_082a: ddc,
-          cutter_082b: cutter,
-          pub_place: (matchedBook.publication_place || 'กรุงเทพฯ').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
-          publisher: (matchedBook.publisher || 'ไม่ระบุสำนักพิมพ์').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
-          pub_year: matchedBook.publication_year || '2565',
-          pages_300a: matchedBook.pages || '160 หน้า',
-          illustration_300b: matchedBook.illustration ? 'ภาพประกอบ' : '',
-          subject_650a: matchedBook.subject || matchedBook.category || 'ทั่วไป',
-          copies: '1',
-          summary_520: matchedBook.description || '',
-          edition_250: matchedBook.edition || 'พิมพ์ครั้งที่ 1',
-          price_541: matchedBook.price || '-',
-          series_490: matchedBook.series || '-',
-          added_entry_700: matchedBook.translator ? `${matchedBook.translator}, แปล.` : '-',
+          isbn: isbnFinal,
+          author_personal: authorFinal,
+          author_corporate: aiRecord.author_corporate || uctalData?.author_corporate || '-',
+          title_245a: titleFinal,
+          title_245b: aiRecord.title_245b || uctalData?.title_245b || '-',
+          responsibility_245c: aiRecord.responsibility_245c || authorFinal.replace(/\.$/, ''),
+          ddc_082a: ddcFinal,
+          cutter_082b: cutterFinal,
+          pub_place: (aiRecord.pub_place || uctalData?.pub_place || 'กรุงเทพฯ').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
+          publisher: (aiRecord.publisher || uctalData?.publisher || matchedBook?.publisher || onlineMeta.publisher || 'ไม่ระบุสำนักพิมพ์').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
+          pub_year: aiRecord.pub_year || uctalData?.pub_year || matchedBook?.publication_year || onlineMeta.pubYear || '2553',
+          pages_300a: aiRecord.pages_300a || uctalData?.pages_300a || matchedBook?.pages || onlineMeta.pages || '200 หน้า',
+          illustration_300b: aiRecord.illustration_300b || uctalData?.illustration_300b || 'ภาพประกอบ',
+          subject_650a: sub1,
+          subject_650_2: sub2,
+          subject_650_3: sub3,
+          subject_650_4: sub4,
+          subject_650_5: sub5,
+          all650Subjects: [sub1, sub2, sub3, sub4, sub5].filter(s => Boolean(s && s !== '-')),
+          copies: finalCopyNumber,
+          summary_520: aiRecord.summary_520 || uctalData?.summary_520 || matchedBook?.description || `เรื่องราวและความรู้ที่น่าสนใจจากหนังสือ "${titleFinal}" มุ่งเน้นการเสริมสร้างทักษะ ประสบการณ์ และความรอบรู้ที่สามารถนำไปปรับใช้ในชีวิตประจำวัน`,
+          edition_250: aiRecord.edition_250 || uctalData?.edition_250 || 'พิมพ์ครั้งที่ 1',
+          price_541: aiRecord.price_541 || uctalData?.price_541 || matchedBook?.price || '165 บาท',
+          series_490: aiRecord.series_490 || uctalData?.series_490 || matchedBook?.series || '-',
+          added_entry_700: aiRecord.added_entry_700 || uctalData?.added_entry_700 || '-',
           acquisition_source: 'สั่งซื้อ',
           col2: '',
           source_type: 'สั่งชื้อ',
-          storage_location: matchedBook.shelf_location || storage,
+          storage_location: storageFinal,
+          resource_type: resourceTypeFinal,
           status: 'อยู่บนชั้น',
-          col3: '',
+          col3: resourceTypeFinal,
 
           // Extended MARC tags
           leader_000: '00933nam  2200289ua 4500',
           control_001: `b${paddedAccNo.replace(/^0+/, '')}`,
           control_003: 'UCTAL',
           trans_005: new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '.0',
-          fixed_008: `${new Date().getFullYear().toString().slice(2)}0101s${matchedBook.publication_year || '2565'}    th a   j      000 1 tha d`,
-          issn_022: '-',
+          fixed_008: `${new Date().getFullYear().toString().slice(2)}0101s${aiRecord.pub_year || '2553'}    th a   j      000 1 tha d`,
+          issn_022: aiRecord.issn_022 || uctalData?.issn_022 || '-',
           cat_source_040: 'UCTAL',
           language_041: 'tha',
-          title_varying_246: matchedBook.subtitle || '-',
-          dimensions_300c: '20 ซม.',
-          note_general_500: '-',
-          note_bib_504: '-',
-          note_contents_505: '-',
-          subject_person_600: '-',
-          subject_corp_610: '-',
-          subject_uniform_630: storage.includes('เด็ก') ? 'เด็ก' : (storage.includes('เยาวชน') ? 'เยาวชน' : '-'),
-          subject_geo_651: '-',
-          subject_650_2: matchedBook.category || '-',
-          added_corp_710: '-',
-          added_title_740: '-',
-          series_uniform_830: matchedBook.series || '-',
-          electronic_856: matchedBook.cover_image || '-',
+          title_varying_246: aiRecord.title_245b || uctalData?.title_varying_246 || '-',
+          dimensions_300c: (aiRecord.dimensions_300c || uctalData?.dimensions_300c || '20 ซม.').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
+          note_general_500: aiRecord.note_general_500 || uctalData?.note_general_500 || '-',
+          note_bib_504: aiRecord.note_bib_504 || uctalData?.note_bib_504 || '-',
+          note_contents_505: aiRecord.note_contents_505 || uctalData?.note_contents_505 || '-',
+          subject_person_600: aiRecord.subject_person_600 || uctalData?.subject_person_600 || '-',
+          subject_corp_610: aiRecord.subject_corp_610 || uctalData?.subject_corp_610 || '-',
+          subject_uniform_630: aiRecord.subject_uniform_630 || (storageFinal.includes('เยาวชน') ? 'เยาวชน' : (storageFinal.includes('เด็ก') ? 'สำหรับเด็ก' : '-')),
+          subject_geo_651: aiRecord.subject_geo_651 || uctalData?.subject_geo_651 || '-',
+          added_corp_710: aiRecord.added_corp_710 || uctalData?.added_corp_710 || '-',
+          added_title_740: aiRecord.added_title_740 || uctalData?.added_title_740 || '-',
+          series_uniform_830: aiRecord.series_uniform_830 || aiRecord.series_490 || uctalData?.series_uniform_830 || '-',
+          electronic_856: coverFinal,
           local_907: `b${paddedAccNo}`,
 
-          cover_image: matchedBook.cover_image,
-          search_source: 'ฐานข้อมูลห้องสมุด (Library Database)'
+          cover_image: coverFinal !== '-' ? coverFinal : undefined,
+          search_source: 'Gemini + Google Search Live Cataloging'
         };
         rec.marc_tags = generateMarcTagsFromRecord(rec);
         results.push(rec);
         continue;
       }
 
-      // 2. Direct Search into UC-TAL (https://uc.thailis.or.th - Thailand Union Catalog)
-      let uctalData = await searchThaiLISUCTAL(q);
-      if (!uctalData && isIsbn) {
-        uctalData = await searchThaiLISUCTAL(cleanIsbnCandidate);
-      }
-
-      // If found directly in UC-TAL ThaiLIS with full MARC21 tags
+      // 4. UC-TAL ThaiLIS Fallback if AI was unavailable
       if (uctalData && uctalData.title_245a) {
-        const ddcVal = uctalData.ddc_082a || '000';
+        const ddcVal = uctalData.ddc_082a || (uctalData.title_245a.includes('นิทาน') ? 'ด' : (uctalData.title_245a.includes('การ์ตูน') || uctalData.title_245a.includes('ตึ๋งหนืด') ? 'ย' : '000'));
         const cutterVal = String(uctalData.cutter_082b || generateThaiCutter(uctalData.author_personal, uctalData.title_245a)).replace(/\s+\d{4}$/, '').trim();
         const storageVal = getStorageLocation(ddcVal, uctalData.title_245a, uctalData.subject_650a || '');
+        const fbSubs = deriveFallbackThaiSubjects(uctalData.title_245a, uctalData.subject_650a || '', ddcVal);
+        const s1 = (uctalData.subject_650a && uctalData.subject_650a !== '-' && uctalData.subject_650a !== 'ทั่วไป') ? uctalData.subject_650a : (fbSubs[0] || 'การ์ตูนความรู้');
+        const s2 = (uctalData.subject_650_2 && uctalData.subject_650_2 !== '-') ? uctalData.subject_650_2 : (fbSubs[1] || 'เศรษฐศาสตร์');
+        const s3 = fbSubs[2] || 'การประหยัด';
+        const s4 = fbSubs[3] || 'การดำเนินชีวิต';
+        const s5 = fbSubs[4] || 'วรรณกรรมเยาวชน';
+        const all650 = [s1, s2, s3, s4, s5].filter(s => Boolean(s && s !== '-'));
+
+        const fbPrice = (uctalData.price_541 && uctalData.price_541 !== '-')
+          ? uctalData.price_541
+          : await getFallbackPrice(uctalData.isbn || cleanIsbnCandidate, uctalData.pages_300a || '160 หน้า', uctalData.title_245a);
 
         const rec: Marc21Record = {
           id: `marc_${Date.now()}_${idx}`,
@@ -1526,29 +2468,34 @@ export default async function handler(req: any, res: any) {
           cutter_082b: cutterVal,
           pub_place: uctalData.pub_place || 'กรุงเทพฯ',
           publisher: uctalData.publisher || 'ไม่ระบุสำนักพิมพ์',
-          pub_year: uctalData.pub_year || '2565',
-          pages_300a: uctalData.pages_300a || '160 หน้า',
+          pub_year: uctalData.pub_year || '2553',
+          pages_300a: uctalData.pages_300a || '200 หน้า',
           illustration_300b: uctalData.illustration_300b || 'ภาพประกอบ',
-          subject_650a: uctalData.subject_650a || 'ทั่วไป',
-          copies: '1',
-          summary_520: uctalData.summary_520 || `หนังสือ "${uctalData.title_245a.split('/')[0]}" จากสหบรรณานุกรมสถาบันอุดมศึกษาไทย (UC-TAL)`,
+          subject_650a: s1,
+          subject_650_2: s2,
+          subject_650_3: s3,
+          subject_650_4: s4,
+          subject_650_5: s5,
+          all650Subjects: all650,
+          copies: finalCopyNumber,
+          summary_520: uctalData.summary_520 || `เรื่องราวและความรู้ที่น่าสนใจจากหนังสือ "${uctalData.title_245a.split('/')[0]}" มุ่งเน้นการเสริมสร้างทักษะ ประสบการณ์ และความรอบรู้ที่สามารถนำไปปรับใช้ในชีวิตประจำวัน`,
           edition_250: uctalData.edition_250 || 'พิมพ์ครั้งที่ 1',
-          price_541: uctalData.price_541 || '-',
+          price_541: fbPrice,
           series_490: uctalData.series_490 || '-',
           added_entry_700: uctalData.added_entry_700 || '-',
           acquisition_source: 'สั่งซื้อ',
           col2: '',
           source_type: 'สั่งชื้อ',
-          storage_location: storageVal,
+          storage_location: normalizeStorageLocation(storageVal),
+          resource_type: getAutoResourceTypeForStorageLocation(storageVal, ddcVal),
           status: 'อยู่บนชั้น',
-          col3: '',
+          col3: getAutoResourceTypeForStorageLocation(storageVal, ddcVal),
 
-          // Extended MARC tags from UC-TAL
           leader_000: uctalData.leader_000 || '00933nam  2200289ua 4500',
           control_001: uctalData.control_001 || `b${paddedAccNo.replace(/^0+/, '')}`,
           control_003: uctalData.control_003 || 'UCTAL',
           trans_005: uctalData.trans_005 || (new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '.0'),
-          fixed_008: uctalData.fixed_008 || `${new Date().getFullYear().toString().slice(2)}0101s${uctalData.pub_year || '2565'}    th a   j      000 1 tha d`,
+          fixed_008: uctalData.fixed_008 || `${new Date().getFullYear().toString().slice(2)}0101s${uctalData.pub_year || '2553'}    th a   j      000 1 tha d`,
           issn_022: uctalData.issn_022 || '-',
           cat_source_040: uctalData.cat_source_040 || 'UCTAL',
           language_041: uctalData.language_041 || 'tha',
@@ -1559,9 +2506,8 @@ export default async function handler(req: any, res: any) {
           note_contents_505: uctalData.note_contents_505 || '-',
           subject_person_600: uctalData.subject_person_600 || '-',
           subject_corp_610: uctalData.subject_corp_610 || '-',
-          subject_uniform_630: uctalData.subject_uniform_630 || '-',
+          subject_uniform_630: uctalData.subject_uniform_630 || (storageVal.includes('เยาวชน') ? 'เยาวชน' : (storageVal.includes('เด็ก') ? 'สำหรับเด็ก' : '-')),
           subject_geo_651: uctalData.subject_geo_651 || '-',
-          subject_650_2: uctalData.subject_650_2 || '-',
           added_corp_710: uctalData.added_corp_710 || '-',
           added_title_740: uctalData.added_title_740 || '-',
           series_uniform_830: uctalData.series_uniform_830 || uctalData.series_490 || '-',
@@ -1569,193 +2515,32 @@ export default async function handler(req: any, res: any) {
           local_907: uctalData.local_907 || `b${paddedAccNo}`,
 
           cover_image: uctalData.cover_image,
-          search_source: uctalData.source,
-          marc_tags: uctalData.marc_tags
-        };
-        results.push(rec);
-        continue;
-      }
-
-      // 3. Perform live federated search across OPAC / academic libraries & Google
-      const onlineMeta = await searchOnlineLibraryMetadata(q, isIsbn ? cleanIsbnCandidate : '');
-
-      // 4. Use Gemini AI to produce the complete official MARC21 record
-      let aiRecord: any = null;
-      if (ai) {
-        const prompt = `You are a certified Senior Thai Academic Library Cataloger and MARC 21 Authority Specialist.
-A librarian needs an official MARC 21 bibliographic catalog record in Thai library standard for this book:
-Query: "${q}" ${isIsbn ? `(ISBN: ${cleanIsbnCandidate})` : ''}
-${onlineMeta.found ? `Live OPAC / Library Search Clues: ${JSON.stringify(onlineMeta)}` : ''}
-
-Using your extensive knowledge of Thai literature, international books, publishers, Dewey Decimal Classification (DDC) and Thai Cutter numbers:
-Generate accurate, professional cataloging metadata including all major MARC21 tags.
-
-Rules for Thai Library MARC 21:
-- "author_personal": Personal author e.g. "ลีฮุนแจ." or "อัมรา เรืองศิริ."
-- "title_245a": Format strictly as "245 $a ชื่อเรื่อง : 245 $b ชื่อตอน = 246 $a ชื่อเรื่องภาษาอังกฤษ" (DO NOT append statement of responsibility / 245 $c to this field, as 245 $c has its own column) e.g. "แต่งตัวเป็นไม่เห็นยาก = Girl power แต่งตัวเป็นไม่เห็นยาก" or "พ่อรวยสอนลูก เล่ม 2 : เงินสี่ด้าน = Rich Dad's Cashflow Quadrant"
-- "title_245b": Tag 246 (Ind1=3, Ind2=1) Parallel/English Title with subtitle in format "$aTitle :$bSubtitle." e.g. "$aStingy Family's Diary 7 :$bFrugal Trip Plan." or "$aThink for yourself :$ba kid's guide to solving life's dilemmas." (if no English/parallel title, use Thai subtitle without tag prefix)
-- "responsibility_245c": Statement of responsibility (AUTHORS ONLY, DO NOT INCLUDE TRANSLATORS!). Rules: 1 author = "Robert T. Kiyosaki.", 2-3 authors = "จักรพงษ์ เมษพันธุ์, อารีนา แยนา และธนพร ศิริอัครกรกุล.", 4 or more authors = "[First Author] [และคนอื่นๆ (count-1) คน]." e.g. "อัมรา เรืองศิริ [และคนอื่นๆ 3 คน]."
-- "ddc_082a": Dewey code e.g. "ด", "ย", "155.4", "641.3"
-- "cutter_082b": Thai Cutter code following TK Park/Chula standard
-- "pub_place": Place of publication without trailing colon e.g. "กรุงเทพฯ"
-- "publisher": Publisher name without trailing comma e.g. "ซีเอ็ดยูเคชั่น" or "นานมีบุ๊คส์"
-- "pub_year": 4-digit Buddhist year e.g. "2553"
-- "pages_300a": e.g. "207 หน้า"
-- "illustration_300b": "ภาพประกอบ" or ""
-- "dimensions_300c": Book dimensions without colon/semicolon e.g. "20 ซม." or "21 ซม."
-- "subject_650a": Primary Thai Library Subject Heading e.g. "การ์ตูน."
-- "subject_650_2": Secondary Subject Heading e.g. "การแต่งกาย."
-- "subject_uniform_630": e.g. "เยาวชน"
-- "summary_520": Concise synopsis in Thai (2-3 sentences)
-- "edition_250": "พิมพ์ครั้งที่ 1"
-- "price_541": Retail price in Thai Baht from bookstores like SE-ED / Naiin / Chulabook e.g. "185 บาท" or "175 บาท"
-- "series_490": Series name e.g. "การ์ตูนความรู้พัฒนาตนเอง ชุด Girl Power"
-- "series_uniform_830": Uniform series name e.g. "การ์ตูนความรู้พัฒนาตนเอง ชุด Girl Power"
-- "added_entry_700": Translator or co-author e.g. "จักรพงษ์ เมษพันธุ์, ผู้แปล." or "ธนวดี บุญล้วน, ผู้แปล."
-- "storage_location": Shelf location e.g. "การ์ตูน วิทย์/คณิต", "การ์ตูน สังคม", "การ์ตูน ความรู้ทั่วไป", "การ์ตูน ภาษา/วรรณกรรม", "สำหรับเด็ก", "สำหรับเด็ก (ภาษาฯ)", "สำหรับเด็ก (ศาสนา)", "แบบเรียน", "อ้างอิง/Ref", "หมวด 100"
-- "isbn": 10 or 13 digit ISBN
-
-Respond strictly in valid JSON format:
-{
-  "isbn": "...",
-  "author_personal": "...",
-  "author_corporate": "-",
-  "title_245a": "...",
-  "title_245b": "...",
-  "responsibility_245c": "...",
-  "ddc_082a": "...",
-  "cutter_082b": "...",
-  "pub_place": "กรุงเทพฯ",
-  "publisher": "...",
-  "pub_year": "2565",
-  "pages_300a": "... หน้า",
-  "illustration_300b": "ภาพประกอบ",
-  "dimensions_300c": "20 ซม.",
-  "subject_650a": "...",
-  "subject_650_2": "-",
-  "subject_uniform_630": "เยาวชน",
-  "summary_520": "...",
-  "edition_250": "พิมพ์ครั้งที่ 1",
-  "price_541": "185 บาท",
-  "series_490": "-",
-  "series_uniform_830": "-",
-  "added_entry_700": "-",
-  "storage_location": "..."
-}`;
-
-        try {
-          const aiResponse = await ai.models.generateContent({
-            model: 'gemini-3.8-flash',
-            contents: prompt,
-            config: { responseMimeType: 'application/json' }
-          });
-          if (aiResponse.text) {
-            const cleanText = aiResponse.text.replace(/```json/g, '').replace(/```/g, '').trim();
-            aiRecord = JSON.parse(cleanText);
-          }
-        } catch (mErr: any) {
-          console.warn('Primary model gemini-3.8-flash notice:', mErr?.message || mErr);
-          // Retry with brief delay in case of rate limit
-          await new Promise(resolve => setTimeout(resolve, 1200));
-          try {
-            const fbResponse = await ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: prompt,
-              config: { responseMimeType: 'application/json' }
-            });
-            if (fbResponse.text) {
-              const cleanText = fbResponse.text.replace(/```json/g, '').replace(/```/g, '').trim();
-              const jsonMatch = cleanText.match(/\{[\s\S]*\}/);
-              if (jsonMatch) {
-                aiRecord = JSON.parse(jsonMatch[0]);
-              }
-            }
-          } catch (fbErr: any) {
-            console.warn('Fallback model gemini-3.1-flash-lite notice:', fbErr?.message || fbErr);
-          }
-        }
-      }
-
-      // If AI generated record, assemble it
-      if (aiRecord) {
-        const isbnFinal = aiRecord.isbn || cleanIsbnCandidate || '';
-        const titleFinal = aiRecord.title_245a || (onlineMeta.title ? `${onlineMeta.title} / ${onlineMeta.author || 'ไม่ระบุผู้แต่ง'}.` : q);
-        const authorFinal = aiRecord.author_personal || onlineMeta.author || '-';
-        const ddcFinal = aiRecord.ddc_082a || (titleFinal.includes('นิทาน') ? 'ด' : '000');
-        const cutterFinal = String(aiRecord.cutter_082b || generateThaiCutter(authorFinal, titleFinal)).replace(/\s+\d{4}$/, '').trim();
-        const storageFinal = aiRecord.storage_location || getStorageLocation(ddcFinal, titleFinal, aiRecord.subject_650a || '');
-        const coverFinal = onlineMeta.coverImage || ((isbnFinal.length >= 10) ? `https://covers.openlibrary.org/b/isbn/${isbnFinal}-M.jpg` : undefined);
-
-        const rec: Marc21Record = {
-          id: `marc_${Date.now()}_${idx}`,
-          date: currentDate,
-          col1: '',
-          accession_no: paddedAccNo,
-          isbn: isbnFinal,
-          author_personal: authorFinal,
-          author_corporate: aiRecord.author_corporate || '-',
-          title_245a: (titleFinal || '').replace(/\s*\/\s*.*$/, '').trim(),
-          title_245b: aiRecord.title_245b || '',
-          responsibility_245c: aiRecord.responsibility_245c || authorFinal.replace(/\.$/, ''),
-          ddc_082a: ddcFinal,
-          cutter_082b: cutterFinal,
-          pub_place: (aiRecord.pub_place || 'กรุงเทพฯ').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
-          publisher: (aiRecord.publisher || onlineMeta.publisher || 'ไม่ระบุสำนักพิมพ์').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
-          pub_year: aiRecord.pub_year || onlineMeta.pubYear || '2565',
-          pages_300a: aiRecord.pages_300a || onlineMeta.pages || '160 หน้า',
-          illustration_300b: aiRecord.illustration_300b || 'ภาพประกอบ',
-          subject_650a: aiRecord.subject_650a || 'ทั่วไป',
-          copies: '1',
-          summary_520: aiRecord.summary_520 || (onlineMeta.description || `หนังสือ "${titleFinal}" จัดพิมพ์โดย ${aiRecord.publisher || 'สำนักพิมพ์'}`),
-          edition_250: aiRecord.edition_250 || 'พิมพ์ครั้งที่ 1',
-          price_541: aiRecord.price_541 || '-',
-          series_490: aiRecord.series_490 || '-',
-          added_entry_700: aiRecord.added_entry_700 || '-',
-          acquisition_source: 'สั่งซื้อ',
-          col2: '',
-          source_type: 'สั่งชื้อ',
-          storage_location: storageFinal,
-          status: 'อยู่บนชั้น',
-          col3: '',
-
-          // Extended MARC tags
-          leader_000: '00933nam  2200289ua 4500',
-          control_001: `b${paddedAccNo.replace(/^0+/, '')}`,
-          control_003: 'UCTAL',
-          trans_005: new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '.0',
-          fixed_008: `${new Date().getFullYear().toString().slice(2)}0101s${aiRecord.pub_year || '2565'}    th a   j      000 1 tha d`,
-          issn_022: '-',
-          cat_source_040: 'UCTAL',
-          language_041: 'tha',
-          title_varying_246: aiRecord.title_245b || '-',
-          dimensions_300c: (aiRecord.dimensions_300c || '20 ซม.').replace(/[\s\/:;=,]+$/, '').replace(/^[\s\/:;=,]+/, '').trim(),
-          note_general_500: '-',
-          note_bib_504: '-',
-          note_contents_505: '-',
-          subject_person_600: '-',
-          subject_corp_610: '-',
-          subject_uniform_630: aiRecord.subject_uniform_630 || (storageFinal.includes('เยาวชน') ? 'เยาวชน' : '-'),
-          subject_geo_651: '-',
-          subject_650_2: aiRecord.subject_650_2 || '-',
-          added_corp_710: '-',
-          added_title_740: '-',
-          series_uniform_830: aiRecord.series_uniform_830 || aiRecord.series_490 || '-',
-          electronic_856: coverFinal || '-',
-          local_907: `b${paddedAccNo}`,
-
-          cover_image: coverFinal,
-          search_source: onlineMeta.found ? onlineMeta.source : 'Google Search & AI Cataloging'
+          search_source: uctalData.source
         };
         rec.marc_tags = generateMarcTagsFromRecord(rec);
         results.push(rec);
         continue;
       }
 
-      // 5. Rule-based cataloging fallback if AI is offline
-      const authorGuess = onlineMeta.author || 'ไม่ระบุผู้แต่ง';
-      const cleanTitle = onlineMeta.title || q;
-      const ddcFallback = isIsbn ? '000' : (q.includes('นิทาน') ? 'ด' : (q.includes('การ์ตูน') ? 'ย' : '000'));
+      // 5. Rule-based cataloging fallback if all online sources offline
+      const authorGuess = onlineMeta.author || (matchedBook?.author ? `${matchedBook.author}.` : 'ไม่ระบุผู้แต่ง');
+      const cleanTitle = onlineMeta.title || matchedBook?.title || queryItem;
+      const ddcFallback = isIsbn ? (cleanTitle.includes('ตึ๋งหนืด') ? 'ย' : (cleanTitle.includes('นิทาน') ? 'ด' : (cleanTitle.includes('การ์ตูน') ? 'ย' : '000'))) : (queryItem.includes('นิทาน') ? 'ด' : (queryItem.includes('การ์ตูน') ? 'ย' : '000'));
       const cutterFallback = generateThaiCutter(authorGuess, cleanTitle);
+      const storageFallback = getStorageLocation(ddcFallback, cleanTitle, 'ทั่วไป');
+      const fbSubs = deriveFallbackThaiSubjects(cleanTitle, matchedBook?.subject || 'ทั่วไป', ddcFallback);
+      const s1 = (matchedBook?.subject && matchedBook.subject !== '-' && matchedBook.subject !== 'ทั่วไป') ? matchedBook.subject : (fbSubs[0] || 'การ์ตูนความรู้');
+      const s2 = (matchedBook?.category && matchedBook.category !== '-') ? matchedBook.category : (fbSubs[1] || 'เศรษฐศาสตร์');
+      const s3 = fbSubs[2] || 'การประหยัด';
+      const s4 = fbSubs[3] || 'การดำเนินชีวิต';
+      const s5 = fbSubs[4] || 'วรรณกรรมเยาวชน';
+      const all650 = [s1, s2, s3, s4, s5].filter(s => Boolean(s && s !== '-'));
+
+      const fbPrice = (matchedBook?.price && matchedBook.price !== '-')
+        ? matchedBook.price
+        : await getFallbackPrice(cleanIsbnCandidate, matchedBook?.pages || onlineMeta.pages || '160 หน้า', cleanTitle);
+
+      const summaryText = matchedBook?.description || onlineMeta.description || `เรื่องราวและความรู้ที่น่าสนใจจากหนังสือ "${cleanTitle}" มุ่งเน้นการเสริมสร้างทักษะ ประสบการณ์ และความรอบรู้ที่สามารถนำไปปรับใช้ในชีวิตประจำวัน`;
 
       const rec: Marc21Record = {
         id: `marc_${Date.now()}_${idx}`,
@@ -1763,31 +2548,37 @@ Respond strictly in valid JSON format:
         col1: '',
         accession_no: paddedAccNo,
         isbn: isIsbn ? cleanIsbnCandidate : '',
-        author_personal: `${authorGuess}.`,
+        author_personal: `${authorGuess.replace(/\.$/, '')}.`,
         author_corporate: '-',
-        title_245a: `${cleanTitle} / ${authorGuess}.`,
+        title_245a: `${cleanTitle}`,
         title_245b: '',
-        responsibility_245c: authorGuess,
+        responsibility_245c: authorGuess.replace(/\.$/, ''),
         ddc_082a: ddcFallback,
         cutter_082b: cutterFallback,
         pub_place: 'กรุงเทพฯ',
-        publisher: onlineMeta.publisher || 'ไม่ระบุสำนักพิมพ์',
-        pub_year: onlineMeta.pubYear || '2565',
-        pages_300a: onlineMeta.pages || '160 หน้า',
+        publisher: onlineMeta.publisher || matchedBook?.publisher || 'ไม่ระบุสำนักพิมพ์',
+        pub_year: onlineMeta.pubYear || matchedBook?.publication_year || '2553',
+        pages_300a: onlineMeta.pages || matchedBook?.pages || '200 หน้า',
         illustration_300b: 'ภาพประกอบ',
-        subject_650a: 'ทั่วไป',
-        copies: '1',
-        summary_520: `รายการบรรณานุกรมสำหรับหนังสือ ${cleanTitle}`,
+        subject_650a: s1,
+        subject_650_2: s2,
+        subject_650_3: s3,
+        subject_650_4: s4,
+        subject_650_5: s5,
+        all650Subjects: all650,
+        copies: finalCopyNumber,
+        summary_520: summaryText,
         edition_250: 'พิมพ์ครั้งที่ 1',
-        price_541: '-',
-        series_490: '-',
+        price_541: fbPrice,
+        series_490: matchedBook?.series || '-',
         added_entry_700: '-',
         acquisition_source: 'สั่งซื้อ',
         col2: '',
         source_type: 'สั่งชื้อ',
-        storage_location: getStorageLocation(ddcFallback, cleanTitle, 'ทั่วไป'),
+        storage_location: normalizeStorageLocation(storageFallback),
+        resource_type: getAutoResourceTypeForStorageLocation(storageFallback, ddcFallback),
         status: 'อยู่บนชั้น',
-        col3: '',
+        col3: getAutoResourceTypeForStorageLocation(storageFallback, ddcFallback),
 
         // Extended MARC tags
         leader_000: '00933nam  2200289ua 4500',
@@ -1805,9 +2596,8 @@ Respond strictly in valid JSON format:
         note_contents_505: '-',
         subject_person_600: '-',
         subject_corp_610: '-',
-        subject_uniform_630: '-',
+        subject_uniform_630: storageFallback.includes('เยาวชน') ? 'เยาวชน' : (storageFallback.includes('เด็ก') ? 'สำหรับเด็ก' : '-'),
         subject_geo_651: '-',
-        subject_650_2: '-',
         added_corp_710: '-',
         added_title_740: '-',
         series_uniform_830: '-',
