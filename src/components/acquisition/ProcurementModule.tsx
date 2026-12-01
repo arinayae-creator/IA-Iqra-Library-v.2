@@ -17,12 +17,13 @@ import {
   SlidersHorizontal,
   AlertTriangle,
   Image as ImageIcon,
-  Pencil
+  Pencil,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
   AcquisitionProcurementState,
-  ALLOWED_PROOF_MIME_TYPES,
   DEFAULT_PROCUREMENT_MASTER_SETTINGS,
   FiscalFundBudget,
   GoodsReceipt,
@@ -51,7 +52,16 @@ import {
   SubstituteReceiptPreviewModal
 } from './SubstituteReceiptModal';
 import {
+  PROOF_FILE_INPUT_ACCEPT,
+  PdfBlobFrame,
+  isPdfProofFile,
+  normalizeDataUrlForMime,
+  resolveProofFileMimeType,
+  triggerPdfBlobPrint
+} from './ProofFilePreview';
+import {
   buildPurchaseOrderPrintHtml,
+  buildPurchaseReceiptEvidencePrintHtml,
   triggerProcurementIframePrint
 } from '../../utils/procurementDocumentPrint';
 
@@ -99,10 +109,13 @@ interface ProcurementModuleProps {
   onNotify: (msg: string) => void;
 }
 
+const DEFAULT_PO_PURCHASER = 'อารีนา แยนา';
+const DEFAULT_PO_APPROVER = 'มายิด เจ๊ะเล๊าะ';
+
 const PO_STATUS_LABEL: Record<PurchaseOrderStatus, { text: string; tone: string }> = {
   draft: { text: 'ฉบับร่าง', tone: 'text-slate-600 dark:text-slate-300' },
   pending_approval: { text: 'รออนุมัติ', tone: 'text-amber-700 dark:text-amber-300' },
-  approved: { text: 'อนุมัติสั่งซื้อแล้ว', tone: 'text-indigo-700 dark:text-indigo-300' },
+  approved: { text: 'อนุมัติ (ตัดยอดแล้ว)', tone: 'text-indigo-700 dark:text-indigo-300' },
   received: { text: 'ตรวจรับทรัพยากรแล้ว', tone: 'text-emerald-700 dark:text-emerald-300' },
   cancelled: { text: 'ยกเลิกแล้ว', tone: 'text-rose-600 dark:text-rose-400' }
 };
@@ -167,6 +180,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   const [fundCategory, setFundCategory] = useState<FiscalFundBudget['category']>('จัดซื้อหนังสือใหม่');
   const [fundAllocated, setFundAllocated] = useState(50000);
   const [fundNotes, setFundNotes] = useState('');
+  const [showAuditDocsTable, setShowAuditDocsTable] = useState(true);
 
   // Quick Upload Modal (for attaching receipt image to PO/GR or slip to PV)
   const [attachTarget, setAttachTarget] = useState<{
@@ -190,11 +204,17 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   const [editingPo, setEditingPo] = useState<PurchaseOrder | null>(null);
   const [poVendorName, setPoVendorName] = useState('');
   const [poVendorContact, setPoVendorContact] = useState('');
+  const [poVendorLogoDataUrl, setPoVendorLogoDataUrl] = useState('');
+  const [poVendorHeaderName, setPoVendorHeaderName] = useState('');
+  const [poVendorHeaderAddress, setPoVendorHeaderAddress] = useState('');
+  const [poVendorHeaderContact, setPoVendorHeaderContact] = useState('');
   const [poFundId, setPoFundId] = useState(procurement.funds[0]?.id || '');
   const [poOrderDate, setPoOrderDate] = useState(getTodayIsoDate());
   const [poExpectedDate, setPoExpectedDate] = useState(getTodayIsoDate());
   const [poNotes, setPoNotes] = useState('');
-  const [poApproveImmediately, setPoApproveImmediately] = useState(true);
+  const [poCreatedBy, setPoCreatedBy] = useState(DEFAULT_PO_PURCHASER);
+  const [poApproverName, setPoApproverName] = useState(DEFAULT_PO_APPROVER);
+  const [poApproveImmediately, setPoApproveImmediately] = useState(false);
   const [poItems, setPoItems] = useState<PurchaseOrderItem[]>([
     { id: 'item_1', title: '', author: '', isbn: '', quantity: 1, unitPrice: 250, discountPercent: 0, lineTotal: 250 }
   ]);
@@ -317,20 +337,21 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   const reportPoPagination = useTablePagination(fyPos, 10);
 
   const validateAndReadFile = (file: File, onLoaded: (meta: UploadedFileMeta) => void) => {
-    if (!ALLOWED_PROOF_MIME_TYPES.includes(file.type)) {
-      onNotify('รองรับเฉพาะไฟล์ภาพ (JPG, PNG, WEBP) หรือเอกสาร PDF เท่านั้น');
+    const resolvedMime = resolveProofFileMimeType(file);
+    if (!resolvedMime) {
+      onNotify('รองรับเฉพาะไฟล์ภาพ (JPG, PNG, WEBP) หรือไฟล์เอกสาร PDF เท่านั้น');
       return;
     }
     if (file.size > MAX_PROOF_FILE_SIZE_BYTES) {
-      onNotify('ขนาดไฟล์ต้องไม่เกิน 5 MB');
+      onNotify('ขนาดไฟล์ต้องไม่เกิน 10 MB');
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
       onLoaded({
         fileName: file.name,
-        mimeType: file.type,
-        dataUrl: String(reader.result || '')
+        mimeType: resolvedMime,
+        dataUrl: normalizeDataUrlForMime(String(reader.result || ''), resolvedMime)
       });
     };
     reader.readAsDataURL(file);
@@ -338,18 +359,30 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
 
   const getReceiptMetaForPo = (po: PurchaseOrder): UploadedFileMeta | null => {
     if (po.receiptImageDataUrl) {
+      const fileName = po.receiptImageName || `ใบเสร็จสินค้า_${po.poNumber}`;
+      const inferredMime =
+        po.receiptImageMimeType ||
+        (po.receiptImageDataUrl.startsWith('data:application/pdf') || fileName.toLowerCase().endsWith('.pdf')
+          ? 'application/pdf'
+          : 'image/png');
       return {
-        fileName: po.receiptImageName || `ใบเสร็จสินค้า_${po.poNumber}`,
-        mimeType: po.receiptImageMimeType || 'image/png',
-        dataUrl: po.receiptImageDataUrl
+        fileName,
+        mimeType: inferredMime,
+        dataUrl: normalizeDataUrlForMime(po.receiptImageDataUrl, inferredMime)
       };
     }
     const gr = procurement.goodsReceipts.find(g => g.poId === po.id && g.receiptImageDataUrl);
     if (gr?.receiptImageDataUrl) {
+      const fileName = gr.receiptImageName || `ใบเสร็จสินค้า_${gr.receiptNo}`;
+      const inferredMime =
+        gr.receiptImageMimeType ||
+        (gr.receiptImageDataUrl.startsWith('data:application/pdf') || fileName.toLowerCase().endsWith('.pdf')
+          ? 'application/pdf'
+          : 'image/png');
       return {
-        fileName: gr.receiptImageName || `ใบเสร็จสินค้า_${gr.receiptNo}`,
-        mimeType: gr.receiptImageMimeType || 'image/png',
-        dataUrl: gr.receiptImageDataUrl
+        fileName,
+        mimeType: inferredMime,
+        dataUrl: normalizeDataUrlForMime(gr.receiptImageDataUrl, inferredMime)
       };
     }
     return null;
@@ -425,15 +458,64 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     onNotify('บันทึกวงเงินหมวดงบประมาณเรียบร้อย');
   };
 
+  const handleUploadPoLogo = (file?: File) => {
+    if (!file || !file.type.startsWith('image/')) {
+      if (file) onNotify('รองรับเฉพาะไฟล์รูปภาพโลโก้ (PNG, JPG, WEBP, SVG)');
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      onNotify('ขนาดไฟล์โลโก้ต้องไม่เกิน 3 MB');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setPoVendorLogoDataUrl(String(reader.result || ''));
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const getSystemPoHeaderDefaults = () => {
+    const docCfg = getLibraryDocumentSettings();
+    return {
+      logo: docCfg.headerLogoUrl || '',
+      name: docCfg.libraryDisplayLine
+        ? `${docCfg.institutionName} (${docCfg.libraryDisplayLine})`
+        : docCfg.institutionName,
+      address: docCfg.address || '',
+      contact: buildLibraryContactLine(docCfg, { includeTaxId: true }) || ''
+    };
+  };
+
+  const applySystemPoHeaderDefaults = () => {
+    const sys = getSystemPoHeaderDefaults();
+    setPoVendorLogoDataUrl(sys.logo);
+    setPoVendorHeaderName(sys.name);
+    setPoVendorHeaderAddress(sys.address);
+    setPoVendorHeaderContact(sys.contact);
+  };
+
   const handleOpenPoModal = (poToEdit?: PurchaseOrder) => {
+    const sys = getSystemPoHeaderDefaults();
     if (poToEdit) {
+      const hasCustomHeader = Boolean(
+        poToEdit.vendorLogoDataUrl ||
+          poToEdit.vendorHeaderName?.trim() ||
+          poToEdit.vendorHeaderAddress?.trim() ||
+          poToEdit.vendorHeaderContact?.trim()
+      );
       setEditingPo(poToEdit);
       setPoVendorName(poToEdit.vendorName);
       setPoVendorContact(poToEdit.vendorContact || '');
+      setPoVendorLogoDataUrl(hasCustomHeader ? poToEdit.vendorLogoDataUrl || '' : sys.logo);
+      setPoVendorHeaderName(hasCustomHeader ? poToEdit.vendorHeaderName || '' : sys.name);
+      setPoVendorHeaderAddress(hasCustomHeader ? poToEdit.vendorHeaderAddress || '' : sys.address);
+      setPoVendorHeaderContact(hasCustomHeader ? poToEdit.vendorHeaderContact || '' : sys.contact);
       setPoFundId(poToEdit.fundId);
       setPoOrderDate(poToEdit.orderDate);
       setPoExpectedDate(poToEdit.expectedDate);
       setPoNotes(poToEdit.notes || '');
+      setPoCreatedBy(poToEdit.createdBy?.trim() || DEFAULT_PO_PURCHASER);
+      setPoApproverName(poToEdit.approvedBy?.trim() || DEFAULT_PO_APPROVER);
       setPoApproveImmediately(poToEdit.status === 'approved' || poToEdit.status === 'received');
       setPoItems(poToEdit.items.length > 0 ? poToEdit.items.map(i => ({ ...i })) : [
         { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 350, discountPercent: 10, lineTotal: 315 }
@@ -442,11 +524,17 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       setEditingPo(null);
       setPoVendorName('');
       setPoVendorContact('');
+      setPoVendorLogoDataUrl(sys.logo);
+      setPoVendorHeaderName(sys.name);
+      setPoVendorHeaderAddress(sys.address);
+      setPoVendorHeaderContact(sys.contact);
       setPoFundId(fyFunds[0]?.id || procurement.funds[0]?.id || '');
       setPoOrderDate(getTodayIsoDate());
       setPoExpectedDate(getTodayIsoDate());
       setPoNotes('');
-      setPoApproveImmediately(true);
+      setPoCreatedBy(DEFAULT_PO_PURCHASER);
+      setPoApproverName(DEFAULT_PO_APPROVER);
+      setPoApproveImmediately(false);
       setPoItems([
         { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 350, discountPercent: 10, lineTotal: 315 }
       ]);
@@ -471,6 +559,30 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     const netTotal = validItems.reduce((s, i) => s + i.lineTotal, 0);
     const discountTotal = Math.max(0, subtotal - netTotal);
 
+    const sys = getSystemPoHeaderDefaults();
+    const isUsingSystemDefaultHeader =
+      poVendorLogoDataUrl === sys.logo &&
+      poVendorHeaderName.trim() === sys.name.trim() &&
+      poVendorHeaderAddress.trim() === sys.address.trim() &&
+      poVendorHeaderContact.trim() === sys.contact.trim();
+
+    const customHeaderPayload = isUsingSystemDefaultHeader
+      ? {
+          vendorLogoDataUrl: undefined,
+          vendorHeaderName: undefined,
+          vendorHeaderAddress: undefined,
+          vendorHeaderContact: undefined
+        }
+      : {
+          vendorLogoDataUrl: poVendorLogoDataUrl || undefined,
+          vendorHeaderName: poVendorHeaderName.trim() || undefined,
+          vendorHeaderAddress: poVendorHeaderAddress.trim() || undefined,
+          vendorHeaderContact: poVendorHeaderContact.trim() || undefined
+        };
+
+    const resolvedCreatedBy = poCreatedBy.trim() || DEFAULT_PO_PURCHASER;
+    const resolvedApprovedBy = poApproverName.trim() || DEFAULT_PO_APPROVER;
+
     if (editingPo) {
       const nextStatus: PurchaseOrderStatus =
         editingPo.status === 'received'
@@ -485,6 +597,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         ...editingPo,
         vendorName: poVendorName.trim(),
         vendorContact: poVendorContact.trim(),
+        ...customHeaderPayload,
         fundId: chosenFund.id,
         fundName: chosenFund.name,
         orderDate: poOrderDate,
@@ -495,8 +608,10 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         discountTotal: Number(discountTotal.toFixed(2)),
         netTotal: Number(netTotal.toFixed(2)),
         notes: poNotes.trim(),
-        ...(nextStatus === 'approved' && !editingPo.approvedBy
-          ? { approvedBy: currentOperator, approvedAt: new Date().toISOString() }
+        createdBy: resolvedCreatedBy,
+        approvedBy: resolvedApprovedBy,
+        ...(nextStatus === 'approved' && !editingPo.approvedAt
+          ? { approvedAt: new Date().toISOString() }
           : {})
       };
       onUpdatePurchaseOrder(updatedPo);
@@ -524,6 +639,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       fiscalYear: procurement.activeFiscalYear,
       vendorName: poVendorName.trim(),
       vendorContact: poVendorContact.trim(),
+      ...customHeaderPayload,
       fundId: chosenFund.id,
       fundName: chosenFund.name,
       orderDate: poOrderDate,
@@ -534,15 +650,14 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       discountTotal: Number(discountTotal.toFixed(2)),
       netTotal: Number(netTotal.toFixed(2)),
       notes: poNotes.trim(),
-      createdBy: currentOperator,
-      ...(poApproveImmediately
-        ? { approvedBy: currentOperator, approvedAt: new Date().toISOString() }
-        : {})
+      createdBy: resolvedCreatedBy,
+      approvedBy: resolvedApprovedBy,
+      ...(poApproveImmediately ? { approvedAt: new Date().toISOString() } : {})
     };
 
     onCreatePurchaseOrder(newPo);
     setShowPoModal(false);
-    onNotify(`สร้างใบสั่งซื้อ ${poNumber} เรียบร้อย${poApproveImmediately ? ' พร้อมผูกพันงบประมาณอัตโนมัติ' : ''}`);
+    onNotify(`สร้างใบสั่งซื้อ ${poNumber} เรียบร้อย${poApproveImmediately ? ' พร้อมอนุมัติและตัดยอดงบประมาณแล้ว' : ''}`);
   };
 
   const handleOpenGrModal = (preselectedPo?: PurchaseOrder, grToEdit?: GoodsReceipt) => {
@@ -844,15 +959,21 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   };
 
   const renderInlineFilePreview = (file: UploadedFileMeta) => {
-    const isPdf = file.mimeType === 'application/pdf' || file.dataUrl.startsWith('data:application/pdf');
+    const isPdf = isPdfProofFile(file);
     return (
       <div className="mt-2 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 p-2">
         <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 mb-1.5 px-1">
           <span className="font-medium truncate max-w-[260px]">{file.fileName}</span>
-          <span className="text-emerald-700 dark:text-emerald-300 font-semibold">พร้อมดูตัวอย่าง</span>
+          <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+            {isPdf ? 'PDF พร้อมดูตัวอย่าง' : 'พร้อมดูตัวอย่าง'}
+          </span>
         </div>
         {isPdf ? (
-          <iframe src={file.dataUrl} title={file.fileName} className="w-full h-48 rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900" />
+          <PdfBlobFrame
+            dataUrl={file.dataUrl}
+            fileName={file.fileName}
+            className="w-full h-56 rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900"
+          />
         ) : (
           <img src={file.dataUrl} alt={file.fileName} className="max-h-48 mx-auto object-contain rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900" />
         )}
@@ -1027,18 +1148,196 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
 
         {/* MODE: ANNUAL BUDGET CONTROL REGISTER */}
         {mode === 'fin_budgets' && (
-          <BudgetControlRegister
-            fiscalYear={procurement.activeFiscalYear}
-            annualCap={fundSummary.annualCap}
-            funds={fyFunds}
-            purchaseOrders={procurement.purchaseOrders}
-            paymentVouchers={procurement.paymentVouchers}
-            operatorName={currentOperator}
-            onAddFund={() => openFundModal()}
-            onEditFund={(fund) => openFundModal(fund)}
-            onDeleteFund={onDeleteFund}
-            onNotify={onNotify}
-          />
+          <div className="space-y-6">
+            <BudgetControlRegister
+              fiscalYear={procurement.activeFiscalYear}
+              annualCap={fundSummary.annualCap}
+              funds={fyFunds}
+              purchaseOrders={procurement.purchaseOrders}
+              paymentVouchers={procurement.paymentVouchers}
+              operatorName={currentOperator}
+              onAddFund={() => openFundModal()}
+              onEditFund={(fund) => openFundModal(fund)}
+              onDeleteFund={onDeleteFund}
+              onNotify={onNotify}
+            />
+
+            {/* COLLAPSIBLE FULL PROCUREMENT DOCUMENT AUDIT TABLE */}
+            <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/60">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      ตารางตรวจสอบเอกสารจัดซื้อจัดจ้างครบวงจร ปีงบประมาณ {procurement.activeFiscalYear}
+                    </h3>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      ({fyPos.length} รายการ)
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    เชื่อมโยงข้อมูล PO → หมวดหมู่ / รายการงบประมาณ → ใบส่งของ/ใบเสร็จสินค้า → ใบแจ้งหนี้ → สลิปหลักฐานการจ่ายเงิน
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleExportAcquisitionExcel('xlsx')}
+                    className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAuditDocsTable(prev => !prev)}
+                    className="px-3.5 py-1.5 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                  >
+                    {showAuditDocsTable ? (
+                      <>
+                        <ChevronUp className="w-3.5 h-3.5" />
+                        <span>ซ่อนตาราง</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="w-3.5 h-3.5" />
+                        <span>แสดงตาราง</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {showAuditDocsTable && (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                          <th className="py-3 px-4">ใบสั่งซื้อ (PO)</th>
+                          <th className="py-3 px-4">หมวดหมู่ / รายการงบประมาณ</th>
+                          <th className="py-3 px-4">ผู้ขาย</th>
+                          <th className="py-3 px-4 text-right">มูลค่าสุทธิ (฿)</th>
+                          <th className="py-3 px-4">ใบส่งของ / ใบเสร็จสินค้า</th>
+                          <th className="py-3 px-4">Invoice ผู้ขาย</th>
+                          <th className="py-3 px-4">สลิปจ่ายเงิน (PV)</th>
+                          <th className="py-3 px-4">ความสมบูรณ์</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
+                        {reportPoPagination.paginatedItems.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="py-10 px-4 text-center text-slate-400">
+                              ยังไม่มีรายการจัดซื้อจัดจ้างในปีงบประมาณ พ.ศ. {procurement.activeFiscalYear}
+                            </td>
+                          </tr>
+                        ) : (
+                          reportPoPagination.paginatedItems.map(po => {
+                            const linkedFund = procurement.funds.find(f => f.id === po.fundId);
+                            const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
+                            const inv = procurement.vendorInvoices.find(i => i.poId === po.id);
+                            const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
+                            const sr = findSubstituteReceiptForPo(po);
+                            const receiptMeta = getReceiptMetaForPo(po);
+                            const isComplete = Boolean(gr && (inv || sr) && pv);
+                            return (
+                              <tr key={po.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                                <td className="py-3 px-4 align-top">
+                                  <div className="font-mono font-bold text-slate-900 dark:text-slate-100">{po.poNumber}</div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">{po.orderDate}</div>
+                                </td>
+                                <td className="py-3 px-4 align-top">
+                                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                    {linkedFund?.name || po.fundName || '-'}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {linkedFund?.code && <span className="font-mono">{linkedFund.code} · </span>}
+                                    {linkedFund?.category || 'หมวดงบประมาณจัดซื้อ'}
+                                  </div>
+                                </td>
+                                <td className="py-3 px-4 align-top font-medium text-slate-800 dark:text-slate-100">{po.vendorName}</td>
+                                <td className="py-3 px-4 align-top text-right font-mono font-bold tabular-nums">{formatThb(po.netTotal)}</td>
+                                <td className="py-3 px-4 align-top font-mono text-[11px]">
+                                  {gr ? (
+                                    <div className="space-y-0.5">
+                                      <span className="text-emerald-700 dark:text-emerald-300 font-semibold block">{gr.receiptNo} ({gr.deliveryNoteNo})</span>
+                                      {sr ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => setPreviewSubstituteReceipt(sr)}
+                                          className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                                        >
+                                          พิมพ์บิลเงินสด ({sr.receiptNo})
+                                        </button>
+                                      ) : receiptMeta ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => setViewingPurchaseReceiptPo(po)}
+                                          className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                                        >
+                                          ดู / พิมพ์ใบเสร็จย้อนหลัง
+                                        </button>
+                                      ) : null}
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">รอรับสินค้า</span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-4 align-top font-mono text-[11px]">
+                                  {sr ? (
+                                    <span className="text-indigo-700 dark:text-indigo-300 font-semibold">บิลเงินสด {sr.receiptNo}</span>
+                                  ) : inv ? (
+                                    <span className="text-slate-800 dark:text-slate-100 font-semibold">{inv.invoiceNo}</span>
+                                  ) : (
+                                    <span className="text-slate-400">ยังไม่ลงบัญชี</span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-4 align-top font-mono text-[11px]">
+                                  {pv ? (
+                                    <div className="space-y-0.5">
+                                      <span className="text-indigo-700 dark:text-indigo-300 font-semibold block">{pv.voucherNo}</span>
+                                      {pv.proofDataUrl && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setPreviewProof(pv)}
+                                          className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                                        >
+                                          ดูตัวอย่างสลิป
+                                        </button>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">รอจ่าย</span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-4 align-top">
+                                  {isComplete ? (
+                                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-semibold">
+                                      <ShieldCheck className="w-3.5 h-3.5" /> เอกสารครบชุด
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-medium">
+                                      <AlertCircle className="w-3.5 h-3.5" /> รอดำเนินการต่อ
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                  <TablePagination
+                    totalItems={reportPoPagination.totalItems}
+                    currentPage={reportPoPagination.currentPage}
+                    pageSize={reportPoPagination.pageSize}
+                    onPageChange={reportPoPagination.setCurrentPage}
+                    onPageSizeChange={reportPoPagination.setPageSize}
+                  />
+                </>
+              )}
+            </div>
+          </div>
         )}
 
         {/* MODE 1: PURCHASE ORDERS & BUDGET ALLOCATION */}
@@ -1132,7 +1431,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                               </span>
                               {linkedPv ? (
                                 <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">{linkedPv.voucherNo}</div>
-                              ) : po.approvedBy ? (
+                              ) : (po.status === 'approved' || po.status === 'received') && po.approvedBy ? (
                                 <div className="text-[10px] text-slate-400 mt-0.5">โดย {po.approvedBy}</div>
                               ) : null}
                             </td>
@@ -1142,25 +1441,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                     <button
                                       type="button"
                                       onClick={() => onUpdatePoStatus(po.id, 'approved')}
-                                      className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
-                                    >
-                                      อนุมัติสั่งซื้อ
-                                    </button>
-                                  )}
-                                  {po.status === 'approved' && (
-                                    <button
-                                      type="button"
-                                      onClick={() => setQuickReceivePayPo(po)}
                                       className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
-                                    >
-                                      อนุมัติ/ตัดยอด
-                                    </button>
-                                  )}
-                                  {po.status === 'received' && !linkedPv && (
-                                    <button
-                                      type="button"
-                                      onClick={() => setQuickReceivePayPo(po)}
-                                      className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
                                     >
                                       อนุมัติ/ตัดยอด
                                     </button>
@@ -1374,11 +1655,56 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                 </td>
                                 <td className="py-3.5 px-4 align-top">
                                   {pv ? (
-                                    <div className="space-y-1">
+                                    <div className="space-y-0.5">
                                       <div className="font-semibold text-emerald-700 dark:text-emerald-300 font-mono">
                                         ชำระแล้ว · {pv.voucherNo}
                                       </div>
-                                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                        {pv.paymentDate}
+                                        {sr
+                                          ? ` · บิลเงินสด ${sr.receiptNo}`
+                                          : receiptMeta
+                                            ? ' · แนบใบเสร็จแล้ว'
+                                            : ''}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-500 dark:text-slate-400">รอชำระเงิน</span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-4 text-right align-top">
+                                  <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                    {(po.status === 'draft' || po.status === 'pending_approval') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onUpdatePoStatus(po.id, 'approved')}
+                                        className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                                      >
+                                        อนุมัติ/ตัดยอด
+                                      </button>
+                                    )}
+                                    {(po.status === 'approved' || (po.status === 'received' && !pv)) && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setQuickReceivePayPo(po)}
+                                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                                      >
+                                        {gr ? 'ชำระเงิน / ออกใบเสร็จ' : 'ตรวจรับ & ออกใบเสร็จ'}
+                                      </button>
+                                    )}
+                                    {!pv && receiptMeta && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setViewingPurchaseReceiptPo(po)}
+                                        title="ดูใบเสร็จสินค้า"
+                                        aria-label="ดูใบเสร็จสินค้า"
+                                        className="p-1.5 rounded-md border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition cursor-pointer inline-flex items-center justify-center"
+                                      >
+                                        <Receipt className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    {pv && (
+                                      <>
                                         {sr ? (
                                           <button
                                             type="button"
@@ -1421,40 +1747,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                             <ImageIcon className="w-3.5 h-3.5" />
                                           </button>
                                         )}
-                                      </div>
-                                    </div>
-                                  ) : (
-                                    <span className="text-slate-500 dark:text-slate-400">รอชำระเงิน</span>
-                                  )}
-                                </td>
-                                <td className="py-3.5 px-4 text-right align-top">
-                                  <div className="inline-flex items-center gap-1.5">
-                                    {(po.status === 'draft' || po.status === 'pending_approval') && (
-                                      <button
-                                        type="button"
-                                        onClick={() => onUpdatePoStatus(po.id, 'approved')}
-                                        className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
-                                      >
-                                        อนุมัติ PO
-                                      </button>
-                                    )}
-                                    {(po.status === 'approved' || (po.status === 'received' && !pv)) && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setQuickReceivePayPo(po)}
-                                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
-                                      >
-                                        อนุมัติ/ตัดยอด
-                                      </button>
-                                    )}
-                                    {pv && sr && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setPreviewSubstituteReceipt(sr)}
-                                        className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                      >
-                                        <Printer className="w-3 h-3" /> พิมพ์บิลเงินสด
-                                      </button>
+                                      </>
                                     )}
                                   </div>
                                 </td>
@@ -2019,120 +2312,63 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         {mode === 'acq_reports' && (
           <div className="space-y-5">
             <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
-              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between bg-slate-50 dark:bg-slate-800/60">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/60">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    ตารางตรวจสอบเอกสารจัดซื้อจัดจ้างครบวงจร ปีงบประมาณ {procurement.activeFiscalYear}
+                    สรุปผลการจัดหาทรัพยากรตามหมวดงบประมาณ ปีงบประมาณ {procurement.activeFiscalYear}
                   </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">เชื่อมโยงข้อมูล PO → ใบส่งของ/ใบเสร็จสินค้า → ใบแจ้งหนี้ → สลิปหลักฐานการจ่ายเงิน</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    สรุปจำนวนใบสั่งซื้อ ยอดจัดสรร ผูกพัน และเบิกจ่ายจริงรายหมวดงบประมาณ (ตารางตรวจสอบเอกสารครบวงจรอยู่ที่หน้าทะเบียนคุมวงเงินงบประมาณประจำปี)
+                  </p>
                 </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                      <th className="py-3 px-4">ใบสั่งซื้อ (PO)</th>
-                      <th className="py-3 px-4">ผู้ขาย</th>
-                      <th className="py-3 px-4 text-right">มูลค่าสุทธิ (฿)</th>
-                      <th className="py-3 px-4">ใบส่งของ / ใบเสร็จสินค้า</th>
-                      <th className="py-3 px-4">Invoice ผู้ขาย</th>
-                      <th className="py-3 px-4">สลิปจ่ายเงิน (PV)</th>
-                      <th className="py-3 px-4">ความสมบูรณ์</th>
+                      <th className="py-3 px-4">รหัสงบประมาณ</th>
+                      <th className="py-3 px-4">หมวดหมู่ / รายการงบประมาณ</th>
+                      <th className="py-3 px-4 text-right">จำนวน PO</th>
+                      <th className="py-3 px-4 text-right">วงเงินจัดสรร (฿)</th>
+                      <th className="py-3 px-4 text-right">ผูกพัน PO (฿)</th>
+                      <th className="py-3 px-4 text-right">เบิกจ่ายจริง (฿)</th>
+                      <th className="py-3 px-4 text-right">คงเหลือสุทธิ (฿)</th>
+                      <th className="py-3 px-4 text-right">เบิกจ่าย (%)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                    {reportPoPagination.paginatedItems.map(po => {
-                      const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
-                      const inv = procurement.vendorInvoices.find(i => i.poId === po.id);
-                      const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
-                      const sr = findSubstituteReceiptForPo(po);
-                      const receiptMeta = getReceiptMetaForPo(po);
-                      const isComplete = Boolean(gr && (inv || sr) && pv);
-                      return (
-                        <tr key={po.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
-                          <td className="py-3 px-4">
-                            <div className="font-mono font-bold text-slate-900 dark:text-slate-100">{po.poNumber}</div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">{po.fundName}</div>
-                          </td>
-                          <td className="py-3 px-4 font-medium text-slate-800 dark:text-slate-100">{po.vendorName}</td>
-                          <td className="py-3 px-4 text-right font-mono font-bold tabular-nums">{formatThb(po.netTotal)}</td>
-                          <td className="py-3 px-4 font-mono text-[11px]">
-                            {gr ? (
-                              <div className="space-y-0.5">
-                                <span className="text-emerald-700 dark:text-emerald-300 font-semibold block">{gr.receiptNo} ({gr.deliveryNoteNo})</span>
-                                {sr ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => setPreviewSubstituteReceipt(sr)}
-                                    className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
-                                  >
-                                    พิมพ์บิลเงินสด ({sr.receiptNo})
-                                  </button>
-                                ) : receiptMeta ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => setViewingPurchaseReceiptPo(po)}
-                                    className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
-                                  >
-                                    ดู / พิมพ์ใบเสร็จย้อนหลัง
-                                  </button>
-                                ) : null}
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">รอรับสินค้า</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 font-mono text-[11px]">
-                            {sr ? (
-                              <span className="text-indigo-700 dark:text-indigo-300 font-semibold">บิลเงินสด {sr.receiptNo}</span>
-                            ) : inv ? (
-                              <span className="text-slate-800 dark:text-slate-100 font-semibold">{inv.invoiceNo}</span>
-                            ) : (
-                              <span className="text-slate-400">ยังไม่ลงบัญชี</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 font-mono text-[11px]">
-                            {pv ? (
-                              <div className="space-y-0.5">
-                                <span className="text-indigo-700 dark:text-indigo-300 font-semibold block">{pv.voucherNo}</span>
-                                {pv.proofDataUrl && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setPreviewProof(pv)}
-                                    className="font-sans text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
-                                  >
-                                    ดูตัวอย่างสลิป
-                                  </button>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">รอจ่าย</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4">
-                            {isComplete ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-semibold">
-                                <ShieldCheck className="w-3.5 h-3.5" /> เอกสารครบชุด
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-medium">
-                                <AlertCircle className="w-3.5 h-3.5" /> รอดำเนินการต่อ
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {fyFunds.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-10 px-4 text-center text-slate-400">
+                          ยังไม่มีข้อมูลหมวดงบประมาณในปีงบประมาณ พ.ศ. {procurement.activeFiscalYear}
+                        </td>
+                      </tr>
+                    ) : (
+                      fyFunds.map(fund => {
+                        const fundPos = fyPos.filter(p => p.fundId === fund.id && p.status !== 'cancelled');
+                        const used = fund.committedAmount + fund.spentAmount;
+                        const remaining = Math.max(0, fund.allocatedAmount - used);
+                        const spentPct = fund.allocatedAmount > 0 ? (fund.spentAmount / fund.allocatedAmount) * 100 : 0;
+                        return (
+                          <tr key={fund.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
+                            <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-slate-100">{fund.code}</td>
+                            <td className="py-3 px-4">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">{fund.name}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">{fund.category}</div>
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{fundPos.length}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{formatThb(fund.allocatedAmount)}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums text-amber-700 dark:text-amber-300">{formatThb(fund.committedAmount)}</td>
+                            <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-300">{formatThb(fund.spentAmount)}</td>
+                            <td className="py-3 px-4 text-right font-mono font-bold tabular-nums">{formatThb(remaining)}</td>
+                            <td className="py-3 px-4 text-right font-mono tabular-nums">{spentPct.toFixed(1)}%</td>
+                          </tr>
+                        );
+                      })
+                    )}
                   </tbody>
                 </table>
               </div>
-              <TablePagination
-                totalItems={reportPoPagination.totalItems}
-                currentPage={reportPoPagination.currentPage}
-                pageSize={reportPoPagination.pageSize}
-                onPageChange={reportPoPagination.setCurrentPage}
-                onPageSizeChange={reportPoPagination.setPageSize}
-              />
             </div>
           </div>
         )}
@@ -2259,13 +2495,14 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
             <div className="p-6 space-y-4 text-xs">
               <label className="flex flex-col items-center justify-center gap-2 p-5 border border-dashed border-slate-300 dark:border-slate-600 rounded-xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
                 <Upload className="w-5 h-5 text-slate-500 dark:text-slate-400" />
-                <span>{attachDraft?.fileName || 'เลือกไฟล์ภาพ (JPG, PNG, WEBP) หรือ PDF ขนาดไม่เกิน 5MB'}</span>
+                <span>{attachDraft?.fileName || 'เลือกไฟล์ภาพ (JPG, PNG, WEBP) หรือไฟล์ PDF ขนาดไม่เกิน 10MB'}</span>
                 <input
                   type="file"
-                  accept=".pdf,image/jpeg,image/png,image/webp"
+                  accept={PROOF_FILE_INPUT_ACCEPT}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (file) validateAndReadFile(file, setAttachDraft);
+                    e.target.value = '';
                   }}
                   className="hidden"
                 />
@@ -2310,7 +2547,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-3xl w-full max-h-[90vh] overflow-y-auto shadow-xl">
             <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between sticky top-0 bg-white dark:bg-slate-900 z-10">
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                {editingPo ? `แก้ไขใบสั่งซื้อ (${editingPo.poNumber})` : 'สร้างใบสั่งซื้อทรัพยากรสารสนเทศ (PO)'}
+                {editingPo ? `แก้ไขใบสั่งซื้อ (${editingPo.poNumber})` : 'สร้างใบสั่งซื้อ (Purchase Order)'}
               </h3>
               <button type="button" onClick={() => { setShowPoModal(false); setEditingPo(null); }} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-pointer">
                 <X className="w-5 h-5" />
@@ -2374,6 +2611,97 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                       onChange={(e) => setPoExpectedDate(e.target.value)}
                       className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono"
                     />
+                  </div>
+                </div>
+              </div>
+
+              {/* Custom Header for PO A4 Print (Defaulting to System Admin Header Settings) */}
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-800 dark:text-slate-100">
+                      หัวกระดาษใบสั่งซื้อ (ค่าเริ่มต้นตามการตั้งค่าหัวกระดาษเอกสาร หน้างานดูแลระบบ)
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ดึงโลโก้ ชื่อ ที่อยู่ และช่องทางการติดต่อจากระบบให้อัตโนมัติ และสามารถปรับแก้ไขเฉพาะใบสั่งซื้อนี้ได้
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={applySystemPoHeaderDefaults}
+                    className="px-2.5 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-md text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    ใช้ค่าเริ่มต้นจากระบบ
+                  </button>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-4 items-start">
+                  <div className="shrink-0 flex flex-col items-center gap-1.5">
+                    <div className="w-18 h-18 rounded-xl border border-dashed border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 flex items-center justify-center overflow-hidden">
+                      {poVendorLogoDataUrl ? (
+                        <img src={poVendorLogoDataUrl} alt="Shop Logo" className="w-full h-full object-contain p-1" />
+                      ) : (
+                        <ImageIcon className="w-5 h-5 text-slate-300 dark:text-slate-600" />
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <label className="px-2 py-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer">
+                        <Upload className="w-3 h-3" /> โลโก้
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                          onChange={(e) => handleUploadPoLogo(e.target.files?.[0])}
+                          className="hidden"
+                        />
+                      </label>
+                      {poVendorLogoDataUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setPoVendorLogoDataUrl('')}
+                          className="px-1 py-1 text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                        >
+                          ลบ
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-3 w-full">
+                    <div className="sm:col-span-2">
+                      <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                        ชื่อร้านค้า / หัวกระดาษ
+                      </label>
+                      <input
+                        type="text"
+                        value={poVendorHeaderName}
+                        onChange={(e) => setPoVendorHeaderName(e.target.value)}
+                        placeholder="เช่น ศูนย์หนังสือจุฬาลงกรณ์มหาวิทยาลัย"
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                        ที่อยู่ร้านค้า
+                      </label>
+                      <input
+                        type="text"
+                        value={poVendorHeaderAddress}
+                        onChange={(e) => setPoVendorHeaderAddress(e.target.value)}
+                        placeholder="บ้านเลขที่ ถนน ตำบล อำเภอ จังหวัด รหัสไปรษณีย์"
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                        ช่องทางการติดต่อร้านค้า (โทร. / LINE / อีเมล / เลขผู้เสียภาษี)
+                      </label>
+                      <input
+                        type="text"
+                        value={poVendorHeaderContact}
+                        onChange={(e) => setPoVendorHeaderContact(e.target.value)}
+                        placeholder="เช่น โทร. 02-123-4567 · LINE: @bookshop"
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2473,6 +2801,33 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    เจ้าหน้าที่จัดซื้อ / ผู้สั่งซื้อ
+                  </label>
+                  <input
+                    type="text"
+                    value={poCreatedBy}
+                    onChange={(e) => setPoCreatedBy(e.target.value)}
+                    placeholder={DEFAULT_PO_PURCHASER}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    ผู้อนุมัติสั่งซื้อ
+                  </label>
+                  <input
+                    type="text"
+                    value={poApproverName}
+                    onChange={(e) => setPoApproverName(e.target.value)}
+                    placeholder={DEFAULT_PO_APPROVER}
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  />
+                </div>
+              </div>
+
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-700/80">
                 <label className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
                   <input
@@ -2481,7 +2836,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                     onChange={(e) => setPoApproveImmediately(e.target.checked)}
                     className="rounded border-slate-300 dark:border-slate-600 text-amber-600 dark:text-amber-400 focus:ring-amber-500"
                   />
-                  <span>อนุมัติสั่งซื้อและตัดยอดผูกพันงบประมาณทันที</span>
+                  <span>อนุมัติ/ตัดยอดงบประมาณทันทีเมื่อบันทึกใบสั่งซื้อ</span>
                 </label>
                 <div className="text-right">
                   <span className="text-slate-500 dark:text-slate-400 mr-2">ยอดรวมสุทธิ:</span>
@@ -2598,16 +2953,17 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบภาพใบเสร็จสินค้าที่สั่งซื้อ (เพื่อดูข้อมูลและพิมพ์ย้อนหลัง)</label>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบภาพ / ไฟล์ PDF ใบเสร็จสินค้าที่สั่งซื้อ (เพื่อดูข้อมูลและพิมพ์ย้อนหลัง)</label>
                 <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
                   <Upload className="w-4 h-4" />
-                  <span>{grReceiptFile?.fileName || 'เลือกไฟล์ภาพใบเสร็จสินค้า (JPG, PNG, WEBP, PDF)'}</span>
+                  <span>{grReceiptFile?.fileName || 'เลือกไฟล์ใบเสร็จสินค้า (PDF, JPG, PNG, WEBP)'}</span>
                   <input
                     type="file"
-                    accept=".pdf,image/jpeg,image/png,image/webp"
+                    accept={PROOF_FILE_INPUT_ACCEPT}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
                       if (file) validateAndReadFile(file, setGrReceiptFile);
+                      e.target.value = '';
                     }}
                     className="hidden"
                   />
@@ -2798,16 +3154,17 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบสลิปโอน / หลักฐานการจ่าย (PDF, JPG, PNG ไม่เกิน 5MB)</label>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบสลิปโอน / หลักฐานการจ่าย (PDF, JPG, PNG, WEBP ไม่เกิน 10MB)</label>
                 <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
                   <Upload className="w-4 h-4" />
                   <span>{pvSlipFile?.fileName || 'เลือกไฟล์สลิปหลักฐานการจ่ายเงิน'}</span>
                   <input
                     type="file"
-                    accept=".pdf,image/jpeg,image/png,image/webp"
+                    accept={PROOF_FILE_INPUT_ACCEPT}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
                       if (file) validateAndReadFile(file, setPvSlipFile);
+                      e.target.value = '';
                     }}
                     className="hidden"
                   />
@@ -2831,90 +3188,62 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         </div>
       )}
 
-      {/* MODAL: PRINTABLE PO */}
+      {/* MODAL: PRINTABLE PO (LIVE A4 PREVIEW WITHOUT BACKGROUND FILLS) */}
       {printingPo && (() => {
         const docCfg = getLibraryDocumentSettings();
-        const contactLine = buildLibraryContactLine(docCfg, { includeEnglishName: true });
+        const poHtml = buildPurchaseOrderPrintHtml(printingPo);
         return (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
-          <div
-            className="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-8 space-y-5 shadow-2xl print:shadow-none print:max-w-none max-h-[92vh] overflow-y-auto"
-            style={{ fontFamily: resolvePdfFontStack(docCfg.pdfFontFamily) }}
-          >
-            <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-700/80 pb-4 gap-4">
-              <div className="flex items-start gap-3">
-                {docCfg.headerLogoUrl && (
-                  <img src={docCfg.headerLogoUrl} alt="Logo" className="w-12 h-12 object-contain shrink-0 mt-0.5" />
-                )}
-                <div>
-                  <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">ใบสั่งซื้อทรัพยากรสารสนเทศ (Purchase Order)</h3>
-                  <p className="text-xs font-bold text-slate-800 dark:text-slate-200 mt-0.5">{docCfg.institutionName}</p>
-                  <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">{docCfg.libraryDisplayLine}</p>
-                  {docCfg.address && <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{docCfg.address}</p>}
-                  {contactLine && <p className="text-[11px] text-slate-500 dark:text-slate-400">{contactLine}</p>}
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-4xl w-full h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/60 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <FileText className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                      ใบสั่งซื้อ (Purchase Order): {printingPo.poNumber}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {printingPo.vendorHeaderName || docCfg.institutionName} · ยอดสุทธิ ฿{formatThb(printingPo.netTotal)} · ฟอนต์ระบบ: {docCfg.pdfFontFamily} {docCfg.pdfFontSize} pt
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetPo = printingPo;
+                      setPrintingPo(null);
+                      handleOpenPoModal(targetPo);
+                    }}
+                    className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Pencil className="w-3.5 h-3.5" /> แก้ไขหัวกระดาษ / ข้อมูล PO
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerProcurementIframePrint(poHtml, 'iab-po-print-frame')}
+                    className="px-4 py-1.5 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Printer className="w-4 h-4" /> สั่งพิมพ์ / บันทึก PDF (A4)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPrintingPo(null)}
+                    className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
               </div>
-              <div className="text-right font-mono shrink-0">
-                <div className="text-sm font-bold text-slate-900 dark:text-slate-100">{printingPo.poNumber}</div>
-                <div className="text-xs text-slate-500 dark:text-slate-400">วันที่ {printingPo.orderDate}</div>
+              <div className="flex-1 bg-slate-100 dark:bg-slate-950 p-4 overflow-hidden">
+                <iframe
+                  title={`Purchase Order ${printingPo.poNumber}`}
+                  srcDoc={poHtml}
+                  className="w-full h-full bg-white rounded-xl border border-slate-200 dark:border-slate-700/80 shadow-sm"
+                />
               </div>
-            </div>
-            <div className="grid grid-cols-2 gap-4 text-xs">
-              <div>
-                <div className="text-slate-500 dark:text-slate-400">ผู้ขาย / สำนักพิมพ์</div>
-                <div className="font-bold text-slate-900 dark:text-slate-100 mt-0.5">{printingPo.vendorName}</div>
-                <div className="text-slate-600 dark:text-slate-300">{printingPo.vendorContact || '-'}</div>
-              </div>
-              <div>
-                <div className="text-slate-500 dark:text-slate-400">งบประมาณที่ใช้จัดซื้อ</div>
-                <div className="font-bold text-slate-900 dark:text-slate-100 mt-0.5">{printingPo.fundName}</div>
-                <div className="text-slate-600 dark:text-slate-300">ปีงบประมาณ พ.ศ. {printingPo.fiscalYear}</div>
-              </div>
-            </div>
-            <table className="w-full text-left border-collapse text-xs border border-slate-200 dark:border-slate-700/80">
-              <thead>
-                <tr className="bg-slate-50 dark:bg-slate-800/60 print:bg-white border-b border-slate-200 dark:border-slate-700/80">
-                  <th className="py-2 px-3">รายการหนังสือ</th>
-                  <th className="py-2 px-3 text-right">จำนวน</th>
-                  <th className="py-2 px-3 text-right">ราคา/หน่วย</th>
-                  <th className="py-2 px-3 text-right">ส่วนลด</th>
-                  <th className="py-2 px-3 text-right">รวม (฿)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {printingPo.items.map(it => (
-                  <tr key={it.id}>
-                    <td className="py-2 px-3">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">{it.title}</div>
-                      {it.isbn && <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">ISBN: {it.isbn}</div>}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono tabular-nums">{it.quantity}</td>
-                    <td className="py-2 px-3 text-right font-mono tabular-nums">{formatThb(it.unitPrice)}</td>
-                    <td className="py-2 px-3 text-right font-mono tabular-nums">{it.discountPercent}%</td>
-                    <td className="py-2 px-3 text-right font-mono font-bold tabular-nums">{formatThb(it.lineTotal)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <div className="flex justify-end text-sm font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
-              ยอดสั่งซื้อสุทธิ: ฿{formatThb(printingPo.netTotal)}
-            </div>
-            <div className="flex justify-end gap-2 pt-4 border-t border-slate-200 dark:border-slate-700/80 print:hidden">
-              <button type="button" onClick={() => setPrintingPo(null)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs font-semibold cursor-pointer">
-                ปิดหน้าต่าง
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  triggerProcurementIframePrint(buildPurchaseOrderPrintHtml(printingPo), 'iab-po-print-frame')
-                }
-                className="px-4 py-2 bg-slate-900 dark:bg-slate-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Printer className="w-4 h-4" /> สั่งพิมพ์ใบสั่งซื้อ (A4)
-              </button>
             </div>
           </div>
-        </div>
         );
       })()}
 
@@ -2927,7 +3256,14 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
         const inv = procurement.vendorInvoices.find(i => i.poId === po.id);
         const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
-        const isPdf = receiptMeta?.mimeType === 'application/pdf' || receiptMeta?.dataUrl.startsWith('data:application/pdf');
+        const isPdf = isPdfProofFile(receiptMeta);
+        const isSlipPdf = pv?.proofDataUrl
+          ? isPdfProofFile({
+              fileName: pv.proofFileName,
+              mimeType: pv.proofMimeType,
+              dataUrl: pv.proofDataUrl
+            })
+          : false;
         return (
           <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
             <div
@@ -2957,15 +3293,19 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                {/* Left: Attached Receipt Image */}
+                {/* Left: Attached Receipt File (Image or PDF) — no tinted frame background */}
                 <div className="lg:col-span-6 space-y-2">
                   <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                    ภาพใบเสร็จสินค้าที่แนบ ({receiptMeta?.fileName || 'ไม่มีไฟล์แนบ'})
+                    ใบเสร็จสินค้าที่แนบ ({receiptMeta?.fileName || 'ไม่มีไฟล์แนบ'})
                   </div>
-                  <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl bg-slate-50 dark:bg-slate-800/60 print:bg-white p-3 flex items-center justify-center min-h-[280px]">
+                  <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 print:bg-white p-3 flex items-center justify-center min-h-[280px]">
                     {receiptMeta ? (
                       isPdf ? (
-                        <iframe src={receiptMeta.dataUrl} title={receiptMeta.fileName} className="w-full h-[460px] rounded-lg bg-white dark:bg-slate-900" />
+                        <PdfBlobFrame
+                          dataUrl={receiptMeta.dataUrl}
+                          fileName={receiptMeta.fileName}
+                          className="w-full h-[460px] rounded-lg bg-white dark:bg-slate-900"
+                        />
                       ) : (
                         <img
                           src={receiptMeta.dataUrl}
@@ -2974,14 +3314,14 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                         />
                       )
                     ) : (
-                      <span className="text-xs text-slate-400">ยังไม่มีภาพใบเสร็จสินค้าที่แนบ</span>
+                      <span className="text-xs text-slate-400">ยังไม่มีใบเสร็จสินค้าที่แนบ</span>
                     )}
                   </div>
                 </div>
 
-                {/* Right: Complete Order & Receipt Metadata */}
+                {/* Right: Order & Receipt Metadata + Payment Slip Preview */}
                 <div className="lg:col-span-6 space-y-4 text-xs">
-                  <div className="bg-slate-50 dark:bg-slate-800/60 print:bg-white rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-2">
+                  <div className="bg-white dark:bg-slate-900 print:bg-white rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-2">
                     <div className="font-bold text-slate-900 dark:text-slate-100">ข้อมูลการสั่งซื้อและการตรวจรับ</div>
                     <div className="grid grid-cols-2 gap-2 text-slate-600 dark:text-slate-300">
                       <div>วันที่สั่งซื้อ: <strong className="font-mono text-slate-900 dark:text-slate-100">{po.orderDate}</strong></div>
@@ -2990,37 +3330,44 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                       <div>ใบส่งของ: <strong className="font-mono text-slate-900 dark:text-slate-100">{gr?.deliveryNoteNo || '-'}</strong></div>
                       <div>Invoice: <strong className="font-mono text-slate-900 dark:text-slate-100">{inv?.invoiceNo || '-'}</strong></div>
                       <div>สำคัญจ่าย: <strong className="font-mono text-slate-900 dark:text-slate-100">{pv?.voucherNo || '-'}</strong></div>
+                      <div>วันที่ชำระเงิน: <strong className="font-mono text-slate-900 dark:text-slate-100">{pv?.paymentDate || '-'}</strong></div>
+                      <div>ยอดสุทธิ: <strong className="font-mono text-slate-900 dark:text-slate-100 tabular-nums">฿{formatThb(po.netTotal)}</strong></div>
                     </div>
                   </div>
 
-                  <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl overflow-hidden">
-                    <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/60 print:bg-white border-b border-slate-200 dark:border-slate-700/80 font-bold text-slate-800 dark:text-slate-100">
-                      รายการทรัพยากรที่สั่งซื้อ ({po.items.length} รายการ)
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+                        ตัวอย่างสลิป / หลักฐานการจ่ายเงิน ({pv?.proofFileName || (pv?.proofDataUrl ? pv.voucherNo : 'ไม่มีไฟล์แนบ')})
+                      </div>
+                      {pv?.proofDataUrl && (
+                        <a
+                          href={pv.proofDataUrl}
+                          download={pv.proofFileName || `${pv.voucherNo}`}
+                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap print:hidden"
+                        >
+                          ดาวน์โหลดสลิป
+                        </a>
+                      )}
                     </div>
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-200 dark:border-slate-700/80 text-[11px] text-slate-500 dark:text-slate-400">
-                          <th className="py-2 px-3">ชื่อเรื่อง</th>
-                          <th className="py-2 px-3 text-right">จำนวน</th>
-                          <th className="py-2 px-3 text-right">รวม (฿)</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {po.items.map(it => (
-                          <tr key={it.id}>
-                            <td className="py-2 px-3">
-                              <div className="font-medium text-slate-900 dark:text-slate-100">{it.title}</div>
-                              {it.isbn && <div className="text-[10px] font-mono text-slate-400">ISBN: {it.isbn}</div>}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono tabular-nums">{it.quantity}</td>
-                            <td className="py-2 px-3 text-right font-mono font-bold tabular-nums">{formatThb(it.lineTotal)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                    <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/60 print:bg-white border-t border-slate-200 dark:border-slate-700/80 flex justify-between font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                      <span>ยอดสุทธิทั้งสิ้น</span>
-                      <span>฿{formatThb(po.netTotal)}</span>
+                    <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 print:bg-white p-3 flex items-center justify-center min-h-[260px]">
+                      {pv?.proofDataUrl ? (
+                        isSlipPdf ? (
+                          <PdfBlobFrame
+                            dataUrl={pv.proofDataUrl}
+                            fileName={pv.proofFileName || pv.voucherNo}
+                            className="w-full h-[360px] rounded-lg bg-white dark:bg-slate-900"
+                          />
+                        ) : (
+                          <img
+                            src={pv.proofDataUrl}
+                            alt={pv.proofFileName || 'Payment slip preview'}
+                            className="max-h-[360px] w-auto object-contain rounded-lg"
+                          />
+                        )
+                      ) : (
+                        <span className="text-xs text-slate-400">ยังไม่มีสลิป / หลักฐานการจ่ายเงินที่แนบ</span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -3033,7 +3380,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                     download={receiptMeta.fileName}
                     className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
                   >
-                    <FileDown className="w-4 h-4" /> ดาวน์โหลดไฟล์ภาพ
+                    <FileDown className="w-4 h-4" /> {isPdf ? 'ดาวน์โหลดไฟล์ PDF' : 'ดาวน์โหลดไฟล์ภาพ'}
                   </a>
                 )}
                 <button
@@ -3043,12 +3390,34 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 >
                   ปิด
                 </button>
+                {receiptMeta && isPdf && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerPdfBlobPrint(receiptMeta.dataUrl, 'iab-purchase-receipt-pdf-print-frame')
+                    }
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-4 h-4" /> พิมพ์ไฟล์ PDF ต้นฉบับ
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() =>
+                    triggerProcurementIframePrint(
+                      buildPurchaseReceiptEvidencePrintHtml({
+                        po,
+                        receiptFile: receiptMeta,
+                        goodsReceipt: gr,
+                        vendorInvoice: inv,
+                        paymentVoucher: pv
+                      }),
+                      'iab-purchase-receipt-evidence-print-frame'
+                    )
+                  }
                   className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Printer className="w-4 h-4" /> สั่งพิมพ์ใบเสร็จย้อนหลัง
+                  <Printer className="w-4 h-4" /> {isPdf ? 'พิมพ์ใบสรุปหลักฐาน (A4)' : 'สั่งพิมพ์ใบเสร็จย้อนหลัง (A4)'}
                 </button>
               </div>
             </div>
@@ -3058,9 +3427,11 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
 
       {/* MODAL: PREVIEW PAYMENT SLIP (IMAGES, SVG & PDF) */}
       {previewProof && previewProof.proofDataUrl && (() => {
-        const isPdf =
-          previewProof.proofMimeType === 'application/pdf' ||
-          previewProof.proofDataUrl.startsWith('data:application/pdf');
+        const isPdf = isPdfProofFile({
+          fileName: previewProof.proofFileName,
+          mimeType: previewProof.proofMimeType,
+          dataUrl: previewProof.proofDataUrl
+        });
         return (
           <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
             <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-6 space-y-4 shadow-2xl print:shadow-none print:max-w-none">
@@ -3079,9 +3450,9 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
               </div>
               <div className="max-h-[70vh] overflow-auto bg-slate-50 dark:bg-slate-800/60 print:bg-white print:max-h-none print:overflow-visible rounded-xl p-3 flex items-center justify-center border border-slate-200 dark:border-slate-700/80">
                 {isPdf ? (
-                  <iframe
-                    src={previewProof.proofDataUrl}
-                    title={previewProof.proofFileName || previewProof.voucherNo}
+                  <PdfBlobFrame
+                    dataUrl={previewProof.proofDataUrl}
+                    fileName={previewProof.proofFileName || previewProof.voucherNo}
                     className="w-full h-[60vh] rounded-lg bg-white dark:bg-slate-900"
                   />
                 ) : (
@@ -3102,7 +3473,11 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 </a>
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() =>
+                    isPdf && previewProof.proofDataUrl
+                      ? triggerPdfBlobPrint(previewProof.proofDataUrl, 'iab-payment-slip-pdf-print-frame')
+                      : window.print()
+                  }
                   className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Printer className="w-4 h-4" /> พิมพ์หลักฐาน

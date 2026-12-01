@@ -1,8 +1,10 @@
 import {
   FiscalFundBudget,
+  GoodsReceipt,
   PaymentVoucher,
   PurchaseOrder,
   SubstituteReceipt,
+  VendorInvoice,
   formatThb
 } from '../types/acquisitionFinance';
 import {
@@ -264,20 +266,11 @@ export function buildSubstituteReceiptPrintHtml(receipt: SubstituteReceipt): str
       gap: 12px;
       background: transparent;
     }
-    .reason-box {
-      border: 1px dashed #64748b;
-      border-radius: 4px;
-      padding: 7px 11px;
-      margin-bottom: 14px;
-      font-size: ${metrics.subPx}px;
-      color: #1e293b;
-      background: transparent;
-    }
     .sig-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 16px;
-      margin-top: 22px;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 36px;
+      margin-top: 28px;
       page-break-inside: avoid;
     }
     .sig-col {
@@ -286,12 +279,8 @@ export function buildSubstituteReceiptPrintHtml(receipt: SubstituteReceipt): str
     }
     .sig-line {
       border-bottom: 1px dotted #475569;
-      height: 32px;
-      margin: 0 8px 5px;
-    }
-    .sig-name {
-      font-weight: 600;
-      color: #0f172a;
+      height: 40px;
+      margin: 0 20px 6px;
     }
     .sig-role {
       color: #334155;
@@ -327,7 +316,7 @@ export function buildSubstituteReceiptPrintHtml(receipt: SubstituteReceipt): str
     <div class="info-box">
       <div class="info-grid">
         <div>
-          <span class="label">ชื่อผู้รับเงิน / ร้านค้า: </span>
+          <span class="label">นาม: </span>
           <strong>${escapeHtml(receipt.payeeName)}</strong>
         </div>
         <div>
@@ -335,7 +324,7 @@ export function buildSubstituteReceiptPrintHtml(receipt: SubstituteReceipt): str
           <span style="font-variant-numeric:tabular-nums;">${escapeHtml(receipt.payeeIdCard || '-')}</span>
         </div>
         <div class="info-full">
-          <span class="label">ที่อยู่ผู้รับเงิน / ร้านค้า: </span>
+          <span class="label">ที่อยู่: </span>
           <span>${escapeHtml(receipt.payeeAddress || '-')}</span>
           ${receipt.payeePhone ? ` · <span class="label">โทร.</span> ${escapeHtml(receipt.payeePhone)}` : ''}
         </div>
@@ -368,31 +357,14 @@ export function buildSubstituteReceiptPrintHtml(receipt: SubstituteReceipt): str
       <div><span class="label">วิธีรับชำระ: </span><strong>${escapeHtml(paymentLabel)}</strong></div>
     </div>
 
-    ${
-      receipt.reason || receipt.notes
-        ? `<div class="reason-box">
-            ${receipt.reason ? `<div><strong>หมายเหตุ / คำรับรอง:</strong> ${escapeHtml(receipt.reason)}</div>` : ''}
-            ${receipt.notes ? `<div style="margin-top:3px;"><strong>รายละเอียดเพิ่มเติม:</strong> ${escapeHtml(receipt.notes)}</div>` : ''}
-          </div>`
-        : ''
-    }
-
     <div class="sig-grid">
       <div class="sig-col">
         <div class="sig-line"></div>
-        <div class="sig-name">(${escapeHtml(receipt.payeeName)})</div>
-        <div class="sig-role">ผู้รับเงิน / ผู้ขาย</div>
+        <div class="sig-role">ผู้รับเงิน</div>
         <div class="sig-role">วันที่ ${escapeHtml(formatThaiDateLong(receipt.receiptDate))}</div>
       </div>
       <div class="sig-col">
         <div class="sig-line"></div>
-        <div class="sig-name">(${escapeHtml(receipt.payerName || 'เจ้าหน้าที่การเงิน / จัดซื้อ')})</div>
-        <div class="sig-role">ผู้จ่ายเงิน / เจ้าหน้าที่จัดซื้อ</div>
-        <div class="sig-role">วันที่ ${escapeHtml(formatThaiDateLong(receipt.receiptDate))}</div>
-      </div>
-      <div class="sig-col">
-        <div class="sig-line"></div>
-        <div class="sig-name">(${escapeHtml(receipt.approverName || '................................................')})</div>
         <div class="sig-role">ผู้ตรวจสอบ / ผู้อนุมัติ</div>
         <div class="sig-role">วันที่ ........../........../..........</div>
       </div>
@@ -632,8 +604,42 @@ export function buildBudgetRegisterPrintHtml(params: {
 }
 
 export function buildPurchaseOrderPrintHtml(po: PurchaseOrder): string {
-  const { headerHtml, fontStack, metrics } = buildAdminDocumentHeaderHtml();
+  const { headerHtml: adminHeaderHtml, fontStack, metrics } = buildAdminDocumentHeaderHtml();
   const bahtText = numberToThaiBahtText(po.netTotal);
+
+  const hasCustomVendorHeader = Boolean(
+    po.vendorLogoDataUrl ||
+      po.vendorHeaderName?.trim() ||
+      po.vendorHeaderAddress?.trim() ||
+      po.vendorHeaderContact?.trim()
+  );
+
+  const customHeaderLogoHtml = po.vendorLogoDataUrl
+    ? `<img src="${escapeHtml(po.vendorLogoDataUrl)}" alt="Shop Logo" style="width:56px;height:56px;object-fit:contain;flex-shrink:0;" />`
+    : '';
+
+  const headerHtml = hasCustomVendorHeader
+    ? `
+      <div style="display:flex;align-items:flex-start;gap:14px;padding-bottom:10px;border-bottom:1.5px solid #0f172a;background:transparent;">
+        ${customHeaderLogoHtml}
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:${metrics.institutionPx}px;font-weight:700;color:#0f172a;line-height:1.25;">
+            ${escapeHtml(po.vendorHeaderName?.trim() || po.vendorName)}
+          </div>
+          ${
+            po.vendorHeaderAddress?.trim()
+              ? `<div style="font-size:${metrics.subPx}px;color:#1e293b;line-height:1.35;margin-top:2px;">${escapeHtml(po.vendorHeaderAddress.trim())}</div>`
+              : ''
+          }
+          ${
+            po.vendorHeaderContact?.trim()
+              ? `<div style="font-size:${metrics.subPx}px;color:#334155;line-height:1.35;margin-top:2px;">${escapeHtml(po.vendorHeaderContact.trim())}</div>`
+              : ''
+          }
+        </div>
+      </div>
+    `
+    : adminHeaderHtml;
 
   const rowsHtml = po.items
     .map(
@@ -653,85 +659,288 @@ export function buildPurchaseOrderPrintHtml(po: PurchaseOrder): string {
     )
     .join('');
 
+  const minBlankRows = Math.max(0, 4 - po.items.length);
+  const fillerRowsHtml = Array.from({ length: minBlankRows })
+    .map(
+      () => `
+      <tr>
+        <td style="height:22px;">&nbsp;</td>
+        <td></td>
+        <td></td>
+        <td></td>
+        <td></td>
+        <td></td>
+      </tr>
+    `
+    )
+    .join('');
+
   return `<!DOCTYPE html>
 <html lang="th">
 <head>
   <meta charset="UTF-8" />
   ${getBaseHrefTag()}
-  <title>ใบสั่งซื้อทรัพยากรสารสนเทศ ${escapeHtml(po.poNumber)}</title>
+  <title>ใบสั่งซื้อ (Purchase Order) ${escapeHtml(po.poNumber)}</title>
   ${buildPdfGoogleFontsLinks()}
   <style>
     @page { size: A4 portrait; margin: 12mm 14mm; }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
-      padding: 14px;
+      padding: 0;
       font-family: ${fontStack};
       font-size: ${metrics.bodyPx}px;
       color: #0f172a;
       background: #ffffff;
-      line-height: 1.45;
+      line-height: 1.42;
     }
+    body { padding: 12px 14px; }
     @media print { body { padding: 0; } }
-    table { width: 100%; border-collapse: collapse; font-size: ${metrics.reportBodyPx}px; margin-top: 12px; background: transparent; }
-    th, td { border: 1px solid #475569; padding: 6px 8px; vertical-align: top; background: transparent; }
+    .sheet {
+      width: 100%;
+      max-width: 182mm;
+      margin: 0 auto;
+      background: #ffffff;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: ${metrics.reportBodyPx}px; margin-top: 10px; background: transparent; }
+    th, td { border: 1px solid #475569; padding: 5px 7px; vertical-align: top; background: transparent; }
     thead th { font-weight: 700; text-align: center; border-bottom: 1.5px solid #0f172a; }
   </style>
 </head>
 <body>
-  ${headerHtml}
-  <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-top:12px;gap:14px;">
-    <div>
-      <div style="font-size:${Math.round(metrics.docTitlePx * 1.1)}px;font-weight:700;">ใบสั่งซื้อทรัพยากรสารสนเทศ (Purchase Order)</div>
-      <div style="font-size:${metrics.subPx}px;color:#475569;">ปีงบประมาณ พ.ศ. ${escapeHtml(po.fiscalYear)} · หมวดงบ: ${escapeHtml(po.fundName)}</div>
+  <div class="sheet">
+    ${headerHtml}
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-top:12px;gap:14px;">
+      <div>
+        <div style="font-size:${Math.round(metrics.docTitlePx * 1.1)}px;font-weight:700;">ใบสั่งซื้อ (Purchase Order)</div>
+        <div style="font-size:${metrics.subPx}px;color:#475569;">ปีงบประมาณ พ.ศ. ${escapeHtml(po.fiscalYear)} · หมวดงบ: ${escapeHtml(po.fundName)}</div>
+      </div>
+      <div style="border:1px solid #475569;border-radius:4px;padding:7px 11px;background:transparent;font-size:${metrics.subPx}px;min-width:210px;">
+        <div><strong>เลขที่ PO:</strong> <span style="font-family:monospace;">${escapeHtml(po.poNumber)}</span></div>
+        <div><strong>วันที่สั่งซื้อ:</strong> ${escapeHtml(formatThaiDateLong(po.orderDate))}</div>
+        <div><strong>กำหนดส่งมอบ:</strong> ${escapeHtml(formatThaiDateLong(po.expectedDate))}</div>
+      </div>
     </div>
-    <div style="border:1px solid #475569;border-radius:4px;padding:7px 11px;background:transparent;font-size:${metrics.subPx}px;min-width:205px;">
-      <div><strong>เลขที่ PO:</strong> <span style="font-family:monospace;">${escapeHtml(po.poNumber)}</span></div>
-      <div><strong>วันที่สั่งซื้อ:</strong> ${escapeHtml(formatThaiDateLong(po.orderDate))}</div>
-      <div><strong>กำหนดส่งมอบ:</strong> ${escapeHtml(formatThaiDateLong(po.expectedDate))}</div>
+
+    <div style="margin-top:10px;border:1px solid #64748b;border-radius:4px;padding:8px 12px;font-size:${metrics.reportBodyPx}px;background:transparent;">
+      <div><strong>ผู้ขาย / สำนักพิมพ์:</strong> ${escapeHtml(po.vendorName)}</div>
+      <div><strong>ข้อมูลติดต่อ:</strong> ${escapeHtml(po.vendorContact || '-')}</div>
+      ${po.notes ? `<div style="margin-top:3px;"><strong>หมายเหตุ:</strong> ${escapeHtml(po.notes)}</div>` : ''}
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th style="width:42px;">ลำดับ</th>
+          <th>รายการทรัพยากร</th>
+          <th style="width:62px;">จำนวน</th>
+          <th style="width:92px;">ราคา/หน่วย</th>
+          <th style="width:60px;">ส่วนลด</th>
+          <th style="width:102px;">จำนวนเงิน (฿)</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rowsHtml}
+        ${fillerRowsHtml}
+        <tr style="font-weight:700;">
+          <td colspan="5" style="text-align:right;border-top:1.5px solid #0f172a;">ยอดสั่งซื้อสุทธิ (บาท)</td>
+          <td style="text-align:right;font-variant-numeric:tabular-nums;border-top:1.5px solid #0f172a;">${formatThb(po.netTotal)}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div style="margin-top:10px;padding:6px 11px;border:1px solid #64748b;border-radius:4px;background:transparent;font-size:${metrics.subPx}px;">
+      <strong>จำนวนเงิน (ตัวอักษร):</strong> (${escapeHtml(bahtText)})
+    </div>
+
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:26px;text-align:center;font-size:${metrics.subPx}px;page-break-inside:avoid;">
+      <div>
+        <div style="border-bottom:1px dotted #475569;height:32px;margin:0 24px 6px;"></div>
+        <div style="font-weight:600;">(${escapeHtml(po.createdBy?.trim() || 'อารีนา แยนา')})</div>
+        <div style="color:#475569;">เจ้าหน้าที่จัดซื้อ / ผู้สั่งซื้อ</div>
+      </div>
+      <div>
+        <div style="border-bottom:1px dotted #475569;height:32px;margin:0 24px 6px;"></div>
+        <div style="font-weight:600;">(${escapeHtml(po.approvedBy?.trim() || 'มายิด เจ๊ะเล๊าะ')})</div>
+        <div style="color:#475569;">ผู้อนุมัติสั่งซื้อ</div>
+      </div>
     </div>
   </div>
+</body>
+</html>`;
+}
 
-  <div style="margin-top:10px;border:1px solid #64748b;border-radius:4px;padding:9px 12px;font-size:${metrics.reportBodyPx}px;background:transparent;">
-    <div><strong>ผู้ขาย / สำนักพิมพ์:</strong> ${escapeHtml(po.vendorName)}</div>
-    <div><strong>ข้อมูลติดต่อ:</strong> ${escapeHtml(po.vendorContact || '-')}</div>
-    ${po.notes ? `<div style="margin-top:4px;"><strong>หมายเหตุ:</strong> ${escapeHtml(po.notes)}</div>` : ''}
-  </div>
+export function buildPurchaseReceiptEvidencePrintHtml(params: {
+  po: PurchaseOrder;
+  receiptFile: { fileName: string; mimeType: string; dataUrl: string } | null;
+  goodsReceipt?: GoodsReceipt;
+  vendorInvoice?: VendorInvoice;
+  paymentVoucher?: PaymentVoucher;
+}): string {
+  const { po, receiptFile, goodsReceipt, vendorInvoice, paymentVoucher } = params;
+  const { headerHtml, fontStack, metrics } = buildAdminDocumentHeaderHtml();
+  const isReceiptPdf =
+    receiptFile?.mimeType === 'application/pdf' ||
+    receiptFile?.dataUrl?.startsWith('data:application/pdf') ||
+    Boolean(receiptFile?.fileName?.toLowerCase().endsWith('.pdf'));
 
-  <table>
-    <thead>
-      <tr>
-        <th style="width:42px;">ลำดับ</th>
-        <th>รายการทรัพยากร</th>
-        <th style="width:64px;">จำนวน</th>
-        <th style="width:94px;">ราคา/หน่วย</th>
-        <th style="width:62px;">ส่วนลด</th>
-        <th style="width:104px;">จำนวนเงิน (฿)</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${rowsHtml}
-      <tr style="font-weight:700;">
-        <td colspan="5" style="text-align:right;border-top:1.5px solid #0f172a;">ยอดสั่งซื้อสุทธิ (บาท)</td>
-        <td style="text-align:right;font-variant-numeric:tabular-nums;border-top:1.5px solid #0f172a;">${formatThb(po.netTotal)}</td>
-      </tr>
-    </tbody>
-  </table>
+  const slipDataUrl = paymentVoucher?.proofDataUrl || '';
+  const slipFileName = paymentVoucher?.proofFileName || (paymentVoucher ? `สลิป_${paymentVoucher.voucherNo}` : '');
+  const isSlipPdf =
+    paymentVoucher?.proofMimeType === 'application/pdf' ||
+    slipDataUrl.startsWith('data:application/pdf') ||
+    Boolean(slipFileName.toLowerCase().endsWith('.pdf'));
 
-  <div style="margin-top:10px;padding:7px 11px;border:1px solid #64748b;border-radius:4px;background:transparent;font-size:${metrics.subPx}px;">
-    <strong>จำนวนเงิน (ตัวอักษร):</strong> (${escapeHtml(bahtText)})
-  </div>
+  const receiptBodyHtml = receiptFile
+    ? isReceiptPdf
+      ? `<div style="text-align:center;padding:18px;color:#334155;background:transparent;">ไฟล์แนบเป็นเอกสาร PDF:<br/><strong>${escapeHtml(receiptFile.fileName)}</strong><br/><span style="font-size:${Math.max(9.5, Number((metrics.subPx - 1).toFixed(1)))}px;color:#64748b;">(กดปุ่ม "พิมพ์ไฟล์ PDF ต้นฉบับ" เพื่อพิมพ์หน้า PDF โดยตรง)</span></div>`
+      : `<img src="${escapeHtml(receiptFile.dataUrl)}" alt="${escapeHtml(receiptFile.fileName)}" style="max-width:100%;max-height:158mm;width:auto;height:auto;object-fit:contain;display:block;margin:0 auto;background:transparent;" />`
+    : `<div style="text-align:center;padding:18px;color:#64748b;background:transparent;">ยังไม่มีใบเสร็จสินค้าที่แนบ</div>`;
 
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:36px;margin-top:30px;text-align:center;font-size:${metrics.subPx}px;">
-    <div>
-      <div style="border-bottom:1px dotted #475569;height:32px;margin:0 24px 6px;"></div>
-      <div style="font-weight:600;">(${escapeHtml(po.createdBy || 'ผู้จัดทำใบสั่งซื้อ')})</div>
-      <div style="color:#475569;">เจ้าหน้าที่จัดซื้อ / ผู้สั่งซื้อ</div>
+  const slipBodyHtml = slipDataUrl
+    ? isSlipPdf
+      ? `<div style="text-align:center;padding:18px;color:#334155;background:transparent;">ไฟล์แนบเป็นเอกสาร PDF:<br/><strong>${escapeHtml(slipFileName)}</strong><br/><span style="font-size:${Math.max(9.5, Number((metrics.subPx - 1).toFixed(1)))}px;color:#64748b;">(เปิดดูหรือพิมพ์ไฟล์ PDF ต้นฉบับได้จากระบบ)</span></div>`
+      : `<img src="${escapeHtml(slipDataUrl)}" alt="${escapeHtml(slipFileName)}" style="max-width:100%;max-height:158mm;width:auto;height:auto;object-fit:contain;display:block;margin:0 auto;background:transparent;" />`
+    : `<div style="text-align:center;padding:18px;color:#64748b;background:transparent;">ยังไม่มีสลิป / หลักฐานการจ่ายเงินที่แนบ</div>`;
+
+  return `<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  ${getBaseHrefTag()}
+  <title>หลักฐานใบเสร็จสินค้า ${escapeHtml(po.poNumber)}</title>
+  ${buildPdfGoogleFontsLinks()}
+  <style>
+    @page { size: A4 portrait; margin: 10mm 12mm; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-family: ${fontStack};
+      font-size: ${metrics.bodyPx}px;
+      color: #0f172a;
+      background: #ffffff;
+      line-height: 1.38;
+    }
+    body { padding: 10px 12px; }
+    @media print { body { padding: 0; } }
+    .sheet {
+      width: 100%;
+      max-width: 186mm;
+      margin: 0 auto;
+      background: #ffffff;
+    }
+    .meta-box {
+      border: 1px solid #475569;
+      border-radius: 4px;
+      padding: 8px 11px;
+      margin-top: 9px;
+      font-size: ${metrics.subPx}px;
+      background: transparent;
+    }
+    .meta-title {
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 5px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid #cbd5e1;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px 12px;
+      background: transparent;
+    }
+    .evidence-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 10px;
+      page-break-inside: avoid;
+      background: transparent;
+    }
+    .evidence-frame {
+      border: 1px solid #475569;
+      border-radius: 4px;
+      padding: 8px;
+      background: transparent;
+      display: flex;
+      flex-direction: column;
+      page-break-inside: avoid;
+    }
+    .evidence-label {
+      font-size: ${metrics.subPx}px;
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 6px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid #cbd5e1;
+      background: transparent;
+    }
+    .evidence-file {
+      font-weight: 400;
+      color: #475569;
+      font-size: ${Math.max(9, Number((metrics.subPx - 1).toFixed(1)))}px;
+    }
+    .evidence-body {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 110mm;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    ${headerHtml}
+
+    <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:9px;gap:12px;background:transparent;">
+      <div>
+        <div style="font-size:${Math.round(metrics.docTitlePx * 1.05)}px;font-weight:700;">หลักฐานใบเสร็จสินค้าที่สั่งซื้อ</div>
+        <div style="font-size:${metrics.subPx}px;color:#334155;">ผู้ขาย / สำนักพิมพ์: <strong>${escapeHtml(po.vendorName)}</strong> · ปีงบประมาณ พ.ศ. ${escapeHtml(po.fiscalYear)}</div>
+      </div>
+      <div style="text-align:right;font-size:${metrics.subPx}px;font-variant-numeric:tabular-nums;">
+        <div><strong>เลขที่ PO:</strong> ${escapeHtml(po.poNumber)}</div>
+        <div><strong>วันที่สั่งซื้อ:</strong> ${escapeHtml(formatThaiDateLong(po.orderDate))}</div>
+      </div>
     </div>
-    <div>
-      <div style="border-bottom:1px dotted #475569;height:32px;margin:0 24px 6px;"></div>
-      <div style="font-weight:600;">(${escapeHtml(po.approvedBy || '................................................')})</div>
-      <div style="color:#475569;">ผู้อนุมัติสั่งซื้อ</div>
+
+    <div class="meta-box">
+      <div class="meta-title">ข้อมูลการสั่งซื้อและการตรวจรับ</div>
+      <div class="meta-grid">
+        <div><strong>หมวดงบ:</strong> ${escapeHtml(po.fundName)}</div>
+        <div><strong>ใบตรวจรับ:</strong> ${escapeHtml(goodsReceipt?.receiptNo || '-')}</div>
+        <div><strong>วันที่ตรวจรับ:</strong> ${escapeHtml(goodsReceipt?.receivedDate ? formatThaiDateLong(goodsReceipt.receivedDate) : '-')}</div>
+        <div><strong>ใบส่งของ:</strong> ${escapeHtml(goodsReceipt?.deliveryNoteNo || '-')}</div>
+        <div><strong>Invoice:</strong> ${escapeHtml(vendorInvoice?.invoiceNo || '-')}</div>
+        <div><strong>สำคัญจ่าย:</strong> ${escapeHtml(paymentVoucher?.voucherNo || '-')}</div>
+        <div><strong>วันที่ชำระเงิน:</strong> ${escapeHtml(paymentVoucher?.paymentDate ? formatThaiDateLong(paymentVoucher.paymentDate) : '-')}</div>
+        <div><strong>เลขอ้างอิงชำระ:</strong> ${escapeHtml(paymentVoucher?.referenceNo || '-')}</div>
+        <div><strong>ยอดสุทธิ:</strong> <strong>฿${formatThb(po.netTotal)}</strong></div>
+      </div>
+    </div>
+
+    <div class="evidence-grid">
+      <div class="evidence-frame">
+        <div class="evidence-label">
+          ใบเสร็จสินค้าที่แนบ
+          <div class="evidence-file">${escapeHtml(receiptFile?.fileName || 'ไม่มีไฟล์แนบ')}</div>
+        </div>
+        <div class="evidence-body">
+          ${receiptBodyHtml}
+        </div>
+      </div>
+      <div class="evidence-frame">
+        <div class="evidence-label">
+          สลิป / หลักฐานการจ่ายเงิน
+          <div class="evidence-file">${escapeHtml(slipDataUrl ? slipFileName : 'ไม่มีไฟล์แนบ')}</div>
+        </div>
+        <div class="evidence-body">
+          ${slipBodyHtml}
+        </div>
+      </div>
     </div>
   </div>
 </body>

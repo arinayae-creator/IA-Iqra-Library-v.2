@@ -347,6 +347,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
     let nextFunds = [...procurement.funds];
     if (target.status !== 'approved' && nextStatus === 'approved') {
+      const targetFund = procurement.funds.find(f => f.id === target.fundId);
+      if (targetFund) {
+        const availableBudget = Math.max(0, targetFund.allocatedAmount - targetFund.committedAmount - targetFund.spentAmount);
+        if (target.netTotal > availableBudget) {
+          notify(`งบประมาณคงเหลือในหมวด "${targetFund.name}" ไม่เพียงพอ (คงเหลือ ${availableBudget.toLocaleString('th-TH', { minimumFractionDigits: 2 })} บาท)`);
+          return;
+        }
+      }
       nextFunds = nextFunds.map(f =>
         f.id === target.fundId ? { ...f, committedAmount: Number((f.committedAmount + target.netTotal).toFixed(2)) } : f
       );
@@ -366,12 +374,18 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           ? {
               ...p,
               status: nextStatus,
-              ...(nextStatus === 'approved' ? { approvedBy: currentOperator, approvedAt: new Date().toISOString() } : {})
+              ...(nextStatus === 'approved'
+                ? { approvedBy: p.approvedBy?.trim() || 'มายิด เจ๊ะเล๊าะ', approvedAt: new Date().toISOString() }
+                : {})
             }
           : p
       )
     });
-    notify(`อัปเดตสถานะ ${target.poNumber} เรียบร้อย`);
+    if (nextStatus === 'approved') {
+      notify(`อนุมัติและตัดยอดงบประมาณใบสั่งซื้อ ${target.poNumber} เรียบร้อยแล้ว`);
+    } else {
+      notify(`อัปเดตสถานะ ${target.poNumber} เรียบร้อย`);
+    }
   };
 
   const handleCreateGoodsReceiptWithSync = (gr: GoodsReceipt, markPoReceived: boolean) => {
@@ -566,7 +580,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
     let nextFunds = [...procurement.funds];
     const nextGoodsReceipts = payload.goodsReceipt
-      ? [payload.goodsReceipt, ...procurement.goodsReceipts]
+      ? procurement.goodsReceipts.some(g => g.id === payload.goodsReceipt!.id)
+        ? procurement.goodsReceipts.map(g => (g.id === payload.goodsReceipt!.id ? payload.goodsReceipt! : g))
+        : [payload.goodsReceipt, ...procurement.goodsReceipts]
       : procurement.goodsReceipts;
 
     let nextVendorInvoices = [...procurement.vendorInvoices];

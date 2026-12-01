@@ -30,8 +30,6 @@ interface SubstituteReceiptEditorModalProps {
   onSave: (receipt: SubstituteReceipt, openPreviewAfterSave: boolean) => void;
 }
 
-const DEFAULT_REASON = 'ออกบิลเงินสด / ใบเสร็จรับเงินเพื่อใช้เป็นหลักฐานประกอบการเบิกจ่าย';
-
 export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModalProps> = ({
   open,
   fiscalYear,
@@ -56,10 +54,6 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
   const [payeeAddress, setPayeeAddress] = useState('');
   const [payeePhone, setPayeePhone] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('cash');
-  const [payerName, setPayerName] = useState(currentOperator);
-  const [approverName, setApproverName] = useState('');
-  const [reason, setReason] = useState(DEFAULT_REASON);
-  const [notes, setNotes] = useState('');
   const [items, setItems] = useState<SubstituteReceiptItem[]>([]);
 
   useEffect(() => {
@@ -77,10 +71,6 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
       setPayeeAddress(editingReceipt.payeeAddress || '');
       setPayeePhone(editingReceipt.payeePhone || '');
       setPaymentMethod(editingReceipt.paymentMethod || 'cash');
-      setPayerName(editingReceipt.payerName || currentOperator);
-      setApproverName(editingReceipt.approverName || '');
-      setReason(editingReceipt.reason || '');
-      setNotes(editingReceipt.notes || '');
       setItems(
         editingReceipt.items.length > 0
           ? editingReceipt.items.map(it => ({ ...it }))
@@ -102,10 +92,6 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
         masterSettings.paymentMethods[0]?.code ||
         'cash'
     );
-    setPayerName(currentOperator);
-    setApproverName('');
-    setReason('');
-    setNotes('');
 
     if (preselectedPo) {
       setLinkedPoId(preselectedPo.id);
@@ -221,10 +207,9 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
       paymentMethodLabel: methodLabel,
       items: validItems,
       totalAmount: Number(validItems.reduce((s, i) => s + i.amount, 0).toFixed(2)),
-      reason: reason.trim(),
-      payerName: payerName.trim() || currentOperator,
-      approverName: approverName.trim() || undefined,
-      notes: notes.trim() || undefined,
+      reason: '',
+      payerName: '',
+      approverName: undefined,
       createdAt: editingReceipt?.createdAt || new Date().toISOString()
     };
 
@@ -398,20 +383,20 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
             </div>
           </div>
 
-          {/* Row 3: Payee Details */}
+          {/* Row 3: Bill Name & Address Details */}
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 space-y-3">
-            <div className="font-bold text-slate-800 dark:text-slate-100">ข้อมูลผู้รับเงิน / ผู้ขาย</div>
+            <div className="font-bold text-slate-800 dark:text-slate-100">ข้อมูลนาม / ที่อยู่บนเอกสาร</div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                  ชื่อ-สกุลผู้รับเงิน / ร้านค้า *
+                  นาม *
                 </label>
                 <input
                   type="text"
                   required
                   value={payeeName}
                   onChange={(e) => setPayeeName(e.target.value)}
-                  placeholder="เช่น นายสมชาย ใจดี"
+                  placeholder="เช่น ห้องสมุดโรงเรียนอิบนูอัฟฟานบูรณวิทย์"
                   className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
                 />
               </div>
@@ -430,7 +415,7 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
               <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
                   <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                    ที่อยู่ผู้รับเงิน / ร้านค้า
+                    ที่อยู่
                   </label>
                   <input
                     type="text"
@@ -552,8 +537,8 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
             </div>
           </div>
 
-          {/* Row 5: Payment Method, Signers & Note */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {/* Row 5: Payment Method */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วิธีชำระเงิน</label>
               <select
@@ -568,38 +553,6 @@ export const SubstituteReceiptEditorModal: React.FC<SubstituteReceiptEditorModal
                 ))}
               </select>
             </div>
-            <div>
-              <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ผู้จ่ายเงิน / เจ้าหน้าที่</label>
-              <input
-                type="text"
-                value={payerName}
-                onChange={(e) => setPayerName(e.target.value)}
-                className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ผู้ตรวจสอบ / ผู้อนุมัติ</label>
-              <input
-                type="text"
-                value={approverName}
-                onChange={(e) => setApproverName(e.target.value)}
-                placeholder="เว้นว่างไว้เพื่อลงนามด้วยมือ"
-                className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
-              หมายเหตุ / คำรับรอง (ไม่บังคับ)
-            </label>
-            <input
-              type="text"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder="เว้นว่างได้หากไม่ต้องการแสดงกรอบหมายเหตุ"
-              className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg"
-            />
           </div>
 
           <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-700/80">

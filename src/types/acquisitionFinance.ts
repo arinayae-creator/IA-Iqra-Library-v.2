@@ -47,6 +47,10 @@ export interface PurchaseOrder {
   receiptImageName?: string;
   receiptImageMimeType?: string;
   receiptImageDataUrl?: string;
+  vendorLogoDataUrl?: string;
+  vendorHeaderName?: string;
+  vendorHeaderAddress?: string;
+  vendorHeaderContact?: string;
   substituteReceiptId?: string;
   substituteReceiptNo?: string;
 }
@@ -492,7 +496,7 @@ export const ALLOWED_PROOF_MIME_TYPES = [
   'image/webp'
 ];
 
-export const MAX_PROOF_FILE_SIZE_BYTES = 5 * 1024 * 1024;
+export const MAX_PROOF_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 
 export function formatThb(value: number): string {
   const num = Number(value || 0);
