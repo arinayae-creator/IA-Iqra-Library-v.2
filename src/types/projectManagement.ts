@@ -1201,8 +1201,15 @@ export async function loadProjectManagementData(): Promise<ProjectManagementStat
 }
 
 export async function saveProjectManagementData(state: ProjectManagementState): Promise<boolean> {
-  // 1. Always save to portal_config + localStorage for instant guaranteed persistence
+  // 1. Always save to portal_config (which also syncs to MySQL) + localStorage for instant guaranteed persistence
   const portalOk = await savePortalConfigToDb(PORTAL_CONFIG_KEY, LOCAL_STORAGE_KEY, state);
+
+  // 1b. Explicitly sync normalized project tables to MySQL when configured
+  void fetch('/api/mysql/sync-projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(state)
+  }).catch(() => {});
 
   // 2. Best-effort sync to dedicated Supabase tables if they exist
   try {

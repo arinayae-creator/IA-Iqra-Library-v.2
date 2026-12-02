@@ -1541,6 +1541,14 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
     try {
       localStorage.setItem('iabs_branch_acc_configs_v2', JSON.stringify(branchAccConfigs));
     } catch {}
+    const timer = setTimeout(() => {
+      void fetch('/api/mysql/config/branch_accession_configs', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: branchAccConfigs })
+      }).catch(() => {});
+    }, 500);
+    return () => clearTimeout(timer);
   }, [branchAccConfigs]);
 
   // Supabase Cloud Realtime Sync States (Cross-device real-time sync)
@@ -2795,6 +2803,11 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
   const syncRecordToCloud = async (rec: Marc21Record) => {
     try {
       const payload = recordToDbPayload(rec);
+      void fetch('/api/mysql/marc21/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ records: [payload] })
+      }).catch(() => {});
       let { error } = await supabase.from('marc21_records').upsert(payload, { onConflict: 'id' });
       
       // Auto-fallback if schema difference (e.g. PGRST204 column not found on Supabase)
@@ -2833,6 +2846,11 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
     if (!batch || batch.length === 0) return;
     try {
       const payloads = batch.map(recordToDbPayload);
+      void fetch('/api/mysql/marc21/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ records: payloads })
+      }).catch(() => {});
       for (let i = 0; i < payloads.length; i += 50) {
         const chunk = payloads.slice(i, i + 50);
         let { error } = await supabase.from('marc21_records').upsert(chunk, { onConflict: 'id' });

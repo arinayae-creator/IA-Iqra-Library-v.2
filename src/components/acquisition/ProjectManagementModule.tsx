@@ -53,6 +53,8 @@ interface ProjectManagementModuleProps {
   funds: FiscalFundBudget[];
   purchaseOrders: PurchaseOrder[];
   paymentVouchers: PaymentVoucher[];
+  annualBudgetCaps?: Record<string, number>;
+  projectAnnualBudgetCaps?: Record<string, Record<string, number>>;
   activeFiscalYear: string;
   currentOperator: string;
   onNotify: (msg: string) => void;
@@ -171,6 +173,8 @@ export const ProjectManagementModule: React.FC<ProjectManagementModuleProps> = (
   funds,
   purchaseOrders,
   paymentVouchers,
+  annualBudgetCaps,
+  projectAnnualBudgetCaps,
   activeFiscalYear,
   currentOperator,
   onNotify
@@ -333,6 +337,9 @@ export const ProjectManagementModule: React.FC<ProjectManagementModuleProps> = (
         <ProjectProposalForm
           initialProposal={editingProposal}
           funds={funds}
+          purchaseOrders={purchaseOrders}
+          annualBudgetCaps={annualBudgetCaps}
+          projectAnnualBudgetCaps={projectAnnualBudgetCaps}
           onSave={handleSaveProposal}
           onCancel={() => {
             setViewMode('list');

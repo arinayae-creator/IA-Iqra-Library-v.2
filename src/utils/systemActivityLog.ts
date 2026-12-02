@@ -105,6 +105,12 @@ export async function recordSystemUsageActivity(params: {
     window.dispatchEvent(new CustomEvent('iab_system_usage_updated', { detail: entry }));
   } catch {}
 
+  void fetch('/api/mysql/logs/usage', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(entry)
+  }).catch(() => {});
+
   return entry;
 }
 
@@ -134,6 +140,12 @@ export function recordNotificationDelivery(
     localStorage.setItem(NOTIF_DELIVERY_LOG_KEY, JSON.stringify(next));
     window.dispatchEvent(new CustomEvent('iab_notification_delivery_updated', { detail: record }));
   } catch {}
+
+  void fetch('/api/mysql/logs/notification', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(record)
+  }).catch(() => {});
 
   return record;
 }

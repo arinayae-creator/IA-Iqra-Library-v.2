@@ -1,6 +1,11 @@
-import React, { useEffect, useState } from 'react';
-import { FileDown, FileText } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { FileDown, FileText, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 import { ALLOWED_PROOF_MIME_TYPES } from '../../types/acquisitionFinance';
+import {
+  DEFAULT_SIGNED_URL_TTL_SECONDS,
+  fetchSignedProofUrl,
+  isProofStoragePath,
+} from '../../utils/acquisitionProofStorage';
 
 export const PROOF_FILE_INPUT_ACCEPT =
   'application/pdf,.pdf,image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp';
@@ -48,15 +53,19 @@ export function isPdfProofFile(file?: {
   fileName?: string;
   mimeType?: string;
   dataUrl?: string;
+  storagePath?: string;
 } | null): boolean {
   if (!file) return false;
   const mime = (file.mimeType || '').toLowerCase();
   const name = (file.fileName || '').toLowerCase();
   const url = (file.dataUrl || '').toLowerCase();
+  const path = (file.storagePath || '').toLowerCase();
   return (
     mime === 'application/pdf' ||
     mime === 'application/x-pdf' ||
     url.startsWith('data:application/pdf') ||
+    url.endsWith('.pdf') ||
+    path.endsWith('.pdf') ||
     name.endsWith('.pdf')
   );
 }
@@ -93,8 +102,33 @@ export function dataUrlToBlobUrl(dataUrl: string, fallbackMime = 'application/pd
 
 let activePdfPrintBlobUrl: string | null = null;
 
-export function triggerPdfBlobPrint(dataUrl: string, frameId: string): boolean {
-  const blobUrl = dataUrlToBlobUrl(dataUrl, 'application/pdf');
+export async function triggerPdfBlobPrint(
+  dataUrlOrPath: string,
+  frameId: string,
+  operatorName = 'staff'
+): Promise<boolean> {
+  let targetUrl = dataUrlOrPath;
+  if (isProofStoragePath(dataUrlOrPath)) {
+    try {
+      const access = await fetchSignedProofUrl(dataUrlOrPath, operatorName, DEFAULT_SIGNED_URL_TTL_SECONDS);
+      const res = await fetch(access.url);
+      if (!res.ok) return false;
+      const blob = await res.blob();
+      targetUrl = URL.createObjectURL(blob);
+    } catch {
+      return false;
+    }
+  } else if (dataUrlOrPath.startsWith('http') || dataUrlOrPath.startsWith('/api/')) {
+    try {
+      const res = await fetch(dataUrlOrPath);
+      if (res.ok) {
+        const blob = await res.blob();
+        targetUrl = URL.createObjectURL(blob);
+      }
+    } catch {}
+  }
+
+  const blobUrl = dataUrlToBlobUrl(targetUrl, 'application/pdf');
   if (!blobUrl) return false;
 
   if (activePdfPrintBlobUrl && activePdfPrintBlobUrl.startsWith('blob:')) {
@@ -146,17 +180,23 @@ interface PdfBlobFrameProps {
 export const PdfBlobFrame: React.FC<PdfBlobFrameProps> = ({
   dataUrl,
   fileName,
-  className = 'w-full h-[460px] rounded-lg bg-white dark:bg-slate-900'
+  className = 'w-full h-[460px] rounded-lg bg-white dark:bg-slate-900',
 }) => {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    const nextUrl = dataUrlToBlobUrl(dataUrl, 'application/pdf');
-    setBlobUrl(nextUrl);
+    let revokedUrl: string | null = null;
+    if (dataUrl.startsWith('data:')) {
+      const nextUrl = dataUrlToBlobUrl(dataUrl, 'application/pdf');
+      if (nextUrl && nextUrl.startsWith('blob:')) revokedUrl = nextUrl;
+      setBlobUrl(nextUrl);
+    } else {
+      setBlobUrl(dataUrl);
+    }
     return () => {
-      if (nextUrl && nextUrl.startsWith('blob:')) {
+      if (revokedUrl) {
         try {
-          URL.revokeObjectURL(nextUrl);
+          URL.revokeObjectURL(revokedUrl);
         } catch {}
       }
     };
@@ -184,5 +224,156 @@ export const PdfBlobFrame: React.FC<PdfBlobFrameProps> = ({
       title={fileName || 'PDF Document'}
       className={className}
     />
+  );
+};
+
+interface SignedProofViewerProps {
+  pathOrUrl: string;
+  fileName?: string;
+  mimeType?: string;
+  operatorName?: string;
+  alt?: string;
+  imageClassName?: string;
+  pdfClassName?: string;
+  ttlSeconds?: number;
+  onResolvedUrl?: (resolvedUrl: string | null) => void;
+}
+
+export const SignedProofViewer: React.FC<SignedProofViewerProps> = ({
+  pathOrUrl,
+  fileName,
+  mimeType,
+  operatorName = 'staff',
+  alt = 'Proof preview',
+  imageClassName = 'max-h-[480px] w-auto object-contain rounded-lg',
+  pdfClassName = 'w-full h-[460px] rounded-lg bg-white dark:bg-slate-900',
+  ttlSeconds = DEFAULT_SIGNED_URL_TTL_SECONDS,
+  onResolvedUrl,
+}) => {
+  const isStoragePath = isProofStoragePath(pathOrUrl);
+  const isPdf = isPdfProofFile({
+    fileName,
+    mimeType,
+    dataUrl: pathOrUrl,
+    storagePath: isStoragePath ? pathOrUrl : undefined,
+  });
+
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(isStoragePath ? null : pathOrUrl);
+  const [loading, setLoading] = useState<boolean>(isStoragePath);
+  const [error, setError] = useState<string | null>(null);
+  const [remainingSec, setRemainingSec] = useState<number>(isStoragePath ? ttlSeconds : 0);
+
+  const loadUrl = useCallback(async () => {
+    if (!isStoragePath) {
+      setResolvedUrl(pathOrUrl);
+      setLoading(false);
+      setError(null);
+      setRemainingSec(0);
+      onResolvedUrl?.(pathOrUrl);
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const access = await fetchSignedProofUrl(pathOrUrl, operatorName, ttlSeconds);
+      setResolvedUrl(access.url);
+      setRemainingSec(access.expiresIn || ttlSeconds);
+      onResolvedUrl?.(access.url);
+    } catch (err: any) {
+      setResolvedUrl(null);
+      setRemainingSec(0);
+      setError(err?.message || 'ไม่สามารถสร้างลิงก์ชั่วคราวได้');
+      onResolvedUrl?.(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [isStoragePath, pathOrUrl, operatorName, ttlSeconds, onResolvedUrl]);
+
+  useEffect(() => {
+    loadUrl();
+  }, [loadUrl]);
+
+  useEffect(() => {
+    if (!isStoragePath || remainingSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setRemainingSec((prev) => {
+        if (prev <= 1) {
+          onResolvedUrl?.(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isStoragePath, remainingSec, onResolvedUrl]);
+
+  return (
+    <div className="w-full flex flex-col items-center gap-2">
+      {isStoragePath && (
+        <div className="w-full flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 text-[11px] text-slate-600 dark:text-slate-300 print:hidden">
+          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="truncate font-mono text-[10px]" title={pathOrUrl}>
+              {pathOrUrl}
+            </span>
+          </span>
+          <div className="inline-flex items-center gap-2 shrink-0">
+            {remainingSec > 0 ? (
+              <span className="text-emerald-700 dark:text-emerald-300 font-semibold tabular-nums">
+                Signed URL · {remainingSec} วินาที
+              </span>
+            ) : (
+              <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                ลิงก์หมดอายุแล้ว
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={loadUrl}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+              {remainingSec > 0 ? 'รีเฟรช 60 วิ' : 'ขอ Signed URL ใหม่'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="py-12 flex flex-col items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+          <span>กำลังสร้าง Signed URL ชั่วคราว (60 วินาที)...</span>
+        </div>
+      ) : error ? (
+        <div className="py-10 flex flex-col items-center gap-2 text-center text-xs text-rose-600 dark:text-rose-400">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={loadUrl}
+            className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 font-semibold cursor-pointer"
+          >
+            ลองสร้างลิงก์อีกครั้ง
+          </button>
+        </div>
+      ) : isStoragePath && remainingSec <= 0 ? (
+        <div className="py-10 flex flex-col items-center gap-2 text-center text-xs text-slate-500 dark:text-slate-400">
+          <span>ลิงก์ชั่วคราว (60 วินาที) หมดอายุแล้วเพื่อความปลอดภัยของข้อมูลการเงิน</span>
+          <button
+            type="button"
+            onClick={loadUrl}
+            className="px-3.5 py-1.5 bg-slate-900 dark:bg-slate-700 text-white rounded-lg font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> สร้าง Signed URL ใหม่ (60 วินาที)
+          </button>
+        </div>
+      ) : resolvedUrl ? (
+        isPdf ? (
+          <PdfBlobFrame dataUrl={resolvedUrl} fileName={fileName} className={pdfClassName} />
+        ) : (
+          <img src={resolvedUrl} alt={alt} className={imageClassName} />
+        )
+      ) : null}
+    </div>
   );
 };

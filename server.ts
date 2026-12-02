@@ -14,6 +14,59 @@ import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import marc21Handler, { generateMarcTagsFromRecord } from './api/generate-marc21';
 import uctalHandler from './api/uctal-search';
+import {
+  isMySqlConfigured,
+  isValidConfigKey,
+  getMySqlStatus,
+  ensureMySqlSchema,
+  mysqlGetConfig,
+  mysqlGetConfigWithMeta,
+  mysqlSaveConfigAndSync,
+  mysqlSyncSystemAdmin,
+  mysqlUpsertBook,
+  mysqlUpsertBooksBatch,
+  mysqlDeleteBook,
+  mysqlUpsertMarc21Records,
+  mysqlUpsertMember,
+  mysqlDeleteMember,
+  mysqlUpsertMemberAccount,
+  mysqlDeleteMemberAccount,
+  mysqlUpsertReservation,
+  mysqlDeleteReservation,
+  mysqlInsertAttendance,
+  mysqlDeleteAttendance,
+  mysqlUpsertComputerUsage,
+  mysqlCheckoutComputerUsage,
+  mysqlSyncRecommendedBooks,
+  mysqlUpsertAuthorityControl,
+  mysqlInsertSystemUsageLog,
+  mysqlInsertNotificationDeliveryLog,
+  mysqlUpsertDamagedBookNotes,
+  mysqlInsertOpacSearchKeyword,
+  mysqlIncrementOpacBibView,
+} from './server/mysqlDb';
+import {
+  supabaseGetConfigWithMeta,
+  supabaseSaveConfigAndSync,
+  supabaseInsertAttendance,
+  supabaseDeleteAttendance,
+  supabaseUpsertComputerUsage,
+  supabaseCheckoutComputerUsage,
+  supabaseSyncRecommendedBooks,
+  supabaseInsertSystemUsageLog,
+  supabaseInsertNotificationDeliveryLog,
+  supabaseUpsertDamagedBookNotes,
+  supabaseInsertOpacSearchKeyword,
+  supabaseUpsertOpacBibView,
+} from './server/supabaseSync';
+import {
+  uploadProofObject,
+  createSignedProofAccessUrl,
+  verifyHmacSignedProofToken,
+  fetchProofObjectBytes,
+  isValidProofStoragePath,
+} from './server/supabaseProofStorage';
+import { registerAdminAuthRoutes } from './server/adminAuth';
 
 dotenv.config();
 process.env.TZ = 'Asia/Bangkok';
@@ -23,6 +76,7 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
+registerAdminAuthRoutes(app);
 
 // --- Authoritative World Time (Thailand / Asia/Bangkok UTC+7) ---
 let cachedWorldTimeOffsetMs = 0;
@@ -4470,6 +4524,7 @@ app.post('/api/books', async (req, res) => {
 
     // Broadcast real-time book creation or update
     broadcastRealtime({ type: idx !== -1 ? 'BOOK_UPDATED' : 'BOOK_CREATED', payload: data });
+    void mysqlUpsertBook(data).catch(() => {});
 
     res.status(201).json({ success: true, id: bookId, book: data });
   } catch (err: any) {
@@ -4507,6 +4562,14 @@ app.post('/api/authority-control', async (req, res) => {
       ? body.entries
       : (body.authority ? [{ authority: body.authority, call_nmbr1: body.call_nmbr1 || '', ac_type: body.ac_type || 'topic' }] : []);
     const result = await insertMissingSubjectsIntoAuthorityControl(list);
+    void mysqlUpsertAuthorityControl(
+      list.map((it: any, idx: number) => ({
+        id: it.id || `ac_${Date.now()}_${idx}`,
+        heading_type: it.ac_type || 'topic',
+        authorized_heading: it.authority || '',
+        ...it
+      }))
+    ).catch(() => {});
     res.json({ success: true, ...result });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -4577,6 +4640,8 @@ app.post('/api/recommended-books', async (req, res) => {
   try {
     const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((x: any) => String(x)).filter(Boolean) : [];
     await saveRecommendedBookIdsToSupabase(ids);
+    void supabaseSyncRecommendedBooks(cachedRecommendedBookIds).catch(() => {});
+    void mysqlSyncRecommendedBooks(cachedRecommendedBookIds).catch(() => {});
     res.json({ success: true, ids: cachedRecommendedBookIds });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -5898,6 +5963,7 @@ app.post('/api/books/batch', async (req, res) => {
       }
 
       broadcastRealtime({ type: 'BATCH_BOOKS_ADDED', payload: { count: batchBooks.length } });
+      void mysqlUpsertBooksBatch(batchBooks).catch(() => {});
     }
 
     res.json({ success: true, ...results });
@@ -6243,6 +6309,7 @@ app.put('/api/books/:id', async (req, res) => {
 
     // Broadcast real-time book update to all clients
     broadcastRealtime({ type: 'BOOK_UPDATED', payload: updatedBook });
+    void mysqlUpsertBook(updatedBook).catch(() => {});
 
     res.json({ 
       success: true, 
@@ -6287,6 +6354,7 @@ app.delete('/api/books/:id', async (req, res) => {
 
     // Broadcast real-time book deletion to all clients
     broadcastRealtime({ type: 'BOOK_DELETED', payload: { id: bookId } });
+    void mysqlDeleteBook(bookId).catch(() => {});
 
     res.json({ success: true, id: bookId, message: 'Book deleted successfully' });
   } catch (err: any) {
@@ -8458,6 +8526,7 @@ app.post('/api/members', async (req, res) => {
     if (error) {
       return res.status(400).json({ success: false, error: error.message });
     }
+    void mysqlUpsertMember(inserted).catch(() => {});
     res.json({ success: true, member: normalizeMemberRecord(inserted) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -8524,6 +8593,7 @@ app.put('/api/members/:mbrid', async (req, res) => {
     if (error) {
       return res.status(400).json({ success: false, error: error.message });
     }
+    void mysqlUpsertMember(updated).catch(() => {});
     res.json({ success: true, member: normalizeMemberRecord(updated) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -8557,6 +8627,7 @@ app.delete('/api/members/:mbrid', async (req, res) => {
     if (error) {
       return res.status(400).json({ success: false, error: error.message });
     }
+    void mysqlDeleteMember(mbrid).catch(() => {});
     res.json({ success: true, mbrid });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -9254,6 +9325,7 @@ app.post('/api/members/:mbrid/reserve', async (req, res) => {
       is_checked_out: checkedOutNow
     };
 
+    void mysqlUpsertReservation(reservation).catch(() => {});
     res.json({ success: true, reservation, appliedPrivilege: priv });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -9299,6 +9371,7 @@ app.delete('/api/reservations/:id', async (req, res) => {
     if (!deletedRows || deletedRows.length === 0) {
       return res.status(404).json({ success: false, error: 'ไม่พบรายการจองที่ต้องการยกเลิก' });
     }
+    void mysqlDeleteReservation(resId).catch(() => {});
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -9551,6 +9624,7 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
       (accRows || []).reduce((sum: number, r: any) => sum + Number(r.amount || 0), 0).toFixed(2)
     );
 
+    void mysqlUpsertMemberAccount(inserted).catch(() => {});
     res.json({
       success: true,
       transaction: inserted,
@@ -9671,6 +9745,9 @@ app.put('/api/members/:mbrid/account/:transid', async (req, res) => {
       (accRows || []).reduce((sum: number, r: any) => sum + Number(r.amount || 0), 0).toFixed(2)
     );
 
+    if (updatedRow) {
+      void mysqlUpsertMemberAccount(updatedRow).catch(() => {});
+    }
     res.json({
       success: true,
       transaction: updatedRow,
@@ -9701,6 +9778,7 @@ app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
     if (delErr) {
       return res.status(500).json({ success: false, error: delErr.message });
     }
+    void mysqlDeleteMemberAccount(mbrid, transid).catch(() => {});
 
     // Also remove synced cashflow entry if this was a payment (-p)
     try {
@@ -11499,6 +11577,7 @@ async function writeConfigList(configKey: string, list: any[]): Promise<void> {
     [{ config_key: configKey, config_value: list, updated_at: new Date().toISOString() }],
     { onConflict: 'config_key' }
   );
+  void mysqlSaveConfigAndSync(configKey, list).catch(() => {});
 }
 
 app.get('/api/attendance', async (_req, res) => {
@@ -11546,6 +11625,19 @@ app.post('/api/attendance', async (req, res) => {
     const existing = await readConfigList('library_attendance_logs');
     const updated = [entry, ...existing].slice(0, 1500);
     await writeConfigList('library_attendance_logs', updated);
+    const attRecord = {
+      id: entry.id,
+      mbrid: entry.mbrid,
+      barcode: entry.barcode,
+      member_name: entry.memberName,
+      degree: entry.degree,
+      member_class: entry.memberClass,
+      image_url: entry.imageUrl,
+      purpose: entry.purpose,
+      checked_in_at: entry.checkedInAt,
+    };
+    void supabaseInsertAttendance(attRecord).catch(() => {});
+    void mysqlInsertAttendance(attRecord).catch(() => {});
 
     res.json({ success: true, entry, logs: updated, matchedMember: Boolean(matched) });
   } catch (err: any) {
@@ -11559,6 +11651,8 @@ app.delete('/api/attendance/:id', async (req, res) => {
     const existing = await readConfigList('library_attendance_logs');
     const updated = existing.filter((x: any) => x.id !== id);
     await writeConfigList('library_attendance_logs', updated);
+    void supabaseDeleteAttendance(id).catch(() => {});
+    void mysqlDeleteAttendance(id).catch(() => {});
     res.json({ success: true, logs: updated });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -11616,6 +11710,20 @@ app.post('/api/computer-usage', async (req, res) => {
 
     const updated = [entry, ...existing].slice(0, 1000);
     await writeConfigList('computer_usage_logs', updated);
+    const pcRecord = {
+      id: entry.id,
+      station_id: entry.stationId,
+      mbrid: entry.mbrid,
+      barcode: entry.barcode,
+      member_name: entry.memberName,
+      degree: entry.degree,
+      purpose: entry.purpose,
+      started_at: entry.startedAt,
+      ended_at: entry.endedAt,
+      status: entry.status,
+    };
+    void supabaseUpsertComputerUsage(pcRecord).catch(() => {});
+    void mysqlUpsertComputerUsage(pcRecord).catch(() => {});
     res.json({ success: true, entry, logs: updated });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -11631,9 +11739,392 @@ app.post('/api/computer-usage/:id/checkout', async (req, res) => {
       x.id === id ? { ...x, status: 'completed', endedAt: nowIso } : x
     );
     await writeConfigList('computer_usage_logs', updated);
+    void supabaseCheckoutComputerUsage(id, nowIso).catch(() => {});
+    void mysqlCheckoutComputerUsage(id, nowIso).catch(() => {});
     res.json({ success: true, logs: updated });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// MySQL Persistence & Normalized Table Sync APIs (/api/mysql/*)
+// All credentials are loaded server-side from process.env.MYSQL_* only.
+// ---------------------------------------------------------------------------
+app.get('/api/mysql/status', async (_req, res) => {
+  try {
+    const status = await getMySqlStatus();
+    res.json({ success: true, ...status });
+  } catch {
+    res.status(500).json({ success: false, configured: isMySqlConfigured(), connected: false, schemaReady: false, tableCount: 0 });
+  }
+});
+
+app.post('/api/mysql/init-schema', async (_req, res) => {
+  try {
+    if (!isMySqlConfigured()) {
+      return res.json({ success: false, configured: false, message: 'MySQL environment variables are not configured' });
+    }
+    const ok = await ensureMySqlSchema(true);
+    res.json({ success: ok, configured: true });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to initialize MySQL schema' });
+  }
+});
+
+app.get('/api/db/config/:configKey', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const configKey = String(req.params.configKey || '').trim();
+  if (!isValidConfigKey(configKey)) {
+    return res.status(400).json({ success: false, error: 'Invalid config key' });
+  }
+  try {
+    const withTimeout = <T,>(promise: Promise<T | null>, ms: number): Promise<T | null> =>
+      Promise.race([
+        promise.catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), ms)),
+      ]);
+
+    const [supaMeta, mysqlMeta] = await Promise.all([
+      supabaseGetConfigWithMeta(configKey).catch(() => null),
+      isMySqlConfigured() ? withTimeout(mysqlGetConfigWithMeta(configKey), 1800) : Promise.resolve(null),
+    ]);
+
+    if (supaMeta && mysqlMeta) {
+      const supaMs = supaMeta.updatedAt ? Date.parse(supaMeta.updatedAt) : 0;
+      const mysqlMs = mysqlMeta.updatedAt ? Date.parse(mysqlMeta.updatedAt) : 0;
+      const chosen = mysqlMs > supaMs ? mysqlMeta : supaMeta;
+      const source = mysqlMs > supaMs ? 'mysql' : 'supabase';
+      return res.json({
+        success: true,
+        source,
+        updatedAt: chosen.updatedAt,
+        value: chosen.value,
+      });
+    }
+    if (supaMeta) {
+      return res.json({
+        success: true,
+        source: 'supabase',
+        updatedAt: supaMeta.updatedAt,
+        value: supaMeta.value,
+      });
+    }
+    if (mysqlMeta) {
+      return res.json({
+        success: true,
+        source: 'mysql',
+        updatedAt: mysqlMeta.updatedAt,
+        value: mysqlMeta.value,
+      });
+    }
+    return res.json({ success: false, source: 'none', value: null });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to read configuration from database' });
+  }
+});
+
+app.get('/api/mysql/config/:configKey', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const configKey = String(req.params.configKey || '').trim();
+  if (!isValidConfigKey(configKey)) {
+    return res.status(400).json({ success: false, error: 'Invalid config key' });
+  }
+  if (!isMySqlConfigured()) {
+    return res.json({ success: false, configured: false, value: null });
+  }
+  try {
+    const value = await Promise.race([
+      mysqlGetConfig(configKey),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    res.json({ success: value !== null, configured: true, value });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to read configuration from MySQL' });
+  }
+});
+
+app.put('/api/mysql/config/:configKey', async (req, res) => {
+  const configKey = String(req.params.configKey || '').trim();
+  if (!isValidConfigKey(configKey)) {
+    return res.status(400).json({ success: false, error: 'Invalid config key' });
+  }
+  if (!req.body || !('value' in req.body)) {
+    return res.status(400).json({ success: false, error: 'Missing value in request body' });
+  }
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseSaveConfigAndSync(configKey, req.body.value),
+      isMySqlConfigured() ? mysqlSaveConfigAndSync(configKey, req.body.value) : Promise.resolve(false),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    res.json({
+      success: supabaseSynced || mysqlSynced,
+      configured: isMySqlConfigured(),
+      synced: supabaseSynced || mysqlSynced,
+      supabaseSynced,
+      mysqlSynced,
+    });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to save configuration to database' });
+  }
+});
+
+app.post('/api/mysql/sync-system-admin', async (req, res) => {
+  if (!req.body || typeof req.body !== 'object') {
+    return res.status(400).json({ success: false, error: 'Invalid system admin payload' });
+  }
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseSaveConfigAndSync('system_admin_full', req.body),
+      isMySqlConfigured() ? mysqlSyncSystemAdmin(req.body) : Promise.resolve({ ok: false, syncedTables: [] as string[] }),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlData = mysqlRes.status === 'fulfilled' ? mysqlRes.value : { ok: false, syncedTables: [] };
+    res.json({
+      success: supabaseSynced || mysqlData.ok,
+      configured: isMySqlConfigured(),
+      supabaseSynced,
+      syncedTables: mysqlData.syncedTables,
+    });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to sync system admin data to database' });
+  }
+});
+
+app.post('/api/mysql/sync-projects', async (req, res) => {
+  if (!req.body || typeof req.body !== 'object') {
+    return res.status(400).json({ success: false, error: 'Invalid project payload' });
+  }
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseSaveConfigAndSync('acq_project_management', req.body),
+      isMySqlConfigured() ? mysqlSaveConfigAndSync('acq_project_management', req.body) : Promise.resolve(false),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    res.json({
+      success: supabaseSynced || mysqlSynced,
+      configured: isMySqlConfigured(),
+      synced: supabaseSynced || mysqlSynced,
+      supabaseSynced,
+      mysqlSynced,
+    });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to sync project management data to database' });
+  }
+});
+
+app.post('/api/mysql/marc21/sync', async (req, res) => {
+  const records = Array.isArray(req.body?.records) ? req.body.records : [];
+  if (records.length === 0) {
+    return res.status(400).json({ success: false, error: 'No MARC 21 records provided' });
+  }
+  if (!isMySqlConfigured()) {
+    return res.json({ success: false, configured: false, synced: false });
+  }
+  try {
+    const synced = await mysqlUpsertMarc21Records(records);
+    res.json({ success: synced, configured: true, synced, count: records.length });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to sync MARC 21 records to MySQL' });
+  }
+});
+
+app.post('/api/mysql/logs/usage', async (req, res) => {
+  const entry = req.body;
+  if (!entry || typeof entry !== 'object' || !entry.id || !entry.activity) {
+    return res.status(400).json({ success: false, error: 'Invalid usage log payload' });
+  }
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseInsertSystemUsageLog(entry),
+      isMySqlConfigured() ? mysqlInsertSystemUsageLog(entry) : Promise.resolve(false),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    res.json({ success: supabaseSynced || mysqlSynced, configured: isMySqlConfigured(), supabaseSynced, mysqlSynced });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to write system usage log to database' });
+  }
+});
+
+app.post('/api/mysql/logs/notification', async (req, res) => {
+  const entry = req.body;
+  if (!entry || typeof entry !== 'object' || !entry.id) {
+    return res.status(400).json({ success: false, error: 'Invalid notification log payload' });
+  }
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseInsertNotificationDeliveryLog(entry),
+      isMySqlConfigured() ? mysqlInsertNotificationDeliveryLog(entry) : Promise.resolve(false),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    res.json({ success: supabaseSynced || mysqlSynced, configured: isMySqlConfigured(), supabaseSynced, mysqlSynced });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to write notification log to database' });
+  }
+});
+
+app.put('/api/mysql/catalog/damaged-notes', async (req, res) => {
+  const notesMap = req.body?.notes;
+  const updatedBy = typeof req.body?.updatedBy === 'string' ? req.body.updatedBy : undefined;
+  if (!notesMap || typeof notesMap !== 'object') {
+    return res.status(400).json({ success: false, error: 'Invalid damaged book notes payload' });
+  }
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseUpsertDamagedBookNotes(notesMap, updatedBy),
+      isMySqlConfigured() ? mysqlUpsertDamagedBookNotes(notesMap, updatedBy) : Promise.resolve(false),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    res.json({ success: supabaseSynced || mysqlSynced, configured: isMySqlConfigured(), supabaseSynced, mysqlSynced });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to save damaged book notes to database' });
+  }
+});
+
+app.post('/api/mysql/opac/search-keyword', async (req, res) => {
+  const keyword = String(req.body?.keyword || '').trim();
+  if (!keyword) {
+    return res.status(400).json({ success: false, error: 'Keyword is required' });
+  }
+  const payload = {
+    keyword,
+    searchScope: typeof req.body?.searchScope === 'string' ? req.body.searchScope : 'all',
+    resultCount: Number(req.body?.resultCount || 0),
+  };
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseInsertOpacSearchKeyword(payload),
+      isMySqlConfigured() ? mysqlInsertOpacSearchKeyword(payload) : Promise.resolve(false),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    res.json({ success: supabaseSynced || mysqlSynced, configured: isMySqlConfigured(), supabaseSynced, mysqlSynced });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to log OPAC search keyword to database' });
+  }
+});
+
+app.post('/api/mysql/opac/bib-view', async (req, res) => {
+  const bookId = String(req.body?.bookId || '').trim();
+  if (!bookId) {
+    return res.status(400).json({ success: false, error: 'bookId is required' });
+  }
+  const count = typeof req.body?.count === 'number' ? req.body.count : undefined;
+  try {
+    const [supaRes, mysqlRes] = await Promise.allSettled([
+      supabaseUpsertOpacBibView(bookId, count),
+      isMySqlConfigured() ? mysqlIncrementOpacBibView(bookId, count) : Promise.resolve(false),
+    ]);
+    const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
+    const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    res.json({ success: supabaseSynced || mysqlSynced, configured: isMySqlConfigured(), supabaseSynced, mysqlSynced });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to update OPAC bib view count in database' });
+  }
+});
+
+// --- Acquisition Proofs (Private Supabase Storage + 60s Signed URLs) ---
+function assertSameOriginOperatorRequest(req: express.Request): boolean {
+  const xRequestedWith = String(req.headers['x-requested-with'] || '');
+  const operatorHeader = String(req.headers['x-acquisition-operator'] || '').trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const origin = String(req.headers.origin || '');
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost !== host) return false;
+    } catch {
+      return false;
+    }
+  }
+  return xRequestedWith === 'XMLHttpRequest' && operatorHeader.length > 0;
+}
+
+app.post('/api/acquisition/proofs/upload', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!assertSameOriginOperatorRequest(req)) {
+    return res.status(403).json({ success: false, error: 'Unauthorized proof upload request' });
+  }
+  const kind = req.body?.kind === 'receipt' ? 'receipt' : req.body?.kind === 'slip' ? 'slip' : null;
+  const operatorName = String(req.body?.operatorName || req.headers['x-acquisition-operator'] || '').trim();
+  const fileName = String(req.body?.fileName || '').trim();
+  const mimeType = String(req.body?.mimeType || '').trim();
+  const dataBase64 = String(req.body?.dataBase64 || '').trim();
+  if (!kind || !operatorName || !mimeType || !dataBase64) {
+    return res.status(400).json({ success: false, error: 'Missing required proof upload fields' });
+  }
+  try {
+    const result = await uploadProofObject({ kind, operatorName, fileName, mimeType, dataBase64 });
+    if (!result.ok) {
+      return res.status(400).json({ success: false, error: result.error || 'Proof upload rejected' });
+    }
+    res.json({
+      success: true,
+      path: result.path,
+      mimeType: result.mimeType,
+      fileName: result.fileName,
+      sizeBytes: result.sizeBytes,
+      storageBackend: result.storageBackend,
+    });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to upload proof file' });
+  }
+});
+
+app.post('/api/acquisition/proofs/signed-url', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!assertSameOriginOperatorRequest(req)) {
+    return res.status(403).json({ success: false, error: 'Unauthorized signed URL request' });
+  }
+  const storagePath = String(req.body?.path || '').trim();
+  const expiresIn = Number(req.body?.expiresIn || 60);
+  if (!isValidProofStoragePath(storagePath)) {
+    return res.status(400).json({ success: false, error: 'Invalid proof storage path' });
+  }
+  try {
+    const signed = await createSignedProofAccessUrl(storagePath, expiresIn);
+    if (!signed.ok || !signed.signedUrl) {
+      return res.status(404).json({ success: false, error: signed.error || 'Unable to generate signed URL' });
+    }
+    res.json({
+      success: true,
+      signedUrl: signed.signedUrl,
+      expiresIn: signed.expiresIn,
+      expiresAt: signed.expiresAt,
+      source: signed.source,
+    });
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to generate signed URL' });
+  }
+});
+
+app.get('/api/acquisition/proofs/object', async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const token = String(req.query?.token || '').trim();
+  const verified = verifyHmacSignedProofToken(token);
+  if (!verified.valid || !verified.path) {
+    return res.status(verified.expired ? 410 : 403).json({
+      success: false,
+      error: verified.expired ? 'Signed URL has expired' : 'Invalid or tampered signed URL',
+    });
+  }
+  try {
+    const obj = await fetchProofObjectBytes(verified.path);
+    if (!obj.found || !obj.buffer) {
+      return res.status(404).json({ success: false, error: 'Proof file not found' });
+    }
+    res.setHeader('Content-Type', obj.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(obj.fileName || 'proof')}"`);
+    res.send(obj.buffer);
+  } catch {
+    res.status(500).json({ success: false, error: 'Failed to read proof object' });
   }
 });
 
@@ -11694,9 +12185,22 @@ if (!process.env.VERCEL) {
   const PORT = cliPort || (isProd && process.env.PORT ? parseInt(process.env.PORT, 10) : defaultDevPort) || 3000;
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Server & WebSocket is running on http://0.0.0.0:${PORT} in ${process.env.NODE_ENV || 'development'} mode`);
-    ensureCacheLoaded().then(() => {
-      console.log(`[Cache] Successfully loaded and cached ${cachedBooks.length} books from database.`);
-    });
+    ensureCacheLoaded()
+      .then(() => {
+        console.log(`[Cache] Successfully loaded and cached ${cachedBooks.length} books from database.`);
+      })
+      .catch((err) => {
+        console.warn('[Cache] Startup load skipped:', err instanceof Error ? err.message : 'unavailable');
+      });
+    if (isMySqlConfigured()) {
+      ensureMySqlSchema()
+        .then((ok) => {
+          if (ok) console.log('[MySQL] Schema verified and ready for live persistence.');
+        })
+        .catch((err) => {
+          console.warn('[MySQL] Startup schema check skipped:', err instanceof Error ? err.message : 'unavailable');
+        });
+    }
   });
 }
 

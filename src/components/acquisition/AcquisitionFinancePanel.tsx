@@ -11,7 +11,7 @@ import {
   DEFAULT_BUDGET_DOCUMENTS_STATE,
   DEFAULT_CASHFLOW_STATE,
   DEFAULT_PROCUREMENT_MASTER_SETTINGS,
-  DEFAULT_PROCUREMENT_STATE,
+  EMPTY_PROCUREMENT_STATE,
   FinancialReceipt,
   FineSummaryArchiveDoc,
   FiscalFundBudget,
@@ -23,14 +23,17 @@ import {
   SubstituteReceipt,
   VendorInvoice,
   getTodayIsoDate,
+  getTotalAnnualBudgetCapForYear,
   loadBillingPosData,
   loadBudgetDocumentsData,
   loadCashFlowData,
   loadProcurementData,
+  loadProcurementDataSync,
   loadProcurementMasterSettings,
   loadProcurementMasterSettingsSync,
   mapPaymentMethodCodeToChannel,
   normalizeCashFlowIncomeCategory,
+  normalizeFundProjectCategory,
   saveBillingPosData,
   saveBudgetDocumentsData,
   saveCashFlowData,
@@ -42,7 +45,7 @@ import { BillingPosModule } from './BillingPosModule';
 import { BudgetDocumentsModule } from './BudgetDocumentsModule';
 import { ProjectManagementModule } from './ProjectManagementModule';
 import { loadFinanceReportSettingsSync } from '../../types/financeReportSettings';
-import { CheckCircle2 } from 'lucide-react';
+import { CheckCircle2, Loader2 } from 'lucide-react';
 
 interface AcquisitionFinancePanelProps {
   activeSubItemId: string;
@@ -57,7 +60,13 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   currentOperator,
   onOpenMemberProfile
 }) => {
-  const [procurement, setProcurement] = useState<AcquisitionProcurementState>(DEFAULT_PROCUREMENT_STATE);
+  const initialCachedProcurementRef = useRef<AcquisitionProcurementState | null>(loadProcurementDataSync());
+  const [procurement, setProcurement] = useState<AcquisitionProcurementState>(
+    () => initialCachedProcurementRef.current || EMPTY_PROCUREMENT_STATE
+  );
+  const [isLoadingProcurement, setIsLoadingProcurement] = useState<boolean>(
+    () => !initialCachedProcurementRef.current
+  );
   const [cashflow, setCashflow] = useState<CashFlowBudgetState>(DEFAULT_CASHFLOW_STATE);
   const [billing, setBilling] = useState<BillingPosState>(DEFAULT_BILLING_POS_STATE);
   const [budgetDocs, setBudgetDocs] = useState<BudgetDocumentsState>(DEFAULT_BUDGET_DOCUMENTS_STATE);
@@ -184,26 +193,46 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
   useEffect(() => {
     let mounted = true;
-    Promise.all([
-      loadProcurementData(),
-      loadCashFlowData(),
-      loadBillingPosData(),
-      loadProcurementMasterSettings(),
-      loadBudgetDocumentsData()
-    ]).then(async ([p, c, b, ms, bd]) => {
-      if (!mounted) return;
-      if (p) setProcurement(p);
-      if (b) setBilling(b);
-      if (ms) setMasterSettings(ms);
-      if (bd) setBudgetDocs(bd);
-      if (c) {
+
+    // Load each dataset independently so procurement data updates immediately from DB
+    loadProcurementData()
+      .then((p) => {
+        if (!mounted) return;
+        if (p) setProcurement(p);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (mounted) setIsLoadingProcurement(false);
+      });
+
+    loadCashFlowData()
+      .then(async (c) => {
+        if (!mounted || !c) return;
         cashflowRef.current = c;
         setCashflow(c);
         if (loadFinanceReportSettingsSync().autoSyncMemberFines) {
           await syncMemberFinePayments(c);
         }
-      }
-    });
+      })
+      .catch(() => {});
+
+    loadBillingPosData()
+      .then((b) => {
+        if (mounted && b) setBilling(b);
+      })
+      .catch(() => {});
+
+    loadProcurementMasterSettings()
+      .then((ms) => {
+        if (mounted && ms) setMasterSettings(ms);
+      })
+      .catch(() => {});
+
+    loadBudgetDocumentsData()
+      .then((bd) => {
+        if (mounted && bd) setBudgetDocs(bd);
+      })
+      .catch(() => {});
 
     const handleExternalUpdate = () => {
       loadCashFlowData().then(c => {
@@ -242,13 +271,33 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     ) {
       syncMemberFinePayments();
     }
+    if (
+      activeSubItemId === 'fin_budgets' ||
+      activeSubItemId === 'acq_po' ||
+      activeSubItemId === 'acq_receipt_invoice' ||
+      activeSubItemId === 'acq_reports' ||
+      activeSubItemId === 'acq_project_management'
+    ) {
+      let active = true;
+      loadProcurementData()
+        .then((p) => {
+          if (active && p) setProcurement(p);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setIsLoadingProcurement(false);
+        });
+      return () => {
+        active = false;
+      };
+    }
   }, [activeSubItemId, syncMemberFinePayments]);
 
   // --- Procurement & Budget Handlers ---
 
   const handleCreatePurchaseOrder = (po: PurchaseOrder) => {
     const nextFunds =
-      po.status === 'approved'
+      po.status === 'ordered'
         ? procurement.funds.map(f =>
             f.id === po.fundId ? { ...f, committedAmount: Number((f.committedAmount + po.netTotal).toFixed(2)) } : f
           )
@@ -269,14 +318,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     const isPaidPo = procurement.paymentVouchers.some(v => v.poId === oldPo.id);
 
     if (!isPaidPo) {
-      if (oldPo.status === 'approved' || oldPo.status === 'received') {
+      if (oldPo.status === 'ordered' || oldPo.status === 'received') {
         nextFunds = nextFunds.map(f =>
           f.id === oldPo.fundId
             ? { ...f, committedAmount: Math.max(0, Number((f.committedAmount - oldPo.netTotal).toFixed(2))) }
             : f
         );
       }
-      if (updatedPo.status === 'approved' || updatedPo.status === 'received') {
+      if (updatedPo.status === 'ordered' || updatedPo.status === 'received') {
         nextFunds = nextFunds.map(f =>
           f.id === updatedPo.fundId
             ? { ...f, committedAmount: Number((f.committedAmount + updatedPo.netTotal).toFixed(2)) }
@@ -307,7 +356,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       .reduce((s, v) => s + v.amount, 0);
 
     const committedToReverse =
-      targetPo.status === 'approved' || targetPo.status === 'received'
+      targetPo.status === 'ordered' || targetPo.status === 'received'
         ? Math.max(0, targetPo.netTotal - linkedPvAmounts)
         : 0;
 
@@ -346,7 +395,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     if (!target) return;
 
     let nextFunds = [...procurement.funds];
-    if (target.status !== 'approved' && nextStatus === 'approved') {
+    if (target.status !== 'ordered' && target.status !== 'received' && nextStatus === 'ordered') {
       const targetFund = procurement.funds.find(f => f.id === target.fundId);
       if (targetFund) {
         const availableBudget = Math.max(0, targetFund.allocatedAmount - targetFund.committedAmount - targetFund.spentAmount);
@@ -358,7 +407,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       nextFunds = nextFunds.map(f =>
         f.id === target.fundId ? { ...f, committedAmount: Number((f.committedAmount + target.netTotal).toFixed(2)) } : f
       );
-    } else if (target.status === 'approved' && nextStatus === 'cancelled') {
+    } else if (target.status === 'ordered' && nextStatus === 'cancelled') {
       nextFunds = nextFunds.map(f =>
         f.id === target.fundId
           ? { ...f, committedAmount: Math.max(0, Number((f.committedAmount - target.netTotal).toFixed(2))) }
@@ -374,15 +423,22 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           ? {
               ...p,
               status: nextStatus,
-              ...(nextStatus === 'approved'
-                ? { approvedBy: p.approvedBy?.trim() || 'มายิด เจ๊ะเล๊าะ', approvedAt: new Date().toISOString() }
+              ...(nextStatus === 'approved' || nextStatus === 'ordered'
+                ? {
+                    approvedBy: p.approvedBy?.trim() || 'มายิด เจ๊ะเล๊าะ',
+                    approvedAt: p.approvedAt || new Date().toISOString()
+                  }
                 : {})
             }
           : p
       )
     });
     if (nextStatus === 'approved') {
-      notify(`อนุมัติและตัดยอดงบประมาณใบสั่งซื้อ ${target.poNumber} เรียบร้อยแล้ว`);
+      notify(`อนุมัติใบสั่งซื้อ ${target.poNumber} เรียบร้อยแล้ว (รอดำเนินการสั่งซื้อ/ชำระเงินเพื่อตัดยอดงบประมาณ)`);
+    } else if (nextStatus === 'ordered') {
+      notify(`ดำเนินการสั่งซื้อ/ชำระเงิน และตัดยอดงบประมาณใบสั่งซื้อ ${target.poNumber} เรียบร้อยแล้ว`);
+    } else if (nextStatus === 'cancelled' && target.status === 'ordered') {
+      notify(`ยกเลิกใบสั่งซื้อ ${target.poNumber} และคืนยอดงบประมาณผูกพันแล้ว`);
     } else {
       notify(`อัปเดตสถานะ ${target.poNumber} เรียบร้อย`);
     }
@@ -441,7 +497,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       goodsReceipts: remainingGrs,
       purchaseOrders: procurement.purchaseOrders.map(p =>
         p.id === targetGr.poId && p.status === 'received' && !hasOtherComplete
-          ? { ...p, status: 'approved' }
+          ? { ...p, status: 'ordered' }
           : p
       )
     });
@@ -474,12 +530,15 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
   const handleCreatePaymentVoucher = (pv: PaymentVoucher) => {
     const linkedPo = procurement.purchaseOrders.find(p => p.id === pv.poId);
+    const wasCommitted = linkedPo ? linkedPo.status === 'ordered' || linkedPo.status === 'received' : false;
     const nextFunds = linkedPo
       ? procurement.funds.map(f =>
           f.id === linkedPo.fundId
             ? {
                 ...f,
-                committedAmount: Math.max(0, Number((f.committedAmount - pv.amount).toFixed(2))),
+                committedAmount: wasCommitted
+                  ? Math.max(0, Number((f.committedAmount - pv.amount).toFixed(2)))
+                  : f.committedAmount,
                 spentAmount: Number((f.spentAmount + pv.amount).toFixed(2))
               }
             : f
@@ -608,11 +667,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
     if (payload.paymentVoucher) {
       const paidAmt = payload.paymentVoucher.amount;
+      const wasCommitted = targetPo.status === 'ordered' || targetPo.status === 'received';
       nextFunds = nextFunds.map(f =>
         f.id === targetPo.fundId
           ? {
               ...f,
-              committedAmount: Math.max(0, Number((f.committedAmount - paidAmt).toFixed(2))),
+              committedAmount: wasCommitted
+                ? Math.max(0, Number((f.committedAmount - paidAmt).toFixed(2)))
+                : f.committedAmount,
               spentAmount: Number((f.spentAmount + paidAmt).toFixed(2))
             }
           : f
@@ -624,11 +686,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       return {
         ...p,
         ...(payload.markPoReceived ? { status: 'received' as const } : {}),
-        ...(payload.goodsReceipt?.receiptImageDataUrl
+        ...(payload.goodsReceipt?.receiptImageDataUrl || payload.goodsReceipt?.receiptStoragePath
           ? {
               receiptImageName: payload.goodsReceipt.receiptImageName,
               receiptImageMimeType: payload.goodsReceipt.receiptImageMimeType,
-              receiptImageDataUrl: payload.goodsReceipt.receiptImageDataUrl
+              receiptImageDataUrl:
+                payload.goodsReceipt.receiptStoragePath || payload.goodsReceipt.receiptImageDataUrl,
+              receiptStoragePath: payload.goodsReceipt.receiptStoragePath,
+              receiptFileSizeBytes: payload.goodsReceipt.receiptFileSizeBytes,
             }
           : {}),
         ...(payload.substituteReceipt
@@ -800,13 +865,30 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     }
   };
 
-  const handleSaveAnnualBudgetCap = (fiscalYear: string, capAmount: number) => {
+  const handleSaveAnnualBudgetCap = (fiscalYear: string, projectName: string, capAmount: number) => {
+    const cleanProject = normalizeFundProjectCategory(projectName);
+    const nextProjectCaps: Record<string, Record<string, number>> = {
+      ...(procurement.projectAnnualBudgetCaps || {}),
+      [fiscalYear]: {
+        ...(procurement.projectAnnualBudgetCaps?.[fiscalYear] || {}),
+        [cleanProject]: capAmount
+      }
+    };
+    const nextTotalForYear = getTotalAnnualBudgetCapForYear(
+      {
+        funds: procurement.funds,
+        annualBudgetCaps: procurement.annualBudgetCaps,
+        projectAnnualBudgetCaps: nextProjectCaps
+      },
+      fiscalYear
+    );
     updateProcurement({
       ...procurement,
       activeFiscalYear: fiscalYear,
+      projectAnnualBudgetCaps: nextProjectCaps,
       annualBudgetCaps: {
         ...(procurement.annualBudgetCaps || {}),
-        [fiscalYear]: capAmount
+        [fiscalYear]: nextTotalForYear
       }
     });
   };
@@ -829,8 +911,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
   const handleAttachPoReceiptImage = (
     poId: string,
-    file: { fileName: string; mimeType: string; dataUrl: string }
+    file: { fileName: string; mimeType: string; dataUrl: string; storagePath?: string; sizeBytes?: number }
   ) => {
+    const storedRef = file.storagePath || file.dataUrl;
     updateProcurement({
       ...procurement,
       purchaseOrders: procurement.purchaseOrders.map(p =>
@@ -839,17 +922,21 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
               ...p,
               receiptImageName: file.fileName,
               receiptImageMimeType: file.mimeType,
-              receiptImageDataUrl: file.dataUrl
+              receiptImageDataUrl: storedRef,
+              receiptStoragePath: file.storagePath,
+              receiptFileSizeBytes: file.sizeBytes,
             }
           : p
       ),
       goodsReceipts: procurement.goodsReceipts.map(g =>
-        g.poId === poId && !g.receiptImageDataUrl
+        g.poId === poId && !g.receiptImageDataUrl && !g.receiptStoragePath
           ? {
               ...g,
               receiptImageName: file.fileName,
               receiptImageMimeType: file.mimeType,
-              receiptImageDataUrl: file.dataUrl
+              receiptImageDataUrl: storedRef,
+              receiptStoragePath: file.storagePath,
+              receiptFileSizeBytes: file.sizeBytes,
             }
           : g
       )
@@ -858,8 +945,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
   const handleAttachGrReceiptImage = (
     grId: string,
-    file: { fileName: string; mimeType: string; dataUrl: string }
+    file: { fileName: string; mimeType: string; dataUrl: string; storagePath?: string; sizeBytes?: number }
   ) => {
+    const storedRef = file.storagePath || file.dataUrl;
     const targetGr = procurement.goodsReceipts.find(g => g.id === grId);
     updateProcurement({
       ...procurement,
@@ -869,7 +957,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
               ...g,
               receiptImageName: file.fileName,
               receiptImageMimeType: file.mimeType,
-              receiptImageDataUrl: file.dataUrl
+              receiptImageDataUrl: storedRef,
+              receiptStoragePath: file.storagePath,
+              receiptFileSizeBytes: file.sizeBytes,
             }
           : g
       ),
@@ -880,7 +970,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
                   ...p,
                   receiptImageName: file.fileName,
                   receiptImageMimeType: file.mimeType,
-                  receiptImageDataUrl: file.dataUrl
+                  receiptImageDataUrl: storedRef,
+                  receiptStoragePath: file.storagePath,
+                  receiptFileSizeBytes: file.sizeBytes,
                 }
               : p
           )
@@ -890,8 +982,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
   const handleAttachPvSlip = (
     pvId: string,
-    file: { fileName: string; mimeType: string; dataUrl: string }
+    file: { fileName: string; mimeType: string; dataUrl: string; storagePath?: string; sizeBytes?: number }
   ) => {
+    const storedRef = file.storagePath || file.dataUrl;
     updateProcurement({
       ...procurement,
       paymentVouchers: procurement.paymentVouchers.map(v =>
@@ -900,7 +993,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
               ...v,
               proofFileName: file.fileName,
               proofMimeType: file.mimeType,
-              proofDataUrl: file.dataUrl
+              proofDataUrl: storedRef,
+              proofStoragePath: file.storagePath,
+              proofFileSizeBytes: file.sizeBytes,
             }
           : v
       )
@@ -1332,6 +1427,12 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         activeSubItemId === 'fin_budgets' ||
         activeSubItemId === 'acq_receipt_invoice' ||
         activeSubItemId === 'acq_reports') && (
+        isLoadingProcurement ? (
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-12 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400">
+            <Loader2 className="w-6 h-6 animate-spin text-indigo-600 dark:text-indigo-400" />
+            <div className="text-xs font-medium">กำลังโหลดข้อมูลทะเบียนคุมงบประมาณและการจัดซื้อจากฐานข้อมูล...</div>
+          </div>
+        ) : (
         <ProcurementModule
           mode={activeSubItemId}
           procurement={procurement}
@@ -1362,6 +1463,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           onDeleteSubstituteReceipt={handleDeleteSubstituteReceipt}
           onNotify={notify}
         />
+        )
       )}
 
       {activeSubItemId === 'acq_project_management' && (
@@ -1369,6 +1471,8 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           funds={procurement.funds}
           purchaseOrders={procurement.purchaseOrders}
           paymentVouchers={procurement.paymentVouchers}
+          annualBudgetCaps={procurement.annualBudgetCaps}
+          projectAnnualBudgetCaps={procurement.projectAnnualBudgetCaps}
           activeFiscalYear={procurement.activeFiscalYear}
           currentOperator={currentOperator}
           onNotify={notify}

@@ -143,14 +143,6 @@ function buildSharedPrintStyles(): { htmlHeadLinks: string; css: string } {
         border-top: 0.5px dashed #e2e8f0;
         margin-top: 4mm;
       }
-      .screen-sheet-tag {
-        position: absolute;
-        top: 3mm;
-        left: 6mm;
-        font-size: 10pt;
-        color: #64748b;
-        letter-spacing: 0.01em;
-      }
     }
 
     /* Print Mode: พิมพ์กระดาษ A4 จริง ไร้เงา แบ่งหน้าชัดเจนตาม .a4-page */
@@ -198,9 +190,6 @@ function buildSharedPrintStyles(): { htmlHeadLinks: string; css: string } {
         font-size: 12pt;
         color: #475569;
         padding-top: 2mm;
-      }
-      .screen-sheet-tag {
-        display: none !important;
       }
     }
 
@@ -275,6 +264,7 @@ function buildSharedPrintStyles(): { htmlHeadLinks: string; css: string } {
     .bold { font-weight: 700; }
     .sig-grid {
       width: 100%;
+      table-layout: fixed;
       border-collapse: collapse;
       margin-top: 6px;
       font-size: 15pt;
@@ -338,6 +328,19 @@ function buildSharedPrintStyles(): { htmlHeadLinks: string; css: string } {
       display: inline-block;
       padding: 0 5px;
     }
+    .reason-dot-line {
+      width: 100%;
+      margin-top: 2px;
+      overflow: hidden;
+      white-space: nowrap;
+      line-height: 1.25;
+    }
+    .reason-dot-line.has-text {
+      white-space: normal;
+      overflow: visible;
+      border-bottom: 1px dotted #334155;
+      padding-bottom: 1px;
+    }
     .toc-row {
       display: flex;
       justify-content: space-between;
@@ -379,7 +382,6 @@ function wrapA4Sheet(opts: {
 
   return `
     <section class="a4-page">
-      <div class="screen-sheet-tag">แผ่นที่ ${opts.sheetIndex} / ${opts.totalSheets} (A4)</div>
       ${headerHtml}
       <div class="a4-page-body">
         ${opts.bodyHtml}
@@ -536,7 +538,10 @@ export function buildProposalPrintHtml(proposal: ProjectProposal): string {
   // Section 5.2 Expense groups
   const expenseTablesHtml = (proposal.expenseGroups || [])
     .map((grp) => {
-      const subTotal = (grp.items || []).reduce((s, r) => s + Number(r.amount || 0), 0);
+      const cleanedSubHeading = (grp.subHeading || '')
+        .replace(/รหัสงบ\s*[^\s·]+\s*(?:·\s*)?/g, '')
+        .replace(/^·\s*|\s*·$/g, '')
+        .trim();
       const itemRows = (grp.items || [])
         .map(
           (item) => `
@@ -557,15 +562,11 @@ export function buildProposalPrintHtml(proposal: ProjectProposal): string {
           </thead>
           <tbody>
             ${
-              grp.subHeading
-                ? `<tr class="subhead-row"><td colspan="2">${esc(grp.subHeading)}</td></tr>`
+              cleanedSubHeading
+                ? `<tr class="subhead-row"><td colspan="2">${esc(cleanedSubHeading)}</td></tr>`
                 : ''
             }
             ${itemRows || '<tr><td colspan="2" class="center">-</td></tr>'}
-            <tr class="total-row">
-              <td class="center">รวม ${esc(grp.groupTitle)}</td>
-              <td class="num">${fmtMoney(subTotal)}</td>
-            </tr>
           </tbody>
         </table>
       `;
@@ -671,7 +672,7 @@ export function buildProposalPrintHtml(proposal: ProjectProposal): string {
     // Sheet 4: Section 5 Budget
     `
       <div class="sec-title" style="margin-top:0;">
-        5. ข้อมูลงบประมาณ ${proposal.linkedFundCode ? `<span style="font-weight:400; font-size:14pt;">(เชื่อมโยงรหัสงบประมาณประจำปี: ${esc(proposal.linkedFundCode)} — ${esc(proposal.linkedFundName || '')})</span>` : ''}
+        5. ข้อมูลงบประมาณ
       </div>
       <div class="bold" style="margin:2px 0;">5.1 งบประมาณรายรับ</div>
       <table class="doc-tbl avoid-break">
@@ -749,7 +750,8 @@ export function buildProposalPrintHtml(proposal: ProjectProposal): string {
           <td>
             <div class="bold">ได้ตรวจสอบรายละเอียดโครงการเรียบร้อยแล้ว</div>
             <div style="margin-top:4px;">${chk(revProj?.decision === 'approved')} เห็นควรอนุมัติ</div>
-            <div style="margin-top:3px;">${chk(revProj?.decision === 'rejected')} เห็นควรไม่อนุมัติ เนื่องจาก ${revProj?.reason ? `<span class="dot-fill">${esc(revProj.reason)}</span>` : '........................................'}</div>
+            <div style="margin-top:3px;">${chk(revProj?.decision === 'rejected')} เห็นควรไม่อนุมัติ เนื่องจาก</div>
+            <div class="reason-dot-line${revProj?.reason ? ' has-text' : ''}">${revProj?.reason ? esc(revProj.reason) : '................................................................................................................................................'}</div>
             <div class="sig-line">
               <div>ลงชื่อ......................................................</div>
               <div>(${esc(revProj?.fullName || 'นายรุสดี แวนาแซ')})</div>
@@ -761,7 +763,8 @@ export function buildProposalPrintHtml(proposal: ProjectProposal): string {
           <td>
             <div class="bold">ได้ตรวจสอบงบประมาณโครงการเรียบร้อยแล้ว</div>
             <div style="margin-top:4px;">${chk(revBgt?.decision === 'approved')} เห็นควรอนุมัติ</div>
-            <div style="margin-top:3px;">${chk(revBgt?.decision === 'rejected')} เห็นควรไม่อนุมัติ เนื่องจาก ${revBgt?.reason ? `<span class="dot-fill">${esc(revBgt.reason)}</span>` : '........................................'}</div>
+            <div style="margin-top:3px;">${chk(revBgt?.decision === 'rejected')} เห็นควรไม่อนุมัติ เนื่องจาก</div>
+            <div class="reason-dot-line${revBgt?.reason ? ' has-text' : ''}">${revBgt?.reason ? esc(revBgt.reason) : '................................................................................................................................................'}</div>
             <div class="sig-line">
               <div>ลงชื่อ......................................................</div>
               <div>(${esc(revBgt?.fullName || 'นางสาวนูรอีมาน ระนี')})</div>

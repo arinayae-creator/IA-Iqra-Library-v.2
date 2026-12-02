@@ -1,4 +1,5 @@
 import { supabase } from '../../supabaseClient';
+import { normalizeMenuPermissions } from './menuPermissions';
 
 export interface SystemAdminFullData {
   librarySettings: any;
@@ -805,7 +806,7 @@ CREATE TABLE IF NOT EXISTS staff (
   last_change_dt TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_change_userid INTEGER NOT NULL DEFAULT 1,
   username VARCHAR(40) NOT NULL UNIQUE,
-  pwd VARCHAR(64) NOT NULL,
+  pwd TEXT NOT NULL,
   last_name VARCHAR(60) NOT NULL,
   first_name VARCHAR(60),
   suspended_flg CHAR(1) NOT NULL DEFAULT 'N',
@@ -818,9 +819,18 @@ CREATE TABLE IF NOT EXISTS staff (
   email VARCHAR(128),
   phone VARCHAR(30),
   branch VARCHAR(80) DEFAULT 'ทุกสาขา',
-  group_name VARCHAR(80)
+  group_name VARCHAR(80),
+  avatar_url TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  login_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+  edit_history JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 ALTER TABLE staff DISABLE ROW LEVEL SECURITY;
+ALTER TABLE staff ALTER COLUMN pwd TYPE TEXT;
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS avatar_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS address TEXT NOT NULL DEFAULT '';
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS login_history JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS edit_history JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 INSERT INTO staff (userid, create_dt, last_change_dt, last_change_userid, username, pwd, last_name, first_name, suspended_flg, admin_flg, circ_flg, circ_mbr_flg, catalog_flg, reports_flg, grp_id, email, phone, branch, group_name)
 VALUES
@@ -959,6 +969,629 @@ CREATE TRIGGER trg_sync_material_type_dm_to_books
 AFTER UPDATE OF description ON material_type_dm
 FOR EACH ROW
 EXECUTE FUNCTION sync_material_type_dm_to_books();
+
+-- =========================================================================
+-- 12. ตารางส่วนเสริมครบทุกโมดูลของระบบ (Supabase / PostgreSQL)
+-- หมวด A: งานจัดหาทรัพยากร จัดซื้อจัดจ้าง และควบคุมงบประมาณ
+-- หมวด B: การเงิน กระแสเงินสด ปิดยอดประจำวัน และ POS ค่าปรับ
+-- หมวด C: ระบบบริหารโครงการและรายงานผล PDCA
+-- หมวด D: พอร์ทัล บทความ OPAC แจ้งเตือน ลงเวลาเข้าใช้ และบันทึกกิจกรรม
+-- หมวด E: หนังสือชำรุด สถิติ OPAC ตั้งค่าเลขทะเบียนแยกสาขา และหนังสือแนะนำ
+-- =========================================================================
+
+CREATE TABLE IF NOT EXISTS acq_annual_budget_caps (
+  fiscal_year VARCHAR(10) NOT NULL,
+  project_name VARCHAR(255) NOT NULL,
+  cap_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (fiscal_year, project_name)
+);
+ALTER TABLE acq_annual_budget_caps DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_fiscal_funds (
+  id VARCHAR(64) PRIMARY KEY,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  code VARCHAR(64) NOT NULL,
+  name VARCHAR(255) NOT NULL,
+  project_category VARCHAR(255) NOT NULL,
+  allocated_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  committed_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  spent_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_fiscal_funds DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_purchase_orders (
+  id VARCHAR(64) PRIMARY KEY,
+  po_number VARCHAR(64) UNIQUE NOT NULL,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  vendor_name VARCHAR(255) NOT NULL,
+  vendor_contact VARCHAR(255),
+  fund_id VARCHAR(64) NOT NULL,
+  fund_name VARCHAR(255) NOT NULL,
+  order_date DATE NOT NULL,
+  expected_date DATE,
+  status VARCHAR(32) NOT NULL DEFAULT 'pending_approval',
+  subtotal NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  discount_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  net_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  notes TEXT,
+  created_by VARCHAR(120) NOT NULL,
+  approved_by VARCHAR(120),
+  approved_at TIMESTAMP WITH TIME ZONE,
+  receipt_image_name VARCHAR(255),
+  receipt_image_mime_type VARCHAR(100),
+  receipt_image_data_url TEXT,
+  vendor_logo_data_url TEXT,
+  vendor_header_name VARCHAR(255),
+  vendor_header_address TEXT,
+  vendor_header_contact VARCHAR(255),
+  substitute_receipt_id VARCHAR(64),
+  substitute_receipt_no VARCHAR(64),
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_purchase_orders DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_purchase_order_items (
+  id VARCHAR(64) PRIMARY KEY,
+  po_id VARCHAR(64) NOT NULL REFERENCES acq_purchase_orders(id) ON DELETE CASCADE,
+  line_order INTEGER NOT NULL DEFAULT 1,
+  title VARCHAR(500) NOT NULL,
+  author VARCHAR(255),
+  isbn VARCHAR(64),
+  quantity INTEGER NOT NULL DEFAULT 1,
+  unit_price NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  discount_percent NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+  line_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00
+);
+ALTER TABLE acq_purchase_order_items DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_goods_receipts (
+  id VARCHAR(64) PRIMARY KEY,
+  receipt_no VARCHAR(64) UNIQUE NOT NULL,
+  po_id VARCHAR(64) NOT NULL,
+  po_number VARCHAR(64) NOT NULL,
+  delivery_note_no VARCHAR(120) NOT NULL,
+  vendor_name VARCHAR(255) NOT NULL,
+  received_date DATE NOT NULL,
+  received_by VARCHAR(120) NOT NULL,
+  total_qty_received INTEGER NOT NULL DEFAULT 0,
+  receipt_condition VARCHAR(64) NOT NULL DEFAULT 'complete',
+  items_summary TEXT,
+  notes TEXT,
+  receipt_image_name VARCHAR(255),
+  receipt_image_mime_type VARCHAR(100),
+  receipt_image_data_url TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_goods_receipts DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_vendor_invoices (
+  id VARCHAR(64) PRIMARY KEY,
+  invoice_no VARCHAR(64) NOT NULL,
+  po_id VARCHAR(64) NOT NULL,
+  po_number VARCHAR(64) NOT NULL,
+  delivery_note_no VARCHAR(120),
+  vendor_name VARCHAR(255) NOT NULL,
+  invoice_date DATE NOT NULL,
+  due_date DATE,
+  amount_before_vat NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  vat_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  net_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  status VARCHAR(32) NOT NULL DEFAULT 'unpaid',
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_vendor_invoices DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_payment_vouchers (
+  id VARCHAR(64) PRIMARY KEY,
+  voucher_no VARCHAR(64) UNIQUE NOT NULL,
+  invoice_id VARCHAR(64),
+  invoice_no VARCHAR(64),
+  po_id VARCHAR(64) NOT NULL,
+  po_number VARCHAR(64) NOT NULL,
+  vendor_name VARCHAR(255) NOT NULL,
+  payment_date DATE NOT NULL,
+  payment_method VARCHAR(64) NOT NULL,
+  reference_no VARCHAR(120),
+  amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  paid_by VARCHAR(120) NOT NULL,
+  proof_file_name VARCHAR(255),
+  proof_mime_type VARCHAR(100),
+  proof_data_url TEXT,
+  substitute_receipt_id VARCHAR(64),
+  substitute_receipt_no VARCHAR(64),
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_payment_vouchers DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_substitute_receipts (
+  id VARCHAR(64) PRIMARY KEY,
+  receipt_no VARCHAR(64) UNIQUE NOT NULL,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  po_id VARCHAR(64),
+  po_number VARCHAR(64),
+  payment_voucher_id VARCHAR(64),
+  payment_voucher_no VARCHAR(64),
+  receipt_date DATE NOT NULL,
+  vendor_logo_data_url TEXT,
+  vendor_header_name VARCHAR(255),
+  vendor_header_address TEXT,
+  vendor_header_contact VARCHAR(255),
+  payee_name VARCHAR(255) NOT NULL,
+  payee_id_card VARCHAR(64),
+  payee_address TEXT,
+  payee_phone VARCHAR(64),
+  payment_method VARCHAR(64) NOT NULL,
+  payment_method_label VARCHAR(120),
+  total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  reason TEXT,
+  payer_name VARCHAR(120),
+  approver_name VARCHAR(120),
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_substitute_receipts DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_substitute_receipt_items (
+  id VARCHAR(64) PRIMARY KEY,
+  substitute_receipt_id VARCHAR(64) NOT NULL REFERENCES acq_substitute_receipts(id) ON DELETE CASCADE,
+  line_order INTEGER NOT NULL DEFAULT 1,
+  description VARCHAR(500) NOT NULL,
+  quantity NUMERIC(12, 2) NOT NULL DEFAULT 1.00,
+  unit VARCHAR(64) DEFAULT 'เล่ม',
+  unit_price NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00
+);
+ALTER TABLE acq_substitute_receipt_items DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_budget_documents (
+  id VARCHAR(64) PRIMARY KEY,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  category VARCHAR(64) NOT NULL,
+  document_no VARCHAR(120) NOT NULL,
+  document_date DATE NOT NULL,
+  title VARCHAR(500) NOT NULL,
+  department VARCHAR(160),
+  reference_no VARCHAR(120),
+  amount NUMERIC(14, 2),
+  notes TEXT,
+  file_name VARCHAR(255),
+  file_mime_type VARCHAR(100),
+  file_data_url TEXT,
+  file_size BIGINT,
+  uploaded_by VARCHAR(120) NOT NULL,
+  uploaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_budget_documents DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS acq_master_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  receipt_conditions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  account_categories_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  expense_categories_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  budget_categories_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  payment_methods_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_master_settings DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS fin_cashflow_entries (
+  id VARCHAR(80) PRIMARY KEY,
+  entry_type VARCHAR(16) NOT NULL,
+  entry_date DATE NOT NULL,
+  document_date DATE,
+  document_no VARCHAR(120),
+  category VARCHAR(160) NOT NULL,
+  item_type VARCHAR(160),
+  title VARCHAR(500) NOT NULL,
+  reference_no VARCHAR(120),
+  payment_method VARCHAR(32) NOT NULL DEFAULT 'cash',
+  payment_method_label VARCHAR(120),
+  amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  fund_id VARCHAR(64),
+  linked_receipt_id VARCHAR(64),
+  linked_po_id VARCHAR(64),
+  linked_member_account_key VARCHAR(120),
+  member_mbrid INTEGER,
+  member_barcode VARCHAR(64),
+  member_name VARCHAR(255),
+  member_department VARCHAR(160),
+  attachment_name VARCHAR(255),
+  attachment_mime_type VARCHAR(100),
+  attachment_data_url TEXT,
+  recorded_by VARCHAR(120) NOT NULL,
+  notes TEXT,
+  is_voided BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE fin_cashflow_entries DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS fin_daily_cash_closings (
+  id VARCHAR(64) PRIMARY KEY,
+  closing_date DATE NOT NULL,
+  opening_float NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_cash_income NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_cash_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_transfer_income NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_transfer_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_net_transfer NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  counted_drawer_cash NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  counted_bank_transfer NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  cash_variance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  transfer_variance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  variance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  receipt_count INTEGER NOT NULL DEFAULT 0,
+  closed_by VARCHAR(120) NOT NULL,
+  closed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  notes TEXT
+);
+ALTER TABLE fin_daily_cash_closings DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS fin_fine_summary_archives (
+  id VARCHAR(64) PRIMARY KEY,
+  doc_no VARCHAR(64) NOT NULL,
+  title VARCHAR(255) NOT NULL,
+  start_date DATE NOT NULL,
+  end_date DATE NOT NULL,
+  category_filter VARCHAR(120),
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  created_by VARCHAR(120) NOT NULL,
+  total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  record_count INTEGER NOT NULL DEFAULT 0,
+  notes TEXT,
+  records_json JSONB NOT NULL DEFAULT '[]'::jsonb
+);
+ALTER TABLE fin_fine_summary_archives DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS fin_billing_notices (
+  id VARCHAR(64) PRIMARY KEY,
+  notice_no VARCHAR(64) UNIQUE NOT NULL,
+  member_mbrid INTEGER,
+  member_barcode VARCHAR(64) NOT NULL,
+  member_name VARCHAR(255) NOT NULL,
+  member_class VARCHAR(120),
+  reason_type VARCHAR(32) NOT NULL,
+  account_category VARCHAR(160),
+  incident_subtype VARCHAR(16),
+  book_title VARCHAR(500),
+  books_json JSONB,
+  overdue_days INTEGER DEFAULT 0,
+  overdue_fine_amount NUMERIC(14, 2) DEFAULT 0.00,
+  book_replacement_amount NUMERIC(14, 2) DEFAULT 0.00,
+  processing_fee NUMERIC(14, 2) DEFAULT 0.00,
+  compensation_option VARCHAR(32),
+  librarian_name VARCHAR(120),
+  description TEXT NOT NULL,
+  original_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  waived_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  net_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  status VARCHAR(32) NOT NULL DEFAULT 'unpaid',
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  due_date DATE NOT NULL,
+  receipt_no VARCHAR(64),
+  backend_fine_id VARCHAR(64),
+  waiver_reason TEXT,
+  approved_by VARCHAR(120),
+  payload_json JSONB
+);
+ALTER TABLE fin_billing_notices DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS fin_receipts (
+  id VARCHAR(64) PRIMARY KEY,
+  receipt_no VARCHAR(64) UNIQUE NOT NULL,
+  notice_id VARCHAR(64),
+  notice_no VARCHAR(64),
+  payer_name VARCHAR(255) NOT NULL,
+  payer_code VARCHAR(64) NOT NULL,
+  payer_class VARCHAR(120),
+  account_category VARCHAR(160),
+  items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  payment_method VARCHAR(32) NOT NULL DEFAULT 'cash',
+  payment_method_label VARCHAR(120),
+  receipt_format VARCHAR(32) NOT NULL DEFAULT 'paper',
+  issued_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  issued_by VARCHAR(120) NOT NULL,
+  status VARCHAR(32) NOT NULL DEFAULT 'issued',
+  notes TEXT,
+  void_reason TEXT,
+  voided_by VARCHAR(120),
+  voided_at TIMESTAMP WITH TIME ZONE
+);
+ALTER TABLE fin_receipts DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS fin_void_waiver_audit_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  action_type VARCHAR(32) NOT NULL,
+  document_no VARCHAR(64) NOT NULL,
+  target_name VARCHAR(255) NOT NULL,
+  original_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  adjusted_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  reason TEXT NOT NULL,
+  approved_by VARCHAR(120) NOT NULL,
+  logged_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE fin_void_waiver_audit_logs DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS fin_report_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  default_opening_float NUMERIC(14, 2) NOT NULL DEFAULT 1000.00,
+  variance_alert_threshold NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  require_note_on_variance BOOLEAN NOT NULL DEFAULT TRUE,
+  auto_sync_member_fines BOOLEAN NOT NULL DEFAULT TRUE,
+  fine_summary_prefix VARCHAR(16) NOT NULL DEFAULT 'FNS',
+  closing_approver_title VARCHAR(255),
+  fine_summary_footer_note TEXT,
+  notice_prefix VARCHAR(16) NOT NULL DEFAULT 'INV',
+  lost_notice_prefix VARCHAR(16) NOT NULL DEFAULT 'LIB',
+  receipt_prefix VARCHAR(16) NOT NULL DEFAULT 'RCP',
+  default_processing_fee NUMERIC(14, 2) NOT NULL DEFAULT 50.00,
+  default_due_days INTEGER NOT NULL DEFAULT 14,
+  require_approver_for_waiver_void BOOLEAN NOT NULL DEFAULT TRUE,
+  bank_name VARCHAR(160),
+  bank_account_no VARCHAR(64),
+  bank_account_name VARCHAR(255),
+  prompt_pay_id VARCHAR(64),
+  notice_footer_note TEXT,
+  receipt_footer_note TEXT,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE fin_report_settings DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS school_project_proposals (
+  id VARCHAR(64) PRIMARY KEY,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  sequence_no VARCHAR(32),
+  catalog_project_id VARCHAR(64),
+  title VARCHAR(500) NOT NULL,
+  responsible_name VARCHAR(255) NOT NULL,
+  responsible_position VARCHAR(255),
+  department VARCHAR(64) NOT NULL DEFAULT 'งานสนับสนุน',
+  plan_level VARCHAR(64) NOT NULL DEFAULT 'ทั้งสองระดับ',
+  nature VARCHAR(64) NOT NULL DEFAULT 'โครงการต่อเนื่อง',
+  status VARCHAR(32) NOT NULL DEFAULT 'draft',
+  linked_fund_id VARCHAR(255),
+  linked_fund_code VARCHAR(255),
+  linked_fund_name VARCHAR(255),
+  total_planned_income NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  total_planned_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  target_average_percent NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+  policy_alignment JSONB,
+  rationale TEXT,
+  activities JSONB,
+  pdca_phases JSONB,
+  income_items JSONB,
+  expense_groups JSONB,
+  support_info JSONB,
+  expected_benefits JSONB,
+  executive_approvals JSONB,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE school_project_proposals DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS school_project_evaluations (
+  id VARCHAR(64) PRIMARY KEY,
+  proposal_id VARCHAR(64) NOT NULL REFERENCES school_project_proposals(id) ON DELETE CASCADE,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  memo_doc_no VARCHAR(120),
+  memo_date DATE,
+  objective_achieved VARCHAR(32) NOT NULL DEFAULT 'achieved',
+  schedule_status VARCHAR(32) NOT NULL DEFAULT 'on_time',
+  planned_expense_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  actual_expense_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  outcome_average_percent NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+  opec_quality_level SMALLINT NOT NULL DEFAULT 5,
+  opec_quality_label VARCHAR(120),
+  income_rows JSONB,
+  expense_rows JSONB,
+  output_rows JSONB,
+  outcome_rows JSONB,
+  community_participation JSONB,
+  summary_notes JSONB,
+  photos JSONB,
+  attachments JSONB,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE school_project_evaluations DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS portal_articles_news (
+  id VARCHAR(64) PRIMARY KEY,
+  title VARCHAR(500) NOT NULL,
+  category VARCHAR(120) NOT NULL,
+  tags_json JSONB DEFAULT '[]'::jsonb,
+  summary TEXT,
+  content TEXT,
+  cover_image_url TEXT,
+  media_url TEXT,
+  attachments_json JSONB DEFAULT '[]'::jsonb,
+  linked_books_json JSONB DEFAULT '[]'::jsonb,
+  author VARCHAR(120),
+  published_at VARCHAR(32),
+  publish_status VARCHAR(32) NOT NULL DEFAULT 'published',
+  scheduled_at VARCHAR(32),
+  expires_at VARCHAR(32),
+  is_published BOOLEAN NOT NULL DEFAULT TRUE,
+  is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  featured_on_opac BOOLEAN NOT NULL DEFAULT FALSE,
+  views INTEGER NOT NULL DEFAULT 0,
+  last_viewed_at TIMESTAMP WITH TIME ZONE,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_articles_news DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS portal_opac_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  opac_title VARCHAR(255) NOT NULL,
+  opac_subtitle TEXT,
+  opac_welcome_banner TEXT,
+  opac_url TEXT,
+  default_search_scope VARCHAR(32) NOT NULL DEFAULT 'all',
+  results_per_page INTEGER NOT NULL DEFAULT 20,
+  config_json JSONB NOT NULL,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_opac_settings DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS portal_system_screen_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  layout_template VARCHAR(64) NOT NULL DEFAULT 'classic_portal',
+  accent_theme VARCHAR(32) NOT NULL DEFAULT 'amber',
+  font_family VARCHAR(64) NOT NULL DEFAULT 'Prompt',
+  banner_title VARCHAR(255),
+  config_json JSONB NOT NULL,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_system_screen_settings DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS portal_notification_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  line_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  line_provider VARCHAR(32) NOT NULL DEFAULT 'messaging_api',
+  line_sender_name VARCHAR(120),
+  email_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  email_sender_name VARCHAR(160),
+  email_sender_address VARCHAR(160),
+  smtp_host VARCHAR(160),
+  smtp_port INTEGER NOT NULL DEFAULT 587,
+  auto_send_daily_time VARCHAR(10) DEFAULT '08:30',
+  templates_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  config_json JSONB NOT NULL,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_notification_settings DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS library_attendance_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  mbrid INTEGER NOT NULL DEFAULT 0,
+  barcode VARCHAR(64) NOT NULL,
+  member_name VARCHAR(255) NOT NULL,
+  degree VARCHAR(160),
+  member_class VARCHAR(120),
+  image_url TEXT,
+  purpose VARCHAR(255),
+  checked_in_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE library_attendance_logs DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS library_computer_usage_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  station_id VARCHAR(32) NOT NULL,
+  mbrid INTEGER NOT NULL DEFAULT 0,
+  barcode VARCHAR(64) NOT NULL,
+  member_name VARCHAR(255) NOT NULL,
+  degree VARCHAR(160),
+  purpose VARCHAR(255),
+  started_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  ended_at TIMESTAMP WITH TIME ZONE,
+  status VARCHAR(32) NOT NULL DEFAULT 'active'
+);
+ALTER TABLE library_computer_usage_logs DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS system_usage_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  activity VARCHAR(500) NOT NULL,
+  user_name VARCHAR(120) NOT NULL,
+  ip_address VARCHAR(64),
+  category VARCHAR(64) NOT NULL DEFAULT 'system',
+  logged_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE system_usage_logs DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS notification_delivery_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  template_id VARCHAR(64),
+  template_title VARCHAR(255) NOT NULL,
+  channel VARCHAR(16) NOT NULL,
+  recipient_name VARCHAR(255) NOT NULL,
+  recipient_barcode VARCHAR(64),
+  recipient_contact VARCHAR(255),
+  book_title VARCHAR(500),
+  status VARCHAR(64) NOT NULL,
+  delivery_mode VARCHAR(16) NOT NULL DEFAULT 'preview',
+  sent_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE notification_delivery_logs DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS catalog_damaged_books_notes (
+  book_id VARCHAR(80) PRIMARY KEY,
+  note_text TEXT NOT NULL,
+  updated_by VARCHAR(120),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE catalog_damaged_books_notes DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS opac_search_keyword_logs (
+  id BIGSERIAL PRIMARY KEY,
+  keyword VARCHAR(255) NOT NULL,
+  search_scope VARCHAR(32) NOT NULL DEFAULT 'all',
+  result_count INTEGER NOT NULL DEFAULT 0,
+  searched_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE opac_search_keyword_logs DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS opac_bib_view_counts (
+  book_id VARCHAR(80) PRIMARY KEY,
+  view_count INTEGER NOT NULL DEFAULT 0,
+  last_viewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE opac_bib_view_counts DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS branch_accession_configs (
+  branch_name VARCHAR(160) PRIMARY KEY,
+  prefix VARCHAR(32) DEFAULT '',
+  digits INTEGER NOT NULL DEFAULT 10,
+  next_number VARCHAR(64) NOT NULL DEFAULT '0000000001',
+  config_json JSONB,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE branch_accession_configs DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS recommended_books (
+  book_id VARCHAR(80) PRIMARY KEY,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE recommended_books DISABLE ROW LEVEL SECURITY;
+
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'acquisition-proofs',
+  'acquisition-proofs',
+  FALSE,
+  10485760,
+  ARRAY['image/webp', 'image/jpeg', 'image/png', 'application/pdf']
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = FALSE,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+CREATE TABLE IF NOT EXISTS acq_proof_files (
+  storage_path VARCHAR(255) PRIMARY KEY,
+  mime_type VARCHAR(100) NOT NULL,
+  file_name VARCHAR(255) NOT NULL,
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  data_base64 TEXT NOT NULL,
+  uploaded_by VARCHAR(120),
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_proof_files DISABLE ROW LEVEL SECURITY;
 `;
 }
 
@@ -1036,12 +1669,12 @@ export function generateMySqlMylib2020Sql(data: SystemAdminFullData): string {
   const staffGroupRows = (data.userGroups || [])
     .map((g, i) => {
       const grpId = i + 1;
-      const perms: string[] = Array.isArray(g.permissions) ? g.permissions : [];
-      const isAdmin = perms.includes('ตั้งค่าดูแลระบบ') || perms.includes('งานดูแลระบบ') ? 'Y' : 'N';
-      const isCirc = perms.includes('บริการยืม-คืน') ? 'Y' : 'N';
-      const isMbr = perms.includes('จัดการสมาชิก') || perms.includes('สมาชิกภาพ') ? 'Y' : 'N';
-      const isCat = perms.includes('จัดการหนังสือ') || perms.includes('สร้าง MARC 21') ? 'Y' : 'N';
-      const isRep = perms.includes('รายงานสถิติ') ? 'Y' : 'N';
+      const perms = normalizeMenuPermissions(g.permissions);
+      const isAdmin = perms.includes('งานดูแลระบบ') ? 'Y' : 'N';
+      const isCirc = perms.includes('ยืม-คืนหนังสือ') ? 'Y' : 'N';
+      const isMbr = perms.includes('จัดการสมาชิก') ? 'Y' : 'N';
+      const isCat = perms.includes('จัดการหนังสือ') ? 'Y' : 'N';
+      const isRep = perms.includes('รายงาน') ? 'Y' : 'N';
       const isSusp = g.status === 'ระงับชั่วคราว' ? 'Y' : 'N';
       return `(${grpId}, NOW(), NOW(), 1, ${escMySql(String(g.name || '').slice(0, 30))}, ${escMySql(isSusp)}, ${escMySql(isAdmin)}, ${escMySql(isCirc)}, ${escMySql(isMbr)}, ${escMySql(isCat)}, ${escMySql(isRep)})`;
     })
@@ -1060,7 +1693,7 @@ export function generateMySqlMylib2020Sql(data: SystemAdminFullData): string {
     .join(',\n');
 
   return `-- phpMyAdmin SQL Dump
--- Database: \`mylib2020\` (System Administration & Master Lookup Tables)
+-- Database: \`library@iabs\` (System Administration & Master Lookup Tables)
 -- โครงสร้างตารางและข้อมูลตั้งค่าระบบห้องสมุดทั้งหมดสำหรับเชื่อมโยงทุกหน้าในระบบ
 
 SET SQL_MODE = "NO_AUTO_VALUE_ON_ZERO";
@@ -1203,10 +1836,10 @@ CREATE TABLE IF NOT EXISTS \`staff\` (
   \`create_dt\` datetime NOT NULL,
   \`last_change_dt\` datetime NOT NULL,
   \`last_change_userid\` int(11) NOT NULL,
-  \`username\` varchar(20) NOT NULL,
-  \`pwd\` char(32) NOT NULL,
-  \`last_name\` varchar(30) NOT NULL,
-  \`first_name\` varchar(30) DEFAULT NULL,
+  \`username\` varchar(40) NOT NULL,
+  \`pwd\` varchar(255) NOT NULL,
+  \`last_name\` varchar(60) NOT NULL,
+  \`first_name\` varchar(60) DEFAULT NULL,
   \`suspended_flg\` char(1) NOT NULL,
   \`admin_flg\` char(1) NOT NULL,
   \`circ_flg\` char(1) NOT NULL,
@@ -1214,6 +1847,10 @@ CREATE TABLE IF NOT EXISTS \`staff\` (
   \`catalog_flg\` char(1) NOT NULL,
   \`reports_flg\` char(1) NOT NULL,
   \`grp_id\` int(11) DEFAULT NULL,
+  \`avatar_url\` mediumtext,
+  \`address\` text,
+  \`login_history\` longtext,
+  \`edit_history\` longtext,
   PRIMARY KEY (\`userid\`)
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8;
 
@@ -1355,6 +1992,650 @@ CREATE TABLE IF NOT EXISTS \`biblio_copy\` (
   KEY \`mbr_index\` (\`mbrid\`)
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8;
 
+-- =======================================================================================
+-- ตารางส่วนเสริมที่สร้างเพิ่มเติมให้ครบทุกโมดูลของระบบ (InnoDB / utf8mb4)
+-- หมวด A: งานจัดหาทรัพยากร จัดซื้อจัดจ้าง และควบคุมงบประมาณ
+-- หมวด B: การเงิน กระแสเงินสด ปิดยอดประจำวัน และ POS ค่าปรับ
+-- หมวด C: ระบบบริหารโครงการและรายงานผล PDCA
+-- หมวด D: พอร์ทัล บทความ OPAC แจ้งเตือน เข้าใช้ห้องสมุด คอมพิวเตอร์ และบันทึกกิจกรรม
+-- หมวด E: หนังสือชำรุด สถิติ OPAC ตั้งค่าเลขทะเบียนแยกสาขา และหนังสือแนะนำ
+-- =======================================================================================
+
+CREATE TABLE IF NOT EXISTS \`acq_annual_budget_caps\` (
+  \`fiscal_year\` VARCHAR(10) NOT NULL,
+  \`project_name\` VARCHAR(255) NOT NULL,
+  \`cap_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`fiscal_year\`, \`project_name\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_fiscal_funds\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`fiscal_year\` VARCHAR(10) NOT NULL DEFAULT '2569',
+  \`code\` VARCHAR(64) NOT NULL,
+  \`name\` VARCHAR(255) NOT NULL,
+  \`project_category\` VARCHAR(255) NOT NULL,
+  \`allocated_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`committed_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`spent_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`notes\` TEXT DEFAULT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_acq_funds_fy\` (\`fiscal_year\`),
+  INDEX \`idx_acq_funds_code\` (\`code\`),
+  INDEX \`idx_acq_funds_project\` (\`project_category\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_purchase_orders\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`po_number\` VARCHAR(64) NOT NULL,
+  \`fiscal_year\` VARCHAR(10) NOT NULL DEFAULT '2569',
+  \`vendor_name\` VARCHAR(255) NOT NULL,
+  \`vendor_contact\` VARCHAR(255) DEFAULT NULL,
+  \`fund_id\` VARCHAR(64) NOT NULL,
+  \`fund_name\` VARCHAR(255) NOT NULL,
+  \`order_date\` DATE NOT NULL,
+  \`expected_date\` DATE DEFAULT NULL,
+  \`status\` ENUM('draft','pending_approval','approved','ordered','received','cancelled') NOT NULL DEFAULT 'pending_approval',
+  \`subtotal\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`discount_total\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`net_total\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`notes\` TEXT DEFAULT NULL,
+  \`created_by\` VARCHAR(120) NOT NULL,
+  \`approved_by\` VARCHAR(120) DEFAULT NULL,
+  \`approved_at\` DATETIME DEFAULT NULL,
+  \`receipt_image_name\` VARCHAR(255) DEFAULT NULL,
+  \`receipt_image_mime_type\` VARCHAR(100) DEFAULT NULL,
+  \`receipt_image_data_url\` LONGTEXT DEFAULT NULL,
+  \`vendor_logo_data_url\` LONGTEXT DEFAULT NULL,
+  \`vendor_header_name\` VARCHAR(255) DEFAULT NULL,
+  \`vendor_header_address\` TEXT DEFAULT NULL,
+  \`vendor_header_contact\` VARCHAR(255) DEFAULT NULL,
+  \`substitute_receipt_id\` VARCHAR(64) DEFAULT NULL,
+  \`substitute_receipt_no\` VARCHAR(64) DEFAULT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`uq_acq_po_number\` (\`po_number\`),
+  INDEX \`idx_acq_po_fy\` (\`fiscal_year\`),
+  INDEX \`idx_acq_po_fund\` (\`fund_id\`),
+  INDEX \`idx_acq_po_status\` (\`status\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_purchase_order_items\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`po_id\` VARCHAR(64) NOT NULL,
+  \`line_order\` INT NOT NULL DEFAULT 1,
+  \`title\` VARCHAR(500) NOT NULL,
+  \`author\` VARCHAR(255) DEFAULT NULL,
+  \`isbn\` VARCHAR(64) DEFAULT NULL,
+  \`quantity\` INT NOT NULL DEFAULT 1,
+  \`unit_price\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`discount_percent\` DECIMAL(6, 2) NOT NULL DEFAULT 0.00,
+  \`line_total\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_acq_poi_po_id\` (\`po_id\`),
+  CONSTRAINT \`fk_acq_poi_po\` FOREIGN KEY (\`po_id\`) REFERENCES \`acq_purchase_orders\` (\`id\`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_goods_receipts\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`receipt_no\` VARCHAR(64) NOT NULL,
+  \`po_id\` VARCHAR(64) NOT NULL,
+  \`po_number\` VARCHAR(64) NOT NULL,
+  \`delivery_note_no\` VARCHAR(120) NOT NULL,
+  \`vendor_name\` VARCHAR(255) NOT NULL,
+  \`received_date\` DATE NOT NULL,
+  \`received_by\` VARCHAR(120) NOT NULL,
+  \`total_qty_received\` INT NOT NULL DEFAULT 0,
+  \`receipt_condition\` VARCHAR(64) NOT NULL DEFAULT 'complete',
+  \`items_summary\` TEXT DEFAULT NULL,
+  \`notes\` TEXT DEFAULT NULL,
+  \`receipt_image_name\` VARCHAR(255) DEFAULT NULL,
+  \`receipt_image_mime_type\` VARCHAR(100) DEFAULT NULL,
+  \`receipt_image_data_url\` LONGTEXT DEFAULT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`uq_acq_gr_no\` (\`receipt_no\`),
+  INDEX \`idx_acq_gr_po_id\` (\`po_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_vendor_invoices\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`invoice_no\` VARCHAR(64) NOT NULL,
+  \`po_id\` VARCHAR(64) NOT NULL,
+  \`po_number\` VARCHAR(64) NOT NULL,
+  \`delivery_note_no\` VARCHAR(120) DEFAULT NULL,
+  \`vendor_name\` VARCHAR(255) NOT NULL,
+  \`invoice_date\` DATE NOT NULL,
+  \`due_date\` DATE DEFAULT NULL,
+  \`amount_before_vat\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`vat_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`net_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`status\` ENUM('unpaid','paid') NOT NULL DEFAULT 'unpaid',
+  \`notes\` TEXT DEFAULT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_acq_vi_po_id\` (\`po_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_payment_vouchers\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`voucher_no\` VARCHAR(64) NOT NULL,
+  \`invoice_id\` VARCHAR(64) DEFAULT NULL,
+  \`invoice_no\` VARCHAR(64) DEFAULT NULL,
+  \`po_id\` VARCHAR(64) NOT NULL,
+  \`po_number\` VARCHAR(64) NOT NULL,
+  \`vendor_name\` VARCHAR(255) NOT NULL,
+  \`payment_date\` DATE NOT NULL,
+  \`payment_method\` VARCHAR(64) NOT NULL,
+  \`reference_no\` VARCHAR(120) DEFAULT NULL,
+  \`amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`paid_by\` VARCHAR(120) NOT NULL,
+  \`proof_file_name\` VARCHAR(255) DEFAULT NULL,
+  \`proof_mime_type\` VARCHAR(100) DEFAULT NULL,
+  \`proof_data_url\` LONGTEXT DEFAULT NULL,
+  \`substitute_receipt_id\` VARCHAR(64) DEFAULT NULL,
+  \`substitute_receipt_no\` VARCHAR(64) DEFAULT NULL,
+  \`notes\` TEXT DEFAULT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`uq_acq_pv_no\` (\`voucher_no\`),
+  INDEX \`idx_acq_pv_po_id\` (\`po_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_substitute_receipts\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`receipt_no\` VARCHAR(64) NOT NULL,
+  \`fiscal_year\` VARCHAR(10) NOT NULL DEFAULT '2569',
+  \`po_id\` VARCHAR(64) DEFAULT NULL,
+  \`po_number\` VARCHAR(64) DEFAULT NULL,
+  \`payment_voucher_id\` VARCHAR(64) DEFAULT NULL,
+  \`payment_voucher_no\` VARCHAR(64) DEFAULT NULL,
+  \`receipt_date\` DATE NOT NULL,
+  \`vendor_logo_data_url\` LONGTEXT DEFAULT NULL,
+  \`vendor_header_name\` VARCHAR(255) DEFAULT NULL,
+  \`vendor_header_address\` TEXT DEFAULT NULL,
+  \`vendor_header_contact\` VARCHAR(255) DEFAULT NULL,
+  \`payee_name\` VARCHAR(255) NOT NULL,
+  \`payee_id_card\` VARCHAR(64) DEFAULT NULL,
+  \`payee_address\` TEXT DEFAULT NULL,
+  \`payee_phone\` VARCHAR(64) DEFAULT NULL,
+  \`payment_method\` VARCHAR(64) NOT NULL,
+  \`payment_method_label\` VARCHAR(120) DEFAULT NULL,
+  \`total_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`reason\` TEXT DEFAULT NULL,
+  \`payer_name\` VARCHAR(120) DEFAULT NULL,
+  \`approver_name\` VARCHAR(120) DEFAULT NULL,
+  \`notes\` TEXT DEFAULT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`uq_acq_sr_no\` (\`receipt_no\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_substitute_receipt_items\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`substitute_receipt_id\` VARCHAR(64) NOT NULL,
+  \`line_order\` INT NOT NULL DEFAULT 1,
+  \`description\` VARCHAR(500) NOT NULL,
+  \`quantity\` DECIMAL(12, 2) NOT NULL DEFAULT 1.00,
+  \`unit\` VARCHAR(64) DEFAULT 'เล่ม',
+  \`unit_price\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_acq_sri_sr_id\` (\`substitute_receipt_id\`),
+  CONSTRAINT \`fk_acq_sri_sr\` FOREIGN KEY (\`substitute_receipt_id\`) REFERENCES \`acq_substitute_receipts\` (\`id\`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_budget_documents\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`fiscal_year\` VARCHAR(10) NOT NULL DEFAULT '2569',
+  \`category\` ENUM('budget_doc','approval_letter','receipt_voucher','official_receipt','procurement_doc','project_report') NOT NULL,
+  \`document_no\` VARCHAR(120) NOT NULL,
+  \`document_date\` DATE NOT NULL,
+  \`title\` VARCHAR(500) NOT NULL,
+  \`department\` VARCHAR(160) DEFAULT NULL,
+  \`reference_no\` VARCHAR(120) DEFAULT NULL,
+  \`amount\` DECIMAL(14, 2) DEFAULT NULL,
+  \`notes\` TEXT DEFAULT NULL,
+  \`file_name\` VARCHAR(255) DEFAULT NULL,
+  \`file_mime_type\` VARCHAR(100) DEFAULT NULL,
+  \`file_data_url\` LONGTEXT DEFAULT NULL,
+  \`file_size\` BIGINT DEFAULT NULL,
+  \`uploaded_by\` VARCHAR(120) NOT NULL,
+  \`uploaded_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_acq_bdoc_fy\` (\`fiscal_year\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`acq_master_settings\` (
+  \`id\` TINYINT NOT NULL DEFAULT 1,
+  \`receipt_conditions_json\` LONGTEXT NOT NULL,
+  \`account_categories_json\` LONGTEXT NOT NULL,
+  \`expense_categories_json\` LONGTEXT NOT NULL,
+  \`budget_categories_json\` LONGTEXT NOT NULL,
+  \`payment_methods_json\` LONGTEXT NOT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`fin_cashflow_entries\` (
+  \`id\` VARCHAR(80) NOT NULL,
+  \`entry_type\` ENUM('income','expense') NOT NULL,
+  \`entry_date\` DATE NOT NULL,
+  \`document_date\` DATE DEFAULT NULL,
+  \`document_no\` VARCHAR(120) DEFAULT NULL,
+  \`category\` VARCHAR(160) NOT NULL,
+  \`item_type\` VARCHAR(160) DEFAULT NULL,
+  \`title\` VARCHAR(500) NOT NULL,
+  \`reference_no\` VARCHAR(120) DEFAULT NULL,
+  \`payment_method\` ENUM('cash','transfer','qr','cheque') NOT NULL DEFAULT 'cash',
+  \`payment_method_label\` VARCHAR(120) DEFAULT NULL,
+  \`amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`fund_id\` VARCHAR(64) DEFAULT NULL,
+  \`linked_receipt_id\` VARCHAR(64) DEFAULT NULL,
+  \`linked_po_id\` VARCHAR(64) DEFAULT NULL,
+  \`linked_member_account_key\` VARCHAR(120) DEFAULT NULL,
+  \`member_mbrid\` INT DEFAULT NULL,
+  \`member_barcode\` VARCHAR(64) DEFAULT NULL,
+  \`member_name\` VARCHAR(255) DEFAULT NULL,
+  \`member_department\` VARCHAR(160) DEFAULT NULL,
+  \`attachment_name\` VARCHAR(255) DEFAULT NULL,
+  \`attachment_mime_type\` VARCHAR(100) DEFAULT NULL,
+  \`attachment_data_url\` LONGTEXT DEFAULT NULL,
+  \`recorded_by\` VARCHAR(120) NOT NULL,
+  \`notes\` TEXT DEFAULT NULL,
+  \`is_voided\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_fin_cf_date\` (\`entry_date\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`fin_daily_cash_closings\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`closing_date\` DATE NOT NULL,
+  \`opening_float\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`expected_cash_income\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`expected_cash_expense\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`expected_transfer_income\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`expected_transfer_expense\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`expected_net_transfer\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`expected_expense\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`counted_drawer_cash\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`counted_bank_transfer\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`cash_variance\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`transfer_variance\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`variance\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`receipt_count\` INT NOT NULL DEFAULT 0,
+  \`closed_by\` VARCHAR(120) NOT NULL,
+  \`closed_at\` DATETIME NOT NULL,
+  \`notes\` TEXT DEFAULT NULL,
+  PRIMARY KEY (\`id\`),
+  INDEX \`idx_fin_close_date\` (\`closing_date\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`fin_fine_summary_archives\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`doc_no\` VARCHAR(64) NOT NULL,
+  \`title\` VARCHAR(255) NOT NULL,
+  \`start_date\` DATE NOT NULL,
+  \`end_date\` DATE NOT NULL,
+  \`category_filter\` VARCHAR(120) DEFAULT NULL,
+  \`created_at\` DATETIME NOT NULL,
+  \`created_by\` VARCHAR(120) NOT NULL,
+  \`total_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`record_count\` INT NOT NULL DEFAULT 0,
+  \`notes\` TEXT DEFAULT NULL,
+  \`records_json\` LONGTEXT NOT NULL,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`fin_billing_notices\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`notice_no\` VARCHAR(64) NOT NULL,
+  \`member_mbrid\` INT DEFAULT NULL,
+  \`member_barcode\` VARCHAR(64) NOT NULL,
+  \`member_name\` VARCHAR(255) NOT NULL,
+  \`member_class\` VARCHAR(120) DEFAULT NULL,
+  \`reason_type\` ENUM('overdue_fine','damaged_lost','membership_fee','printing_service','other') NOT NULL,
+  \`account_category\` VARCHAR(160) DEFAULT NULL,
+  \`incident_subtype\` ENUM('lost','damaged') DEFAULT NULL,
+  \`book_title\` VARCHAR(500) DEFAULT NULL,
+  \`books_json\` LONGTEXT DEFAULT NULL,
+  \`overdue_days\` INT DEFAULT 0,
+  \`overdue_fine_amount\` DECIMAL(14, 2) DEFAULT 0.00,
+  \`book_replacement_amount\` DECIMAL(14, 2) DEFAULT 0.00,
+  \`processing_fee\` DECIMAL(14, 2) DEFAULT 0.00,
+  \`compensation_option\` ENUM('pay_money','replace_book','undecided') DEFAULT NULL,
+  \`librarian_name\` VARCHAR(120) DEFAULT NULL,
+  \`description\` TEXT NOT NULL,
+  \`original_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`waived_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`net_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`status\` ENUM('unpaid','paid','waived','voided') NOT NULL DEFAULT 'unpaid',
+  \`created_at\` DATETIME NOT NULL,
+  \`due_date\` DATE NOT NULL,
+  \`receipt_no\` VARCHAR(64) DEFAULT NULL,
+  \`backend_fine_id\` VARCHAR(64) DEFAULT NULL,
+  \`waiver_reason\` TEXT DEFAULT NULL,
+  \`approved_by\` VARCHAR(120) DEFAULT NULL,
+  \`payload_json\` LONGTEXT DEFAULT NULL,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`uq_fin_notice_no\` (\`notice_no\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`fin_receipts\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`receipt_no\` VARCHAR(64) NOT NULL,
+  \`notice_id\` VARCHAR(64) DEFAULT NULL,
+  \`notice_no\` VARCHAR(64) DEFAULT NULL,
+  \`payer_name\` VARCHAR(255) NOT NULL,
+  \`payer_code\` VARCHAR(64) NOT NULL,
+  \`payer_class\` VARCHAR(120) DEFAULT NULL,
+  \`account_category\` VARCHAR(160) DEFAULT NULL,
+  \`items_json\` LONGTEXT NOT NULL,
+  \`total_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`payment_method\` ENUM('cash','transfer','qr') NOT NULL DEFAULT 'cash',
+  \`payment_method_label\` VARCHAR(120) DEFAULT NULL,
+  \`receipt_format\` ENUM('paper','e_receipt') NOT NULL DEFAULT 'paper',
+  \`issued_at\` DATETIME NOT NULL,
+  \`issued_by\` VARCHAR(120) NOT NULL,
+  \`status\` ENUM('issued','voided') NOT NULL DEFAULT 'issued',
+  \`notes\` TEXT DEFAULT NULL,
+  \`void_reason\` TEXT DEFAULT NULL,
+  \`voided_by\` VARCHAR(120) DEFAULT NULL,
+  \`voided_at\` DATETIME DEFAULT NULL,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`uq_fin_receipt_no\` (\`receipt_no\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`fin_void_waiver_audit_logs\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`action_type\` ENUM('void_receipt','waive_fine','void_notice') NOT NULL,
+  \`document_no\` VARCHAR(64) NOT NULL,
+  \`target_name\` VARCHAR(255) NOT NULL,
+  \`original_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`adjusted_amount\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`reason\` TEXT NOT NULL,
+  \`approved_by\` VARCHAR(120) NOT NULL,
+  \`logged_at\` DATETIME NOT NULL,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`fin_report_settings\` (
+  \`id\` TINYINT NOT NULL DEFAULT 1,
+  \`default_opening_float\` DECIMAL(14, 2) NOT NULL DEFAULT 1000.00,
+  \`variance_alert_threshold\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`require_note_on_variance\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`auto_sync_member_fines\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`fine_summary_prefix\` VARCHAR(16) NOT NULL DEFAULT 'FNS',
+  \`closing_approver_title\` VARCHAR(255) DEFAULT NULL,
+  \`fine_summary_footer_note\` TEXT DEFAULT NULL,
+  \`notice_prefix\` VARCHAR(16) NOT NULL DEFAULT 'INV',
+  \`lost_notice_prefix\` VARCHAR(16) NOT NULL DEFAULT 'LIB',
+  \`receipt_prefix\` VARCHAR(16) NOT NULL DEFAULT 'RCP',
+  \`default_processing_fee\` DECIMAL(14, 2) NOT NULL DEFAULT 50.00,
+  \`default_due_days\` INT NOT NULL DEFAULT 14,
+  \`require_approver_for_waiver_void\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`bank_name\` VARCHAR(160) DEFAULT NULL,
+  \`bank_account_no\` VARCHAR(64) DEFAULT NULL,
+  \`bank_account_name\` VARCHAR(255) DEFAULT NULL,
+  \`prompt_pay_id\` VARCHAR(64) DEFAULT NULL,
+  \`notice_footer_note\` TEXT DEFAULT NULL,
+  \`receipt_footer_note\` TEXT DEFAULT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`school_project_proposals\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`fiscal_year\` VARCHAR(10) NOT NULL DEFAULT '2569',
+  \`sequence_no\` VARCHAR(32) DEFAULT NULL,
+  \`catalog_project_id\` VARCHAR(64) DEFAULT NULL,
+  \`title\` VARCHAR(500) NOT NULL,
+  \`responsible_name\` VARCHAR(255) NOT NULL,
+  \`responsible_position\` VARCHAR(255) DEFAULT NULL,
+  \`department\` VARCHAR(64) NOT NULL DEFAULT 'งานสนับสนุน',
+  \`plan_level\` VARCHAR(64) NOT NULL DEFAULT 'ทั้งสองระดับ',
+  \`nature\` VARCHAR(64) NOT NULL DEFAULT 'โครงการต่อเนื่อง',
+  \`status\` ENUM('draft','pending_approval','approved','completed') NOT NULL DEFAULT 'draft',
+  \`linked_fund_id\` VARCHAR(255) DEFAULT NULL,
+  \`linked_fund_code\` VARCHAR(255) DEFAULT NULL,
+  \`linked_fund_name\` VARCHAR(255) DEFAULT NULL,
+  \`total_planned_income\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`total_planned_expense\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`target_average_percent\` DECIMAL(6, 2) NOT NULL DEFAULT 0.00,
+  \`policy_alignment_json\` LONGTEXT DEFAULT NULL,
+  \`rationale\` LONGTEXT DEFAULT NULL,
+  \`activities_json\` LONGTEXT DEFAULT NULL,
+  \`pdca_phases_json\` LONGTEXT DEFAULT NULL,
+  \`income_items_json\` LONGTEXT DEFAULT NULL,
+  \`expense_groups_json\` LONGTEXT DEFAULT NULL,
+  \`support_info_json\` LONGTEXT DEFAULT NULL,
+  \`expected_benefits_json\` LONGTEXT DEFAULT NULL,
+  \`executive_approvals_json\` LONGTEXT DEFAULT NULL,
+  \`payload_json\` LONGTEXT NOT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`school_project_evaluations\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`proposal_id\` VARCHAR(64) NOT NULL,
+  \`fiscal_year\` VARCHAR(10) NOT NULL DEFAULT '2569',
+  \`memo_doc_no\` VARCHAR(120) DEFAULT NULL,
+  \`memo_date\` DATE DEFAULT NULL,
+  \`objective_achieved\` ENUM('achieved','not_achieved') NOT NULL DEFAULT 'achieved',
+  \`schedule_status\` ENUM('on_time','delayed') NOT NULL DEFAULT 'on_time',
+  \`planned_expense_total\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`actual_expense_total\` DECIMAL(14, 2) NOT NULL DEFAULT 0.00,
+  \`outcome_average_percent\` DECIMAL(6, 2) NOT NULL DEFAULT 0.00,
+  \`opec_quality_level\` TINYINT NOT NULL DEFAULT 5,
+  \`opec_quality_label\` VARCHAR(120) DEFAULT NULL,
+  \`income_rows_json\` LONGTEXT DEFAULT NULL,
+  \`expense_rows_json\` LONGTEXT DEFAULT NULL,
+  \`output_rows_json\` LONGTEXT DEFAULT NULL,
+  \`outcome_rows_json\` LONGTEXT DEFAULT NULL,
+  \`community_participation_json\` LONGTEXT DEFAULT NULL,
+  \`summary_notes_json\` LONGTEXT DEFAULT NULL,
+  \`photos_json\` LONGTEXT DEFAULT NULL,
+  \`attachments_json\` LONGTEXT DEFAULT NULL,
+  \`payload_json\` LONGTEXT NOT NULL,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  CONSTRAINT \`fk_spe_proposal\` FOREIGN KEY (\`proposal_id\`) REFERENCES \`school_project_proposals\` (\`id\`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`portal_articles_news\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`title\` VARCHAR(500) NOT NULL,
+  \`category\` VARCHAR(120) NOT NULL,
+  \`tags_json\` TEXT DEFAULT NULL,
+  \`summary\` TEXT DEFAULT NULL,
+  \`content\` LONGTEXT DEFAULT NULL,
+  \`cover_image_url\` LONGTEXT DEFAULT NULL,
+  \`media_url\` TEXT DEFAULT NULL,
+  \`attachments_json\` LONGTEXT DEFAULT NULL,
+  \`linked_books_json\` LONGTEXT DEFAULT NULL,
+  \`author\` VARCHAR(120) DEFAULT NULL,
+  \`published_at\` VARCHAR(32) DEFAULT NULL,
+  \`publish_status\` ENUM('draft','published','scheduled','archived') NOT NULL DEFAULT 'published',
+  \`scheduled_at\` VARCHAR(32) DEFAULT NULL,
+  \`expires_at\` VARCHAR(32) DEFAULT NULL,
+  \`is_published\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`is_pinned\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`featured_on_opac\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`views\` INT NOT NULL DEFAULT 0,
+  \`last_viewed_at\` DATETIME DEFAULT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`portal_opac_settings\` (
+  \`id\` TINYINT NOT NULL DEFAULT 1,
+  \`opac_title\` VARCHAR(255) NOT NULL,
+  \`opac_subtitle\` TEXT DEFAULT NULL,
+  \`opac_welcome_banner\` TEXT DEFAULT NULL,
+  \`opac_url\` TEXT DEFAULT NULL,
+  \`default_search_scope\` VARCHAR(32) NOT NULL DEFAULT 'all',
+  \`results_per_page\` INT NOT NULL DEFAULT 20,
+  \`config_json\` LONGTEXT NOT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`portal_system_screen_settings\` (
+  \`id\` TINYINT NOT NULL DEFAULT 1,
+  \`layout_template\` VARCHAR(64) NOT NULL DEFAULT 'classic_portal',
+  \`accent_theme\` VARCHAR(32) NOT NULL DEFAULT 'amber',
+  \`font_family\` VARCHAR(64) NOT NULL DEFAULT 'Prompt',
+  \`banner_title\` VARCHAR(255) DEFAULT NULL,
+  \`config_json\` LONGTEXT NOT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`portal_notification_settings\` (
+  \`id\` TINYINT NOT NULL DEFAULT 1,
+  \`line_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`line_provider\` VARCHAR(32) NOT NULL DEFAULT 'messaging_api',
+  \`line_sender_name\` VARCHAR(120) DEFAULT NULL,
+  \`email_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`email_sender_name\` VARCHAR(160) DEFAULT NULL,
+  \`email_sender_address\` VARCHAR(160) DEFAULT NULL,
+  \`smtp_host\` VARCHAR(160) DEFAULT NULL,
+  \`smtp_port\` INT NOT NULL DEFAULT 587,
+  \`auto_send_daily_time\` VARCHAR(10) DEFAULT '08:30',
+  \`templates_json\` LONGTEXT NOT NULL,
+  \`config_json\` LONGTEXT NOT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`library_attendance_logs\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`mbrid\` INT NOT NULL DEFAULT 0,
+  \`barcode\` VARCHAR(64) NOT NULL,
+  \`member_name\` VARCHAR(255) NOT NULL,
+  \`degree\` VARCHAR(160) DEFAULT NULL,
+  \`member_class\` VARCHAR(120) DEFAULT NULL,
+  \`image_url\` LONGTEXT DEFAULT NULL,
+  \`purpose\` VARCHAR(255) DEFAULT NULL,
+  \`checked_in_at\` DATETIME NOT NULL,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`library_computer_usage_logs\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`station_id\` VARCHAR(32) NOT NULL,
+  \`mbrid\` INT NOT NULL DEFAULT 0,
+  \`barcode\` VARCHAR(64) NOT NULL,
+  \`member_name\` VARCHAR(255) NOT NULL,
+  \`degree\` VARCHAR(160) DEFAULT NULL,
+  \`purpose\` VARCHAR(255) DEFAULT NULL,
+  \`started_at\` DATETIME NOT NULL,
+  \`ended_at\` DATETIME DEFAULT NULL,
+  \`status\` ENUM('active','completed') NOT NULL DEFAULT 'active',
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`system_usage_logs\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`activity\` VARCHAR(500) NOT NULL,
+  \`user_name\` VARCHAR(120) NOT NULL,
+  \`ip_address\` VARCHAR(64) DEFAULT NULL,
+  \`category\` VARCHAR(64) NOT NULL DEFAULT 'system',
+  \`logged_at\` DATETIME NOT NULL,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`notification_delivery_logs\` (
+  \`id\` VARCHAR(64) NOT NULL,
+  \`template_id\` VARCHAR(64) DEFAULT NULL,
+  \`template_title\` VARCHAR(255) NOT NULL,
+  \`channel\` ENUM('LINE','Email') NOT NULL,
+  \`recipient_name\` VARCHAR(255) NOT NULL,
+  \`recipient_barcode\` VARCHAR(64) DEFAULT NULL,
+  \`recipient_contact\` VARCHAR(255) DEFAULT NULL,
+  \`book_title\` VARCHAR(500) DEFAULT NULL,
+  \`status\` VARCHAR(64) NOT NULL,
+  \`delivery_mode\` ENUM('live','preview') NOT NULL DEFAULT 'preview',
+  \`sent_at\` DATETIME NOT NULL,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`catalog_damaged_books_notes\` (
+  \`book_id\` VARCHAR(80) NOT NULL,
+  \`note_text\` TEXT NOT NULL,
+  \`updated_by\` VARCHAR(120) DEFAULT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`book_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`opac_search_keyword_logs\` (
+  \`id\` BIGINT NOT NULL AUTO_INCREMENT,
+  \`keyword\` VARCHAR(255) NOT NULL,
+  \`search_scope\` VARCHAR(32) NOT NULL DEFAULT 'all',
+  \`result_count\` INT NOT NULL DEFAULT 0,
+  \`searched_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`opac_bib_view_counts\` (
+  \`book_id\` VARCHAR(80) NOT NULL,
+  \`view_count\` INT NOT NULL DEFAULT 0,
+  \`last_viewed_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`book_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`branch_accession_configs\` (
+  \`branch_name\` VARCHAR(160) NOT NULL,
+  \`prefix\` VARCHAR(32) DEFAULT '',
+  \`digits\` INT NOT NULL DEFAULT 10,
+  \`next_number\` VARCHAR(64) NOT NULL DEFAULT '0000000001',
+  \`config_json\` TEXT DEFAULT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`branch_name\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`recommended_books\` (
+  \`book_id\` VARCHAR(80) NOT NULL,
+  \`sort_order\` INT NOT NULL DEFAULT 0,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`book_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`system_admin_configs\` (
+  \`config_key\` VARCHAR(64) NOT NULL,
+  \`config_value\` LONGTEXT NOT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`config_key\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`marc21_records\` (
+  \`id\` VARCHAR(80) NOT NULL,
+  \`accession_no\` VARCHAR(64) DEFAULT NULL,
+  \`isbn\` VARCHAR(64) DEFAULT NULL,
+  \`title_245a\` TEXT NOT NULL,
+  \`author_personal\` TEXT DEFAULT NULL,
+  \`library_branch\` VARCHAR(160) DEFAULT NULL,
+  \`resource_type\` VARCHAR(160) DEFAULT NULL,
+  \`storage_location\` VARCHAR(160) DEFAULT NULL,
+  \`status\` VARCHAR(64) DEFAULT 'พร้อมให้บริการ',
+  \`marc_tags_json\` LONGTEXT DEFAULT NULL,
+  \`payload_json\` LONGTEXT NOT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 COMMIT;
 `;
 }
@@ -1367,7 +2648,33 @@ COMMIT;
 export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Promise<{ ok: boolean; syncedTables: string[]; errors?: Record<string, string> }> {
   const syncedTables: string[] = [];
   const tableErrors: Record<string, string> = {};
-  if (!supabase) return { ok: false, syncedTables, errors: { client: 'Supabase client unavailable' } };
+
+  // Always mirror System Administration data to MySQL (when MYSQL_* env vars are configured)
+  let mysqlSynced = false;
+  try {
+    const mysqlRes = await fetch('/api/mysql/sync-system-admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    if (mysqlRes.ok) {
+      const mysqlJson = await mysqlRes.json();
+      if (mysqlJson?.success && Array.isArray(mysqlJson.syncedTables)) {
+        mysqlSynced = true;
+        mysqlJson.syncedTables.forEach((t: string) => {
+          if (!syncedTables.includes(`mysql:${t}`)) syncedTables.push(`mysql:${t}`);
+        });
+      }
+    }
+  } catch {}
+
+  if (!supabase) {
+    return {
+      ok: mysqlSynced,
+      syncedTables,
+      errors: mysqlSynced ? undefined : { client: 'Supabase client unavailable' }
+    };
+  }
 
   const nowIso = new Date().toISOString();
 
@@ -1376,7 +2683,16 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
     const configEntries = [
       { config_key: 'library_settings', config_value: data.librarySettings, updated_at: nowIso },
       { config_key: 'user_groups', config_value: data.userGroups, updated_at: nowIso },
-      { config_key: 'system_users', config_value: data.systemUsers, updated_at: nowIso },
+      {
+        config_key: 'system_users',
+        config_value: Array.isArray(data.systemUsers)
+          ? data.systemUsers.map((u: any) => {
+              const { password: _omittedPwd, pwd: _omittedRawPwd, ...safeUser } = u || {};
+              return safeUser;
+            })
+          : [],
+        updated_at: nowIso
+      },
       { config_key: 'grades_positions', config_value: data.gradesPositions, updated_at: nowIso },
       { config_key: 'holidays', config_value: data.holidays, updated_at: nowIso },
       { config_key: 'holiday_types', config_value: data.holidayTypes, updated_at: nowIso },
@@ -1582,12 +2898,12 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
           nextGrpId += 1;
           grpId = nextGrpId;
         }
-        const perms: string[] = Array.isArray(g.permissions) ? g.permissions : [];
-        const hasAdmin = perms.includes('ตั้งค่าดูแลระบบ') || perms.includes('งานดูแลระบบ') || String(g.code || '').includes('ADMIN');
-        const hasCirc = perms.includes('บริการยืม-คืน');
-        const hasMbr = perms.includes('จัดการสมาชิก') || perms.includes('สมาชิกภาพ') || hasAdmin;
-        const hasCat = perms.includes('จัดการหนังสือ') || perms.includes('สร้าง MARC 21');
-        const hasRep = perms.includes('รายงานสถิติ');
+        const perms = normalizeMenuPermissions(g.permissions);
+        const hasAdmin = perms.includes('งานดูแลระบบ');
+        const hasCirc = perms.includes('ยืม-คืนหนังสือ');
+        const hasMbr = perms.includes('จัดการสมาชิก');
+        const hasCat = perms.includes('จัดการหนังสือ');
+        const hasRep = perms.includes('รายงาน');
         return {
           grp_id: grpId,
           create_dt: g.create_dt || nowIso,
@@ -1655,7 +2971,7 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
         const pwdVal =
           u.password && String(u.password).trim()
             ? String(u.password).trim()
-            : existingPwdMap.get(userid) || 'c93ccd78b2076528346216b3b2f701e6';
+            : existingPwdMap.get(userid) || '!locked';
         return {
           userid,
           create_dt: u.create_dt || nowIso,
@@ -1993,6 +3309,35 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
       }
     }
 
+    // 10. Best-effort sync settings_sbs (barcode / accession defaults)
+    if (data.barcodeConfig && typeof data.barcodeConfig === 'object') {
+      try {
+        const bc = data.barcodeConfig;
+        const sbsRows = [
+          { fld_id: 'accession_digits', fld_value: String(bc.accessionDigits ?? 10) },
+          { fld_id: 'accession_prefix', fld_value: String(bc.prefix ?? '') },
+          { fld_id: 'next_accession_number', fld_value: String(bc.nextAccessionNumber ?? '0000003200') },
+          { fld_id: 'barcode_symbology', fld_value: String(bc.barcodeSymbology ?? 'Code 128 (ISO/IEC 15417)') },
+          { fld_id: 'spine_label_format', fld_value: String(bc.spineLabelFormat ?? 'DDC (082 $a) + เลขผู้แต่งไทย (082 $b) + ปีพิมพ์/เล่ม + ฉบับที่') },
+        ];
+        const { error: sbsErr } = await supabase.from('settings_sbs').upsert(sbsRows, { onConflict: 'fld_id' });
+        if (!sbsErr) syncedTables.push('settings_sbs');
+      } catch {}
+    }
+
+    // 11. Best-effort sync calendar_dm (holiday types)
+    if (Array.isArray(data.holidayTypes) && data.holidayTypes.length > 0) {
+      try {
+        const calDmRows = data.holidayTypes.map((ht: any, idx: number) => ({
+          code: idx + 1,
+          description: String(ht.name || `ประเภทวันหยุด ${idx + 1}`).trim(),
+          default_flg: idx === 0 ? 'Y' : 'N',
+        }));
+        const { error: calDmErr } = await supabase.from('calendar_dm').upsert(calDmRows, { onConflict: 'code' });
+        if (!calDmErr) syncedTables.push('calendar_dm');
+      } catch {}
+    }
+
     return { ok: Object.keys(tableErrors).length === 0, syncedTables, errors: tableErrors };
   } catch (err: any) {
     console.warn('syncSystemAdminToSupabase note:', err);
@@ -2269,14 +3614,13 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
       result.userGroups = grpRes.data.map((row: any, idx: number) => {
         const grpId = Number(row.grp_id ?? idx + 1);
         const gName = String(row.group_name || '').trim();
-        let perms: string[] = Array.isArray(row.permissions) ? row.permissions : [];
-        if (perms.length === 0) {
-          if (row.catalog_flg === 'Y') perms.push('จัดการหนังสือ');
-          if (row.circ_flg === 'Y') perms.push('บริการยืม-คืน');
-          if (row.circ_mbr_flg === 'Y') perms.push('จัดการสมาชิก');
-          if (row.reports_flg === 'Y') perms.push('รายงานสถิติ');
-          if (row.admin_flg === 'Y') perms.push('ตั้งค่าดูแลระบบ');
-        }
+        const perms = normalizeMenuPermissions(row.permissions, {
+          admin_flg: row.admin_flg,
+          circ_flg: row.circ_flg,
+          circ_mbr_flg: row.circ_mbr_flg,
+          catalog_flg: row.catalog_flg,
+          reports_flg: row.reports_flg
+        });
         return {
           id: `ug_${grpId}`,
           grp_id: grpId,
@@ -2319,6 +3663,8 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
           fullName,
           email: String(row.email || '').trim(),
           phone: String(row.phone || '').trim(),
+          address: String(row.address || '').trim(),
+          avatarUrl: String(row.avatar_url || '').trim(),
           grp_id: Number(row.grp_id || 1),
           groupName: String(row.group_name || grpNameMap.get(Number(row.grp_id || 1)) || '').trim(),
           branch: String(row.branch || 'ทุกสาขา').trim(),

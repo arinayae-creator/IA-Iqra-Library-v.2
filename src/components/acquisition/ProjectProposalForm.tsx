@@ -32,6 +32,8 @@ import {
 } from '../../data/schoolPlanData';
 import {
   ProjectActivityBlock,
+  ProjectBudgetExpenseGroup,
+  ProjectBudgetExpenseRow,
   ProjectDepartment,
   ProjectNature,
   ProjectObjectiveItem,
@@ -46,14 +48,182 @@ import {
   computeProposalTotalIncome,
   createDefaultExecutiveApprovals
 } from '../../types/projectManagement';
-import { FiscalFundBudget, formatThb } from '../../types/acquisitionFinance';
+import {
+  FiscalFundBudget,
+  PurchaseOrder,
+  formatThb,
+  getProjectAnnualBudgetCap,
+  normalizeFundProjectCategory
+} from '../../types/acquisitionFinance';
 
 interface ProjectProposalFormProps {
   initialProposal: ProjectProposal;
   funds: FiscalFundBudget[];
+  purchaseOrders?: PurchaseOrder[];
+  annualBudgetCaps?: Record<string, number>;
+  projectAnnualBudgetCaps?: Record<string, Record<string, number>>;
   onSave: (proposal: ProjectProposal) => void;
   onCancel: () => void;
   onPreviewPrint: (proposal: ProjectProposal) => void;
+}
+
+interface ProjectAnnualBudgetGroup {
+  key: string;
+  fiscalYear: string;
+  projectName: string;
+  funds: FiscalFundBudget[];
+  annualCap: number;
+  totalAllocated: number;
+  totalCommitted: number;
+  totalSpent: number;
+  totalRemaining: number;
+}
+
+function makeProjectBudgetKey(fiscalYear: string, projectName: string): string {
+  return `project_budget::${fiscalYear}::${projectName}`;
+}
+
+function isBookPurchaseCategory(categoryName: string): boolean {
+  const normalized = String(categoryName || '').replace(/\s+/g, '').trim();
+  if (!normalized) return false;
+  return (
+    normalized === 'ค่าจัดซื้อหนังสือและทรัพยากร' ||
+    normalized === 'ค่าจัดหนังสือและทรัพยากร' ||
+    (normalized.includes('หนังสือและทรัพยากร') && normalized.includes('ค่าจัด')) ||
+    normalized.includes('ค่าจัดซื้อหนังสือ')
+  );
+}
+
+function buildExpenseRowsForFund(
+  fund: FiscalFundBudget,
+  fiscalYear: string,
+  purchaseOrders: PurchaseOrder[],
+  seedTs: number,
+  idx: number
+): {
+  isBookSummary: boolean;
+  pulledCount: number;
+  summaryAmount: number;
+  items: ProjectBudgetExpenseRow[];
+} {
+  const matchedPos = (purchaseOrders || []).filter(
+    (po) =>
+      po.status !== 'cancelled' &&
+      po.fiscalYear === fiscalYear &&
+      (po.fundId === fund.id ||
+        (po.fundName && po.fundName.trim() === fund.name.trim()))
+  );
+
+  if (isBookPurchaseCategory(fund.name)) {
+    const poTotal = matchedPos.reduce((sum, po) => sum + Number(po.netTotal || 0), 0);
+    const totalBookQty = matchedPos.reduce(
+      (sum, po) =>
+        sum + (po.items || []).reduce((itemSum, it) => itemSum + Math.max(0, Number(it.quantity || 0)), 0),
+      0
+    );
+    const summaryAmount = Number(
+      (
+        matchedPos.length > 0
+          ? poTotal
+          : Number(fund.spentAmount || 0) + Number(fund.committedAmount || 0)
+      ).toFixed(2)
+    );
+    const qtyText =
+      matchedPos.length > 0
+        ? totalBookQty > 0
+          ? `${totalBookQty} เล่ม (${matchedPos.length} ใบสั่งซื้อ)`
+          : `${matchedPos.length} ใบสั่งซื้อ`
+        : 'ตลอดปี';
+
+    return {
+      isBookSummary: true,
+      pulledCount: matchedPos.length,
+      summaryAmount,
+      items: [
+        {
+          id: `exp_${seedTs}_${idx}_0`,
+          description: 'ค่าจัดซื้อหนังสือและทรัพยากร (ยอดรวมค่าจัดซื้อหนังสือทั้งหมด)',
+          quantityText: qtyText,
+          amount: summaryAmount
+        }
+      ]
+    };
+  }
+
+  const pulledRows: ProjectBudgetExpenseRow[] = [];
+  let rowIdx = 0;
+  for (const po of matchedPos) {
+    for (const item of po.items || []) {
+      const title = (item.title || '').trim();
+      if (!title) continue;
+      rowIdx += 1;
+      const qty = Math.max(1, Number(item.quantity || 1));
+      const amount = Number(
+        (
+          item.lineTotal ??
+          qty * Number(item.unitPrice || 0) * (1 - Number(item.discountPercent || 0) / 100)
+        ).toFixed(2)
+      );
+      pulledRows.push({
+        id: `exp_${seedTs}_${idx}_${rowIdx}`,
+        description: title,
+        quantityText: `${qty} รายการ`,
+        amount
+      });
+    }
+  }
+
+  if (pulledRows.length > 0) {
+    const summaryAmount = Number(
+      pulledRows.reduce((s, r) => s + Number(r.amount || 0), 0).toFixed(2)
+    );
+    return {
+      isBookSummary: false,
+      pulledCount: pulledRows.length,
+      summaryAmount,
+      items: pulledRows
+    };
+  }
+
+  return {
+    isBookSummary: false,
+    pulledCount: 0,
+    summaryAmount: 0,
+    items: [
+      {
+        id: `exp_${seedTs}_${idx}_0`,
+        description: '',
+        quantityText: '',
+        amount: 0
+      }
+    ]
+  };
+}
+
+function buildExpenseGroupsFromProjectBudget(
+  group: ProjectAnnualBudgetGroup,
+  purchaseOrders: PurchaseOrder[]
+): { groups: ProjectBudgetExpenseGroup[]; totalPulledItems: number; hasBookSummary: boolean } {
+  const ts = Date.now();
+  let totalPulledItems = 0;
+  let hasBookSummary = false;
+
+  const groups: ProjectBudgetExpenseGroup[] = group.funds.map((fund, idx) => {
+    const built = buildExpenseRowsForFund(fund, group.fiscalYear, purchaseOrders, ts, idx + 1);
+    if (built.isBookSummary) {
+      hasBookSummary = true;
+    } else {
+      totalPulledItems += built.pulledCount;
+    }
+    return {
+      id: `grp_${ts}_${idx + 1}`,
+      groupTitle: `5.2.${idx + 1} ${fund.name}`,
+      subHeading: `วงเงินจัดสรร ${formatThb(fund.allocatedAmount)} บาท`,
+      items: built.items
+    };
+  });
+
+  return { groups, totalPulledItems, hasBookSummary };
 }
 
 type FormStep = 'general' | 'objectives' | 'pdca_budget' | 'support_exec';
@@ -71,6 +241,9 @@ const STATUS_OPTIONS: Array<{ value: ProjectStatus; label: string }> = [
 export const ProjectProposalForm: React.FC<ProjectProposalFormProps> = ({
   initialProposal,
   funds,
+  purchaseOrders = [],
+  annualBudgetCaps,
+  projectAnnualBudgetCaps,
   onSave,
   onCancel,
   onPreviewPrint
@@ -81,29 +254,151 @@ export const ProjectProposalForm: React.FC<ProjectProposalFormProps> = ({
   const [krFilterLevel, setKrFilterLevel] = useState<'ปฐมวัย' | 'ขั้นพื้นฐาน'>('ขั้นพื้นฐาน');
   const [krSearch, setKrSearch] = useState('');
   const [autoFillNotice, setAutoFillNotice] = useState<string | null>(null);
+  const [budgetSyncNotice, setBudgetSyncNotice] = useState<string | null>(null);
+  const [showAddExpensePanel, setShowAddExpensePanel] = useState(false);
+  const [addExpenseMode, setAddExpenseMode] = useState<'from_fund' | 'manual'>('from_fund');
+  const [pickerFundId, setPickerFundId] = useState('');
+  const [manualGroupTitle, setManualGroupTitle] = useState('');
 
   const totalIncome = useMemo(() => computeProposalTotalIncome(form), [form.incomeItems]);
   const totalExpense = useMemo(() => computeProposalTotalExpense(form), [form.expenseGroups]);
   const grandAvg = useMemo(() => computeProposalGrandAveragePercent(form), [form.activities]);
 
-  const selectedFund = useMemo(
-    () => funds.find((f) => f.id === form.linkedFundId),
-    [funds, form.linkedFundId]
-  );
+  const projectBudgetGroups = useMemo<ProjectAnnualBudgetGroup[]>(() => {
+    const map = new Map<string, { fiscalYear: string; projectName: string; funds: FiscalFundBudget[] }>();
 
-  const selectedFundRemaining = useMemo(() => {
-    if (!selectedFund) return null;
-    return Number(
-      (
-        Number(selectedFund.allocatedAmount || 0) -
-        Number(selectedFund.spentAmount || 0) -
-        Number(selectedFund.committedAmount || 0)
-      ).toFixed(2)
+    for (const f of funds || []) {
+      const fy = f.fiscalYear || '2569';
+      const proj = normalizeFundProjectCategory(f.category);
+      const key = makeProjectBudgetKey(fy, proj);
+      const bucket = map.get(key) || { fiscalYear: fy, projectName: proj, funds: [] };
+      bucket.funds.push(f);
+      map.set(key, bucket);
+    }
+
+    if (projectAnnualBudgetCaps) {
+      for (const [fy, byProject] of Object.entries(projectAnnualBudgetCaps)) {
+        if (!byProject || typeof byProject !== 'object') continue;
+        for (const projName of Object.keys(byProject)) {
+          const cleanProj = normalizeFundProjectCategory(projName);
+          const key = makeProjectBudgetKey(fy, cleanProj);
+          if (!map.has(key)) {
+            map.set(key, { fiscalYear: fy, projectName: cleanProj, funds: [] });
+          }
+        }
+      }
+    }
+
+    const capState = { funds, annualBudgetCaps, projectAnnualBudgetCaps };
+    const list: ProjectAnnualBudgetGroup[] = Array.from(map.entries()).map(([key, bucket]) => {
+      const sortedFunds = [...bucket.funds].sort((a, b) =>
+        a.code.localeCompare(b.code, 'th', { numeric: true })
+      );
+      const totalAllocated = Number(
+        sortedFunds.reduce((s, f) => s + Number(f.allocatedAmount || 0), 0).toFixed(2)
+      );
+      const totalCommitted = Number(
+        sortedFunds.reduce((s, f) => s + Number(f.committedAmount || 0), 0).toFixed(2)
+      );
+      const totalSpent = Number(
+        sortedFunds.reduce((s, f) => s + Number(f.spentAmount || 0), 0).toFixed(2)
+      );
+      const annualCap = getProjectAnnualBudgetCap(capState, bucket.fiscalYear, bucket.projectName);
+      const totalRemaining = Number((totalAllocated - totalCommitted - totalSpent).toFixed(2));
+      return {
+        key,
+        fiscalYear: bucket.fiscalYear,
+        projectName: bucket.projectName,
+        funds: sortedFunds,
+        annualCap,
+        totalAllocated,
+        totalCommitted,
+        totalSpent,
+        totalRemaining
+      };
+    });
+
+    const targetTitle = (form.title || '').trim();
+    const targetFy = (form.fiscalYear || '').trim();
+    return list.sort((a, b) => {
+      const aExact = (a.projectName === targetTitle ? 2 : 0) + (a.fiscalYear === targetFy ? 1 : 0);
+      const bExact = (b.projectName === targetTitle ? 2 : 0) + (b.fiscalYear === targetFy ? 1 : 0);
+      if (bExact !== aExact) return bExact - aExact;
+      if (b.fiscalYear !== a.fiscalYear) return b.fiscalYear.localeCompare(a.fiscalYear, 'th', { numeric: true });
+      return a.projectName.localeCompare(b.projectName, 'th');
+    });
+  }, [funds, annualBudgetCaps, projectAnnualBudgetCaps, form.title, form.fiscalYear]);
+
+  const selectedProjectBudget = useMemo<ProjectAnnualBudgetGroup | undefined>(() => {
+    if (!form.linkedFundId && !form.linkedFundName) return undefined;
+    const byKey = projectBudgetGroups.find((g) => g.key === form.linkedFundId);
+    if (byKey) return byKey;
+
+    const legacyFund = funds.find(
+      (f) => f.id === form.linkedFundId || (form.linkedFundCode && f.code === form.linkedFundCode)
     );
-  }, [selectedFund]);
+    if (legacyFund) {
+      const resolvedKey = makeProjectBudgetKey(
+        legacyFund.fiscalYear || form.fiscalYear || '2569',
+        normalizeFundProjectCategory(legacyFund.category)
+      );
+      return projectBudgetGroups.find((g) => g.key === resolvedKey);
+    }
+
+    if (form.linkedFundName) {
+      return projectBudgetGroups.find(
+        (g) =>
+          g.projectName === form.linkedFundName &&
+          (!form.fiscalYear || g.fiscalYear === form.fiscalYear)
+      );
+    }
+    return undefined;
+  }, [projectBudgetGroups, funds, form.linkedFundId, form.linkedFundCode, form.linkedFundName, form.fiscalYear]);
+
+  const selectedProjectBudgetLimit = useMemo(() => {
+    if (!selectedProjectBudget) return null;
+    return selectedProjectBudget.totalAllocated > 0
+      ? selectedProjectBudget.totalAllocated
+      : selectedProjectBudget.annualCap;
+  }, [selectedProjectBudget]);
 
   const isOverFundBalance =
-    selectedFundRemaining !== null && totalExpense > selectedFundRemaining && selectedFundRemaining >= 0;
+    selectedProjectBudgetLimit !== null && totalExpense > selectedProjectBudgetLimit;
+
+  const availableFundsForExpensePicker = useMemo(() => {
+    if (selectedProjectBudget && selectedProjectBudget.funds.length > 0) {
+      return selectedProjectBudget.funds;
+    }
+    const fy = (form.fiscalYear || '').trim();
+    const byFy = (funds || [])
+      .filter((f) => !fy || f.fiscalYear === fy)
+      .sort((a, b) => a.code.localeCompare(b.code, 'th', { numeric: true }));
+    if (byFy.length > 0) return byFy;
+    return [...(funds || [])].sort((a, b) => {
+      if (b.fiscalYear !== a.fiscalYear) {
+        return b.fiscalYear.localeCompare(a.fiscalYear, 'th', { numeric: true });
+      }
+      return a.code.localeCompare(b.code, 'th', { numeric: true });
+    });
+  }, [selectedProjectBudget, funds, form.fiscalYear]);
+
+  const selectedPickerFund = useMemo(
+    () =>
+      availableFundsForExpensePicker.find((f) => f.id === pickerFundId) ||
+      availableFundsForExpensePicker[0],
+    [availableFundsForExpensePicker, pickerFundId]
+  );
+
+  const selectedPickerFundPreview = useMemo(() => {
+    if (!selectedPickerFund) return null;
+    return buildExpenseRowsForFund(
+      selectedPickerFund,
+      selectedPickerFund.fiscalYear || form.fiscalYear || '2569',
+      purchaseOrders,
+      0,
+      1
+    );
+  }, [selectedPickerFund, form.fiscalYear, purchaseOrders]);
 
   const toggleIdInArray = (field: keyof ProjectProposal, id: string) => {
     setForm((prev) => {
@@ -192,14 +487,136 @@ export const ProjectProposalForm: React.FC<ProjectProposalFormProps> = ({
     );
   };
 
-  const handleSelectFund = (fundId: string) => {
-    const f = funds.find((x) => x.id === fundId);
-    setForm((prev) => ({
-      ...prev,
-      linkedFundId: f ? f.id : '',
-      linkedFundCode: f ? f.code : '',
-      linkedFundName: f ? f.name : ''
-    }));
+  const applyProjectBudgetSync = (group: ProjectAnnualBudgetGroup) => {
+    const built = buildExpenseGroupsFromProjectBudget(group, purchaseOrders);
+    const totalBudgetAmt = group.totalAllocated > 0 ? group.totalAllocated : group.annualCap;
+    const codeSummary =
+      group.funds.length > 0
+        ? group.funds.map((f) => f.code).join(', ')
+        : `งบโครงการ-${group.fiscalYear}`;
+
+    setForm((prev) => {
+      const hasNonZeroIncome = prev.incomeItems.some((inc) => Number(inc.amount || 0) > 0);
+      const nextIncomeItems = hasNonZeroIncome
+        ? prev.incomeItems
+        : [
+            {
+              id: prev.incomeItems[0]?.id || `inc_${Date.now()}`,
+              sourceLabel: `งบประมาณจากโรงเรียน (${group.projectName})`,
+              amount: totalBudgetAmt
+            }
+          ];
+
+      return {
+        ...prev,
+        linkedFundId: group.key,
+        linkedFundCode: codeSummary,
+        linkedFundName: group.projectName,
+        incomeItems: nextIncomeItems,
+        expenseGroups: built.groups.length > 0 ? built.groups : prev.expenseGroups
+      };
+    });
+
+    if (group.funds.length > 0) {
+      setBudgetSyncNotice(
+        `เชื่อมโยงวงเงินจัดสรรรวมของ "${group.projectName}" (ปี ${group.fiscalYear}) แล้ว: ดึงชื่อหมวดงบประมาณ/ประเภทค่าใช้จ่ายอัตโนมัติ ${group.funds.length} หมวด${
+          built.totalPulledItems > 0
+            ? ` พร้อมดึงรายการทรัพยากรที่สั่งซื้ออัตโนมัติ ${built.totalPulledItems} รายการ`
+            : ''
+        }${
+          built.hasBookSummary
+            ? ' และสรุปยอดรวมค่าจัดซื้อหนังสือสำหรับหมวดค่าจัดซื้อหนังสือและทรัพยากร'
+            : ''
+        }`
+      );
+    } else {
+      setBudgetSyncNotice(
+        `เชื่อมโยง "${group.projectName}" (ปี ${group.fiscalYear}) แล้ว (ยังไม่มีหมวดงบประมาณย่อยในทะเบียนคุม สามารถเพิ่มหมวดรายจ่ายเองได้)`
+      );
+    }
+  };
+
+  const handleSelectProjectBudget = (groupKey: string) => {
+    if (!groupKey) {
+      setForm((prev) => ({
+        ...prev,
+        linkedFundId: '',
+        linkedFundCode: '',
+        linkedFundName: ''
+      }));
+      setBudgetSyncNotice(null);
+      return;
+    }
+    const group = projectBudgetGroups.find((g) => g.key === groupKey);
+    if (!group) return;
+    applyProjectBudgetSync(group);
+  };
+
+  const handleOpenAddExpensePanel = () => {
+    const unusedFund = availableFundsForExpensePicker.find(
+      (f) => !form.expenseGroups.some((g) => g.groupTitle.includes(f.name))
+    );
+    const defaultFund = unusedFund || availableFundsForExpensePicker[0];
+    setPickerFundId(defaultFund?.id || '');
+    setManualGroupTitle('');
+    setAddExpenseMode(availableFundsForExpensePicker.length > 0 ? 'from_fund' : 'manual');
+    setShowAddExpensePanel(true);
+  };
+
+  const handleConfirmAddExpenseFromFund = () => {
+    const targetFund = selectedPickerFund;
+    if (!targetFund) return;
+    const ts = Date.now();
+    setForm((prev) => {
+      const nextIdx = prev.expenseGroups.length + 1;
+      const built = buildExpenseRowsForFund(
+        targetFund,
+        targetFund.fiscalYear || prev.fiscalYear || '2569',
+        purchaseOrders,
+        ts,
+        nextIdx
+      );
+      return {
+        ...prev,
+        expenseGroups: [
+          ...prev.expenseGroups,
+          {
+            id: `grp_${ts}`,
+            groupTitle: `5.2.${nextIdx} ${targetFund.name}`,
+            subHeading: `วงเงินจัดสรร ${formatThb(targetFund.allocatedAmount)} บาท`,
+            items: built.items
+          }
+        ]
+      };
+    });
+    setShowAddExpensePanel(false);
+  };
+
+  const handleConfirmAddExpenseManual = () => {
+    const ts = Date.now();
+    const customTitle = manualGroupTitle.trim();
+    setForm((prev) => {
+      const nextIdx = prev.expenseGroups.length + 1;
+      const resolvedTitle = customTitle
+        ? customTitle.startsWith('5.2.')
+          ? customTitle
+          : `5.2.${nextIdx} ${customTitle}`
+        : `5.2.${nextIdx} หมวดรายจ่ายใหม่`;
+      return {
+        ...prev,
+        expenseGroups: [
+          ...prev.expenseGroups,
+          {
+            id: `grp_${ts}`,
+            groupTitle: resolvedTitle,
+            subHeading: '',
+            items: [{ id: `exp_${ts}`, description: '', quantityText: '', amount: 0 }]
+          }
+        ]
+      };
+    });
+    setManualGroupTitle('');
+    setShowAddExpensePanel(false);
   };
 
   // Activity & Objective Handlers
@@ -1068,28 +1485,37 @@ export const ProjectProposalForm: React.FC<ProjectProposalFormProps> = ({
               </div>
             </div>
 
-            {/* Annual Budget Fund Selector & Live Remaining Balance Check */}
+            {/* Annual Budget Project Selector & Live Total Allocation Check */}
             <div className="bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 rounded-lg p-4 space-y-2.5">
-              <label className="block text-xs font-semibold text-slate-800 dark:text-slate-200">
-                เชื่อมโยงรหัสกองทุน / หมวดงบประมาณประจำปี (ดึงจากเมนูควบคุมวงเงินงบประมาณประจำปี)
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  เชื่อมโยงรหัสกองทุน / วงเงินงบประมาณประจำปีของโครงการ (ดึงจากวงเงินจัดสรรรวมทั้งหมดของโครงการในเมนูควบคุมวงเงินงบประมาณประจำปี)
+                </label>
+                {selectedProjectBudget && (
+                  <button
+                    type="button"
+                    onClick={() => applyProjectBudgetSync(selectedProjectBudget)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    ดึงหมวดงบและรายการสั่งซื้อซ้ำ
+                  </button>
+                )}
+              </div>
               <select
-                value={form.linkedFundId || ''}
-                onChange={(e) => handleSelectFund(e.target.value)}
+                value={selectedProjectBudget?.key || ''}
+                onChange={(e) => handleSelectProjectBudget(e.target.value)}
                 className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
               >
-                <option value="">-- ไม่ผูกหมวดงบประมาณ หรือเลือกหมวดงบประมาณประจำปี --</option>
-                {funds.map((f) => {
-                  const rem = f.allocatedAmount - f.spentAmount - f.committedAmount;
-                  return (
-                    <option key={f.id} value={f.id}>
-                      [{f.code}] {f.name} (ปี {f.fiscalYear}) — วงเงิน {formatThb(f.allocatedAmount)} | คงเหลือ {formatThb(rem)} บาท
-                    </option>
-                  );
-                })}
+                <option value="">-- ไม่ผูกวงเงินงบประมาณ หรือเลือกโครงการจากทะเบียนคุมวงเงินงบประมาณประจำปี --</option>
+                {projectBudgetGroups.map((g) => (
+                  <option key={g.key} value={g.key}>
+                    {g.projectName} (ปีงบประมาณ {g.fiscalYear} · {g.funds.length} หมวด) — วงเงินจัดสรรรวม {formatThb(g.totalAllocated)} บาท | เพดานงบ {formatThb(g.annualCap)} | คงเหลือ {formatThb(g.totalRemaining)} บาท
+                  </option>
+                ))}
               </select>
 
-              {selectedFund && selectedFundRemaining !== null && (
+              {selectedProjectBudget && selectedProjectBudgetLimit !== null && (
                 <div
                   className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs tabular-nums ${
                     isOverFundBalance
@@ -1105,13 +1531,20 @@ export const ProjectProposalForm: React.FC<ProjectProposalFormProps> = ({
                     )}
                     <span>
                       {isOverFundBalance
-                        ? `คำเตือน: งบเสนอขอโครงการ (${formatThb(totalExpense)} บาท) เกินวงเงินคงเหลือในหมวด ${selectedFund.code} (${formatThb(selectedFundRemaining)} บาท)`
-                        : `ผ่านเกณฑ์วงเงิน: หมวด ${selectedFund.code} คงเหลือ ${formatThb(selectedFundRemaining)} บาท เพียงพอสำหรับโครงการนี้`}
+                        ? `คำเตือน: งบเสนอขอโครงการ (${formatThb(totalExpense)} บาท) เกินวงเงินจัดสรรรวมของโครงการ (${formatThb(selectedProjectBudgetLimit)} บาท)`
+                        : `ผ่านเกณฑ์วงเงิน: วงเงินจัดสรรรวมทั้งหมดของโครงการ "${selectedProjectBudget.projectName}" (${formatThb(selectedProjectBudgetLimit)} บาท) เพียงพอสำหรับโครงการนี้`}
                     </span>
                   </div>
                   <span className="font-semibold">
-                    จัดสรร {formatThb(selectedFund.allocatedAmount)} / ใช้แล้ว {formatThb(selectedFund.spentAmount)}
+                    เพดานงบ {formatThb(selectedProjectBudget.annualCap)} · จัดสรรรวม {formatThb(selectedProjectBudget.totalAllocated)} · ใช้/ผูกพัน {formatThb(selectedProjectBudget.totalSpent + selectedProjectBudget.totalCommitted)} · คงเหลือ {formatThb(selectedProjectBudget.totalRemaining)}
                   </span>
+                </div>
+              )}
+
+              {budgetSyncNotice && (
+                <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-800 dark:text-indigo-200 leading-relaxed">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5 text-indigo-600 dark:text-indigo-400" />
+                  <span>{budgetSyncNotice}</span>
                 </div>
               )}
             </div>
@@ -1187,31 +1620,169 @@ export const ProjectProposalForm: React.FC<ProjectProposalFormProps> = ({
 
             {/* 5.2 Expense Groups */}
             <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  5.2 งบประมาณรายจ่าย (จัดกลุ่มตามภาคเรียนหรือหมวดงาน)
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                    5.2 งบประมาณรายจ่าย (จัดกลุ่มตามหมวดงบประมาณ / ประเภทค่าใช้จ่าย)
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    เลือกเพิ่มหมวดรายจ่ายได้ 2 แบบ: ดึงจากหมวดงบประมาณ/ประเภทค่าใช้จ่ายพร้อมรายการสั่งซื้ออัตโนมัติ (หมวดค่าจัดซื้อหนังสือและทรัพยากรจะแสดงยอดรวมค่าจัดซื้อหนังสือ) หรือเพิ่มรายการเอง
+                  </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    setForm((prev) => ({
-                      ...prev,
-                      expenseGroups: [
-                        ...prev.expenseGroups,
-                        {
-                          id: `grp_${Date.now()}`,
-                          groupTitle: `5.2.${prev.expenseGroups.length + 1} หมวดรายจ่ายใหม่`,
-                          subHeading: '',
-                          items: [{ id: `exp_${Date.now()}`, description: '', quantityText: '', amount: 0 }]
-                        }
-                      ]
-                    }))
-                  }
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                  onClick={handleOpenAddExpensePanel}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" /> เพิ่มหมวดรายจ่าย
                 </button>
               </div>
+
+              {showAddExpensePanel && (
+                <div className="bg-slate-50 dark:bg-slate-800/60 border border-indigo-200 dark:border-indigo-800/80 rounded-xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900 dark:text-white">
+                      เพิ่มหมวดรายจ่าย (ข้อ 5.2.{form.expenseGroups.length + 1}) — เลือกรูปแบบการเพิ่ม
+                    </span>
+                    <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setAddExpenseMode('from_fund')}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                          addExpenseMode === 'from_fund'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        เลือกจากหมวดงบประมาณ / ประเภทค่าใช้จ่าย
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAddExpenseMode('manual')}
+                        className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                          addExpenseMode === 'manual'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        เพิ่มรายการเอง
+                      </button>
+                    </div>
+                  </div>
+
+                  {addExpenseMode === 'from_fund' ? (
+                    <div className="space-y-2.5">
+                      {availableFundsForExpensePicker.length === 0 ? (
+                        <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
+                          ยังไม่มีหมวดงบประมาณ/ประเภทค่าใช้จ่ายในระบบ กรุณาเพิ่มหมวดงบประมาณก่อน หรือสลับไปโหมด "เพิ่มรายการเอง"
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                              เลือกหมวดงบประมาณ / ประเภทค่าใช้จ่าย *
+                            </label>
+                            <select
+                              value={selectedPickerFund?.id || ''}
+                              onChange={(e) => setPickerFundId(e.target.value)}
+                              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                            >
+                              {availableFundsForExpensePicker.map((f) => {
+                                const alreadyAdded = form.expenseGroups.some((g) =>
+                                  g.groupTitle.includes(f.name)
+                                );
+                                return (
+                                  <option key={f.id} value={f.id}>
+                                    [{f.code}] {f.name} (ปี {f.fiscalYear}) — วงเงินจัดสรร {formatThb(f.allocatedAmount)} บาท{alreadyAdded ? ' · เพิ่มแล้ว' : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </div>
+
+                          {selectedPickerFund && selectedPickerFundPreview && (
+                            <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300 tabular-nums">
+                              <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                              <div>
+                                {selectedPickerFundPreview.isBookSummary ? (
+                                  <span>
+                                    หมวด <strong>{selectedPickerFund.name}</strong>: จะแสดงยอดรวมค่าจัดซื้อหนังสือทั้งหมด{' '}
+                                    <strong className="text-indigo-700 dark:text-indigo-300">
+                                      {formatThb(selectedPickerFundPreview.summaryAmount)} บาท
+                                    </strong>{' '}
+                                    ({selectedPickerFundPreview.items[0]?.quantityText})
+                                  </span>
+                                ) : selectedPickerFundPreview.pulledCount > 0 ? (
+                                  <span>
+                                    จะดึงรายการทรัพยากรที่สั่งซื้อของหมวด <strong>{selectedPickerFund.name}</strong> มาใส่อัตโนมัติ{' '}
+                                    <strong className="text-indigo-700 dark:text-indigo-300">
+                                      {selectedPickerFundPreview.pulledCount} รายการ
+                                    </strong>{' '}
+                                    (รวม {formatThb(selectedPickerFundPreview.summaryAmount)} บาท)
+                                  </span>
+                                ) : (
+                                  <span>
+                                    หมวด <strong>{selectedPickerFund.name}</strong> ยังไม่มีรายการสั่งซื้อ ระบบจะสร้างชื่อหมวดพร้อมแถวว่างเพื่อให้กรอกรายละเอียดเพิ่มได้ทันที
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddExpensePanel(false)}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          ยกเลิก
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!selectedPickerFund}
+                          onClick={handleConfirmAddExpenseFromFund}
+                          className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Plus className="w-3.5 h-3.5" /> เพิ่มหมวดจากงบประมาณนี้
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                          ชื่อหมวดรายจ่าย (ระบบจะเติมลำดับ 5.2.{form.expenseGroups.length + 1} ให้อัตโนมัติ)
+                        </label>
+                        <input
+                          type="text"
+                          value={manualGroupTitle}
+                          onChange={(e) => setManualGroupTitle(e.target.value)}
+                          placeholder="เช่น ค่าวัสดุจัดกิจกรรมส่งเสริมการอ่าน หรือ ค่าตอบแทนวิทยากร"
+                          className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddExpensePanel(false)}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          ยกเลิก
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleConfirmAddExpenseManual}
+                          className="px-3.5 py-1.5 rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 dark:hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Plus className="w-3.5 h-3.5" /> เพิ่มหมวดรายจ่ายเอง
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {form.expenseGroups.map((grp) => {
                 const subTotal = grp.items.reduce((s, r) => s + (Number(r.amount) || 0), 0);

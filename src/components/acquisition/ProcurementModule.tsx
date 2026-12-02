@@ -19,25 +19,31 @@ import {
   Image as ImageIcon,
   Pencil,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Loader2
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
   AcquisitionProcurementState,
+  DEFAULT_LIBRARY_PROJECT_NAME,
   DEFAULT_PROCUREMENT_MASTER_SETTINGS,
+  EXPENSE_CATEGORIES,
   FiscalFundBudget,
   GoodsReceipt,
-  MAX_PROOF_FILE_SIZE_BYTES,
   PaymentVoucher,
   ProcurementMasterSettings,
   PurchaseOrder,
   PurchaseOrderItem,
   PurchaseOrderStatus,
+  SCHOOL_PLAN_PROJECT_NAMES_2569_2571,
   SubstituteReceipt,
   VendorInvoice,
   formatThb,
+  getProjectAnnualBudgetCap,
   getTodayIsoDate,
-  nextRunningNumber
+  getTotalAnnualBudgetCapForYear,
+  nextRunningNumber,
+  normalizeFundProjectCategory
 } from '../../types/acquisitionFinance';
 import { TablePagination, useTablePagination } from './TablePagination';
 import {
@@ -54,9 +60,9 @@ import {
 import {
   PROOF_FILE_INPUT_ACCEPT,
   PdfBlobFrame,
+  SignedProofViewer,
   isPdfProofFile,
   normalizeDataUrlForMime,
-  resolveProofFileMimeType,
   triggerPdfBlobPrint
 } from './ProofFilePreview';
 import {
@@ -64,11 +70,19 @@ import {
   buildPurchaseReceiptEvidencePrintHtml,
   triggerProcurementIframePrint
 } from '../../utils/procurementDocumentPrint';
+import {
+  PreparedProofFile,
+  UploadedProofMeta,
+  fetchSignedProofUrl,
+  formatFileSizeKb,
+  isProofStoragePath,
+  prepareAcquisitionProofFile,
+  resolveProofForPrint,
+  uploadPreparedAcquisitionProof
+} from '../../utils/acquisitionProofStorage';
 
-interface UploadedFileMeta {
-  fileName: string;
-  mimeType: string;
-  dataUrl: string;
+interface UploadedFileMeta extends UploadedProofMeta {
+  prepared?: PreparedProofFile;
 }
 
 interface ProcurementModuleProps {
@@ -77,7 +91,7 @@ interface ProcurementModuleProps {
   masterSettings?: ProcurementMasterSettings;
   currentOperator: string;
   onChangeFiscalYear: (fy: string) => void;
-  onSaveAnnualBudgetCap: (fiscalYear: string, capAmount: number) => void;
+  onSaveAnnualBudgetCap: (fiscalYear: string, projectName: string, capAmount: number) => void;
   onSaveFund: (fund: FiscalFundBudget) => void;
   onDeleteFund: (fundId: string) => void;
   onCreatePurchaseOrder: (po: PurchaseOrder) => void;
@@ -115,8 +129,9 @@ const DEFAULT_PO_APPROVER = 'มายิด เจ๊ะเล๊าะ';
 const PO_STATUS_LABEL: Record<PurchaseOrderStatus, { text: string; tone: string }> = {
   draft: { text: 'ฉบับร่าง', tone: 'text-slate-600 dark:text-slate-300' },
   pending_approval: { text: 'รออนุมัติ', tone: 'text-amber-700 dark:text-amber-300' },
-  approved: { text: 'อนุมัติ (ตัดยอดแล้ว)', tone: 'text-indigo-700 dark:text-indigo-300' },
-  received: { text: 'ตรวจรับทรัพยากรแล้ว', tone: 'text-emerald-700 dark:text-emerald-300' },
+  approved: { text: 'อนุมัติแล้ว', tone: 'text-sky-700 dark:text-sky-300' },
+  ordered: { text: 'ดำเนินการสั่งซื้อ/ชำระเงิน (ตัดยอดแล้ว)', tone: 'text-indigo-700 dark:text-indigo-300' },
+  received: { text: 'ตรวจรับ/ออกใบเสร็จแล้ว', tone: 'text-emerald-700 dark:text-emerald-300' },
   cancelled: { text: 'ยกเลิกแล้ว', tone: 'text-rose-600 dark:text-rose-400' }
 };
 
@@ -170,6 +185,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   // Annual Budget Cap Config Modal
   const [showAnnualCapModal, setShowAnnualCapModal] = useState(false);
   const [capYearInput, setCapYearInput] = useState(procurement.activeFiscalYear);
+  const [capProjectInput, setCapProjectInput] = useState(DEFAULT_LIBRARY_PROJECT_NAME);
   const [capAmountInput, setCapAmountInput] = useState(315000);
 
   // Add / Edit Fund Modal
@@ -177,10 +193,12 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   const [editingFund, setEditingFund] = useState<FiscalFundBudget | null>(null);
   const [fundCode, setFundCode] = useState('');
   const [fundName, setFundName] = useState('');
-  const [fundCategory, setFundCategory] = useState<FiscalFundBudget['category']>('จัดซื้อหนังสือใหม่');
+  const [fundCategory, setFundCategory] = useState<FiscalFundBudget['category']>(DEFAULT_LIBRARY_PROJECT_NAME);
+  const [isCustomFundName, setIsCustomFundName] = useState(false);
   const [fundAllocated, setFundAllocated] = useState(50000);
   const [fundNotes, setFundNotes] = useState('');
   const [showAuditDocsTable, setShowAuditDocsTable] = useState(true);
+  const [selectedProjectFilter, setSelectedProjectFilter] = useState<string>(DEFAULT_LIBRARY_PROJECT_NAME);
 
   // Quick Upload Modal (for attaching receipt image to PO/GR or slip to PV)
   const [attachTarget, setAttachTarget] = useState<{
@@ -190,6 +208,9 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     existing?: UploadedFileMeta;
   } | null>(null);
   const [attachDraft, setAttachDraft] = useState<UploadedFileMeta | null>(null);
+  const [isCompressingProof, setIsCompressingProof] = useState(false);
+  const [isUploadingProof, setIsUploadingProof] = useState(false);
+  const [isPrintingReceipt, setIsPrintingReceipt] = useState(false);
 
   // Delete Confirmation Modal
   const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<{
@@ -253,19 +274,58 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
 
   const fiscalYears = useMemo(() => {
     const capKeys = Object.keys(procurement.annualBudgetCaps || {});
-    const set = new Set<string>(['2568', '2569', '2570', ...capKeys, ...procurement.funds.map(f => f.fiscalYear)]);
+    const projCapKeys = Object.keys(procurement.projectAnnualBudgetCaps || {});
+    const set = new Set<string>([
+      '2568',
+      '2569',
+      '2570',
+      ...capKeys,
+      ...projCapKeys,
+      ...procurement.funds.map(f => f.fiscalYear)
+    ]);
     return Array.from(set).sort();
-  }, [procurement.funds, procurement.annualBudgetCaps]);
+  }, [procurement.funds, procurement.annualBudgetCaps, procurement.projectAnnualBudgetCaps]);
 
-  const fyFunds = useMemo(
+  const projectOptions = useMemo(() => {
+    const base =
+      masterSettings.budgetCategories?.length > 0
+        ? masterSettings.budgetCategories
+        : SCHOOL_PLAN_PROJECT_NAMES_2569_2571;
+    const fromFunds = procurement.funds
+      .map(f => normalizeFundProjectCategory(f.category))
+      .filter(Boolean);
+    return Array.from(new Set([DEFAULT_LIBRARY_PROJECT_NAME, ...base, ...fromFunds]));
+  }, [masterSettings.budgetCategories, procurement.funds]);
+
+  const libraryExpenseOptions = useMemo(() => {
+    const configured =
+      masterSettings.expenseCategories?.length > 0
+        ? masterSettings.expenseCategories
+        : [...EXPENSE_CATEGORIES];
+    return Array.from(new Set(configured.map(c => c.trim()).filter(Boolean)));
+  }, [masterSettings.expenseCategories]);
+
+  const allFyFunds = useMemo(
     () => procurement.funds.filter(f => f.fiscalYear === procurement.activeFiscalYear),
     [procurement.funds, procurement.activeFiscalYear]
   );
+
+  const fyFunds = useMemo(
+    () =>
+      allFyFunds.filter(f => {
+        if (selectedProjectFilter === 'all') return true;
+        return normalizeFundProjectCategory(f.category) === selectedProjectFilter;
+      }),
+    [allFyFunds, selectedProjectFilter]
+  );
+
+  const matchingFundIdSet = useMemo(() => new Set(fyFunds.map(f => f.id)), [fyFunds]);
 
   const fyPos = useMemo(
     () =>
       procurement.purchaseOrders.filter(po => {
         if (po.fiscalYear !== procurement.activeFiscalYear) return false;
+        if (selectedProjectFilter !== 'all' && !matchingFundIdSet.has(po.fundId)) return false;
         if (statusFilter !== 'all' && po.status !== statusFilter) return false;
         if (searchQuery.trim()) {
           const q = searchQuery.trim().toLowerCase();
@@ -278,14 +338,17 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         }
         return true;
       }),
-    [procurement.purchaseOrders, procurement.activeFiscalYear, statusFilter, searchQuery]
+    [procurement.purchaseOrders, procurement.activeFiscalYear, selectedProjectFilter, matchingFundIdSet, statusFilter, searchQuery]
   );
 
   const fundSummary = useMemo(() => {
     const allocated = fyFunds.reduce((s, f) => s + f.allocatedAmount, 0);
     const committed = fyFunds.reduce((s, f) => s + f.committedAmount, 0);
     const spent = fyFunds.reduce((s, f) => s + f.spentAmount, 0);
-    const annualCap = procurement.annualBudgetCaps?.[procurement.activeFiscalYear] ?? allocated;
+    const annualCap =
+      selectedProjectFilter === 'all'
+        ? getTotalAnnualBudgetCapForYear(procurement, procurement.activeFiscalYear)
+        : getProjectAnnualBudgetCap(procurement, procurement.activeFiscalYear, selectedProjectFilter);
     return {
       annualCap,
       allocated,
@@ -294,24 +357,63 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       spent,
       remaining: Math.max(0, allocated - committed - spent)
     };
-  }, [fyFunds, procurement.annualBudgetCaps, procurement.activeFiscalYear]);
+  }, [
+    fyFunds,
+    procurement,
+    selectedProjectFilter
+  ]);
 
   const substituteReceipts = useMemo(
     () => procurement.substituteReceipts || [],
     [procurement.substituteReceipts]
   );
 
-  const fySubstituteReceipts = useMemo(
-    () => substituteReceipts.filter(sr => sr.fiscalYear === procurement.activeFiscalYear),
-    [substituteReceipts, procurement.activeFiscalYear]
-  );
-
   const pipelinePos = useMemo(
     () =>
       procurement.purchaseOrders.filter(
-        po => po.fiscalYear === procurement.activeFiscalYear && po.status !== 'cancelled'
+        po =>
+          po.fiscalYear === procurement.activeFiscalYear &&
+          po.status !== 'cancelled' &&
+          (selectedProjectFilter === 'all' || matchingFundIdSet.has(po.fundId))
       ),
-    [procurement.purchaseOrders, procurement.activeFiscalYear]
+    [procurement.purchaseOrders, procurement.activeFiscalYear, selectedProjectFilter, matchingFundIdSet]
+  );
+
+  const matchingPoIdSet = useMemo(() => new Set(pipelinePos.map(po => po.id)), [pipelinePos]);
+
+  const fySubstituteReceipts = useMemo(
+    () =>
+      substituteReceipts.filter(sr => {
+        if (sr.fiscalYear !== procurement.activeFiscalYear) return false;
+        if (selectedProjectFilter === 'all') return true;
+        if (!sr.poId) return selectedProjectFilter === DEFAULT_LIBRARY_PROJECT_NAME;
+        return matchingPoIdSet.has(sr.poId);
+      }),
+    [substituteReceipts, procurement.activeFiscalYear, selectedProjectFilter, matchingPoIdSet]
+  );
+
+  const fyGoodsReceipts = useMemo(
+    () =>
+      selectedProjectFilter === 'all'
+        ? procurement.goodsReceipts
+        : procurement.goodsReceipts.filter(gr => matchingPoIdSet.has(gr.poId)),
+    [procurement.goodsReceipts, selectedProjectFilter, matchingPoIdSet]
+  );
+
+  const fyVendorInvoices = useMemo(
+    () =>
+      selectedProjectFilter === 'all'
+        ? procurement.vendorInvoices
+        : procurement.vendorInvoices.filter(inv => matchingPoIdSet.has(inv.poId)),
+    [procurement.vendorInvoices, selectedProjectFilter, matchingPoIdSet]
+  );
+
+  const fyPaymentVouchers = useMemo(
+    () =>
+      selectedProjectFilter === 'all'
+        ? procurement.paymentVouchers
+        : procurement.paymentVouchers.filter(pv => matchingPoIdSet.has(pv.poId)),
+    [procurement.paymentVouchers, selectedProjectFilter, matchingPoIdSet]
   );
 
   const findSubstituteReceiptForPo = (po: PurchaseOrder): SubstituteReceipt | undefined => {
@@ -331,58 +433,80 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   const poPagination = useTablePagination(fyPos, 10);
   const pipelinePagination = useTablePagination(pipelinePos, 10);
   const subReceiptPagination = useTablePagination(fySubstituteReceipts, 10);
-  const grPagination = useTablePagination(procurement.goodsReceipts, 10);
-  const invPagination = useTablePagination(procurement.vendorInvoices, 10);
-  const pvPagination = useTablePagination(procurement.paymentVouchers, 10);
+  const grPagination = useTablePagination(fyGoodsReceipts, 10);
+  const invPagination = useTablePagination(fyVendorInvoices, 10);
+  const pvPagination = useTablePagination(fyPaymentVouchers, 10);
   const reportPoPagination = useTablePagination(fyPos, 10);
 
-  const validateAndReadFile = (file: File, onLoaded: (meta: UploadedFileMeta) => void) => {
-    const resolvedMime = resolveProofFileMimeType(file);
-    if (!resolvedMime) {
-      onNotify('รองรับเฉพาะไฟล์ภาพ (JPG, PNG, WEBP) หรือไฟล์เอกสาร PDF เท่านั้น');
-      return;
-    }
-    if (file.size > MAX_PROOF_FILE_SIZE_BYTES) {
-      onNotify('ขนาดไฟล์ต้องไม่เกิน 10 MB');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
+  const validateAndReadFile = async (
+    file: File,
+    kind: 'slip' | 'receipt',
+    onLoaded: (meta: UploadedFileMeta) => void
+  ) => {
+    setIsCompressingProof(true);
+    try {
+      const prepared = await prepareAcquisitionProofFile(file, kind);
       onLoaded({
-        fileName: file.name,
-        mimeType: resolvedMime,
-        dataUrl: normalizeDataUrlForMime(String(reader.result || ''), resolvedMime)
+        fileName: prepared.fileName,
+        mimeType: prepared.mimeType,
+        dataUrl: prepared.previewUrl,
+        sizeBytes: prepared.compressedSizeBytes,
+        prepared,
       });
-    };
-    reader.readAsDataURL(file);
+      if (!prepared.isPdf) {
+        onNotify(
+          `บีบอัดภาพ ${prepared.fileName} เรียบร้อย (${formatFileSizeKb(prepared.originalSizeBytes)} → ${formatFileSizeKb(prepared.compressedSizeBytes)})`
+        );
+      }
+    } catch (err: any) {
+      onNotify(err?.message || 'ไม่สามารถอ่านหรือบีบอัดไฟล์ได้');
+    } finally {
+      setIsCompressingProof(false);
+    }
   };
 
   const getReceiptMetaForPo = (po: PurchaseOrder): UploadedFileMeta | null => {
-    if (po.receiptImageDataUrl) {
+    const poRef = po.receiptStoragePath || po.receiptImageDataUrl;
+    if (poRef) {
       const fileName = po.receiptImageName || `ใบเสร็จสินค้า_${po.poNumber}`;
       const inferredMime =
         po.receiptImageMimeType ||
-        (po.receiptImageDataUrl.startsWith('data:application/pdf') || fileName.toLowerCase().endsWith('.pdf')
+        (poRef.startsWith('data:application/pdf') ||
+        poRef.toLowerCase().endsWith('.pdf') ||
+        fileName.toLowerCase().endsWith('.pdf')
           ? 'application/pdf'
-          : 'image/png');
+          : poRef.toLowerCase().endsWith('.webp')
+            ? 'image/webp'
+            : 'image/png');
       return {
         fileName,
         mimeType: inferredMime,
-        dataUrl: normalizeDataUrlForMime(po.receiptImageDataUrl, inferredMime)
+        dataUrl: isProofStoragePath(poRef) ? poRef : normalizeDataUrlForMime(poRef, inferredMime),
+        storagePath: po.receiptStoragePath || (isProofStoragePath(poRef) ? poRef : undefined),
+        sizeBytes: po.receiptFileSizeBytes,
       };
     }
-    const gr = procurement.goodsReceipts.find(g => g.poId === po.id && g.receiptImageDataUrl);
-    if (gr?.receiptImageDataUrl) {
+    const gr = procurement.goodsReceipts.find(
+      g => g.poId === po.id && (g.receiptStoragePath || g.receiptImageDataUrl)
+    );
+    const grRef = gr?.receiptStoragePath || gr?.receiptImageDataUrl;
+    if (gr && grRef) {
       const fileName = gr.receiptImageName || `ใบเสร็จสินค้า_${gr.receiptNo}`;
       const inferredMime =
         gr.receiptImageMimeType ||
-        (gr.receiptImageDataUrl.startsWith('data:application/pdf') || fileName.toLowerCase().endsWith('.pdf')
+        (grRef.startsWith('data:application/pdf') ||
+        grRef.toLowerCase().endsWith('.pdf') ||
+        fileName.toLowerCase().endsWith('.pdf')
           ? 'application/pdf'
-          : 'image/png');
+          : grRef.toLowerCase().endsWith('.webp')
+            ? 'image/webp'
+            : 'image/png');
       return {
         fileName,
         mimeType: inferredMime,
-        dataUrl: normalizeDataUrlForMime(gr.receiptImageDataUrl, inferredMime)
+        dataUrl: isProofStoragePath(grRef) ? grRef : normalizeDataUrlForMime(grRef, inferredMime),
+        storagePath: gr.receiptStoragePath || (isProofStoragePath(grRef) ? grRef : undefined),
+        sizeBytes: gr.receiptFileSizeBytes,
       };
     }
     return null;
@@ -397,10 +521,12 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   };
 
   const handleOpenAnnualCapModal = () => {
+    const initialProj =
+      selectedProjectFilter !== 'all' ? selectedProjectFilter : DEFAULT_LIBRARY_PROJECT_NAME;
     setCapYearInput(procurement.activeFiscalYear);
+    setCapProjectInput(initialProj);
     setCapAmountInput(
-      procurement.annualBudgetCaps?.[procurement.activeFiscalYear] ??
-        (fyFunds.reduce((s, f) => s + f.allocatedAmount, 0) || 300000)
+      getProjectAnnualBudgetCap(procurement, procurement.activeFiscalYear, initialProj)
     );
     setShowAnnualCapModal(true);
   };
@@ -412,24 +538,39 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       onNotify('กรุณาระบุปีงบประมาณ พ.ศ. เป็นตัวเลข 4 หลัก เช่น 2569');
       return;
     }
-    onSaveAnnualBudgetCap(cleanYear, Math.max(0, Number(capAmountInput || 0)));
+    const cleanProject = normalizeFundProjectCategory(capProjectInput);
+    const cleanAmount = Math.max(0, Number(capAmountInput || 0));
+    onSaveAnnualBudgetCap(cleanYear, cleanProject, cleanAmount);
+    if (selectedProjectFilter !== 'all' && selectedProjectFilter !== cleanProject) {
+      setSelectedProjectFilter(cleanProject);
+    }
     setShowAnnualCapModal(false);
-    onNotify(`บันทึกงบประมาณประจำปี พ.ศ. ${cleanYear} จำนวน ฿${formatThb(capAmountInput)} เรียบร้อย`);
+    onNotify(
+      `บันทึกเพดานงบประมาณประจำปี พ.ศ. ${cleanYear} (${cleanProject}) จำนวน ฿${formatThb(cleanAmount)} เรียบร้อย`
+    );
   };
 
   const openFundModal = (fund?: FiscalFundBudget) => {
     if (fund) {
+      const resolvedProj = normalizeFundProjectCategory(fund.category);
       setEditingFund(fund);
       setFundCode(fund.code);
       setFundName(fund.name);
-      setFundCategory(fund.category);
+      setFundCategory(resolvedProj);
+      setIsCustomFundName(
+        resolvedProj !== DEFAULT_LIBRARY_PROJECT_NAME || !libraryExpenseOptions.includes(fund.name)
+      );
       setFundAllocated(fund.allocatedAmount);
       setFundNotes(fund.notes || '');
     } else {
+      const defaultProj =
+        selectedProjectFilter !== 'all' ? selectedProjectFilter : DEFAULT_LIBRARY_PROJECT_NAME;
+      const isLibraryProj = defaultProj === DEFAULT_LIBRARY_PROJECT_NAME;
       setEditingFund(null);
-      setFundCode(`BGT-${procurement.activeFiscalYear}-${String(fyFunds.length + 1).padStart(2, '0')}`);
-      setFundName('');
-      setFundCategory(masterSettings.budgetCategories[0] || 'จัดซื้อหนังสือใหม่');
+      setFundCode(`BGT-${procurement.activeFiscalYear}-${String(allFyFunds.length + 1).padStart(2, '0')}`);
+      setFundCategory(defaultProj);
+      setFundName(isLibraryProj ? libraryExpenseOptions[0] || '' : '');
+      setIsCustomFundName(!isLibraryProj);
       setFundAllocated(50000);
       setFundNotes('');
     }
@@ -439,7 +580,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   const handleSaveFundSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!fundCode.trim() || !fundName.trim()) {
-      onNotify('กรุณาระบุรหัสและชื่อหมวดงบประมาณ');
+      onNotify('กรุณาระบุรหัสงบประมาณและชื่อหมวดงบประมาณ/ประเภทค่าใช้จ่าย');
       return;
     }
     const nextFund: FiscalFundBudget = {
@@ -447,7 +588,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       fiscalYear: editingFund?.fiscalYear || procurement.activeFiscalYear,
       code: fundCode.trim(),
       name: fundName.trim(),
-      category: fundCategory,
+      category: normalizeFundProjectCategory(fundCategory),
       allocatedAmount: Math.max(0, Number(fundAllocated || 0)),
       committedAmount: editingFund?.committedAmount || 0,
       spentAmount: editingFund?.spentAmount || 0,
@@ -455,7 +596,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     };
     onSaveFund(nextFund);
     setShowFundModal(false);
-    onNotify('บันทึกวงเงินหมวดงบประมาณเรียบร้อย');
+    onNotify('บันทึกวงเงินหมวดงบประมาณ/ประเภทค่าใช้จ่ายเรียบร้อย');
   };
 
   const handleUploadPoLogo = (file?: File) => {
@@ -516,7 +657,9 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       setPoNotes(poToEdit.notes || '');
       setPoCreatedBy(poToEdit.createdBy?.trim() || DEFAULT_PO_PURCHASER);
       setPoApproverName(poToEdit.approvedBy?.trim() || DEFAULT_PO_APPROVER);
-      setPoApproveImmediately(poToEdit.status === 'approved' || poToEdit.status === 'received');
+      setPoApproveImmediately(
+        poToEdit.status === 'approved' || poToEdit.status === 'ordered' || poToEdit.status === 'received'
+      );
       setPoItems(poToEdit.items.length > 0 ? poToEdit.items.map(i => ({ ...i })) : [
         { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 350, discountPercent: 10, lineTotal: 315 }
       ]);
@@ -587,10 +730,12 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       const nextStatus: PurchaseOrderStatus =
         editingPo.status === 'received'
           ? 'received'
-          : poApproveImmediately
-          ? 'approved'
+          : editingPo.status === 'ordered'
+          ? 'ordered'
           : editingPo.status === 'cancelled'
           ? 'cancelled'
+          : poApproveImmediately
+          ? 'approved'
           : 'pending_approval';
 
       const updatedPo: PurchaseOrder = {
@@ -610,7 +755,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         notes: poNotes.trim(),
         createdBy: resolvedCreatedBy,
         approvedBy: resolvedApprovedBy,
-        ...(nextStatus === 'approved' && !editingPo.approvedAt
+        ...((nextStatus === 'approved' || nextStatus === 'ordered') && !editingPo.approvedAt
           ? { approvedAt: new Date().toISOString() }
           : {})
       };
@@ -618,12 +763,6 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       setShowPoModal(false);
       setEditingPo(null);
       onNotify(`แก้ไขใบสั่งซื้อ ${updatedPo.poNumber} เรียบร้อยแล้ว`);
-      return;
-    }
-
-    const availableBudget = chosenFund.allocatedAmount - chosenFund.committedAmount - chosenFund.spentAmount;
-    if (poApproveImmediately && netTotal > availableBudget) {
-      onNotify(`งบประมาณคงเหลือในหมวด "${chosenFund.name}" ไม่เพียงพอ (คงเหลือ ${formatThb(availableBudget)} บาท)`);
       return;
     }
 
@@ -657,7 +796,11 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
 
     onCreatePurchaseOrder(newPo);
     setShowPoModal(false);
-    onNotify(`สร้างใบสั่งซื้อ ${poNumber} เรียบร้อย${poApproveImmediately ? ' พร้อมอนุมัติและตัดยอดงบประมาณแล้ว' : ''}`);
+    onNotify(
+      `สร้างใบสั่งซื้อ ${poNumber} เรียบร้อย${
+        poApproveImmediately ? ' (อนุมัติแล้ว รอดำเนินการสั่งซื้อ/ชำระเงินเพื่อตัดยอดงบประมาณ)' : ''
+      }`
+    );
   };
 
   const handleOpenGrModal = (preselectedPo?: PurchaseOrder, grToEdit?: GoodsReceipt) => {
@@ -669,12 +812,17 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       setGrCondition(grToEdit.condition);
       setGrQty(grToEdit.totalQtyReceived);
       setGrSummary(grToEdit.itemsSummary);
+      const existingGrRef = grToEdit.receiptStoragePath || grToEdit.receiptImageDataUrl;
       setGrReceiptFile(
-        grToEdit.receiptImageDataUrl
+        existingGrRef
           ? {
-              fileName: grToEdit.receiptImageName || `${grToEdit.receiptNo}.png`,
-              mimeType: grToEdit.receiptImageMimeType || 'image/png',
-              dataUrl: grToEdit.receiptImageDataUrl
+              fileName: grToEdit.receiptImageName || `${grToEdit.receiptNo}.webp`,
+              mimeType:
+                grToEdit.receiptImageMimeType ||
+                (existingGrRef.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/webp'),
+              dataUrl: existingGrRef,
+              storagePath: grToEdit.receiptStoragePath,
+              sizeBytes: grToEdit.receiptFileSizeBytes,
             }
           : null
       );
@@ -683,7 +831,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     }
 
     setEditingGr(null);
-    const eligiblePos = procurement.purchaseOrders.filter(p => p.status === 'approved' || p.status === 'received');
+    const eligiblePos = procurement.purchaseOrders.filter(p => p.status === 'ordered' || p.status === 'received');
     const targetPo = preselectedPo || eligiblePos[0];
     setGrPoId(targetPo?.id || '');
     setGrDeliveryNoteNo('');
@@ -698,60 +846,77 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     setShowGrModal(true);
   };
 
-  const handleSaveGr = (e: React.FormEvent) => {
+  const handleSaveGr = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploadingProof || isCompressingProof) return;
     const targetPo = procurement.purchaseOrders.find(p => p.id === grPoId);
     if (!targetPo || !grDeliveryNoteNo.trim()) {
       onNotify('กรุณาเลือกใบสั่งซื้อและกรอกเลขที่ใบส่งของ');
       return;
     }
 
-    if (editingGr) {
-      const updatedGr: GoodsReceipt = {
-        ...editingGr,
+    setIsUploadingProof(true);
+    try {
+      let resolvedReceipt: UploadedFileMeta | null = grReceiptFile;
+      if (grReceiptFile?.prepared) {
+        resolvedReceipt = await uploadPreparedAcquisitionProof(grReceiptFile.prepared, currentOperator);
+      }
+
+      if (editingGr) {
+        const updatedGr: GoodsReceipt = {
+          ...editingGr,
+          poId: targetPo.id,
+          poNumber: targetPo.poNumber,
+          deliveryNoteNo: grDeliveryNoteNo.trim(),
+          vendorName: targetPo.vendorName,
+          receivedDate: grDate,
+          totalQtyReceived: Math.max(1, Number(grQty || 1)),
+          condition: grCondition,
+          itemsSummary: grSummary.trim() || `ตรวจรับตาม ${targetPo.poNumber}`,
+          receiptImageName: resolvedReceipt?.fileName,
+          receiptImageMimeType: resolvedReceipt?.mimeType,
+          receiptImageDataUrl: resolvedReceipt?.storagePath || resolvedReceipt?.dataUrl,
+          receiptStoragePath: resolvedReceipt?.storagePath,
+          receiptFileSizeBytes: resolvedReceipt?.sizeBytes,
+        };
+        onUpdateGoodsReceipt(updatedGr, grCondition === 'complete');
+        setShowGrModal(false);
+        setEditingGr(null);
+        onNotify(`แก้ไขรายการใบตรวจรับ ${updatedGr.receiptNo} เรียบร้อยแล้ว`);
+        return;
+      }
+
+      const receiptNo = nextRunningNumber(
+        'GR',
+        procurement.goodsReceipts.map(g => g.receiptNo),
+        procurement.activeFiscalYear
+      );
+      const gr: GoodsReceipt = {
+        id: `gr_${Date.now()}`,
+        receiptNo,
         poId: targetPo.id,
         poNumber: targetPo.poNumber,
         deliveryNoteNo: grDeliveryNoteNo.trim(),
         vendorName: targetPo.vendorName,
         receivedDate: grDate,
+        receivedBy: currentOperator,
         totalQtyReceived: Math.max(1, Number(grQty || 1)),
         condition: grCondition,
         itemsSummary: grSummary.trim() || `ตรวจรับตาม ${targetPo.poNumber}`,
-        receiptImageName: grReceiptFile?.fileName,
-        receiptImageMimeType: grReceiptFile?.mimeType,
-        receiptImageDataUrl: grReceiptFile?.dataUrl
+        receiptImageName: resolvedReceipt?.fileName,
+        receiptImageMimeType: resolvedReceipt?.mimeType,
+        receiptImageDataUrl: resolvedReceipt?.storagePath || resolvedReceipt?.dataUrl,
+        receiptStoragePath: resolvedReceipt?.storagePath,
+        receiptFileSizeBytes: resolvedReceipt?.sizeBytes,
       };
-      onUpdateGoodsReceipt(updatedGr, grCondition === 'complete');
+      onCreateGoodsReceipt(gr, grCondition === 'complete');
       setShowGrModal(false);
-      setEditingGr(null);
-      onNotify(`แก้ไขรายการใบตรวจรับ ${updatedGr.receiptNo} เรียบร้อยแล้ว`);
-      return;
+      onNotify(`ลงรายการตรวจรับ ${receiptNo} (ใบส่งของ ${gr.deliveryNoteNo}) เรียบร้อย`);
+    } catch (err: any) {
+      onNotify(err?.message || 'อัปโหลดไฟล์ใบเสร็จไม่สำเร็จ');
+    } finally {
+      setIsUploadingProof(false);
     }
-
-    const receiptNo = nextRunningNumber(
-      'GR',
-      procurement.goodsReceipts.map(g => g.receiptNo),
-      procurement.activeFiscalYear
-    );
-    const gr: GoodsReceipt = {
-      id: `gr_${Date.now()}`,
-      receiptNo,
-      poId: targetPo.id,
-      poNumber: targetPo.poNumber,
-      deliveryNoteNo: grDeliveryNoteNo.trim(),
-      vendorName: targetPo.vendorName,
-      receivedDate: grDate,
-      receivedBy: currentOperator,
-      totalQtyReceived: Math.max(1, Number(grQty || 1)),
-      condition: grCondition,
-      itemsSummary: grSummary.trim() || `ตรวจรับตาม ${targetPo.poNumber}`,
-      receiptImageName: grReceiptFile?.fileName,
-      receiptImageMimeType: grReceiptFile?.mimeType,
-      receiptImageDataUrl: grReceiptFile?.dataUrl
-    };
-    onCreateGoodsReceipt(gr, grCondition === 'complete');
-    setShowGrModal(false);
-    onNotify(`ลงรายการตรวจรับ ${receiptNo} (ใบส่งของ ${gr.deliveryNoteNo}) เรียบร้อย`);
   };
 
   const handleOpenInvModal = (preselectedPo?: PurchaseOrder, invToEdit?: VendorInvoice) => {
@@ -768,7 +933,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       return;
     }
     setEditingInv(null);
-    const eligible = procurement.purchaseOrders.filter(p => p.status === 'approved' || p.status === 'received');
+    const eligible = procurement.purchaseOrders.filter(p => p.status === 'ordered' || p.status === 'received');
     const target = preselectedPo || eligible[0];
     const matchingGr = target ? procurement.goodsReceipts.find(g => g.poId === target.id) : undefined;
     setInvPoId(target?.id || '');
@@ -839,12 +1004,17 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       setPvMethod(pvToEdit.method);
       setPvRefNo(pvToEdit.referenceNo);
       setPvNotes(pvToEdit.notes || '');
+      const existingPvRef = pvToEdit.proofStoragePath || pvToEdit.proofDataUrl;
       setPvSlipFile(
-        pvToEdit.proofDataUrl
+        existingPvRef
           ? {
-              fileName: pvToEdit.proofFileName || `${pvToEdit.voucherNo}.png`,
-              mimeType: pvToEdit.proofMimeType || 'image/png',
-              dataUrl: pvToEdit.proofDataUrl
+              fileName: pvToEdit.proofFileName || `${pvToEdit.voucherNo}.webp`,
+              mimeType:
+                pvToEdit.proofMimeType ||
+                (existingPvRef.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/webp'),
+              dataUrl: existingPvRef,
+              storagePath: pvToEdit.proofStoragePath,
+              sizeBytes: pvToEdit.proofFileSizeBytes,
             }
           : null
       );
@@ -863,27 +1033,42 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     setShowPvModal(true);
   };
 
-  const handleSavePv = (e: React.FormEvent) => {
+  const handleSavePv = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploadingProof || isCompressingProof) return;
+
     if (editingPv) {
       if (!pvRefNo.trim()) {
         onNotify('กรุณากรอกเลขที่อ้างอิงสลิป / เลขที่เช็ค');
         return;
       }
-      const updatedPv: PaymentVoucher = {
-        ...editingPv,
-        paymentDate: pvDate,
-        method: pvMethod,
-        referenceNo: pvRefNo.trim(),
-        proofFileName: pvSlipFile?.fileName,
-        proofMimeType: pvSlipFile?.mimeType,
-        proofDataUrl: pvSlipFile?.dataUrl,
-        notes: pvNotes.trim() || undefined
-      };
-      onUpdatePaymentVoucher(updatedPv);
-      setShowPvModal(false);
-      setEditingPv(null);
-      onNotify(`แก้ไขหลักฐานการจ่าย ${updatedPv.voucherNo} เรียบร้อยแล้ว`);
+      setIsUploadingProof(true);
+      try {
+        let resolvedSlip: UploadedFileMeta | null = pvSlipFile;
+        if (pvSlipFile?.prepared) {
+          resolvedSlip = await uploadPreparedAcquisitionProof(pvSlipFile.prepared, currentOperator);
+        }
+        const updatedPv: PaymentVoucher = {
+          ...editingPv,
+          paymentDate: pvDate,
+          method: pvMethod,
+          referenceNo: pvRefNo.trim(),
+          proofFileName: resolvedSlip?.fileName,
+          proofMimeType: resolvedSlip?.mimeType,
+          proofDataUrl: resolvedSlip?.storagePath || resolvedSlip?.dataUrl,
+          proofStoragePath: resolvedSlip?.storagePath,
+          proofFileSizeBytes: resolvedSlip?.sizeBytes,
+          notes: pvNotes.trim() || undefined
+        };
+        onUpdatePaymentVoucher(updatedPv);
+        setShowPvModal(false);
+        setEditingPv(null);
+        onNotify(`แก้ไขหลักฐานการจ่าย ${updatedPv.voucherNo} เรียบร้อยแล้ว`);
+      } catch (err: any) {
+        onNotify(err?.message || 'อัปโหลดสลิปไม่สำเร็จ');
+      } finally {
+        setIsUploadingProof(false);
+      }
       return;
     }
 
@@ -892,32 +1077,46 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       onNotify('กรุณาเลือกใบแจ้งหนี้ที่ยังไม่ชำระและกรอกเลขที่อ้างอิงการโอน/เช็ค');
       return;
     }
-    const voucherNo = nextRunningNumber(
-      'PV',
-      procurement.paymentVouchers.map(v => v.voucherNo),
-      procurement.activeFiscalYear
-    );
-    const pv: PaymentVoucher = {
-      id: `pv_${Date.now()}`,
-      voucherNo,
-      invoiceId: inv.id,
-      invoiceNo: inv.invoiceNo,
-      poId: inv.poId,
-      poNumber: inv.poNumber,
-      vendorName: inv.vendorName,
-      paymentDate: pvDate,
-      method: pvMethod,
-      referenceNo: pvRefNo.trim(),
-      amount: inv.netAmount,
-      paidBy: currentOperator,
-      proofFileName: pvSlipFile?.fileName,
-      proofMimeType: pvSlipFile?.mimeType,
-      proofDataUrl: pvSlipFile?.dataUrl,
-      notes: pvNotes.trim() || undefined
-    };
-    onCreatePaymentVoucher(pv);
-    setShowPvModal(false);
-    onNotify(`บันทึกหลักฐานการจ่าย ${voucherNo} พร้อมตัดจ่ายงบประมาณและลงรายจ่ายอัตโนมัติเรียบร้อย`);
+
+    setIsUploadingProof(true);
+    try {
+      let resolvedSlip: UploadedFileMeta | null = pvSlipFile;
+      if (pvSlipFile?.prepared) {
+        resolvedSlip = await uploadPreparedAcquisitionProof(pvSlipFile.prepared, currentOperator);
+      }
+      const voucherNo = nextRunningNumber(
+        'PV',
+        procurement.paymentVouchers.map(v => v.voucherNo),
+        procurement.activeFiscalYear
+      );
+      const pv: PaymentVoucher = {
+        id: `pv_${Date.now()}`,
+        voucherNo,
+        invoiceId: inv.id,
+        invoiceNo: inv.invoiceNo,
+        poId: inv.poId,
+        poNumber: inv.poNumber,
+        vendorName: inv.vendorName,
+        paymentDate: pvDate,
+        method: pvMethod,
+        referenceNo: pvRefNo.trim(),
+        amount: inv.netAmount,
+        paidBy: currentOperator,
+        proofFileName: resolvedSlip?.fileName,
+        proofMimeType: resolvedSlip?.mimeType,
+        proofDataUrl: resolvedSlip?.storagePath || resolvedSlip?.dataUrl,
+        proofStoragePath: resolvedSlip?.storagePath,
+        proofFileSizeBytes: resolvedSlip?.sizeBytes,
+        notes: pvNotes.trim() || undefined
+      };
+      onCreatePaymentVoucher(pv);
+      setShowPvModal(false);
+      onNotify(`บันทึกหลักฐานการจ่าย ${voucherNo} พร้อมตัดจ่ายงบประมาณและลงรายจ่ายอัตโนมัติเรียบร้อย`);
+    } catch (err: any) {
+      onNotify(err?.message || 'อัปโหลดสลิปไม่สำเร็จ');
+    } finally {
+      setIsUploadingProof(false);
+    }
   };
 
   const handleExportAcquisitionExcel = (format: 'xlsx' | 'csv') => {
@@ -960,15 +1159,31 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
 
   const renderInlineFilePreview = (file: UploadedFileMeta) => {
     const isPdf = isPdfProofFile(file);
+    const isStoredPath = isProofStoragePath(file.storagePath || file.dataUrl);
     return (
       <div className="mt-2 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 p-2">
-        <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 mb-1.5 px-1">
-          <span className="font-medium truncate max-w-[260px]">{file.fileName}</span>
-          <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
-            {isPdf ? 'PDF พร้อมดูตัวอย่าง' : 'พร้อมดูตัวอย่าง'}
+        <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300 mb-1.5 px-1 gap-2">
+          <span className="font-medium truncate max-w-[230px]">{file.fileName}</span>
+          <span className="text-emerald-700 dark:text-emerald-300 font-semibold whitespace-nowrap">
+            {file.prepared && !isPdf
+              ? `${formatFileSizeKb(file.prepared.originalSizeBytes)} → ${formatFileSizeKb(file.prepared.compressedSizeBytes)} (WebP)`
+              : file.sizeBytes
+                ? `${formatFileSizeKb(file.sizeBytes)} · ${isPdf ? 'PDF' : 'WebP'}`
+                : isPdf
+                  ? 'PDF พร้อมดูตัวอย่าง'
+                  : 'พร้อมดูตัวอย่าง'}
           </span>
         </div>
-        {isPdf ? (
+        {isStoredPath ? (
+          <SignedProofViewer
+            pathOrUrl={file.storagePath || file.dataUrl}
+            fileName={file.fileName}
+            mimeType={file.mimeType}
+            operatorName={currentOperator}
+            imageClassName="max-h-48 mx-auto object-contain rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900"
+            pdfClassName="w-full h-56 rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900"
+          />
+        ) : isPdf ? (
           <PdfBlobFrame
             dataUrl={file.dataUrl}
             fileName={file.fileName}
@@ -987,7 +1202,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
     <>
       <div className={`space-y-6 ${hasPrintModalOpen ? 'print:hidden' : ''}`}>
         {/* Top Toolbar */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex flex-col gap-3">
           <div>
             <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
               {mode === 'acq_po' && 'จัดซื้อและใบสั่งซื้อ (Purchase Orders)'}
@@ -998,11 +1213,11 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
               {mode === 'fin_budgets'
                 ? 'ทะเบียนคุมวงเงินงบประมาณประจำปีตามมาตรฐานระบบการเงิน ตรวจสอบยอดจัดสรร ผูกพัน เบิกจ่ายจริง และคงเหลือสุทธิรายหมวด'
-                : 'จัดการใบสั่งซื้อ อนุมัติ/ตัดยอด และออกบิลเงินสด / ใบเสร็จรับเงินกรณีร้านค้าไม่มีใบเสร็จ'}
+                : 'จัดการใบสั่งซื้อ อนุมัติ ดำเนินการสั่งซื้อ/ชำระเงิน (ตัดยอด) ตรวจรับ/ออกใบเสร็จ และออกบิลเงินสดกรณีร้านค้าไม่มีใบเสร็จ'}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-lg px-3 py-1.5">
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">ปีงบประมาณ</span>
               <select
@@ -1012,6 +1227,23 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
               >
                 {fiscalYears.map(fy => (
                   <option key={fy} value={fy}>พ.ศ. {fy}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-lg px-3 py-1.5 max-w-[320px]">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">โครงการ</span>
+              <select
+                value={selectedProjectFilter}
+                onChange={(e) => setSelectedProjectFilter(e.target.value)}
+                title={selectedProjectFilter === 'all' ? 'ทุกโครงการ' : selectedProjectFilter}
+                className="text-xs font-bold text-slate-900 dark:text-slate-100 bg-transparent focus:outline-none cursor-pointer truncate max-w-[230px]"
+              >
+                <option value="all">ทุกโครงการ</option>
+                {projectOptions.map(proj => (
+                  <option key={proj} value={proj}>
+                    {proj}
+                  </option>
                 ))}
               </select>
             </div>
@@ -1034,7 +1266,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Plus className="w-4 h-4" />
-                <span>เพิ่มหมวดงบประมาณ</span>
+                <span>เพิ่มหมวดงบประมาณ / ประเภทค่าใช้จ่าย</span>
               </button>
             )}
 
@@ -1104,12 +1336,14 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         {/* KPI Strip (Single Elevation Hairline Cards) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">เพดานงบประจำปี {procurement.activeFiscalYear}</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                เพดานงบประจำปี {procurement.activeFiscalYear}
+              </span>
               <button
                 type="button"
                 onClick={handleOpenAnnualCapModal}
-                className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer shrink-0"
               >
                 ปรับตั้งค่า
               </button>
@@ -1117,8 +1351,8 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
             <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
               ฿{formatThb(fundSummary.annualCap)}
             </div>
-            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              จัดสรรแล้ว ฿{formatThb(fundSummary.allocated)} ({fyFunds.length} หมวด)
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate" title={selectedProjectFilter === 'all' ? 'รวมทุกโครงการ' : selectedProjectFilter}>
+              {selectedProjectFilter === 'all' ? 'รวมทุกโครงการ' : selectedProjectFilter} · จัดสรรแล้ว ฿{formatThb(fundSummary.allocated)} ({fyFunds.length} หมวด)
             </div>
           </div>
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4">
@@ -1126,7 +1360,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
             <div className="mt-1.5 text-2xl font-bold text-indigo-700 dark:text-indigo-300 font-mono tabular-nums">
               ฿{formatThb(fundSummary.committed)}
             </div>
-            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">ตัดยอดอัตโนมัติเมื่ออนุมัติ PO</div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">ตัดยอดเมื่อดำเนินการสั่งซื้อ/ชำระเงิน</div>
           </div>
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4">
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">เบิกจ่ายจริงแล้ว (Paid)</div>
@@ -1152,6 +1386,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
             <BudgetControlRegister
               fiscalYear={procurement.activeFiscalYear}
               annualCap={fundSummary.annualCap}
+              projectLabel={selectedProjectFilter === 'all' ? 'รวมทุกโครงการ' : selectedProjectFilter}
               funds={fyFunds}
               purchaseOrders={procurement.purchaseOrders}
               paymentVouchers={procurement.paymentVouchers}
@@ -1214,7 +1449,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                           <th className="py-3 px-4">ใบสั่งซื้อ (PO)</th>
-                          <th className="py-3 px-4">หมวดหมู่ / รายการงบประมาณ</th>
+                          <th className="py-3 px-4">ประเภทโครงการ / รายการงบประมาณ</th>
                           <th className="py-3 px-4">ผู้ขาย</th>
                           <th className="py-3 px-4 text-right">มูลค่าสุทธิ (฿)</th>
                           <th className="py-3 px-4">ใบส่งของ / ใบเสร็จสินค้า</th>
@@ -1295,7 +1530,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                   {pv ? (
                                     <div className="space-y-0.5">
                                       <span className="text-indigo-700 dark:text-indigo-300 font-semibold block">{pv.voucherNo}</span>
-                                      {pv.proofDataUrl && (
+                                      {(pv.proofStoragePath || pv.proofDataUrl) && (
                                         <button
                                           type="button"
                                           onClick={() => setPreviewProof(pv)}
@@ -1355,7 +1590,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 />
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {(['all', 'pending_approval', 'approved', 'received', 'cancelled'] as const).map(st => (
+                {(['all', 'pending_approval', 'approved', 'ordered', 'received', 'cancelled'] as const).map(st => (
                   <button
                     key={st}
                     type="button"
@@ -1431,19 +1666,37 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                               </span>
                               {linkedPv ? (
                                 <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">{linkedPv.voucherNo}</div>
-                              ) : (po.status === 'approved' || po.status === 'received') && po.approvedBy ? (
+                              ) : (po.status === 'approved' || po.status === 'ordered' || po.status === 'received') && po.approvedBy ? (
                                 <div className="text-[10px] text-slate-400 mt-0.5">โดย {po.approvedBy}</div>
                               ) : null}
                             </td>
                               <td className="py-3.5 px-4 align-top text-right">
-                                <div className="inline-flex items-center gap-1.5">
+                                <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                                   {(po.status === 'draft' || po.status === 'pending_approval') && (
                                     <button
                                       type="button"
                                       onClick={() => onUpdatePoStatus(po.id, 'approved')}
+                                      className="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      อนุมัติ
+                                    </button>
+                                  )}
+                                  {po.status === 'approved' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onUpdatePoStatus(po.id, 'ordered')}
+                                      className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
+                                    >
+                                      ดำเนินการสั่งซื้อ/ชำระเงิน
+                                    </button>
+                                  )}
+                                  {(po.status === 'ordered' || (po.status === 'received' && !linkedPv)) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setQuickReceivePayPo(po)}
                                       className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap shrink-0"
                                     >
-                                      อนุมัติ/ตัดยอด
+                                      ตรวจรับ/ออกใบเสร็จ
                                     </button>
                                   )}
                                   <button
@@ -1649,6 +1902,8 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                     </div>
                                   ) : po.status === 'pending_approval' || po.status === 'draft' ? (
                                     <span className="text-amber-700 dark:text-amber-300 font-medium">รออนุมัติ PO</span>
+                                  ) : po.status === 'approved' ? (
+                                    <span className="text-sky-700 dark:text-sky-300 font-medium">อนุมัติแล้ว (รอสั่งซื้อ/ตัดยอด)</span>
                                   ) : (
                                     <span className="text-slate-500 dark:text-slate-400">รอตรวจรับ</span>
                                   )}
@@ -1678,18 +1933,27 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                       <button
                                         type="button"
                                         onClick={() => onUpdatePoStatus(po.id, 'approved')}
-                                        className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                                        className="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
                                       >
-                                        อนุมัติ/ตัดยอด
+                                        อนุมัติ
                                       </button>
                                     )}
-                                    {(po.status === 'approved' || (po.status === 'received' && !pv)) && (
+                                    {po.status === 'approved' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onUpdatePoStatus(po.id, 'ordered')}
+                                        className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                                      >
+                                        ดำเนินการสั่งซื้อ/ชำระเงิน
+                                      </button>
+                                    )}
+                                    {(po.status === 'ordered' || (po.status === 'received' && !pv)) && (
                                       <button
                                         type="button"
                                         onClick={() => setQuickReceivePayPo(po)}
                                         className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-md font-semibold text-[11px] cursor-pointer whitespace-nowrap"
                                       >
-                                        {gr ? 'ชำระเงิน / ออกใบเสร็จ' : 'ตรวจรับ & ออกใบเสร็จ'}
+                                        {gr ? 'ชำระเงิน / ออกใบเสร็จ' : 'ตรวจรับ/ออกใบเสร็จ'}
                                       </button>
                                     )}
                                     {!pv && receiptMeta && (
@@ -1736,7 +2000,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                             <FileText className="w-3.5 h-3.5" />
                                           </button>
                                         )}
-                                        {pv.proofDataUrl && (
+                                        {(pv.proofStoragePath || pv.proofDataUrl) && (
                                           <button
                                             type="button"
                                             onClick={() => setPreviewProof(pv)}
@@ -1957,7 +2221,12 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                       {grPagination.paginatedItems.map(gr => {
                         const parentPo = procurement.purchaseOrders.find(p => p.id === gr.poId);
-                        const hasImage = Boolean(gr.receiptImageDataUrl || parentPo?.receiptImageDataUrl);
+                        const hasImage = Boolean(
+                          gr.receiptStoragePath ||
+                            gr.receiptImageDataUrl ||
+                            parentPo?.receiptStoragePath ||
+                            parentPo?.receiptImageDataUrl
+                        );
                         return (
                           <tr key={gr.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/70">
                             <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{gr.receiptNo}</td>
@@ -2017,11 +2286,18 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const existing = gr.receiptImageDataUrl
+                                    const existingGrRef = gr.receiptStoragePath || gr.receiptImageDataUrl;
+                                    const existing = existingGrRef
                                       ? {
-                                          fileName: gr.receiptImageName || `${gr.receiptNo}.png`,
-                                          mimeType: gr.receiptImageMimeType || 'image/png',
-                                          dataUrl: gr.receiptImageDataUrl
+                                          fileName: gr.receiptImageName || `${gr.receiptNo}.webp`,
+                                          mimeType:
+                                            gr.receiptImageMimeType ||
+                                            (existingGrRef.toLowerCase().endsWith('.pdf')
+                                              ? 'application/pdf'
+                                              : 'image/webp'),
+                                          dataUrl: existingGrRef,
+                                          storagePath: gr.receiptStoragePath,
+                                          sizeBytes: gr.receiptFileSizeBytes,
                                         }
                                       : undefined;
                                     setAttachDraft(existing || null);
@@ -2226,7 +2502,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                           </td>
                           <td className="py-3 px-4">
                             <div className="flex flex-wrap items-center gap-2">
-                              {pv.proofDataUrl ? (
+                              {(pv.proofStoragePath || pv.proofDataUrl) ? (
                                 <button
                                   type="button"
                                   onClick={() => setPreviewProof(pv)}
@@ -2240,11 +2516,18 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  const existing = pv.proofDataUrl
+                                  const existingPvRef = pv.proofStoragePath || pv.proofDataUrl;
+                                  const existing = existingPvRef
                                     ? {
-                                        fileName: pv.proofFileName || `${pv.voucherNo}.png`,
-                                        mimeType: pv.proofMimeType || 'image/png',
-                                        dataUrl: pv.proofDataUrl
+                                        fileName: pv.proofFileName || `${pv.voucherNo}.webp`,
+                                        mimeType:
+                                          pv.proofMimeType ||
+                                          (existingPvRef.toLowerCase().endsWith('.pdf')
+                                            ? 'application/pdf'
+                                            : 'image/webp'),
+                                        dataUrl: existingPvRef,
+                                        storagePath: pv.proofStoragePath,
+                                        sizeBytes: pv.proofFileSizeBytes,
                                       }
                                     : undefined;
                                   setAttachDraft(existing || null);
@@ -2257,7 +2540,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                                 }}
                                 className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:underline cursor-pointer whitespace-nowrap"
                               >
-                                {pv.proofDataUrl ? 'เปลี่ยนสลิป' : 'แนบสลิป'}
+                                {(pv.proofStoragePath || pv.proofDataUrl) ? 'เปลี่ยนสลิป' : 'แนบสลิป'}
                               </button>
                             </div>
                           </td>
@@ -2327,7 +2610,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                       <th className="py-3 px-4">รหัสงบประมาณ</th>
-                      <th className="py-3 px-4">หมวดหมู่ / รายการงบประมาณ</th>
+                      <th className="py-3 px-4">ประเภทโครงการ / รายการงบประมาณ</th>
                       <th className="py-3 px-4 text-right">จำนวน PO</th>
                       <th className="py-3 px-4 text-right">วงเงินจัดสรร (฿)</th>
                       <th className="py-3 px-4 text-right">ผูกพัน PO (฿)</th>
@@ -2375,100 +2658,244 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       </div>
 
       {/* MODAL: ANNUAL BUDGET CAP SETUP */}
-      {showAnnualCapModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl">
-            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">ตั้งค่างบประมาณประจำปี (Annual Budget)</h3>
-              <button type="button" onClick={() => setShowAnnualCapModal(false)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
+      {showAnnualCapModal && (() => {
+        const cleanTargetYear = capYearInput.trim();
+        const allocatedForProjectYear = procurement.funds
+          .filter(
+            f =>
+              f.fiscalYear === cleanTargetYear &&
+              normalizeFundProjectCategory(f.category) === normalizeFundProjectCategory(capProjectInput)
+          )
+          .reduce((sum, f) => sum + Number(f.allocatedAmount || 0), 0);
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-lg w-full shadow-xl">
+              <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">ตั้งค่างบประมาณประจำปี (Annual Budget)</h3>
+                <button type="button" onClick={() => setShowAnnualCapModal(false)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <form onSubmit={handleSaveAnnualCapSubmit} className="p-6 space-y-4 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ปีงบประมาณ (พ.ศ.) *</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={4}
+                    value={capYearInput}
+                    onChange={(e) => {
+                      const y = e.target.value;
+                      setCapYearInput(y);
+                      if (/^\d{4}$/.test(y.trim())) {
+                        setCapAmountInput(
+                          getProjectAnnualBudgetCap(procurement, y.trim(), capProjectInput)
+                        );
+                      }
+                    }}
+                    placeholder="เช่น 2569 หรือ 2570"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono font-bold bg-white dark:bg-slate-900"
+                  />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">สามารถระบุปีงบประมาณใหม่เพื่อเปิดวงเงินล่วงหน้าได้</p>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">โครงการ *</label>
+                  <select
+                    value={capProjectInput}
+                    onChange={(e) => {
+                      const nextProj = e.target.value;
+                      setCapProjectInput(nextProj);
+                      setCapAmountInput(
+                        getProjectAnnualBudgetCap(procurement, capYearInput.trim() || procurement.activeFiscalYear, nextProj)
+                      );
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                  >
+                    {projectOptions.map(proj => (
+                      <option key={proj} value={proj}>
+                        {proj}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    กำหนดเพดานงบประมาณประจำปีแยกตามแต่ละโครงการ
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เพดานงบประมาณประจำปีของโครงการ (฿) *</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="100"
+                    required
+                    value={capAmountInput}
+                    onChange={(e) => setCapAmountInput(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold text-base bg-white dark:bg-slate-900"
+                  />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+                    ยอดจัดสรรเข้าหมวดงบของโครงการนี้ในปี พ.ศ. {cleanTargetYear || procurement.activeFiscalYear}:{' '}
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      ฿{formatThb(allocatedForProjectYear)}
+                    </span>
+                  </p>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" onClick={() => setShowAnnualCapModal(false)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
+                    ยกเลิก
+                  </button>
+                  <button type="submit" className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg font-semibold cursor-pointer">
+                    บันทึกงบประจำปี
+                  </button>
+                </div>
+              </form>
             </div>
-            <form onSubmit={handleSaveAnnualCapSubmit} className="p-6 space-y-4 text-xs">
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ปีงบประมาณ (พ.ศ.) *</label>
-                <input
-                  type="text"
-                  required
-                  maxLength={4}
-                  value={capYearInput}
-                  onChange={(e) => {
-                    const y = e.target.value;
-                    setCapYearInput(y);
-                    if (procurement.annualBudgetCaps?.[y] !== undefined) {
-                      setCapAmountInput(procurement.annualBudgetCaps[y]);
-                    }
-                  }}
-                  placeholder="เช่น 2569 หรือ 2570"
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono font-bold"
-                />
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">สามารถระบุปีงบประมาณใหม่เพื่อเปิดวงเงินล่วงหน้าได้</p>
-              </div>
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เพดานงบประมาณรวมทั้งปี (฿) *</label>
-                <input
-                  type="number"
-                  min={0}
-                  step="100"
-                  required
-                  value={capAmountInput}
-                  onChange={(e) => setCapAmountInput(Number(e.target.value))}
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold text-base"
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setShowAnnualCapModal(false)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
-                  ยกเลิก
-                </button>
-                <button type="submit" className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg font-semibold cursor-pointer">
-                  บันทึกงบประจำปี
-                </button>
-              </div>
-            </form>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL: ADD / EDIT FUND BUDGET */}
       {showFundModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-md w-full shadow-xl">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-lg w-full shadow-xl">
             <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                {editingFund ? 'ปรับปรุงวงเงินหมวดงบประมาณ' : `เพิ่มหมวดงบประมาณ (พ.ศ. ${procurement.activeFiscalYear})`}
+                {editingFund
+                  ? 'ปรับปรุงหมวดงบประมาณ / ประเภทค่าใช้จ่าย'
+                  : `เพิ่มหมวดงบประมาณ / ประเภทค่าใช้จ่าย (พ.ศ. ${procurement.activeFiscalYear})`}
               </h3>
               <button type="button" onClick={() => setShowFundModal(false)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
             <form onSubmit={handleSaveFundSubmit} className="p-6 space-y-4 text-xs">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <div className="sm:col-span-4">
                   <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รหัสงบประมาณ *</label>
-                  <input type="text" required value={fundCode} onChange={(e) => setFundCode(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono" />
+                  <input
+                    type="text"
+                    required
+                    value={fundCode}
+                    onChange={(e) => setFundCode(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono bg-white dark:bg-slate-900"
+                  />
                 </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">หมวดหมู่งบประมาณ</label>
-                  <select value={fundCategory} onChange={(e) => setFundCategory(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg">
+                <div className="sm:col-span-8">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">โครงการ *</label>
+                  <select
+                    value={fundCategory}
+                    onChange={(e) => {
+                      const nextProject = e.target.value;
+                      setFundCategory(nextProject);
+                      if (nextProject === DEFAULT_LIBRARY_PROJECT_NAME) {
+                        if (!fundName || !libraryExpenseOptions.includes(fundName)) {
+                          setFundName(libraryExpenseOptions[0] || '');
+                          setIsCustomFundName(false);
+                        }
+                      } else {
+                        setIsCustomFundName(true);
+                        if (libraryExpenseOptions.includes(fundName)) {
+                          setFundName('');
+                        }
+                      }
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  >
                     {Array.from(
                       new Set([
-                        ...masterSettings.budgetCategories,
+                        ...projectOptions,
                         ...(fundCategory ? [fundCategory] : [])
                       ])
-                    ).map(cat => (
-                      <option key={cat} value={cat}>{cat}</option>
+                    ).map(proj => (
+                      <option key={proj} value={proj}>
+                        {proj}
+                      </option>
                     ))}
                   </select>
                 </div>
               </div>
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ชื่อหมวดงบประมาณ *</label>
-                <input type="text" required value={fundName} onChange={(e) => setFundName(e.target.value)} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg" />
+
+              <div className="space-y-2">
+                <label className="block font-semibold text-slate-700 dark:text-slate-200">
+                  ชื่อหมวดงบประมาณ/ประเภทค่าใช้จ่าย *
+                </label>
+                {fundCategory === DEFAULT_LIBRARY_PROJECT_NAME ? (
+                  <>
+                    <select
+                      value={isCustomFundName ? '__custom__' : fundName}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === '__custom__') {
+                          setIsCustomFundName(true);
+                          if (libraryExpenseOptions.includes(fundName)) {
+                            setFundName('');
+                          }
+                        } else {
+                          setIsCustomFundName(false);
+                          setFundName(val);
+                        }
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                    >
+                      {libraryExpenseOptions.map(exp => (
+                        <option key={exp} value={exp}>
+                          {exp}
+                        </option>
+                      ))}
+                      <option value="__custom__">+ ระบุชื่อหมวดงบประมาณ / ประเภทค่าใช้จ่ายเอง...</option>
+                    </select>
+                    {isCustomFundName && (
+                      <input
+                        type="text"
+                        required
+                        value={fundName}
+                        onChange={(e) => setFundName(e.target.value)}
+                        placeholder="ระบุชื่อหมวดงบประมาณ / ประเภทค่าใช้จ่ายเพิ่มเติม"
+                        className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                      />
+                    )}
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ดึงตัวเลือกค่าใช้จ่ายห้องสมุดจากการตั้งค่าหน้างานดูแลระบบ (ประเภทค่าใช้จ่าย)
+                    </p>
+                  </>
+                ) : (
+                  <input
+                    type="text"
+                    required
+                    value={fundName}
+                    onChange={(e) => setFundName(e.target.value)}
+                    placeholder="ระบุชื่อหมวดงบประมาณ หรือประเภทค่าใช้จ่ายของโครงการ"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  />
+                )}
               </div>
+
               <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วงเงินจัดสรรประจำปี (฿) *</label>
-                <input type="number" min={0} step="100" required value={fundAllocated} onChange={(e) => setFundAllocated(Number(e.target.value))} className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold" />
+                <input
+                  type="number"
+                  min={0}
+                  step="100"
+                  required
+                  value={fundAllocated}
+                  onChange={(e) => setFundAllocated(Number(e.target.value))}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold bg-white dark:bg-slate-900"
+                />
               </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">หมายเหตุเพิ่มเติม (ไม่บังคับ)</label>
+                <input
+                  type="text"
+                  value={fundNotes}
+                  onChange={(e) => setFundNotes(e.target.value)}
+                  placeholder="รายละเอียดเพิ่มเติมหรือเงื่อนไขการเบิกจ่าย"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                />
+              </div>
+
               <div className="flex justify-end gap-2 pt-2">
                 <button type="button" onClick={() => setShowFundModal(false)} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
                   ยกเลิก
@@ -2493,15 +2920,29 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
               </button>
             </div>
             <div className="p-6 space-y-4 text-xs">
-              <label className="flex flex-col items-center justify-center gap-2 p-5 border border-dashed border-slate-300 dark:border-slate-600 rounded-xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
-                <Upload className="w-5 h-5 text-slate-500 dark:text-slate-400" />
-                <span>{attachDraft?.fileName || 'เลือกไฟล์ภาพ (JPG, PNG, WEBP) หรือไฟล์ PDF ขนาดไม่เกิน 10MB'}</span>
+              <label className="flex flex-col items-center justify-center gap-2 p-5 border border-dashed border-slate-300 dark:border-slate-600 rounded-xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium text-center">
+                {isCompressingProof ? (
+                  <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
+                ) : (
+                  <Upload className="w-5 h-5 text-slate-500 dark:text-slate-400" />
+                )}
+                <span>
+                  {isCompressingProof
+                    ? 'กำลังบีบอัดรูปภาพให้ไม่เกิน 100 KB (WebP)...'
+                    : attachDraft?.fileName || 'เลือกไฟล์ภาพ (บีบอัด WebP ≤ 100 KB อัตโนมัติ) หรือ PDF ไม่เกิน 10MB'}
+                </span>
                 <input
                   type="file"
                   accept={PROOF_FILE_INPUT_ACCEPT}
                   onChange={(e) => {
                     const file = e.target.files?.[0];
-                    if (file) validateAndReadFile(file, setAttachDraft);
+                    if (file) {
+                      validateAndReadFile(
+                        file,
+                        attachTarget.kind === 'pv_slip' ? 'slip' : 'receipt',
+                        setAttachDraft
+                      );
+                    }
                     e.target.value = '';
                   }}
                   className="hidden"
@@ -2516,24 +2957,35 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!attachDraft}
-                  onClick={() => {
+                  disabled={!attachDraft || isCompressingProof || isUploadingProof}
+                  onClick={async () => {
                     if (!attachDraft) return;
-                    if (attachTarget.kind === 'po_receipt') {
-                      onAttachPoReceiptImage(attachTarget.id, attachDraft);
-                      onNotify('บันทึกภาพใบเสร็จสินค้าที่สั่งซื้อเรียบร้อย');
-                    } else if (attachTarget.kind === 'gr_receipt') {
-                      onAttachGrReceiptImage(attachTarget.id, attachDraft);
-                      onNotify('บันทึกภาพใบเสร็จสินค้าในใบตรวจรับเรียบร้อย');
-                    } else {
-                      onAttachPvSlip(attachTarget.id, attachDraft);
-                      onNotify('อัปเดตไฟล์ตัวอย่างสลิปการจ่ายเงินเรียบร้อย');
+                    setIsUploadingProof(true);
+                    try {
+                      const uploaded = attachDraft.prepared
+                        ? await uploadPreparedAcquisitionProof(attachDraft.prepared, currentOperator)
+                        : attachDraft;
+                      if (attachTarget.kind === 'po_receipt') {
+                        onAttachPoReceiptImage(attachTarget.id, uploaded);
+                        onNotify(`บันทึกใบเสร็จ (${uploaded.storagePath || uploaded.fileName}) เรียบร้อย`);
+                      } else if (attachTarget.kind === 'gr_receipt') {
+                        onAttachGrReceiptImage(attachTarget.id, uploaded);
+                        onNotify(`บันทึกใบเสร็จในใบตรวจรับ (${uploaded.storagePath || uploaded.fileName}) เรียบร้อย`);
+                      } else {
+                        onAttachPvSlip(attachTarget.id, uploaded);
+                        onNotify(`บันทึกสลิป (${uploaded.storagePath || uploaded.fileName}) เรียบร้อย`);
+                      }
+                      setAttachTarget(null);
+                    } catch (err: any) {
+                      onNotify(err?.message || 'อัปโหลดไฟล์ไม่สำเร็จ');
+                    } finally {
+                      setIsUploadingProof(false);
                     }
-                    setAttachTarget(null);
                   }}
-                  className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
+                  className="px-5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer inline-flex items-center gap-1.5"
                 >
-                  บันทึกไฟล์แนบ
+                  {isUploadingProof && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {isUploadingProof ? 'กำลังอัปโหลด...' : 'บันทึกไฟล์แนบ'}
                 </button>
               </div>
             </div>
@@ -2829,15 +3281,21 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
               </div>
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-700/80">
-                <label className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={poApproveImmediately}
-                    onChange={(e) => setPoApproveImmediately(e.target.checked)}
-                    className="rounded border-slate-300 dark:border-slate-600 text-amber-600 dark:text-amber-400 focus:ring-amber-500"
-                  />
-                  <span>อนุมัติ/ตัดยอดงบประมาณทันทีเมื่อบันทึกใบสั่งซื้อ</span>
-                </label>
+                {editingPo && (editingPo.status === 'ordered' || editingPo.status === 'received') ? (
+                  <div className="text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+                    สถานะปัจจุบัน: {PO_STATUS_LABEL[editingPo.status].text}
+                  </div>
+                ) : (
+                  <label className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={poApproveImmediately}
+                      onChange={(e) => setPoApproveImmediately(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-600 text-amber-600 dark:text-amber-400 focus:ring-amber-500"
+                    />
+                    <span>อนุมัติใบสั่งซื้อทันทีเมื่อบันทึก (ตัดยอดในขั้นตอนดำเนินการสั่งซื้อ/ชำระเงิน)</span>
+                  </label>
+                )}
                 <div className="text-right">
                   <span className="text-slate-500 dark:text-slate-400 mr-2">ยอดรวมสุทธิ:</span>
                   <span className="text-lg font-bold font-mono text-slate-900 dark:text-slate-100 tabular-nums">
@@ -2884,7 +3342,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
                 >
                   {procurement.purchaseOrders
-                    .filter(p => p.status === 'approved' || p.status === 'received')
+                    .filter(p => p.status === 'ordered' || p.status === 'received')
                     .map(p => (
                       <option key={p.id} value={p.id}>
                         {p.poNumber} · {p.vendorName} (฿{formatThb(p.netTotal)})
@@ -2953,16 +3411,20 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบภาพ / ไฟล์ PDF ใบเสร็จสินค้าที่สั่งซื้อ (เพื่อดูข้อมูลและพิมพ์ย้อนหลัง)</label>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบภาพ / ไฟล์ PDF ใบเสร็จสินค้าที่สั่งซื้อ (บีบอัด WebP ≤ 100 KB อัตโนมัติ)</label>
                 <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
-                  <Upload className="w-4 h-4" />
-                  <span>{grReceiptFile?.fileName || 'เลือกไฟล์ใบเสร็จสินค้า (PDF, JPG, PNG, WEBP)'}</span>
+                  {isCompressingProof ? <Loader2 className="w-4 h-4 animate-spin text-indigo-600" /> : <Upload className="w-4 h-4" />}
+                  <span>
+                    {isCompressingProof
+                      ? 'กำลังบีบอัดรูปภาพ...'
+                      : grReceiptFile?.fileName || 'เลือกไฟล์ใบเสร็จสินค้า (ย่อ WebP ≤ 100 KB / PDF)'}
+                  </span>
                   <input
                     type="file"
                     accept={PROOF_FILE_INPUT_ACCEPT}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
-                      if (file) validateAndReadFile(file, setGrReceiptFile);
+                      if (file) validateAndReadFile(file, 'receipt', setGrReceiptFile);
                       e.target.value = '';
                     }}
                     className="hidden"
@@ -2974,8 +3436,13 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 <button type="button" onClick={() => { setShowGrModal(false); setEditingGr(null); }} className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg font-semibold cursor-pointer">
                   ยกเลิก
                 </button>
-                <button type="submit" className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-semibold cursor-pointer">
-                  {editingGr ? 'บันทึกการแก้ไขใบตรวจรับ' : 'บันทึกใบตรวจรับ'}
+                <button
+                  type="submit"
+                  disabled={isUploadingProof || isCompressingProof}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  {isUploadingProof && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {isUploadingProof ? 'กำลังอัปโหลด...' : editingGr ? 'บันทึกการแก้ไขใบตรวจรับ' : 'บันทึกใบตรวจรับ'}
                 </button>
               </div>
             </form>
@@ -3008,7 +3475,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
                 >
                   {procurement.purchaseOrders
-                    .filter(p => p.status === 'approved' || p.status === 'received')
+                    .filter(p => p.status === 'ordered' || p.status === 'received')
                     .map(p => (
                       <option key={p.id} value={p.id}>
                         {p.poNumber} · {p.vendorName} (฿{formatThb(p.netTotal)})
@@ -3154,16 +3621,20 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบสลิปโอน / หลักฐานการจ่าย (PDF, JPG, PNG, WEBP ไม่เกิน 10MB)</label>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">แนบสลิปโอน / หลักฐานการจ่าย (บีบอัด WebP ≤ 100 KB อัตโนมัติ หรือ PDF)</label>
                 <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium">
-                  <Upload className="w-4 h-4" />
-                  <span>{pvSlipFile?.fileName || 'เลือกไฟล์สลิปหลักฐานการจ่ายเงิน'}</span>
+                  {isCompressingProof ? <Loader2 className="w-4 h-4 animate-spin text-indigo-600" /> : <Upload className="w-4 h-4" />}
+                  <span>
+                    {isCompressingProof
+                      ? 'กำลังบีบอัดสลิป...'
+                      : pvSlipFile?.fileName || 'เลือกไฟล์สลิปหลักฐานการจ่ายเงิน (ย่อ WebP ≤ 100 KB / PDF)'}
+                  </span>
                   <input
                     type="file"
                     accept={PROOF_FILE_INPUT_ACCEPT}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
-                      if (file) validateAndReadFile(file, setPvSlipFile);
+                      if (file) validateAndReadFile(file, 'slip', setPvSlipFile);
                       e.target.value = '';
                     }}
                     className="hidden"
@@ -3177,10 +3648,11 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={!editingPv && !pvInvoiceId}
-                  className="px-5 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
+                  disabled={(!editingPv && !pvInvoiceId) || isUploadingProof || isCompressingProof}
+                  className="px-5 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer inline-flex items-center gap-1.5"
                 >
-                  {editingPv ? 'บันทึกการแก้ไขหลักฐาน' : 'บันทึกหลักฐาน & ตัดจ่ายงบ'}
+                  {isUploadingProof && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {isUploadingProof ? 'กำลังอัปโหลด...' : editingPv ? 'บันทึกการแก้ไขหลักฐาน' : 'บันทึกหลักฐาน & ตัดจ่ายงบ'}
                 </button>
               </div>
             </form>
@@ -3247,7 +3719,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         );
       })()}
 
-      {/* MODAL: VIEW & RETROACTIVE PRINT PURCHASE RECEIPT IMAGE + ORDER DETAILS */}
+      {/* MODAL: VIEW & RETROACTIVE PRINT PURCHASE RECEIPT IMAGE + ORDER DETAILS (WITH 60S SIGNED URLS) */}
       {viewingPurchaseReceiptPo && (() => {
         const po = viewingPurchaseReceiptPo;
         const docCfg = getLibraryDocumentSettings();
@@ -3256,14 +3728,32 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         const gr = procurement.goodsReceipts.find(g => g.poId === po.id);
         const inv = procurement.vendorInvoices.find(i => i.poId === po.id);
         const pv = procurement.paymentVouchers.find(v => v.poId === po.id);
+        const slipRef = pv?.proofStoragePath || pv?.proofDataUrl || '';
         const isPdf = isPdfProofFile(receiptMeta);
-        const isSlipPdf = pv?.proofDataUrl
+        const isSlipPdf = slipRef
           ? isPdfProofFile({
-              fileName: pv.proofFileName,
-              mimeType: pv.proofMimeType,
-              dataUrl: pv.proofDataUrl
+              fileName: pv?.proofFileName,
+              mimeType: pv?.proofMimeType,
+              dataUrl: slipRef
             })
           : false;
+
+        const handleDownloadProtectedFile = async (refVal: string, fileName: string) => {
+          try {
+            const access = await fetchSignedProofUrl(refVal, currentOperator, 60);
+            const a = document.createElement('a');
+            a.href = access.url;
+            a.download = fileName;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          } catch (err: any) {
+            onNotify(err?.message || 'ไม่สามารถสร้างลิงก์ดาวน์โหลดชั่วคราวได้');
+          }
+        };
+
         return (
           <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
             <div
@@ -3293,33 +3783,29 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                {/* Left: Attached Receipt File (Image or PDF) — no tinted frame background */}
+                {/* Left: Attached Receipt File (Image or PDF via 60s Signed URL) */}
                 <div className="lg:col-span-6 space-y-2">
                   <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
                     ใบเสร็จสินค้าที่แนบ ({receiptMeta?.fileName || 'ไม่มีไฟล์แนบ'})
                   </div>
                   <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 print:bg-white p-3 flex items-center justify-center min-h-[280px]">
                     {receiptMeta ? (
-                      isPdf ? (
-                        <PdfBlobFrame
-                          dataUrl={receiptMeta.dataUrl}
-                          fileName={receiptMeta.fileName}
-                          className="w-full h-[460px] rounded-lg bg-white dark:bg-slate-900"
-                        />
-                      ) : (
-                        <img
-                          src={receiptMeta.dataUrl}
-                          alt={receiptMeta.fileName}
-                          className="max-h-[480px] w-auto object-contain rounded-lg"
-                        />
-                      )
+                      <SignedProofViewer
+                        pathOrUrl={receiptMeta.dataUrl}
+                        fileName={receiptMeta.fileName}
+                        mimeType={receiptMeta.mimeType}
+                        operatorName={currentOperator}
+                        alt={receiptMeta.fileName}
+                        imageClassName="max-h-[460px] w-auto object-contain rounded-lg"
+                        pdfClassName="w-full h-[460px] rounded-lg bg-white dark:bg-slate-900"
+                      />
                     ) : (
                       <span className="text-xs text-slate-400">ยังไม่มีใบเสร็จสินค้าที่แนบ</span>
                     )}
                   </div>
                 </div>
 
-                {/* Right: Order & Receipt Metadata + Payment Slip Preview */}
+                {/* Right: Order & Receipt Metadata + Payment Slip Preview via 60s Signed URL */}
                 <div className="lg:col-span-6 space-y-4 text-xs">
                   <div className="bg-white dark:bg-slate-900 print:bg-white rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-2">
                     <div className="font-bold text-slate-900 dark:text-slate-100">ข้อมูลการสั่งซื้อและการตรวจรับ</div>
@@ -3338,33 +3824,29 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <div className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
-                        ตัวอย่างสลิป / หลักฐานการจ่ายเงิน ({pv?.proofFileName || (pv?.proofDataUrl ? pv.voucherNo : 'ไม่มีไฟล์แนบ')})
+                        ตัวอย่างสลิป / หลักฐานการจ่ายเงิน ({pv?.proofFileName || (slipRef ? pv?.voucherNo : 'ไม่มีไฟล์แนบ')})
                       </div>
-                      {pv?.proofDataUrl && (
-                        <a
-                          href={pv.proofDataUrl}
-                          download={pv.proofFileName || `${pv.voucherNo}`}
-                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap print:hidden"
+                      {slipRef && (
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadProtectedFile(slipRef, pv?.proofFileName || `${pv?.voucherNo || 'slip'}`)}
+                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap print:hidden cursor-pointer"
                         >
                           ดาวน์โหลดสลิป
-                        </a>
+                        </button>
                       )}
                     </div>
                     <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 print:bg-white p-3 flex items-center justify-center min-h-[260px]">
-                      {pv?.proofDataUrl ? (
-                        isSlipPdf ? (
-                          <PdfBlobFrame
-                            dataUrl={pv.proofDataUrl}
-                            fileName={pv.proofFileName || pv.voucherNo}
-                            className="w-full h-[360px] rounded-lg bg-white dark:bg-slate-900"
-                          />
-                        ) : (
-                          <img
-                            src={pv.proofDataUrl}
-                            alt={pv.proofFileName || 'Payment slip preview'}
-                            className="max-h-[360px] w-auto object-contain rounded-lg"
-                          />
-                        )
+                      {slipRef ? (
+                        <SignedProofViewer
+                          pathOrUrl={slipRef}
+                          fileName={pv?.proofFileName || pv?.voucherNo}
+                          mimeType={pv?.proofMimeType}
+                          operatorName={currentOperator}
+                          alt={pv?.proofFileName || 'Payment slip preview'}
+                          imageClassName="max-h-[340px] w-auto object-contain rounded-lg"
+                          pdfClassName="w-full h-[340px] rounded-lg bg-white dark:bg-slate-900"
+                        />
                       ) : (
                         <span className="text-xs text-slate-400">ยังไม่มีสลิป / หลักฐานการจ่ายเงินที่แนบ</span>
                       )}
@@ -3375,13 +3857,13 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
 
               <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-700/80 print:hidden">
                 {receiptMeta && (
-                  <a
-                    href={receiptMeta.dataUrl}
-                    download={receiptMeta.fileName}
-                    className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadProtectedFile(receiptMeta.dataUrl, receiptMeta.fileName)}
+                    className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <FileDown className="w-4 h-4" /> {isPdf ? 'ดาวน์โหลดไฟล์ PDF' : 'ดาวน์โหลดไฟล์ภาพ'}
-                  </a>
+                  </button>
                 )}
                 <button
                   type="button"
@@ -3394,7 +3876,11 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      triggerPdfBlobPrint(receiptMeta.dataUrl, 'iab-purchase-receipt-pdf-print-frame')
+                      triggerPdfBlobPrint(
+                        receiptMeta.dataUrl,
+                        'iab-purchase-receipt-pdf-print-frame',
+                        currentOperator
+                      )
                     }
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
@@ -3403,21 +3889,42 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() =>
-                    triggerProcurementIframePrint(
-                      buildPurchaseReceiptEvidencePrintHtml({
-                        po,
-                        receiptFile: receiptMeta,
-                        goodsReceipt: gr,
-                        vendorInvoice: inv,
-                        paymentVoucher: pv
-                      }),
-                      'iab-purchase-receipt-evidence-print-frame'
-                    )
-                  }
-                  className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  disabled={isPrintingReceipt}
+                  onClick={async () => {
+                    setIsPrintingReceipt(true);
+                    try {
+                      const [resolvedReceiptDataUrl, resolvedSlipDataUrl] = await Promise.all([
+                        receiptMeta
+                          ? resolveProofForPrint(receiptMeta.dataUrl, currentOperator)
+                          : Promise.resolve(''),
+                        slipRef && !isSlipPdf
+                          ? resolveProofForPrint(slipRef, currentOperator)
+                          : Promise.resolve(slipRef),
+                      ]);
+                      triggerProcurementIframePrint(
+                        buildPurchaseReceiptEvidencePrintHtml({
+                          po,
+                          receiptFile: receiptMeta
+                            ? { ...receiptMeta, dataUrl: resolvedReceiptDataUrl }
+                            : null,
+                          goodsReceipt: gr,
+                          vendorInvoice: inv,
+                          paymentVoucher: pv
+                            ? { ...pv, proofDataUrl: resolvedSlipDataUrl }
+                            : undefined,
+                        }),
+                        'iab-purchase-receipt-evidence-print-frame'
+                      );
+                    } catch (err: any) {
+                      onNotify(err?.message || 'ไม่สามารถโหลดหลักฐานเพื่อสั่งพิมพ์ได้');
+                    } finally {
+                      setIsPrintingReceipt(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Printer className="w-4 h-4" /> {isPdf ? 'พิมพ์ใบสรุปหลักฐาน (A4)' : 'สั่งพิมพ์ใบเสร็จย้อนหลัง (A4)'}
+                  {isPrintingReceipt ? <Loader2 className="w-4 h-4 animate-spin" /> : <Printer className="w-4 h-4" />}
+                  {isPdf ? 'พิมพ์ใบสรุปหลักฐาน (A4)' : 'สั่งพิมพ์ใบเสร็จย้อนหลัง (A4)'}
                 </button>
               </div>
             </div>
@@ -3425,12 +3932,13 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         );
       })()}
 
-      {/* MODAL: PREVIEW PAYMENT SLIP (IMAGES, SVG & PDF) */}
-      {previewProof && previewProof.proofDataUrl && (() => {
+      {/* MODAL: PREVIEW PAYMENT SLIP WITH 60-SECOND SIGNED URL (IMAGES, WEBP & PDF) */}
+      {previewProof && (previewProof.proofStoragePath || previewProof.proofDataUrl) && (() => {
+        const slipRef = previewProof.proofStoragePath || previewProof.proofDataUrl || '';
         const isPdf = isPdfProofFile({
           fileName: previewProof.proofFileName,
           mimeType: previewProof.proofMimeType,
-          dataUrl: previewProof.proofDataUrl
+          dataUrl: slipRef
         });
         return (
           <div className="fixed inset-0 z-50 bg-slate-900/60 print:bg-white print:static print:p-0 flex items-center justify-center p-4">
@@ -3448,34 +3956,44 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
                   <X className="w-5 h-5" />
                 </button>
               </div>
-              <div className="max-h-[70vh] overflow-auto bg-slate-50 dark:bg-slate-800/60 print:bg-white print:max-h-none print:overflow-visible rounded-xl p-3 flex items-center justify-center border border-slate-200 dark:border-slate-700/80">
-                {isPdf ? (
-                  <PdfBlobFrame
-                    dataUrl={previewProof.proofDataUrl}
-                    fileName={previewProof.proofFileName || previewProof.voucherNo}
-                    className="w-full h-[60vh] rounded-lg bg-white dark:bg-slate-900"
-                  />
-                ) : (
-                  <img
-                    src={previewProof.proofDataUrl}
-                    alt={previewProof.proofFileName || 'Payment slip preview'}
-                    className="max-h-[62vh] object-contain rounded-lg"
-                  />
-                )}
+              <div className="max-h-[70vh] overflow-auto bg-white dark:bg-slate-900 print:bg-white print:max-h-none print:overflow-visible rounded-xl p-3 flex items-center justify-center border border-slate-200 dark:border-slate-700/80">
+                <SignedProofViewer
+                  pathOrUrl={slipRef}
+                  fileName={previewProof.proofFileName || previewProof.voucherNo}
+                  mimeType={previewProof.proofMimeType}
+                  operatorName={currentOperator}
+                  alt={previewProof.proofFileName || 'Payment slip preview'}
+                  imageClassName="max-h-[58vh] object-contain rounded-lg"
+                  pdfClassName="w-full h-[58vh] rounded-lg bg-white dark:bg-slate-900"
+                />
               </div>
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700/80 print:hidden">
-                <a
-                  href={previewProof.proofDataUrl}
-                  download={previewProof.proofFileName || `${previewProof.voucherNo}`}
-                  className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const access = await fetchSignedProofUrl(slipRef, currentOperator, 60);
+                      const a = document.createElement('a');
+                      a.href = access.url;
+                      a.download = previewProof.proofFileName || `${previewProof.voucherNo}`;
+                      a.target = '_blank';
+                      a.rel = 'noopener noreferrer';
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                    } catch (err: any) {
+                      onNotify(err?.message || 'ไม่สามารถดาวน์โหลดสลิปได้');
+                    }
+                  }}
+                  className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <FileDown className="w-4 h-4" /> ดาวน์โหลดสลิป
-                </a>
+                </button>
                 <button
                   type="button"
                   onClick={() =>
-                    isPdf && previewProof.proofDataUrl
-                      ? triggerPdfBlobPrint(previewProof.proofDataUrl, 'iab-payment-slip-pdf-print-frame')
+                    isPdf && slipRef
+                      ? triggerPdfBlobPrint(slipRef, 'iab-payment-slip-pdf-print-frame', currentOperator)
                       : window.print()
                   }
                   className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"

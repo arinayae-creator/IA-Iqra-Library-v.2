@@ -1,17 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Award,
   BookOpen,
-  Check,
   ChevronDown,
   Clock,
+  CreditCard,
   Database,
   ExternalLink,
   LogIn,
   LogOut,
+  Mail,
   Moon,
-  ShieldCheck,
+  Power,
   Sun,
-  UserCheck
+  User,
+  UserCheck,
+  Globe,
+  Lock
 } from 'lucide-react';
 import defaultHeaderBannerImg from '../assets/images/library_header_banner_1795332126353.jpg';
 import { SystemScreenConfig } from '../types/systemAdminPortal';
@@ -21,6 +26,8 @@ import {
   formatThailandShortDate,
   useThailandClock
 } from '../utils/thailandTime';
+import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
+import type { StaffProfileTab } from './StaffProfilePanel';
 
 export type UiLanguage = 'th' | 'en';
 export type UiTheme = 'light' | 'dark';
@@ -48,10 +55,24 @@ interface PageHeaderBannerProps {
   isSyncingSupabase?: boolean;
   onSyncSupabase: () => void;
   loggedInUser: string | null;
+  loggedInGroupName?: string;
+  userProfile?: {
+    username: string;
+    fullName: string;
+    email?: string;
+    groupName?: string;
+    branch?: string;
+    avatarUrl?: string;
+  };
+  onOpenMyProfile?: (tab?: StaffProfileTab) => void;
+  canSwitchRole?: boolean;
   loginButtonEnabled?: boolean;
   onOpenLoginModal: (portalCategory: LoginPortalCategory) => void;
   onLogout: () => void;
   onNavigateCatalog: () => void;
+  publicOpacMode?: boolean;
+  onNavigateToAdmin?: () => void;
+  onNavigateToPublicOpac?: () => void;
 }
 
 const UkFlagIcon: React.FC<{ className?: string }> = ({ className = 'w-6 h-4' }) => (
@@ -98,15 +119,29 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
   isSyncingSupabase = false,
   onSyncSupabase,
   loggedInUser,
+  loggedInGroupName,
+  userProfile,
+  onOpenMyProfile,
+  canSwitchRole = false,
   loginButtonEnabled = true,
   onOpenLoginModal,
   onLogout,
-  onNavigateCatalog
+  onNavigateCatalog,
+  publicOpacMode = false,
+  onNavigateToAdmin,
+  onNavigateToPublicOpac
 }) => {
-  const [openMenu, setOpenMenu] = useState<'role' | 'preview' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'preview' | 'profile' | null>(null);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
   const menuContainerRef = useRef<HTMLDivElement>(null);
   const { now: thailandNow } = useThailandClock();
+  const resolvedProfileAvatar = resolveStaffAvatarSrc(userProfile?.avatarUrl);
+  const profileDisplayName =
+    userProfile?.fullName?.trim() || userProfile?.username || loggedInUser || 'ผู้ใช้งานระบบ';
+  const profileDisplayRole =
+    userProfile?.groupName?.trim() || loggedInGroupName || (role === 'admin' ? 'ผู้ดูแลระบบ' : 'บรรณารักษ์');
+  const profileDisplayEmail = userProfile?.email?.trim() || userProfile?.username || '';
+  const profileInitials = profileDisplayName.slice(0, 2).toUpperCase();
 
   useEffect(() => {
     setBannerImgFailed(false);
@@ -163,10 +198,6 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
     ? 'Open: Mon - Fri 08:00 - 17:00'
     : `เปิดบริการ: ${openTimeWeekday || 'จันทร์ - ศุกร์ 08:00 - 17:00 น.'}`;
 
-  const roleLabels: Record<AppUserRole, string> = isEn
-    ? { user: 'Member', librarian: 'Librarian', admin: 'Admin' }
-    : { user: 'สมาชิกทั่วไป', librarian: 'บรรณารักษ์', admin: 'ผู้ดูแลระบบ' };
-
   const bannerPadClass =
     screenConfig?.bannerHeightMode === 'compact'
       ? 'py-3 sm:py-3.5'
@@ -174,10 +205,10 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
         ? 'py-6 sm:py-8'
         : 'py-4 sm:py-5';
 
-  const showRoleDropdown = screenConfig?.showRoleSwitcher !== false;
   const showPreviewDropdown =
-    screenConfig?.showMarc21PreviewBadge !== false ||
-    screenConfig?.showSupabaseSyncButton !== false;
+    !publicOpacMode &&
+    (screenConfig?.showMarc21PreviewBadge !== false ||
+      screenConfig?.showSupabaseSyncButton !== false);
 
   return (
     <div className="print:hidden relative w-full text-white" style={{ backgroundColor: bannerOverlay }}>
@@ -187,7 +218,7 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
         className="relative z-50 border-b border-white/15 text-white transition-colors"
         style={{ backgroundColor: utilityBarBg }}
       >
-        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 h-10 flex items-center justify-between gap-4">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 h-11 flex items-center justify-between gap-4">
           {/* Left quiet institutional caption */}
           <div className="hidden md:flex items-center gap-2 text-xs text-blue-100/90 truncate">
             <span>{institutionName || (isEn ? 'Ibn Abbas Academic Institute' : 'สถาบันการศึกษาอิบนุอับบาส')}</span>
@@ -199,12 +230,14 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
             )}
           </div>
 
-          {/* Right Utility Controls: [Thailand Live Clock] | บทบาท ▼ | Preview ▼ | Theme | [UK][TH] */}
+          {/* Right Utility Controls: [Thailand Live Clock] | Preview ▼ | [UK][TH] | Profile Avatar */}
           <div className="flex items-center gap-2.5 sm:gap-4 ml-auto text-xs sm:text-[13px] font-medium">
-            {/* 0. Real-time Thailand World Clock (Asia/Bangkok, UTC+7) beside Role Switcher */}
+            {/* 0. Real-time Thailand World Clock (Asia/Bangkok, UTC+7) */}
             <div
               className={`inline-flex items-center gap-1.5 text-white/95 whitespace-nowrap shrink-0 select-none ${
-                showRoleDropdown ? 'pr-2.5 sm:pr-4 border-r border-white/25' : ''
+                showPreviewDropdown || (publicOpacMode && onNavigateToAdmin)
+                  ? 'pr-2.5 sm:pr-4 border-r border-white/25'
+                  : ''
               }`}
               title={
                 isEn
@@ -226,99 +259,16 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
               </span>
             </div>
 
-            {/* 1. บทบาท Dropdown (replacing นักศึกษา/บุคลากร) */}
-            {showRoleDropdown && (
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setOpenMenu(prev => (prev === 'role' ? null : 'role'))}
-                  aria-expanded={openMenu === 'role'}
-                  className="inline-flex items-center gap-1.5 py-1.5 px-2 rounded-md text-white hover:bg-white/12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 transition whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <span>
-                    {isEn ? `Role: ${roleLabels[role]}` : `บทบาท: ${roleLabels[role]}`}
-                  </span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform duration-150 ${
-                      openMenu === 'role' ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-
-                {openMenu === 'role' && (
-                  <div className="absolute right-0 top-full mt-1.5 w-64 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 rounded-xl shadow-xl border border-slate-200 dark:border-slate-700 py-1.5 z-50">
-                    <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800">
-                      <p className="text-[11px] font-bold text-slate-400 dark:text-slate-400">
-                        {isEn ? 'Select Active Role' : 'สลับบทบาทผู้ใช้งานระบบ'}
-                      </p>
-                      {loggedInUser && (
-                        <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5 truncate">
-                          {isEn ? `Signed in: ${loggedInUser}` : `เข้าสู่ระบบแล้ว: ${loggedInUser}`}
-                        </p>
-                      )}
-                    </div>
-                    {(['user', 'librarian', 'admin'] as AppUserRole[]).map(rKey => {
-                      const isActive = role === rKey;
-                      return (
-                        <button
-                          key={rKey}
-                          type="button"
-                          onClick={() => {
-                            onChangeRole(rKey);
-                            setOpenMenu(null);
-                          }}
-                          className={`w-full text-left px-3.5 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer ${
-                            isActive
-                              ? 'font-bold text-slate-900 dark:text-slate-50 bg-amber-50/70 dark:bg-amber-950/40'
-                              : 'text-slate-700 dark:text-slate-200 font-medium'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2">
-                            <ShieldCheck
-                              className="w-4 h-4 shrink-0"
-                              style={{ color: isActive ? resolvedAccent : '#64748b' }}
-                            />
-                            <span>
-                              {isEn ? `Role: ${roleLabels[rKey]}` : `บทบาท: ${roleLabels[rKey]}`}
-                            </span>
-                          </span>
-                          {isActive && <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
-                        </button>
-                      );
-                    })}
-
-                    {loginButtonEnabled && (
-                      <div className="border-t border-slate-100 dark:border-slate-800 mt-1 pt-1">
-                        {loggedInUser ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onLogout();
-                            }}
-                            className="w-full text-left px-3.5 py-2 text-xs hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 font-semibold flex items-center gap-2.5 cursor-pointer"
-                          >
-                            <LogOut className="w-4 h-4 shrink-0" />
-                            <span>{isEn ? 'Sign Out' : 'ออกจากระบบ'}</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onOpenLoginModal('student_staff');
-                            }}
-                            className="w-full text-left px-3.5 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 font-semibold flex items-center gap-2.5 cursor-pointer"
-                          >
-                            <LogIn className="w-4 h-4 shrink-0" style={{ color: resolvedAccent }} />
-                            <span>{isEn ? 'Sign In to Account' : 'เข้าสู่ระบบบัญชีผู้ใช้งาน'}</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+            {/* 0.5 Portal Switcher: Staff Portal (/admin) on public OPAC */}
+            {publicOpacMode && onNavigateToAdmin && (
+              <button
+                type="button"
+                onClick={onNavigateToAdmin}
+                className="inline-flex items-center gap-1.5 py-1 px-2.5 rounded-md bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+              >
+                <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>{isEn ? 'Staff Back-Office' : 'สำหรับเจ้าหน้าที่'}</span>
+              </button>
             )}
 
             {/* 2. Preview Dropdown (replacing บุคคลภายนอก -> houses MARC21 Preview & ฐานข้อมูล Supabase) */}
@@ -392,47 +342,7 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
               </div>
             )}
 
-            {/* 3. Theme Mode Toggle (Light / Dark) */}
-            <div className="flex items-center pl-2 border-l border-white/25">
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                aria-pressed={isDark}
-                aria-label={
-                  isDark
-                    ? isEn
-                      ? 'Switch to light mode'
-                      : 'สลับเป็นโหมดสว่าง'
-                    : isEn
-                      ? 'Switch to dark mode'
-                      : 'สลับเป็นโหมดมืด'
-                }
-                title={
-                  isDark
-                    ? isEn
-                      ? 'Switch to Light Mode'
-                      : 'สลับเป็นโหมดสว่าง'
-                    : isEn
-                      ? 'Switch to Dark Mode'
-                      : 'สลับเป็นโหมดมืด'
-                }
-                className="inline-flex items-center gap-1.5 py-1 px-2.5 rounded-md bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-medium transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
-              >
-                {isDark ? (
-                  <>
-                    <Sun className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                    <span className="hidden sm:inline">{isEn ? 'Light' : 'โหมดสว่าง'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Moon className="w-3.5 h-3.5 text-blue-100 shrink-0" />
-                    <span className="hidden sm:inline">{isEn ? 'Dark' : 'โหมดมืด'}</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            {/* 4. Flag Language Switcher ([UK Flag] [Thai Flag]) */}
+            {/* 3. Flag Language Switcher ([UK Flag] [Thai Flag]) */}
             <div
               className="flex items-center gap-1 pl-2 border-l border-white/25"
               role="group"
@@ -467,6 +377,200 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                 <ThaiFlagIcon className="w-6 h-4 rounded-[2px] shadow-xs block" />
               </button>
             </div>
+
+            {/* 5. Top-Right Staff Profile Avatar & Dropdown Popover (beside Language Switcher) */}
+            {!publicOpacMode && userProfile && (
+              <div className="relative flex items-center pl-2.5 border-l border-white/25">
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu(prev => (prev === 'profile' ? null : 'profile'))}
+                  aria-expanded={openMenu === 'profile'}
+                  aria-label={isEn ? 'Open user profile menu' : 'เปิดเมนูโปรไฟล์ผู้ใช้งาน'}
+                  title={`${profileDisplayName} (${profileDisplayRole})`}
+                  className={`relative w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
+                    openMenu === 'profile'
+                      ? 'ring-2 ring-amber-300 scale-105'
+                      : 'ring-2 ring-emerald-400/90 hover:ring-amber-300'
+                  }`}
+                >
+                  <span className="w-full h-full rounded-full overflow-hidden bg-gradient-to-tr from-sky-500 to-cyan-300 flex items-center justify-center text-white font-bold text-xs shadow-sm">
+                    {resolvedProfileAvatar ? (
+                      <img
+                        src={resolvedProfileAvatar}
+                        alt={profileDisplayName}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <span>{profileInitials}</span>
+                    )}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2"
+                    style={{ borderColor: utilityBarBg }}
+                  />
+                </button>
+
+                {openMenu === 'profile' && (
+                  <div className="absolute right-0 top-full mt-2 w-[315px] sm:w-[335px] bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 rounded-2xl shadow-2xl border border-slate-200/90 dark:border-slate-700 p-5 z-50">
+                    {/* Popover Title */}
+                    <h3 className="text-[15px] font-bold text-slate-900 dark:text-white mb-4">
+                      {isEn ? 'User Profile' : 'โปรไฟล์ผู้ใช้งาน'}
+                    </h3>
+
+                    {/* User Summary Block */}
+                    <div className="flex items-center gap-3.5">
+                      <div className="w-16 h-16 rounded-full overflow-hidden ring-2 ring-emerald-500/35 bg-gradient-to-tr from-sky-500 to-cyan-300 text-white flex items-center justify-center font-bold text-lg shrink-0 shadow-sm">
+                        {resolvedProfileAvatar ? (
+                          <img
+                            src={resolvedProfileAvatar}
+                            alt={profileDisplayName}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <span>{profileInitials}</span>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="text-[15px] font-bold text-slate-900 dark:text-white truncate leading-snug">
+                          {profileDisplayName}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 min-w-0">
+                          <Award className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
+                          <span className="truncate">{profileDisplayRole}</span>
+                        </div>
+                        {profileDisplayEmail && (
+                          <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 min-w-0">
+                            <Mail className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
+                            <span className="truncate">{profileDisplayEmail}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-200/80 dark:border-slate-800 my-4" />
+
+                    {/* Action Items */}
+                    <div className="space-y-2">
+                      {/* 1. โปรไฟล์ของฉัน */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenMyProfile?.('personal');
+                        }}
+                        className="w-full text-left flex items-center gap-3.5 p-2 -mx-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/80 transition cursor-pointer group"
+                      >
+                        <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 group-hover:bg-slate-300/70 dark:group-hover:bg-slate-700 transition">
+                          <User className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight">
+                            {isEn ? 'My Profile' : 'โปรไฟล์ของฉัน'}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            {isEn ? 'Account settings & avatar' : 'ตั้งค่าบัญชีผู้ใช้'}
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* 2. บัตรประจำตัว */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenMyProfile?.('id_card');
+                        }}
+                        className="w-full text-left flex items-center gap-3.5 p-2 -mx-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/80 transition cursor-pointer group"
+                      >
+                        <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 group-hover:bg-slate-300/70 dark:group-hover:bg-slate-700 transition">
+                          <CreditCard className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight">
+                            {isEn ? 'Staff ID Card' : 'บัตรประจำตัว'}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            {isEn ? 'Digital staff card details' : 'ข้อมูลบัตรประจำตัวเจ้าหน้าที่'}
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* 4. Illustrated Day/Night Theme Switch Row */}
+                      <div className="flex items-center gap-3.5 pt-1">
+                        <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+                          {isDark ? <Moon className="w-5 h-5" /> : <Sun className="w-5 h-5" />}
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isDark}
+                          aria-label={isDark ? 'สลับเป็นโหมดสว่าง' : 'สลับเป็นโหมดมืด'}
+                          onClick={onToggleTheme}
+                          className={`relative w-[92px] h-[38px] rounded-full overflow-hidden border transition-all duration-300 cursor-pointer shadow-inner focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                            isDark
+                              ? 'bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-800 border-slate-700'
+                              : 'bg-gradient-to-r from-sky-600 via-sky-500 to-sky-300 border-sky-200'
+                          }`}
+                        >
+                          {/* Decorative Clouds (Light) or Stars (Dark) */}
+                          {!isDark ? (
+                            <svg
+                              viewBox="0 0 92 38"
+                              className="absolute inset-0 w-full h-full pointer-events-none"
+                              aria-hidden="true"
+                            >
+                              <circle cx="52" cy="18" r="16" fill="#7dd3fc" fillOpacity="0.35" />
+                              <circle cx="72" cy="32" r="12" fill="#e0f2fe" />
+                              <circle cx="84" cy="24" r="11" fill="#f0f9ff" />
+                              <circle cx="58" cy="36" r="10" fill="#ffffff" />
+                              <circle cx="76" cy="36" r="9" fill="#ffffff" />
+                            </svg>
+                          ) : (
+                            <svg
+                              viewBox="0 0 92 38"
+                              className="absolute inset-0 w-full h-full pointer-events-none"
+                              aria-hidden="true"
+                            >
+                              <circle cx="16" cy="12" r="1.4" fill="#fde68a" />
+                              <circle cx="28" cy="24" r="1.1" fill="#ffffff" />
+                              <circle cx="38" cy="10" r="1.3" fill="#e0e7ff" />
+                              <circle cx="20" cy="28" r="0.9" fill="#cbd5e1" />
+                              <circle cx="44" cy="22" r="1" fill="#fde68a" />
+                            </svg>
+                          )}
+                          {/* Sun / Moon Sliding Knob */}
+                          <span
+                            className={`absolute top-1 w-[30px] h-[30px] rounded-full transition-all duration-300 shadow-md flex items-center justify-center ${
+                              isDark
+                                ? 'left-[57px] bg-slate-200'
+                                : 'left-1 bg-amber-300 ring-2 ring-amber-200/70'
+                            }`}
+                          >
+                            {isDark && (
+                              <span className="w-2 h-2 rounded-full bg-slate-300/90 -translate-x-1 -translate-y-0.5" />
+                            )}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Sign Out Outline Button */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onLogout();
+                      }}
+                      className="mt-5 w-full py-2.5 px-4 rounded-full border border-rose-500 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                    >
+                      <Power className="w-4 h-4 shrink-0" />
+                      <span>{isEn ? 'Sign Out' : 'ออกจากระบบ'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -575,7 +679,18 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                 <span>{isEn ? 'Search Catalog' : 'สืบค้นหนังสือ'}</span>
               </button>
 
-              {loginButtonEnabled && !loggedInUser && (
+              {!publicOpacMode && onNavigateToPublicOpac && (
+                <button
+                  type="button"
+                  onClick={onNavigateToPublicOpac}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-300/40 text-emerald-100 font-semibold text-xs shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                >
+                  <Globe className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  <span>{isEn ? 'Public OPAC' : 'หน้าบ้าน OPAC'}</span>
+                </button>
+              )}
+
+              {!publicOpacMode && loginButtonEnabled && !loggedInUser && (
                 <button
                   type="button"
                   onClick={() => onOpenLoginModal('student_staff')}
@@ -586,7 +701,7 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                 </button>
               )}
 
-              {loginButtonEnabled && loggedInUser && (
+              {!publicOpacMode && loginButtonEnabled && loggedInUser && !userProfile && (
                 <button
                   type="button"
                   onClick={onLogout}

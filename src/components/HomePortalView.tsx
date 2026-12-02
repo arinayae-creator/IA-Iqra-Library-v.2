@@ -88,6 +88,7 @@ interface HomePortalViewProps {
   resolvedAccent: string;
   uiLang: 'th' | 'en';
   onOpenBookDetail: (book: any) => void;
+  publicOpacMode?: boolean;
 }
 
 const ATTENDANCE_LOCAL_KEY = 'iab_library_attendance_logs';
@@ -115,8 +116,11 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   bannerLogoUrl,
   resolvedAccent,
   uiLang,
-  onOpenBookDetail
+  onOpenBookDetail,
+  publicOpacMode = false
 }) => {
+  const effectiveSubItemId =
+    publicOpacMode && activeSubItemId !== 'home_overview' ? 'home_opac' : activeSubItemId;
   const isEn = uiLang === 'en';
   const { now } = useThailandClock();
 
@@ -195,9 +199,10 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => window.removeEventListener('iab_recommended_updated', syncRec);
   }, []);
 
-  // Members cache (for autocomplete/quick validation in Attendance & Computer Sign-In)
+  // Members cache (for autocomplete/quick validation in Attendance & Computer Sign-In — back-office only)
   const [membersList, setMembersList] = useState<any[]>([]);
   useEffect(() => {
+    if (publicOpacMode) return;
     let active = true;
     fetch('/api/members')
       .then(r => r.json())
@@ -210,7 +215,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => {
       active = false;
     };
-  }, []);
+  }, [publicOpacMode]);
 
   // -------------------------------------------------------------------------
   // Attendance Logs State
@@ -232,6 +237,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   const attendanceInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (publicOpacMode) return;
     let active = true;
     fetch('/api/attendance')
       .then(r => r.json())
@@ -247,7 +253,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => {
       active = false;
     };
-  }, [activeSubItemId]);
+  }, [activeSubItemId, publicOpacMode]);
 
   // -------------------------------------------------------------------------
   // Computer Usage Logs State
@@ -269,6 +275,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   const [pcNotice, setPcNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
+    if (publicOpacMode) return;
     let active = true;
     fetch('/api/computer-usage')
       .then(r => r.json())
@@ -284,7 +291,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => {
       active = false;
     };
-  }, [activeSubItemId]);
+  }, [activeSubItemId, publicOpacMode]);
 
   const activePcSessionsMap = useMemo(() => {
     const map = new Map<string, ComputerUsageLogEntry>();
@@ -337,6 +344,11 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
         lastViewedAt: new Date().toISOString()
       };
       localStorage.setItem(BIB_VIEWS_KEY, JSON.stringify(counts));
+      void fetch('/api/mysql/opac/bib-view', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookId: key, count: counts[key].views })
+      }).catch(() => {});
     } catch {}
     onOpenBookDetail(book);
   };
@@ -574,6 +586,11 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
         ...arr
       ].slice(0, 500);
       localStorage.setItem(KEYWORD_LOG_KEY, JSON.stringify(next));
+      void fetch('/api/mysql/opac/search-keyword', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keyword: clean, searchScope: opacScope, resultCount: 0 })
+      }).catch(() => {});
     } catch {}
   };
 
@@ -671,9 +688,9 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   });
 
   // -------------------------------------------------------------------------
-  // VIEW 3: สถิติผู้เข้าใช้บริการห้องสมุด (home_attendance) — matching image_3b760889.png
+  // VIEW 3: สถิติผู้เข้าใช้บริการห้องสมุด (home_attendance) — back-office only
   // -------------------------------------------------------------------------
-  if (activeSubItemId === 'home_attendance') {
+  if (!publicOpacMode && effectiveSubItemId === 'home_attendance') {
     const maxHourly = Math.max(1, ...hourlyStatsToday.map(b => b.count));
 
     return (
@@ -936,9 +953,9 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   }
 
   // -------------------------------------------------------------------------
-  // VIEW 4: ลงชื่อใช้บริการคอมพิวเตอร์ (home_computer)
+  // VIEW 4: ลงชื่อใช้บริการคอมพิวเตอร์ (home_computer) — back-office only
   // -------------------------------------------------------------------------
-  if (activeSubItemId === 'home_computer') {
+  if (!publicOpacMode && effectiveSubItemId === 'home_computer') {
     const todayPcLogs = computerLogs.filter(
       l => String(l.startedAt || '').slice(0, 10) === todayYmd
     );
@@ -1204,7 +1221,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   // -------------------------------------------------------------------------
   // VIEW 2: สืบค้นทรัพยากร (OPAC) (home_opac)
   // -------------------------------------------------------------------------
-  if (activeSubItemId === 'home_opac') {
+  if (effectiveSubItemId === 'home_opac') {
     return (
       <div className="space-y-6">
         {/* OPAC Search Hero Card */}
@@ -1218,7 +1235,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
                 {opacConfig.opacSubtitle}
               </p>
             </div>
-            {opacConfig.opacUrl && (
+            {!publicOpacMode && opacConfig.opacUrl && (
               <a
                 href={opacConfig.opacUrl}
                 target="_blank"
@@ -1485,8 +1502,8 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
             </p>
           </div>
 
-          {/* 3 Quick Service Shortcuts */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 shrink-0">
+          {/* Quick Service Shortcuts */}
+          <div className={`grid grid-cols-1 ${publicOpacMode ? '' : 'sm:grid-cols-3'} gap-2.5 shrink-0`}>
             <button
               type="button"
               onClick={() => onSelectSubItemId('home_opac')}
@@ -1496,22 +1513,26 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
               <Search className="w-4 h-4 shrink-0" />
               <span>สืบค้นทรัพยากร (OPAC)</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onSelectSubItemId('home_attendance')}
-              className="px-4 py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow-xs"
-            >
-              <UserCheck className="w-4 h-4 shrink-0" />
-              <span>บันทึกเข้าใช้ห้องสมุด</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSelectSubItemId('home_computer')}
-              className="px-4 py-3 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow-xs"
-            >
-              <Monitor className="w-4 h-4 shrink-0" />
-              <span>ลงชื่อใช้คอมพิวเตอร์</span>
-            </button>
+            {!publicOpacMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onSelectSubItemId('home_attendance')}
+                  className="px-4 py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow-xs"
+                >
+                  <UserCheck className="w-4 h-4 shrink-0" />
+                  <span>บันทึกเข้าใช้ห้องสมุด</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectSubItemId('home_computer')}
+                  className="px-4 py-3 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow-xs"
+                >
+                  <Monitor className="w-4 h-4 shrink-0" />
+                  <span>ลงชื่อใช้คอมพิวเตอร์</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -1557,19 +1578,38 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
             {availableBooksCount.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">รายการ</span>
           </div>
         </div>
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">ผู้เข้าใช้ห้องสมุดวันนี้</div>
-          <div className="text-2xl font-extrabold text-teal-700 dark:text-teal-300 tabular-nums mt-1">
-            {todayAttendanceLogs.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">ครั้ง</span>
-          </div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">เครื่องคอมพิวเตอร์ว่าง</div>
-          <div className="text-2xl font-extrabold text-indigo-700 dark:text-indigo-300 tabular-nums mt-1">
-            {(PC_STATIONS.length - activePcCount).toLocaleString()}{' '}
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">/ {PC_STATIONS.length} เครื่อง</span>
-          </div>
-        </div>
+        {publicOpacMode ? (
+          <>
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">หมวดหมู่ทรัพยากร</div>
+              <div className="text-2xl font-extrabold text-teal-700 dark:text-teal-300 tabular-nums mt-1">
+                {categories.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">หมวดหมู่</span>
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">ข่าวสารประชาสัมพันธ์</div>
+              <div className="text-2xl font-extrabold text-indigo-700 dark:text-indigo-300 tabular-nums mt-1">
+                {publishedArticles.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">เรื่อง</span>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">ผู้เข้าใช้ห้องสมุดวันนี้</div>
+              <div className="text-2xl font-extrabold text-teal-700 dark:text-teal-300 tabular-nums mt-1">
+                {todayAttendanceLogs.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">ครั้ง</span>
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
+              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">เครื่องคอมพิวเตอร์ว่าง</div>
+              <div className="text-2xl font-extrabold text-indigo-700 dark:text-indigo-300 tabular-nums mt-1">
+                {(PC_STATIONS.length - activePcCount).toLocaleString()}{' '}
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">/ {PC_STATIONS.length} เครื่อง</span>
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       {/* News & Announcements + Library Hours */}
@@ -1740,14 +1780,13 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
                   className="w-full max-h-64 object-cover rounded-xl border border-slate-200 dark:border-slate-700/80"
                 />
               )}
-              <div
-                className="prose prose-sm max-w-none text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line"
-                dangerouslySetInnerHTML={{
-                  __html: readingArticle.content.includes('<')
-                    ? readingArticle.content
-                    : readingArticle.content.replace(/\n/g, '<br />')
-                }}
-              />
+              <div className="prose prose-sm max-w-none text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
+                {readingArticle.content
+                  .replace(/<br\s*\/?>/gi, '\n')
+                  .replace(/<\/p>/gi, '\n\n')
+                  .replace(/<[^>]+>/g, '')
+                  .trim()}
+              </div>
 
               {readingArticle.attachments && readingArticle.attachments.length > 0 && (
                 <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">

@@ -1,9 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, FileText, Image as ImageIcon, PackageCheck, Receipt, Upload, X } from 'lucide-react';
+import { CheckCircle2, FileText, Image as ImageIcon, Loader2, PackageCheck, Receipt, Upload, X } from 'lucide-react';
 import {
   DEFAULT_PROCUREMENT_MASTER_SETTINGS,
   GoodsReceipt,
-  MAX_PROOF_FILE_SIZE_BYTES,
   PaymentVoucher,
   ProcurementMasterSettings,
   PurchaseOrder,
@@ -16,15 +15,13 @@ import {
 import {
   PROOF_FILE_INPUT_ACCEPT,
   isPdfProofFile,
-  normalizeDataUrlForMime,
-  resolveProofFileMimeType
 } from './ProofFilePreview';
-
-interface UploadedFileMeta {
-  fileName: string;
-  mimeType: string;
-  dataUrl: string;
-}
+import {
+  PreparedProofFile,
+  formatFileSizeKb,
+  prepareAcquisitionProofFile,
+  uploadPreparedAcquisitionProof,
+} from '../../utils/acquisitionProofStorage';
 
 interface QuickReceivePayModalProps {
   po: PurchaseOrder | null;
@@ -75,8 +72,10 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
   const [invoiceNo, setInvoiceNo] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('bank_transfer');
   const [paymentRefNo, setPaymentRefNo] = useState('');
-  const [receiptImageFile, setReceiptImageFile] = useState<UploadedFileMeta | null>(null);
-  const [paymentSlipFile, setPaymentSlipFile] = useState<UploadedFileMeta | null>(null);
+  const [receiptImageFile, setReceiptImageFile] = useState<PreparedProofFile | null>(null);
+  const [paymentSlipFile, setPaymentSlipFile] = useState<PreparedProofFile | null>(null);
+  const [compressingTarget, setCompressingTarget] = useState<'receipt' | 'slip' | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Cash bill / substitute receipt fields (when vendor has no receipt)
   const [vendorLogoDataUrl, setVendorLogoDataUrl] = useState('');
@@ -102,6 +101,8 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
     setPaymentRefNo('');
     setReceiptImageFile(null);
     setPaymentSlipFile(null);
+    setCompressingTarget(null);
+    setIsSubmitting(false);
 
     setVendorLogoDataUrl('');
     setVendorHeaderName(po.vendorName);
@@ -113,34 +114,44 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
     setPayeePhone(po.vendorContact || '');
   }, [po, existingGr, existingInv, existingPv, masterSettings]);
 
-  if (!po) return null;
-
-  const handleFileChange = (target: 'receipt' | 'slip', file?: File) => {
-    if (!file) return;
-    const resolvedMime = resolveProofFileMimeType(file);
-    if (!resolvedMime) {
-      onNotify('รองรับเฉพาะไฟล์ภาพ (JPG, PNG, WEBP) หรือไฟล์เอกสาร PDF เท่านั้น');
-      return;
-    }
-    if (file.size > MAX_PROOF_FILE_SIZE_BYTES) {
-      onNotify('ขนาดไฟล์ต้องไม่เกิน 10 MB');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const normalizedDataUrl = normalizeDataUrlForMime(String(reader.result || ''), resolvedMime);
-      const meta: UploadedFileMeta = {
-        fileName: file.name,
-        mimeType: resolvedMime,
-        dataUrl: normalizedDataUrl
-      };
-      if (target === 'receipt') {
-        setReceiptImageFile(meta);
-      } else {
-        setPaymentSlipFile(meta);
+  useEffect(() => {
+    return () => {
+      if (receiptImageFile?.previewUrl?.startsWith('blob:')) {
+        try { URL.revokeObjectURL(receiptImageFile.previewUrl); } catch {}
       }
     };
-    reader.readAsDataURL(file);
+  }, [receiptImageFile]);
+
+  useEffect(() => {
+    return () => {
+      if (paymentSlipFile?.previewUrl?.startsWith('blob:')) {
+        try { URL.revokeObjectURL(paymentSlipFile.previewUrl); } catch {}
+      }
+    };
+  }, [paymentSlipFile]);
+
+  if (!po) return null;
+
+  const handleFileChange = async (target: 'receipt' | 'slip', file?: File) => {
+    if (!file) return;
+    setCompressingTarget(target);
+    try {
+      const prepared = await prepareAcquisitionProofFile(file, target);
+      if (target === 'receipt') {
+        setReceiptImageFile(prepared);
+      } else {
+        setPaymentSlipFile(prepared);
+      }
+      if (!prepared.isPdf) {
+        onNotify(
+          `บีบอัดภาพ ${prepared.fileName} สำเร็จ (${formatFileSizeKb(prepared.originalSizeBytes)} → ${formatFileSizeKb(prepared.compressedSizeBytes)})`
+        );
+      }
+    } catch (err: any) {
+      onNotify(err?.message || 'ไม่สามารถประมวลผลไฟล์ได้');
+    } finally {
+      setCompressingTarget(null);
+    }
   };
 
   const handleShopLogoUpload = (file?: File) => {
@@ -156,43 +167,80 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const now = Date.now();
-    const fiscalYear = po.fiscalYear;
+    if (isSubmitting || compressingTarget) return;
+    setIsSubmitting(true);
 
-    let newGr: GoodsReceipt | undefined;
-    const attachReceiptMeta =
-      receiptMode === 'vendor_receipt' && receiptImageFile
-        ? {
-            receiptImageName: receiptImageFile.fileName,
-            receiptImageMimeType: receiptImageFile.mimeType,
-            receiptImageDataUrl: receiptImageFile.dataUrl
+    try {
+      const now = Date.now();
+      const fiscalYear = po.fiscalYear;
+
+      let attachReceiptMeta:
+        | {
+            receiptImageName: string;
+            receiptImageMimeType: string;
+            receiptImageDataUrl: string;
+            receiptStoragePath?: string;
+            receiptFileSizeBytes?: number;
           }
-        : undefined;
+        | undefined;
 
-    if (!existingGr) {
-      const grNo = nextRunningNumber('GR', existingGrNumbers, fiscalYear);
-      newGr = {
-        id: `gr_${now}`,
-        receiptNo: grNo,
-        poId: po.id,
-        poNumber: po.poNumber,
-        deliveryNoteNo: deliveryNoteNo.trim() || '-',
-        vendorName: po.vendorName,
-        receivedDate: actionDate,
-        receivedBy: currentOperator,
-        totalQtyReceived: Math.max(1, Number(receivedQty || 1)),
-        condition,
-        itemsSummary: `ตรวจรับทรัพยากรตาม ${po.poNumber} จำนวน ${po.items.length} รายการ`,
-        ...(attachReceiptMeta || {})
-      };
-    } else if (attachReceiptMeta) {
-      newGr = {
-        ...existingGr,
-        ...attachReceiptMeta
-      };
-    }
+      if (receiptMode === 'vendor_receipt' && receiptImageFile) {
+        const uploadedReceipt = await uploadPreparedAcquisitionProof(receiptImageFile, currentOperator);
+        attachReceiptMeta = {
+          receiptImageName: uploadedReceipt.fileName,
+          receiptImageMimeType: uploadedReceipt.mimeType,
+          receiptImageDataUrl: uploadedReceipt.dataUrl,
+          receiptStoragePath: uploadedReceipt.storagePath,
+          receiptFileSizeBytes: uploadedReceipt.sizeBytes,
+        };
+      }
+
+      let newGr: GoodsReceipt | undefined;
+      if (!existingGr) {
+        const grNo = nextRunningNumber('GR', existingGrNumbers, fiscalYear);
+        newGr = {
+          id: `gr_${now}`,
+          receiptNo: grNo,
+          poId: po.id,
+          poNumber: po.poNumber,
+          deliveryNoteNo: deliveryNoteNo.trim() || '-',
+          vendorName: po.vendorName,
+          receivedDate: actionDate,
+          receivedBy: currentOperator,
+          totalQtyReceived: Math.max(1, Number(receivedQty || 1)),
+          condition,
+          itemsSummary: `ตรวจรับทรัพยากรตาม ${po.poNumber} จำนวน ${po.items.length} รายการ`,
+          ...(attachReceiptMeta || {})
+        };
+      } else if (attachReceiptMeta) {
+        newGr = {
+          ...existingGr,
+          ...attachReceiptMeta
+        };
+      }
+
+      let uploadedSlipMeta:
+        | {
+            proofFileName: string;
+            proofMimeType: string;
+            proofDataUrl: string;
+            proofStoragePath?: string;
+            proofFileSizeBytes?: number;
+          }
+        | undefined;
+
+      if (payNow && !existingPv && paymentSlipFile) {
+        const uploadedSlip = await uploadPreparedAcquisitionProof(paymentSlipFile, currentOperator);
+        uploadedSlipMeta = {
+          proofFileName: uploadedSlip.fileName,
+          proofMimeType: uploadedSlip.mimeType,
+          proofDataUrl: uploadedSlip.dataUrl,
+          proofStoragePath: uploadedSlip.storagePath,
+          proofFileSizeBytes: uploadedSlip.sizeBytes,
+        };
+      }
 
     let newInv: VendorInvoice | undefined;
     let newPv: PaymentVoucher | undefined;
@@ -285,13 +333,7 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
           (receiptMode === 'substitute_receipt' && newSr ? newSr.receiptNo : pvNo),
         amount: po.netTotal,
         paidBy: currentOperator,
-        ...(paymentSlipFile
-          ? {
-              proofFileName: paymentSlipFile.fileName,
-              proofMimeType: paymentSlipFile.mimeType,
-              proofDataUrl: paymentSlipFile.dataUrl
-            }
-          : {}),
+        ...(uploadedSlipMeta || {}),
         ...(newSr
           ? {
               substituteReceiptId: newSr.id,
@@ -316,6 +358,11 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
       },
       newSr
     );
+    } catch (err: any) {
+      onNotify(err?.message || 'เกิดข้อผิดพลาดในการอัปโหลดหลักฐาน');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -560,13 +607,17 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
                             )}
                           </div>
                           <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium text-center">
-                            {isPdfProofFile(receiptImageFile) ? (
+                            {compressingTarget === 'receipt' ? (
+                              <Loader2 className="w-4 h-4 shrink-0 animate-spin text-emerald-600" />
+                            ) : isPdfProofFile(receiptImageFile) ? (
                               <FileText className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
                             ) : (
                               <Upload className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
                             )}
                             <span className="truncate">
-                              {receiptImageFile?.fileName || 'เลือกไฟล์ใบเสร็จสินค้า (PDF, JPG, PNG, WEBP)'}
+                              {compressingTarget === 'receipt'
+                                ? 'กำลังบีบอัดภาพไม่เกิน 100 KB...'
+                                : receiptImageFile?.fileName || 'เลือกไฟล์ใบเสร็จสินค้า (ย่อ WebP ≤ 100 KB / PDF)'}
                             </span>
                             <input
                               type="file"
@@ -581,7 +632,9 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
                           {receiptImageFile && (
                             <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
                               <span>
-                                {isPdfProofFile(receiptImageFile) ? 'แนบไฟล์ PDF แล้ว' : 'แนบไฟล์ภาพแล้ว'}
+                                {isPdfProofFile(receiptImageFile)
+                                  ? `แนบไฟล์ PDF แล้ว (${formatFileSizeKb(receiptImageFile.compressedSizeBytes)})`
+                                  : `บีบอัด WebP แล้ว (${formatFileSizeKb(receiptImageFile.compressedSizeBytes)})`}
                               </span>
                             </div>
                           )}
@@ -602,13 +655,17 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
                             )}
                           </div>
                           <label className="flex items-center justify-center gap-2 p-3 border border-dashed border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-slate-700 dark:text-slate-200 font-medium text-center">
-                            {isPdfProofFile(paymentSlipFile) ? (
+                            {compressingTarget === 'slip' ? (
+                              <Loader2 className="w-4 h-4 shrink-0 animate-spin text-indigo-600" />
+                            ) : isPdfProofFile(paymentSlipFile) ? (
                               <FileText className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
                             ) : (
                               <Upload className="w-4 h-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
                             )}
                             <span className="truncate">
-                              {paymentSlipFile?.fileName || 'เลือกไฟล์สลิปโอนเงิน (PDF, JPG, PNG, WEBP)'}
+                              {compressingTarget === 'slip'
+                                ? 'กำลังบีบอัดสลิปไม่เกิน 100 KB...'
+                                : paymentSlipFile?.fileName || 'เลือกไฟล์สลิปโอนเงิน (ย่อ WebP ≤ 100 KB / PDF)'}
                             </span>
                             <input
                               type="file"
@@ -623,7 +680,9 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
                           {paymentSlipFile && (
                             <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-indigo-700 dark:text-indigo-300 font-medium">
                               <span>
-                                {isPdfProofFile(paymentSlipFile) ? 'แนบไฟล์ PDF แล้ว' : 'แนบไฟล์ภาพแล้ว'}
+                                {isPdfProofFile(paymentSlipFile)
+                                  ? `แนบไฟล์ PDF แล้ว (${formatFileSizeKb(paymentSlipFile.compressedSizeBytes)})`
+                                  : `บีบอัด WebP แล้ว (${formatFileSizeKb(paymentSlipFile.compressedSizeBytes)})`}
                               </span>
                             </div>
                           )}
@@ -761,15 +820,19 @@ export const QuickReceivePayModal: React.FC<QuickReceivePayModalProps> = ({
             </button>
             <button
               type="submit"
-              className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-semibold cursor-pointer"
+              disabled={isSubmitting || Boolean(compressingTarget)}
+              className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer inline-flex items-center gap-1.5"
             >
-              {payNow && !existingPv
-                ? receiptMode === 'substitute_receipt'
-                  ? 'บันทึกตรวจรับ & พิมพ์บิลเงินสด'
-                  : existingGr
-                    ? 'บันทึกการชำระเงินและใบเสร็จ'
-                    : 'บันทึกตรวจรับและชำระเงิน'
-                : 'บันทึกตรวจรับทรัพยากร'}
+              {isSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {isSubmitting
+                ? 'กำลังอัปโหลดและบันทึก...'
+                : payNow && !existingPv
+                  ? receiptMode === 'substitute_receipt'
+                    ? 'บันทึกตรวจรับ & พิมพ์บิลเงินสด'
+                    : existingGr
+                      ? 'บันทึกการชำระเงินและใบเสร็จ'
+                      : 'บันทึกตรวจรับและชำระเงิน'
+                  : 'บันทึกตรวจรับทรัพยากร'}
             </button>
           </div>
         </form>

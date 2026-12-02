@@ -482,6 +482,29 @@ export async function loadPortalConfigFromDb<T>(configKey: string, localKey: str
   } catch {}
 
   try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+    try {
+      const dbRes = await fetch(`/api/db/config/${encodeURIComponent(configKey)}`, {
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      if (dbRes.ok) {
+        const dbJson = await dbRes.json();
+        if (dbJson?.success && dbJson?.value !== null && dbJson?.value !== undefined) {
+          const val = dbJson.value as T;
+          try {
+            localStorage.setItem(localKey, JSON.stringify(val));
+          } catch {}
+          return val;
+        }
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch {}
+
+  try {
     if (supabase) {
       const { data, error } = await supabase
         .from('system_admin_configs')
@@ -509,15 +532,31 @@ export async function savePortalConfigToDb<T>(configKey: string, localKey: strin
     }
   } catch {}
 
-  try {
-    if (supabase) {
+  let mysqlOk = false;
+  let supabaseOk = false;
+
+  const [mysqlResult, supaResult] = await Promise.allSettled([
+    fetch(`/api/mysql/config/${encodeURIComponent(configKey)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value })
+    }).then(async (res) => {
+      if (!res.ok) return false;
+      const json = await res.json();
+      return Boolean(json?.synced);
+    }),
+    (async () => {
+      if (!supabase) return false;
       const { error } = await supabase.from('system_admin_configs').upsert(
         [{ config_key: configKey, config_value: value, updated_at: new Date().toISOString() }],
         { onConflict: 'config_key' }
       );
       return !error;
-    }
-  } catch {}
+    })()
+  ]);
 
-  return false;
+  if (mysqlResult.status === 'fulfilled') mysqlOk = mysqlResult.value;
+  if (supaResult.status === 'fulfilled') supabaseOk = supaResult.value;
+
+  return mysqlOk || supabaseOk;
 }

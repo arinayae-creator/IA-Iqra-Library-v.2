@@ -655,7 +655,12 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
       case 'rpt_bcd_qr_5col':
         return { cols: 5, rows: 6, perPage: 30, labelDesc: '5 คอลัมน์ × 6 แถว (30 ดวง / แผ่น A4 แนวตั้ง)' };
       case 'rpt_bcd_callno_color':
-        return { cols: 6, rows: 6, perPage: 36, labelDesc: '6 คอลัมน์ × 6 แถว (36 ดวง / แผ่น A4 แนวตั้ง)' };
+        return {
+          cols: 6,
+          rows: 6,
+          perPage: 36,
+          labelDesc: '6 คอลัมน์ × 6 แถว · กว้าง 3.3 ซม. ยาว 5 ซม. แถบสี 1.5 ซม. (36 ดวง / แผ่น A4 แนวตั้ง)'
+        };
       case 'rpt_bcd_callno':
         return { cols: 6, rows: 7, perPage: 42, labelDesc: '6 คอลัมน์ × 7 แถว (42 ดวง / แผ่น A4 แนวตั้ง)' };
       case 'rpt_bcd_vertical':
@@ -766,7 +771,7 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
         @media print {
           @page {
             size: A4 portrait;
-            margin: 6mm;
+            margin: ${isCallNoColor ? '0mm 5mm' : '6mm'};
           }
           body {
             background: #ffffff !important;
@@ -774,10 +779,10 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
             print-color-adjust: exact !important;
           }
           .a4-print-sheet {
-            width: 100% !important;
+            width: ${isCallNoColor ? '200mm' : '100%'} !important;
             max-width: none !important;
             min-height: auto !important;
-            margin: 0 !important;
+            margin: 0 auto !important;
             padding: 0 !important;
             box-shadow: none !important;
             border: none !important;
@@ -1412,18 +1417,21 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
                   className="a4-print-sheet bg-white mx-auto border border-slate-300 shadow-md print:border-0 print:shadow-none"
                   style={{
                     width: '210mm',
-                    minHeight: '285mm',
+                    minHeight: isCallNoColor ? '310mm' : '285mm',
                     padding: '5mm',
                     boxSizing: 'border-box'
                   }}
                 >
                   {/* =========================================================
-                      TEMPLATE A: พิมพ์เลขเรียกหนังสือ (แถบสี) — ตรงตามภาพ 1 & ภาพ 2
+                      TEMPLATE A: พิมพ์เลขเรียกหนังสือ (แถบสี) — กว้าง 3.3 ซม. × ยาว 5 ซม. (แถบสี 1.5 ซม.)
                      ========================================================= */}
                   {isCallNoColor && (
                     <div
-                      className="grid w-full"
-                      style={{ gridTemplateColumns: 'repeat(6, minmax(0, 1fr))' }}
+                      className="grid mx-auto"
+                      style={{
+                        width: '200mm',
+                        gridTemplateColumns: 'repeat(6, minmax(0, 1fr))'
+                      }}
                     >
                       {pageItems.map((slot, idx) => {
                         if (slot.isBlank) {
@@ -1431,7 +1439,7 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
                             <div
                               key={`blank_${pageIdx}_${slot.slotNumber}`}
                               className="border border-dashed border-slate-200 bg-slate-50/60 flex flex-col items-center justify-center text-center select-none print:border-0 print:bg-transparent"
-                              style={{ height: '45.5mm', boxSizing: 'border-box' }}
+                              style={{ height: '50mm', boxSizing: 'border-box' }}
                             >
                               <span className="text-[10px] font-mono text-slate-400 print:hidden">
                                 เว้นว่าง #{slot.slotNumber}
@@ -1449,10 +1457,19 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
                           <div
                             key={`${book.id}_${copyIdx}_${idx}`}
                             className={`${getRealStickerBorderClass(pageIdx, idx, 6, 'border-slate-800')} bg-white flex flex-col justify-between overflow-hidden break-inside-avoid`}
-                            style={{ height: '45.5mm', boxSizing: 'border-box' }}
+                            style={{ height: '50mm', boxSizing: 'border-box' }}
                           >
-                            {/* Top White Area: Call Number (top-left) + Barcode (bottom-right) */}
-                            <div className="flex-1 flex flex-col justify-between px-2.5 pt-2 pb-1 min-h-0">
+                            {/* Top White Area: Call Number (1cm from left edge, 0.5cm from top edge) + Barcode (bottom-right) */}
+                            <div
+                              className="flex-1 flex flex-col justify-between min-h-0"
+                              style={{
+                                paddingTop: '5mm',
+                                paddingLeft: '10mm',
+                                paddingRight: '2.5mm',
+                                paddingBottom: '1.5mm',
+                                boxSizing: 'border-box'
+                              }}
+                            >
                               <div className="text-left space-y-0.5 min-h-0">
                                 {displayOptions.showLibraryName && (
                                   <div className="text-[8.5px] font-semibold text-slate-600 truncate mb-0.5">
@@ -1486,20 +1503,21 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
                               )}
                             </div>
 
-                            {/* Bottom 2-Tier Color Band (matches Image 1 & Image 2 exactly) */}
-                            <div className="w-full shrink-0">
+                            {/* Bottom 2-Tier Color Band: Total 1.5 cm (15mm) split equally = 7.5mm per color */}
+                            <div className="w-full shrink-0" style={{ height: '15mm' }}>
                               <div
                                 className="sticker-color-bar w-full"
                                 style={{
-                                  height: '6.8mm',
+                                  height: '7.5mm',
                                   backgroundColor: !stripe.noColor && stripe.color1 ? stripe.color1 : '#ffffff',
-                                  borderTop: stripe.noColor || !stripe.color1 ? '1px solid #e2e8f0' : 'none'
+                                  borderTop: stripe.noColor || !stripe.color1 ? '1px solid #e2e8f0' : 'none',
+                                  boxSizing: 'border-box'
                                 }}
                               />
                               <div
                                 className="sticker-color-bar w-full"
                                 style={{
-                                  height: '6.8mm',
+                                  height: '7.5mm',
                                   backgroundColor:
                                     !stripe.noColor && stripe.hasColor2 && stripe.color2
                                       ? stripe.color2
@@ -1507,7 +1525,8 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
                                   borderTop:
                                     !stripe.noColor && stripe.hasColor2 && stripe.color2
                                       ? 'none'
-                                      : '1px solid #cbd5e1'
+                                      : '1px solid #cbd5e1',
+                                  boxSizing: 'border-box'
                                 }}
                               />
                             </div>
@@ -1552,8 +1571,15 @@ export const BarcodePrintStudio: React.FC<BarcodePrintStudioProps> = ({
                         return (
                           <div
                             key={`${book.id}_${copyIdx}_${idx}`}
-                            className={`${getRealStickerBorderClass(pageIdx, idx, 6, 'border-slate-800')} bg-white flex flex-col justify-between px-3 py-2.5 overflow-hidden break-inside-avoid`}
-                            style={{ height: '38.5mm', boxSizing: 'border-box' }}
+                            className={`${getRealStickerBorderClass(pageIdx, idx, 6, 'border-slate-800')} bg-white flex flex-col justify-between overflow-hidden break-inside-avoid`}
+                            style={{
+                              height: '38.5mm',
+                              paddingTop: '5mm',
+                              paddingLeft: '10mm',
+                              paddingRight: '2.5mm',
+                              paddingBottom: '2mm',
+                              boxSizing: 'border-box'
+                            }}
                           >
                             <div className="text-left space-y-0.5 min-h-0">
                               {displayOptions.showLibraryName && (

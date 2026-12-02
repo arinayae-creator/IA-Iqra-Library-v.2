@@ -38,8 +38,15 @@ import {
   ShoppingCart,
   Phone,
   Mail,
-  MessageCircle
+  MessageCircle,
+  User
 } from 'lucide-react';
+import {
+  ALL_CANONICAL_MENU_LABELS,
+  SYSTEM_MENU_PERMISSIONS,
+  normalizeMenuPermissions
+} from '../utils/menuPermissions';
+import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import { ArticlesNewsManager } from './system-admin/ArticlesNewsManager';
 import { OpacSettingsView } from './system-admin/OpacSettingsView';
 import { SystemScreenSettingsView } from './system-admin/SystemScreenSettingsView';
@@ -176,7 +183,7 @@ export const SYSTEM_ADMIN_TABS: SystemAdminTabMeta[] = [
     label: 'จัดการงานจัดหา/จัดซื้อ',
     shortLabel: 'จัดการงานจัดหาฯ',
     group: 'การเงินและงานจัดหาห้องสมุด',
-    description: 'เพิ่ม ลบ แก้ไขสภาพทรัพยากรตรวจรับ หมวดหมู่บัญชี ประเภทค่าใช้จ่าย หมวดหมู่งบประมาณ และวิธีชำระเงินทั้งระบบ'
+    description: 'เพิ่ม ลบ แก้ไขสภาพทรัพยากรตรวจรับ หมวดหมู่บัญชี ประเภทค่าใช้จ่าย ประเภทโครงการ และวิธีชำระเงินทั้งระบบ'
   },
   {
     id: 'barcode_format',
@@ -255,6 +262,7 @@ export interface SystemAdminPanelProps {
   libraryBooks?: any[];
   onSettingsChange?: (settings: typeof DEFAULT_LIBRARY_SETTINGS) => void;
   onNavigateToCatalogBib?: (book: any) => void;
+  adminAuthToken?: string;
 }
 
 export const DEFAULT_LIBRARY_SETTINGS = {
@@ -318,7 +326,7 @@ const DEFAULT_USER_GROUPS = [
     code: 'GRP-ADMIN',
     name: 'ผู้ดูแลระบบสูงสุด (Super Administrator)',
     memberCount: 2,
-    permissions: ['จัดการหนังสือ', 'สร้าง MARC 21', 'บริการยืม-คืน', 'จัดการสมาชิก', 'รายงานสถิติ', 'ตั้งค่าดูแลระบบ'],
+    permissions: [...ALL_CANONICAL_MENU_LABELS],
     status: 'ใช้งานปกติ',
     description: 'มีสิทธิเข้าถึงและจัดการข้อมูลทุกส่วนของระบบรวมถึงการตั้งค่าโครงสร้างห้องสมุด'
   },
@@ -327,7 +335,7 @@ const DEFAULT_USER_GROUPS = [
     code: 'GRP-LIB-SR',
     name: 'บรรณารักษ์วิชาชีพ (Senior Librarian)',
     memberCount: 4,
-    permissions: ['จัดการหนังสือ', 'สร้าง MARC 21', 'บริการยืม-คืน', 'จัดการสมาชิก', 'รายงานสถิติ'],
+    permissions: ['หน้าแรก', 'ยืม-คืนหนังสือ', 'จัดการสมาชิก', 'จัดการหนังสือ', 'งานจัดหาทรัพยากรสารสนเทศ', 'งานดูแลระบบ', 'รายงาน'],
     status: 'ใช้งานปกติ',
     description: 'วิเคราะห์หมวดหมู่ ลงรายการบรรณานุกรม MARC 21 จัดการคลังหนังสือและดูแลการยืม-คืน'
   },
@@ -336,7 +344,7 @@ const DEFAULT_USER_GROUPS = [
     code: 'GRP-STAFF',
     name: 'เจ้าหน้าที่ห้องสมุด (Library Officer)',
     memberCount: 5,
-    permissions: ['จัดการหนังสือ', 'บริการยืม-คืน', 'จัดการสมาชิก', 'รายงานสถิติ'],
+    permissions: ['หน้าแรก', 'ยืม-คืนหนังสือ', 'จัดการสมาชิก', 'จัดการหนังสือ', 'รายงาน'],
     status: 'ใช้งานปกติ',
     description: 'ให้บริการยืม-คืนทรัพยากร สแกนหน้าปก รับลงทะเบียนสมาชิกและตรวจนับหนังสือ'
   },
@@ -345,7 +353,7 @@ const DEFAULT_USER_GROUPS = [
     code: 'GRP-STUDENT-STAFF',
     name: 'ยุวบรรณารักษ์ / อาสาสมัครห้องสมุด',
     memberCount: 12,
-    permissions: ['บริการยืม-คืน', 'รายงานสถิติ'],
+    permissions: ['หน้าแรก', 'ยืม-คืนหนังสือ', 'รายงาน'],
     status: 'ใช้งานปกติ',
     description: 'ช่วยงานบริการสแกนหนังสือ จัดเรียงหนังสือขึ้นชั้น และช่วยตรวจสอบสถานะหนังสือ'
   }
@@ -609,7 +617,8 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   categoriesCount = 12,
   libraryBooks,
   onSettingsChange,
-  onNavigateToCatalogBib
+  onNavigateToCatalogBib,
+  adminAuthToken
 }) => {
   const [drilldownBooksModal, setDrilldownBooksModal] = useState<{
     title: string;
@@ -629,7 +638,16 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   const [userGroups, setUserGroups] = useState(() => {
     try {
       const saved = localStorage.getItem('iab_sys_user_groups');
-      return saved ? JSON.parse(saved) : DEFAULT_USER_GROUPS;
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.map((g: any) => ({
+            ...g,
+            permissions: normalizeMenuPermissions(g.permissions)
+          }));
+        }
+      }
+      return DEFAULT_USER_GROUPS;
     } catch {
       return DEFAULT_USER_GROUPS;
     }
@@ -643,6 +661,56 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       return DEFAULT_SYSTEM_USERS;
     }
   });
+
+  const [staffProfilesMap, setStaffProfilesMap] = useState<
+    Record<string, { avatarUrl?: string; address?: string }>
+  >({});
+
+  useEffect(() => {
+    if (!adminAuthToken) return;
+    let active = true;
+    fetch('/api/auth/admin/staff-profiles', {
+      headers: { Authorization: `Bearer ${adminAuthToken}` }
+    })
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => {
+        if (active && data?.success && data.profiles && typeof data.profiles === 'object') {
+          setStaffProfilesMap(data.profiles);
+        }
+      })
+      .catch(() => {});
+
+    const handleProfileUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent).detail;
+      if (!detail || !detail.username) return;
+      const unameLower = String(detail.username).trim().toLowerCase();
+      setStaffProfilesMap(prev => ({
+        ...prev,
+        [unameLower]: {
+          avatarUrl: detail.avatarUrl || '',
+          address: detail.address || ''
+        }
+      }));
+      setSystemUsers((prev: any[]) =>
+        prev.map((u: any) =>
+          String(u.username || '').trim().toLowerCase() === unameLower
+            ? {
+                ...u,
+                fullName: detail.fullName || u.fullName,
+                email: detail.email !== undefined ? detail.email : u.email,
+                phone: detail.phone !== undefined ? detail.phone : u.phone
+              }
+            : u
+        )
+      );
+    };
+
+    window.addEventListener('iab_staff_profile_updated', handleProfileUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('iab_staff_profile_updated', handleProfileUpdated);
+    };
+  }, [adminAuthToken]);
 
   const [memberTypes, setMemberTypes] = useState(() => {
     try {
@@ -1484,7 +1552,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         code: `GRP-0${userGroups.length + 1}`,
         name: '',
         memberCount: 0,
-        permissions: ['จัดการหนังสือ', 'บริการยืม-คืน', 'รายงานสถิติ'],
+        permissions: ['หน้าแรก', 'ยืม-คืนหนังสือ', 'จัดการสมาชิก', 'จัดการหนังสือ', 'รายงาน'],
         status: 'ใช้งานปกติ',
         description: ''
       });
@@ -1610,6 +1678,11 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         openHours: item.openHours || '',
         status: item.status || 'เปิดให้บริการ'
       });
+    } else if (activeSubTab === 'user_groups') {
+      setFormState({
+        ...item,
+        permissions: normalizeMenuPermissions(item.permissions)
+      });
     } else if (activeSubTab === 'borrowing_privileges') {
       setFormState({
         ...item,
@@ -1711,9 +1784,9 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (activeSubTab === 'user_groups') {
-      const perms = Array.isArray(formState.permissions) && formState.permissions.length > 0
-        ? formState.permissions
-        : ['จัดการหนังสือ', 'บริการยืม-คืน', 'รายงานสถิติ'];
+      const perms = Array.isArray(formState.permissions)
+        ? normalizeMenuPermissions(formState.permissions)
+        : [];
       let nextGroups: any[];
       if (editingItemId) {
         nextGroups = userGroups.map((g: any) =>
@@ -1733,6 +1806,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         setEditingItemId(null);
         setShowAddModal(false);
         await syncNowToSupabase({ userGroups: nextGroups });
+        window.dispatchEvent(new CustomEvent('iab_user_groups_updated', { detail: nextGroups }));
         triggerToast(`แก้ไขกลุ่มผู้ใช้ "${formState.name || 'ที่เลือก'}" และบันทึกลงตาราง staff_group แล้ว`);
         return;
       } else {
@@ -1752,19 +1826,47 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         setEditingItemId(null);
         setShowAddModal(false);
         await syncNowToSupabase({ userGroups: nextGroups });
+        window.dispatchEvent(new CustomEvent('iab_user_groups_updated', { detail: nextGroups }));
         triggerToast(`เพิ่มกลุ่มผู้ใช้ "${newItem.name}" ลงตาราง staff_group เรียบร้อยแล้ว`);
         return;
       }
     } else if (activeSubTab === 'system_users') {
+      const saveStaffPasswordOnServer = async (userid: number, username: string, rawPassword: string) => {
+        if (!rawPassword || !adminAuthToken) return false;
+        try {
+          const res = await fetch('/api/auth/admin/staff-password', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${adminAuthToken}`
+            },
+            body: JSON.stringify({ userid, username, newPassword: rawPassword })
+          });
+          return res.ok;
+        } catch {
+          return false;
+        }
+      };
+
       let nextUsers: any[];
       if (editingItemId) {
+        const rawNewPassword = String(formState.password || '').trim();
+        if (rawNewPassword && rawNewPassword.length < 6) {
+          setModalError('กรุณากำหนดรหัสผ่านอย่างน้อย 6 ตัวอักษร');
+          return;
+        }
+        let targetUserId = 0;
+        let targetUsername = '';
         nextUsers = systemUsers.map((u: any) => {
           if (u.id !== editingItemId) return u;
           const nextFull = (formState.fullName || u.fullName || '').trim();
           const parts = nextFull.split(/\s+/).filter(Boolean);
+          targetUserId = Number(u.userid || 0);
+          targetUsername = (formState.username || u.username || '').trim();
+          const { password: _omittedPwd, ...rest } = u;
           return {
-            ...u,
-            username: formState.username || u.username,
+            ...rest,
+            username: targetUsername,
             fullName: nextFull,
             firstName: parts[0] || nextFull,
             lastName: parts.slice(1).join(' '),
@@ -1772,24 +1874,32 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             phone: formState.phone !== undefined ? formState.phone : u.phone,
             groupName: formState.groupName || u.groupName,
             branch: formState.branch || u.branch,
-            status: formState.status || u.status,
-            ...(formState.password ? { password: formState.password } : {})
+            status: formState.status || u.status
           };
         });
         setSystemUsers(nextUsers);
         setEditingItemId(null);
         setShowAddModal(false);
         await syncNowToSupabase({ systemUsers: nextUsers });
+        if (rawNewPassword) {
+          await saveStaffPasswordOnServer(targetUserId, targetUsername, rawNewPassword);
+        }
         triggerToast(`แก้ไขข้อมูลผู้ใช้งาน "${formState.fullName || formState.username}" ลงตาราง staff แล้ว`);
         return;
       } else {
+        const rawNewPassword = String(formState.password || '').trim();
+        if (rawNewPassword.length < 6) {
+          setModalError('กรุณากำหนดรหัสผ่านเริ่มต้นอย่างน้อย 6 ตัวอักษรสำหรับบัญชีใหม่');
+          return;
+        }
         const nextUid = systemUsers.reduce((m: number, u: any) => Math.max(m, Number(u.userid || 0)), 0) + 1;
         const full = (formState.fullName || 'ผู้ใช้งานใหม่').trim();
         const parts = full.split(/\s+/).filter(Boolean);
+        const newUsername = (formState.username || `user${nextUid}`).trim();
         const newItem = {
           id: `usr_${nextUid}`,
           userid: nextUid,
-          username: formState.username || `user${nextUid}`,
+          username: newUsername,
           firstName: parts[0] || full,
           lastName: parts.slice(1).join(' '),
           fullName: full,
@@ -1798,14 +1908,14 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
           groupName: formState.groupName || userGroups[0]?.name || 'เจ้าหน้าที่ห้องสมุด (Library Officer)',
           branch: formState.branch || 'ทุกสาขา',
           lastLogin: 'เพิ่งสร้างบัญชี',
-          status: formState.status || 'ใช้งานปกติ',
-          password: formState.password || 'Iab#123456'
+          status: formState.status || 'ใช้งานปกติ'
         };
         nextUsers = [...systemUsers, newItem];
         setSystemUsers(nextUsers);
         setEditingItemId(null);
         setShowAddModal(false);
         await syncNowToSupabase({ systemUsers: nextUsers });
+        await saveStaffPasswordOnServer(nextUid, newUsername, rawNewPassword);
         triggerToast(`เพิ่มผู้ใช้งานระบบ "${newItem.fullName}" ลงตาราง staff เรียบร้อยแล้ว`);
         return;
       }
@@ -2370,25 +2480,50 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     e.preventDefault();
     if (!passwordModalUser) return;
     if (!newPasswordInput || newPasswordInput.trim().length < 6) {
-      triggerToast('กรุณากรอกรหัสผ่านอย่างน้อย 6 ตัวอักษร');
+      triggerToast('กรุณากรอกรหัสผ่านอย่างน้อย 6 ตัวอักษร', true);
       return;
     }
     if (newPasswordInput !== confirmPasswordInput) {
-      triggerToast('รหัสผ่านใหม่และการยืนยันรหัสผ่านไม่ตรงกัน');
+      triggerToast('รหัสผ่านใหม่และการยืนยันรหัสผ่านไม่ตรงกัน', true);
       return;
     }
-    const nextUsers = systemUsers.map((u: any) =>
-      u.id === passwordModalUser.id
-        ? {
-            ...u,
-            password: newPasswordInput,
-            lastPasswordReset: new Date().toLocaleDateString('th-TH')
-          }
-        : u
-    );
+
+    if (adminAuthToken) {
+      try {
+        const res = await fetch('/api/auth/admin/staff-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminAuthToken}`
+          },
+          body: JSON.stringify({
+            userid: Number(passwordModalUser.userid || 0),
+            username: passwordModalUser.username,
+            newPassword: newPasswordInput.trim()
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data?.success) {
+          triggerToast(data?.error || 'ไม่สามารถอัปเดตรหัสผ่านที่เข้ารหัสได้', true);
+          return;
+        }
+      } catch {
+        triggerToast('เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์เพื่อรีเซ็ตรหัสผ่าน', true);
+        return;
+      }
+    }
+
+    const nextUsers = systemUsers.map((u: any) => {
+      if (u.id !== passwordModalUser.id) return u;
+      const { password: _omittedPwd, ...rest } = u;
+      return {
+        ...rest,
+        lastPasswordReset: new Date().toLocaleDateString('th-TH')
+      };
+    });
     setSystemUsers(nextUsers);
     await syncNowToSupabase({ systemUsers: nextUsers });
-    triggerToast(`รีเซ็ตรหัสผ่านสำหรับ "${passwordModalUser.fullName}" ลงตาราง staff สำเร็จแล้ว`);
+    triggerToast(`รีเซ็ตรหัสผ่านแบบเข้ารหัสสำหรับ "${passwordModalUser.fullName}" ลงตาราง staff สำเร็จแล้ว`);
     setPasswordModalUser(null);
     setNewPasswordInput('');
     setConfirmPasswordInput('');
@@ -3348,7 +3483,13 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                     <td className="py-3.5 px-4 font-bold text-slate-900 dark:text-slate-100">{g.name}</td>
                     <td className="py-3.5 px-4 text-slate-500 dark:text-slate-400 max-w-xs">{g.description}</td>
                     <td className="py-3.5 px-4 text-slate-600 dark:text-slate-300">
-                      {(g.permissions || []).join(' · ')}
+                      {(() => {
+                        const normalized = normalizeMenuPermissions(g.permissions);
+                        if (normalized.length === 0) {
+                          return <span className="text-rose-500 italic">ไม่มีสิทธิ์เข้าถึงเมนูใด</span>;
+                        }
+                        return normalized.join(' · ');
+                      })()}
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono font-bold tabular-nums">{g.memberCount} คน</td>
                     <td className="py-3.5 px-4 text-right">
@@ -3431,9 +3572,23 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-200">
                 {systemUsers
                   .filter((u: any) => !searchFilter || `${u.username} ${u.fullName} ${u.email}`.toLowerCase().includes(searchFilter.toLowerCase()))
-                  .map((u: any) => (
+                  .map((u: any) => {
+                    const profileExtra = staffProfilesMap[String(u.username || '').trim().toLowerCase()];
+                    const avatarSrc = resolveStaffAvatarSrc(profileExtra?.avatarUrl || u.avatarUrl);
+                    return (
                     <tr key={u.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/70 transition">
-                      <td className="py-3.5 px-4 font-mono font-bold text-indigo-700 dark:text-indigo-300">{u.username}</td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-full overflow-hidden bg-gradient-to-tr from-[#0284c7] to-[#38bdf8] text-white flex items-center justify-center shrink-0 border border-slate-200 dark:border-slate-700">
+                            {avatarSrc ? (
+                              <img src={avatarSrc} alt={u.fullName || u.username} className="w-full h-full object-cover" />
+                            ) : (
+                              <User className="w-4 h-4" />
+                            )}
+                          </div>
+                          <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">{u.username}</span>
+                        </div>
+                      </td>
                       <td className="py-3.5 px-4 font-bold text-slate-900 dark:text-slate-100">{u.fullName}</td>
                       <td className="py-3.5 px-4 text-slate-500 dark:text-slate-400">
                         <div>{u.email}</div>
@@ -3495,7 +3650,8 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
               </tbody>
             </table>
           </div>
@@ -4712,38 +4868,60 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                   </div>
 
                   <div className="space-y-2">
-                    <label className="font-bold text-slate-700 dark:text-slate-200 block">สิทธิการเข้าถึงเมนูระบบ (Permissions)</label>
-                    <div className="grid grid-cols-2 gap-2 p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl">
-                      {[
-                        'จัดการหนังสือ',
-                        'บริการยืม-คืน',
-                        'รายงานสถิติ',
-                        'งานดูแลระบบ',
-                        'สร้าง MARC 21',
-                        'สแกนหน้าปก',
-                        'สืบค้น OPAC',
-                        'สมาชิกภาพ'
-                      ].map(perm => {
-                        const currentPerms: string[] = Array.isArray(formState.permissions) ? formState.permissions : [];
-                        const isChecked = currentPerms.includes(perm);
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-bold text-slate-700 dark:text-slate-200 block">
+                        สิทธิการเข้าถึงเมนูระบบ (Permissions)
+                      </label>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setFormState({ ...formState, permissions: [...ALL_CANONICAL_MENU_LABELS] })}
+                          className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                        >
+                          เลือกทั้งหมด (7 เมนู)
+                        </button>
+                        <span className="text-slate-300">|</span>
+                        <button
+                          type="button"
+                          onClick={() => setFormState({ ...formState, permissions: [] })}
+                          className="text-rose-500 hover:underline font-semibold cursor-pointer"
+                        >
+                          ล้างทั้งหมด
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl">
+                      {SYSTEM_MENU_PERMISSIONS.map(menuDef => {
+                        const currentPerms: string[] = Array.isArray(formState.permissions)
+                          ? normalizeMenuPermissions(formState.permissions)
+                          : [];
+                        const isChecked = currentPerms.includes(menuDef.label);
                         return (
-                          <label key={perm} className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-slate-100 select-none">
+                          <label
+                            key={menuDef.key}
+                            className="flex items-start gap-2.5 cursor-pointer text-slate-700 dark:text-slate-200 hover:text-slate-900 dark:hover:text-slate-100 select-none p-1.5 rounded-lg hover:bg-white/70 dark:hover:bg-slate-800 transition"
+                          >
                             <input
                               type="checkbox"
                               checked={isChecked}
                               onChange={e => {
                                 const nextPerms = e.target.checked
-                                  ? [...currentPerms, perm]
-                                  : currentPerms.filter(p => p !== perm);
+                                  ? normalizeMenuPermissions([...currentPerms, menuDef.label])
+                                  : currentPerms.filter(p => p !== menuDef.label);
                                 setFormState({ ...formState, permissions: nextPerms });
                               }}
-                              className="rounded border-slate-300 dark:border-slate-600 text-amber-600 dark:text-amber-400 focus:ring-amber-500 w-3.5 h-3.5"
+                              className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-amber-600 dark:text-amber-400 focus:ring-amber-500 w-4 h-4 shrink-0"
                             />
-                            <span>{perm}</span>
+                            <span className="leading-snug">
+                              <span className="font-semibold block">{menuDef.label}</span>
+                            </span>
                           </label>
                         );
                       })}
                     </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      หากไม่เลือกสิทธิ์เมนูใด ผู้ใช้งานในกลุ่มนี้จะไม่สามารถมองเห็นหรือเข้าใช้งานเมนูนั้นได้
+                    </p>
                   </div>
 
                   <div className="grid grid-cols-2 gap-3">

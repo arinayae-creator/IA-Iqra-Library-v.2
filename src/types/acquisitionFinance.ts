@@ -1,6 +1,65 @@
 import { loadPortalConfigFromDb, savePortalConfigToDb } from './systemAdminPortal';
+import { SCHOOL_PLAN_PROJECTS_2569_2571 } from '../data/schoolPlanData';
 
-export type PurchaseOrderStatus = 'draft' | 'pending_approval' | 'approved' | 'received' | 'cancelled';
+export const DEFAULT_LIBRARY_PROJECT_NAME = 'โครงการส่งเสริมการอ่านห้องสมุดมีชีวิต';
+
+export const LEGACY_BUDGET_CATEGORIES = [
+  'จัดซื้อหนังสือใหม่',
+  'วารสารและสิ่งพิมพ์ต่อเนื่อง',
+  'สื่อดิจิทัลและฐานข้อมูล',
+  'ซ่อมแซมและดำเนินงาน'
+] as const;
+
+export const SCHOOL_PLAN_PROJECT_NAMES_2569_2571: string[] = (() => {
+  const seen = new Set<string>();
+  const ordered: string[] = [DEFAULT_LIBRARY_PROJECT_NAME];
+  seen.add(DEFAULT_LIBRARY_PROJECT_NAME);
+  for (const item of SCHOOL_PLAN_PROJECTS_2569_2571) {
+    const clean = item.name.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      ordered.push(clean);
+    }
+  }
+  return ordered;
+})();
+
+export function normalizeFundProjectCategory(category?: string): string {
+  const trimmed = (category || '').trim();
+  if (!trimmed || (LEGACY_BUDGET_CATEGORIES as readonly string[]).includes(trimmed)) {
+    return DEFAULT_LIBRARY_PROJECT_NAME;
+  }
+  return trimmed;
+}
+
+export function normalizeProjectCategoryList(list?: string[]): string[] {
+  if (!Array.isArray(list) || list.length === 0) {
+    return [...SCHOOL_PLAN_PROJECT_NAMES_2569_2571];
+  }
+  const cleaned = list.map(s => String(s || '').trim()).filter(Boolean);
+  const hasAnyPlanProject = cleaned.some(
+    c => c.startsWith('โครงการ') || SCHOOL_PLAN_PROJECT_NAMES_2569_2571.includes(c)
+  );
+  if (!hasAnyPlanProject) {
+    return [...SCHOOL_PLAN_PROJECT_NAMES_2569_2571];
+  }
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  if (!cleaned.includes(DEFAULT_LIBRARY_PROJECT_NAME)) {
+    merged.push(DEFAULT_LIBRARY_PROJECT_NAME);
+    seen.add(DEFAULT_LIBRARY_PROJECT_NAME);
+  }
+  for (const item of cleaned) {
+    if ((LEGACY_BUDGET_CATEGORIES as readonly string[]).includes(item)) continue;
+    if (!seen.has(item)) {
+      seen.add(item);
+      merged.push(item);
+    }
+  }
+  return merged.length > 0 ? merged : [...SCHOOL_PLAN_PROJECT_NAMES_2569_2571];
+}
+
+export type PurchaseOrderStatus = 'draft' | 'pending_approval' | 'approved' | 'ordered' | 'received' | 'cancelled';
 
 export interface FiscalFundBudget {
   id: string;
@@ -47,6 +106,8 @@ export interface PurchaseOrder {
   receiptImageName?: string;
   receiptImageMimeType?: string;
   receiptImageDataUrl?: string;
+  receiptStoragePath?: string;
+  receiptFileSizeBytes?: number;
   vendorLogoDataUrl?: string;
   vendorHeaderName?: string;
   vendorHeaderAddress?: string;
@@ -71,6 +132,8 @@ export interface GoodsReceipt {
   receiptImageName?: string;
   receiptImageMimeType?: string;
   receiptImageDataUrl?: string;
+  receiptStoragePath?: string;
+  receiptFileSizeBytes?: number;
 }
 
 export interface VendorInvoice {
@@ -105,6 +168,8 @@ export interface PaymentVoucher {
   proofFileName?: string;
   proofMimeType?: string;
   proofDataUrl?: string;
+  proofStoragePath?: string;
+  proofFileSizeBytes?: number;
   substituteReceiptId?: string;
   substituteReceiptNo?: string;
   notes?: string;
@@ -150,12 +215,69 @@ export interface SubstituteReceipt {
 export interface AcquisitionProcurementState {
   activeFiscalYear: string;
   annualBudgetCaps?: Record<string, number>;
+  projectAnnualBudgetCaps?: Record<string, Record<string, number>>;
   funds: FiscalFundBudget[];
   purchaseOrders: PurchaseOrder[];
   goodsReceipts: GoodsReceipt[];
   vendorInvoices: VendorInvoice[];
   paymentVouchers: PaymentVoucher[];
   substituteReceipts?: SubstituteReceipt[];
+}
+
+export function getProjectAnnualBudgetCap(
+  state: Pick<AcquisitionProcurementState, 'annualBudgetCaps' | 'projectAnnualBudgetCaps' | 'funds'>,
+  fiscalYear: string,
+  projectName: string
+): number {
+  const cleanProject = normalizeFundProjectCategory(projectName);
+  const direct = state.projectAnnualBudgetCaps?.[fiscalYear]?.[cleanProject];
+  if (typeof direct === 'number' && Number.isFinite(direct)) {
+    return direct;
+  }
+  if (
+    cleanProject === DEFAULT_LIBRARY_PROJECT_NAME &&
+    typeof state.annualBudgetCaps?.[fiscalYear] === 'number' &&
+    Number.isFinite(state.annualBudgetCaps[fiscalYear])
+  ) {
+    return state.annualBudgetCaps[fiscalYear];
+  }
+  const projectFunds = (state.funds || []).filter(
+    f => f.fiscalYear === fiscalYear && normalizeFundProjectCategory(f.category) === cleanProject
+  );
+  return projectFunds.reduce((sum, f) => sum + Number(f.allocatedAmount || 0), 0);
+}
+
+export function getTotalAnnualBudgetCapForYear(
+  state: Pick<AcquisitionProcurementState, 'annualBudgetCaps' | 'projectAnnualBudgetCaps' | 'funds'>,
+  fiscalYear: string
+): number {
+  const projectSet = new Set<string>();
+  const yearCaps = state.projectAnnualBudgetCaps?.[fiscalYear];
+  if (yearCaps) {
+    Object.keys(yearCaps).forEach(p => {
+      if (p.trim()) projectSet.add(p.trim());
+    });
+  }
+  for (const f of state.funds || []) {
+    if (f.fiscalYear === fiscalYear) {
+      projectSet.add(normalizeFundProjectCategory(f.category));
+    }
+  }
+  if (
+    typeof state.annualBudgetCaps?.[fiscalYear] === 'number' &&
+    Number.isFinite(state.annualBudgetCaps[fiscalYear]) &&
+    !projectSet.has(DEFAULT_LIBRARY_PROJECT_NAME)
+  ) {
+    projectSet.add(DEFAULT_LIBRARY_PROJECT_NAME);
+  }
+  if (projectSet.size === 0) {
+    return Number(state.annualBudgetCaps?.[fiscalYear] ?? 0);
+  }
+  let total = 0;
+  projectSet.forEach(proj => {
+    total += getProjectAnnualBudgetCap(state, fiscalYear, proj);
+  });
+  return Number(total.toFixed(2));
 }
 
 export type CashFlowType = 'income' | 'expense';
@@ -589,13 +711,18 @@ export const DEFAULT_PROCUREMENT_STATE: AcquisitionProcurementState = {
     '2569': 315000,
     '2570': 350000
   },
+  projectAnnualBudgetCaps: {
+    '2568': { [DEFAULT_LIBRARY_PROJECT_NAME]: 280000 },
+    '2569': { [DEFAULT_LIBRARY_PROJECT_NAME]: 315000 },
+    '2570': { [DEFAULT_LIBRARY_PROJECT_NAME]: 350000 }
+  },
   funds: [
     {
       id: 'fund_2569_books',
       fiscalYear: '2569',
       code: 'BGT-2569-01',
-      name: 'งบจัดซื้อหนังสือวิชาการและอ้างอิง',
-      category: 'จัดซื้อหนังสือใหม่',
+      name: 'ค่าจัดซื้อหนังสือและทรัพยากร',
+      category: DEFAULT_LIBRARY_PROJECT_NAME,
       allocatedAmount: 180000,
       committedAmount: 18500,
       spentAmount: 24600,
@@ -605,8 +732,8 @@ export const DEFAULT_PROCUREMENT_STATE: AcquisitionProcurementState = {
       id: 'fund_2569_journals',
       fiscalYear: '2569',
       code: 'BGT-2569-02',
-      name: 'งบบอกรับวารสารและสิ่งพิมพ์ต่อเนื่อง',
-      category: 'วารสารและสิ่งพิมพ์ต่อเนื่อง',
+      name: 'ค่าบอกรับวารสารและฐานข้อมูลรายปี',
+      category: DEFAULT_LIBRARY_PROJECT_NAME,
       allocatedAmount: 45000,
       committedAmount: 0,
       spentAmount: 12000,
@@ -616,8 +743,8 @@ export const DEFAULT_PROCUREMENT_STATE: AcquisitionProcurementState = {
       id: 'fund_2569_digital',
       fiscalYear: '2569',
       code: 'BGT-2569-03',
-      name: 'งบสื่อดิจิทัลและฐานข้อมูลอิเล็กทรอนิกส์',
-      category: 'สื่อดิจิทัลและฐานข้อมูล',
+      name: 'ค่าวัสดุอุปกรณ์สำนักงาน',
+      category: DEFAULT_LIBRARY_PROJECT_NAME,
       allocatedAmount: 60000,
       committedAmount: 0,
       spentAmount: 0,
@@ -627,8 +754,8 @@ export const DEFAULT_PROCUREMENT_STATE: AcquisitionProcurementState = {
       id: 'fund_2569_ops',
       fiscalYear: '2569',
       code: 'BGT-2569-04',
-      name: 'งบซ่อมแซมหนังสือและวัสดุครุภัณฑ์',
-      category: 'ซ่อมแซมและดำเนินงาน',
+      name: 'ค่าซ่อมแซมและบำรุงรักษาหนังสือ',
+      category: DEFAULT_LIBRARY_PROJECT_NAME,
       allocatedAmount: 30000,
       committedAmount: 0,
       spentAmount: 3850,
@@ -690,7 +817,7 @@ export const DEFAULT_PROCUREMENT_STATE: AcquisitionProcurementState = {
       fundName: 'งบจัดซื้อหนังสือวิชาการและอ้างอิง',
       orderDate: '2026-11-12',
       expectedDate: '2026-11-28',
-      status: 'approved',
+      status: 'ordered',
       items: [
         {
           id: 'poi_3',
@@ -932,17 +1059,86 @@ export const DEFAULT_BILLING_POS_STATE: BillingPosState = {
   auditLogs: []
 };
 
+export const EMPTY_PROCUREMENT_STATE: AcquisitionProcurementState = {
+  activeFiscalYear: '2569',
+  annualBudgetCaps: {},
+  projectAnnualBudgetCaps: {},
+  funds: [],
+  purchaseOrders: [],
+  goodsReceipts: [],
+  vendorInvoices: [],
+  paymentVouchers: [],
+  substituteReceipts: []
+};
+
+function normalizeLoadedProcurementState(
+  loaded: Partial<AcquisitionProcurementState> | null | undefined,
+  useDefaultFallback: boolean
+): AcquisitionProcurementState {
+  const base = useDefaultFallback ? DEFAULT_PROCUREMENT_STATE : EMPTY_PROCUREMENT_STATE;
+  const rawFunds = Array.isArray(loaded?.funds) ? loaded.funds : base.funds;
+  const hasExplicitCaps =
+    (loaded?.projectAnnualBudgetCaps && Object.keys(loaded.projectAnnualBudgetCaps).length > 0) ||
+    (loaded?.annualBudgetCaps && Object.keys(loaded.annualBudgetCaps).length > 0);
+  const mergedProjectCaps: Record<string, Record<string, number>> = hasExplicitCaps
+    ? {}
+    : { ...(base.projectAnnualBudgetCaps || {}) };
+
+  if (loaded?.annualBudgetCaps && typeof loaded.annualBudgetCaps === 'object') {
+    for (const [fy, amount] of Object.entries(loaded.annualBudgetCaps)) {
+      if (typeof amount === 'number' && Number.isFinite(amount)) {
+        mergedProjectCaps[fy] = {
+          ...(mergedProjectCaps[fy] || {}),
+          [DEFAULT_LIBRARY_PROJECT_NAME]: amount
+        };
+      }
+    }
+  }
+  if (loaded?.projectAnnualBudgetCaps && typeof loaded.projectAnnualBudgetCaps === 'object') {
+    for (const [fy, byProject] of Object.entries(loaded.projectAnnualBudgetCaps)) {
+      if (byProject && typeof byProject === 'object') {
+        mergedProjectCaps[fy] = {
+          ...(mergedProjectCaps[fy] || {}),
+          ...byProject
+        };
+      }
+    }
+  }
+  return {
+    ...base,
+    ...(loaded || {}),
+    projectAnnualBudgetCaps: mergedProjectCaps,
+    funds: rawFunds.map(f => ({
+      ...f,
+      category: normalizeFundProjectCategory(f.category)
+    })),
+    purchaseOrders: Array.isArray(loaded?.purchaseOrders) ? loaded.purchaseOrders : base.purchaseOrders,
+    goodsReceipts: Array.isArray(loaded?.goodsReceipts) ? loaded.goodsReceipts : base.goodsReceipts,
+    vendorInvoices: Array.isArray(loaded?.vendorInvoices) ? loaded.vendorInvoices : base.vendorInvoices,
+    paymentVouchers: Array.isArray(loaded?.paymentVouchers) ? loaded.paymentVouchers : base.paymentVouchers,
+    substituteReceipts: Array.isArray(loaded?.substituteReceipts) ? loaded.substituteReceipts : []
+  };
+}
+
+export function loadProcurementDataSync(): AcquisitionProcurementState | null {
+  try {
+    const raw = localStorage.getItem('iab_acq_procurement_data');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AcquisitionProcurementState>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return normalizeLoadedProcurementState(parsed, false);
+  } catch {
+    return null;
+  }
+}
+
 export async function loadProcurementData(): Promise<AcquisitionProcurementState> {
   const loaded = await loadPortalConfigFromDb<AcquisitionProcurementState>(
     'acq_procurement_data',
     'iab_acq_procurement_data',
     DEFAULT_PROCUREMENT_STATE
   );
-  return {
-    ...DEFAULT_PROCUREMENT_STATE,
-    ...loaded,
-    substituteReceipts: Array.isArray(loaded?.substituteReceipts) ? loaded.substituteReceipts : []
-  };
+  return normalizeLoadedProcurementState(loaded, loaded === DEFAULT_PROCUREMENT_STATE);
 }
 
 export async function saveProcurementData(data: AcquisitionProcurementState): Promise<boolean> {
@@ -1036,12 +1232,7 @@ export const DEFAULT_PROCUREMENT_MASTER_SETTINGS: ProcurementMasterSettings = {
   ],
   accountCategories: [...INCOME_CATEGORIES],
   expenseCategories: [...EXPENSE_CATEGORIES],
-  budgetCategories: [
-    'จัดซื้อหนังสือใหม่',
-    'วารสารและสิ่งพิมพ์ต่อเนื่อง',
-    'สื่อดิจิทัลและฐานข้อมูล',
-    'ซ่อมแซมและดำเนินงาน'
-  ],
+  budgetCategories: [...SCHOOL_PLAN_PROJECT_NAMES_2569_2571],
   paymentMethods: [
     { id: 'pm_bank_transfer', code: 'bank_transfer', label: 'โอนเงินผ่านธนาคาร' },
     { id: 'pm_cheque', code: 'cheque', label: 'สั่งจ่ายเช็ค' },
@@ -1069,10 +1260,7 @@ export function loadProcurementMasterSettingsSync(): ProcurementMasterSettings {
           Array.isArray(parsed?.expenseCategories) && parsed.expenseCategories.length > 0
             ? parsed.expenseCategories
             : DEFAULT_PROCUREMENT_MASTER_SETTINGS.expenseCategories,
-        budgetCategories:
-          Array.isArray(parsed?.budgetCategories) && parsed.budgetCategories.length > 0
-            ? parsed.budgetCategories
-            : DEFAULT_PROCUREMENT_MASTER_SETTINGS.budgetCategories,
+        budgetCategories: normalizeProjectCategoryList(parsed?.budgetCategories),
         paymentMethods:
           Array.isArray(parsed?.paymentMethods) && parsed.paymentMethods.length > 0
             ? parsed.paymentMethods
@@ -1103,10 +1291,7 @@ export async function loadProcurementMasterSettings(): Promise<ProcurementMaster
       Array.isArray(loaded?.expenseCategories) && loaded.expenseCategories.length > 0
         ? loaded.expenseCategories
         : DEFAULT_PROCUREMENT_MASTER_SETTINGS.expenseCategories,
-    budgetCategories:
-      Array.isArray(loaded?.budgetCategories) && loaded.budgetCategories.length > 0
-        ? loaded.budgetCategories
-        : DEFAULT_PROCUREMENT_MASTER_SETTINGS.budgetCategories,
+    budgetCategories: normalizeProjectCategoryList(loaded?.budgetCategories),
     paymentMethods:
       Array.isArray(loaded?.paymentMethods) && loaded.paymentMethods.length > 0
         ? loaded.paymentMethods

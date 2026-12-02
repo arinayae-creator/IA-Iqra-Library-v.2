@@ -421,7 +421,7 @@ export function buildBudgetRegisterPrintHtml(params: {
           <td>
             <div style="font-weight:600;color:#0f172a;">${escapeHtml(fund.name)}</div>
             <div style="font-size:${Math.max(9.5, Number((metrics.reportTableLandscapePx - 1).toFixed(1)))}px;color:#475569;">
-              หมวด: ${escapeHtml(fund.category)}${poCount > 0 ? ` · ${poCount} ใบสั่งซื้อ` : ''}${fund.notes ? ` · ${escapeHtml(fund.notes)}` : ''}
+              โครงการ: ${escapeHtml(fund.category)}${poCount > 0 ? ` · ${poCount} ใบสั่งซื้อ` : ''}${fund.notes ? ` · ${escapeHtml(fund.notes)}` : ''}
             </div>
           </td>
           <td style="text-align:right;font-variant-numeric:tabular-nums;font-weight:600;">${formatThb(fund.allocatedAmount)}</td>
@@ -540,7 +540,7 @@ export function buildBudgetRegisterPrintHtml(params: {
       <tr>
         <th style="width:42px;">ลำดับ</th>
         <th style="width:105px;">รหัสงบประมาณ</th>
-        <th>หมวดหมู่ / รายการงบประมาณ</th>
+        <th>ประเภทโครงการ / รายการงบประมาณ</th>
         <th style="width:112px;text-align:right;">วงเงินจัดสรร (฿)</th>
         <th style="width:106px;text-align:right;">ผูกพัน PO (฿)</th>
         <th style="width:106px;text-align:right;">เบิกจ่ายจริง (฿)</th>

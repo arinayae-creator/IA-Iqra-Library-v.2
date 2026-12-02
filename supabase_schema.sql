@@ -576,3 +576,670 @@ CREATE INDEX IF NOT EXISTS idx_marc21_branch ON marc21_records(library_branch);
 CREATE INDEX IF NOT EXISTS idx_marc21_storage ON marc21_records(storage_location);
 CREATE INDEX IF NOT EXISTS idx_marc21_restype ON marc21_records(resource_type);
 CREATE INDEX IF NOT EXISTS idx_marc21_updated_at ON marc21_records(updated_at DESC);
+
+-- =========================================================================
+-- 12. ตารางส่วนเสริมครบทุกโมดูลของระบบ (Supabase / PostgreSQL)
+-- หมวด A: งานจัดหาทรัพยากร จัดซื้อจัดจ้าง และควบคุมงบประมาณ
+-- หมวด B: การเงิน กระแสเงินสด ปิดยอดประจำวัน และ POS ค่าปรับ
+-- หมวด C: ระบบบริหารโครงการและรายงานผล PDCA
+-- หมวด D: พอร์ทัล บทความ OPAC แจ้งเตือน ลงเวลาเข้าใช้ และบันทึกกิจกรรม
+-- หมวด E: หนังสือชำรุด สถิติ OPAC ตั้งค่าเลขทะเบียนแยกสาขา และหนังสือแนะนำ
+-- =========================================================================
+
+-- A1. เพดานงบประมาณประจำปี (แยกตามปีงบประมาณและโครงการ)
+CREATE TABLE IF NOT EXISTS acq_annual_budget_caps (
+  fiscal_year VARCHAR(10) NOT NULL,
+  project_name VARCHAR(255) NOT NULL,
+  cap_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (fiscal_year, project_name)
+);
+ALTER TABLE acq_annual_budget_caps DISABLE ROW LEVEL SECURITY;
+
+-- A2. ทะเบียนคุมวงเงินงบประมาณประจำปี / หมวดงบประมาณและประเภทค่าใช้จ่าย
+CREATE TABLE IF NOT EXISTS acq_fiscal_funds (
+  id VARCHAR(64) PRIMARY KEY,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  code VARCHAR(64) NOT NULL,
+  name VARCHAR(255) NOT NULL,
+  project_category VARCHAR(255) NOT NULL,
+  allocated_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  committed_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  spent_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_fiscal_funds DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_acq_funds_fy ON acq_fiscal_funds(fiscal_year);
+CREATE INDEX IF NOT EXISTS idx_acq_funds_project ON acq_fiscal_funds(project_category);
+
+-- A3. ใบสั่งซื้อทรัพยากร (Purchase Orders)
+CREATE TABLE IF NOT EXISTS acq_purchase_orders (
+  id VARCHAR(64) PRIMARY KEY,
+  po_number VARCHAR(64) UNIQUE NOT NULL,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  vendor_name VARCHAR(255) NOT NULL,
+  vendor_contact VARCHAR(255),
+  fund_id VARCHAR(64) NOT NULL,
+  fund_name VARCHAR(255) NOT NULL,
+  order_date DATE NOT NULL,
+  expected_date DATE,
+  status VARCHAR(32) NOT NULL DEFAULT 'pending_approval',
+  subtotal NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  discount_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  net_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  notes TEXT,
+  created_by VARCHAR(120) NOT NULL,
+  approved_by VARCHAR(120),
+  approved_at TIMESTAMP WITH TIME ZONE,
+  receipt_image_name VARCHAR(255),
+  receipt_image_mime_type VARCHAR(100),
+  receipt_image_data_url TEXT,
+  vendor_logo_data_url TEXT,
+  vendor_header_name VARCHAR(255),
+  vendor_header_address TEXT,
+  vendor_header_contact VARCHAR(255),
+  substitute_receipt_id VARCHAR(64),
+  substitute_receipt_no VARCHAR(64),
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_purchase_orders DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_acq_po_fy ON acq_purchase_orders(fiscal_year);
+CREATE INDEX IF NOT EXISTS idx_acq_po_status ON acq_purchase_orders(status);
+
+-- A4. รายการทรัพยากรในใบสั่งซื้อ
+CREATE TABLE IF NOT EXISTS acq_purchase_order_items (
+  id VARCHAR(64) PRIMARY KEY,
+  po_id VARCHAR(64) NOT NULL REFERENCES acq_purchase_orders(id) ON DELETE CASCADE,
+  line_order INTEGER NOT NULL DEFAULT 1,
+  title VARCHAR(500) NOT NULL,
+  author VARCHAR(255),
+  isbn VARCHAR(64),
+  quantity INTEGER NOT NULL DEFAULT 1,
+  unit_price NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  discount_percent NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+  line_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00
+);
+ALTER TABLE acq_purchase_order_items DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_acq_poi_po_id ON acq_purchase_order_items(po_id);
+
+-- A5. ใบตรวจรับทรัพยากร / ใบส่งของ
+CREATE TABLE IF NOT EXISTS acq_goods_receipts (
+  id VARCHAR(64) PRIMARY KEY,
+  receipt_no VARCHAR(64) UNIQUE NOT NULL,
+  po_id VARCHAR(64) NOT NULL,
+  po_number VARCHAR(64) NOT NULL,
+  delivery_note_no VARCHAR(120) NOT NULL,
+  vendor_name VARCHAR(255) NOT NULL,
+  received_date DATE NOT NULL,
+  received_by VARCHAR(120) NOT NULL,
+  total_qty_received INTEGER NOT NULL DEFAULT 0,
+  receipt_condition VARCHAR(64) NOT NULL DEFAULT 'complete',
+  items_summary TEXT,
+  notes TEXT,
+  receipt_image_name VARCHAR(255),
+  receipt_image_mime_type VARCHAR(100),
+  receipt_image_data_url TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_goods_receipts DISABLE ROW LEVEL SECURITY;
+
+-- A6. ใบแจ้งหนี้จากผู้ขาย
+CREATE TABLE IF NOT EXISTS acq_vendor_invoices (
+  id VARCHAR(64) PRIMARY KEY,
+  invoice_no VARCHAR(64) NOT NULL,
+  po_id VARCHAR(64) NOT NULL,
+  po_number VARCHAR(64) NOT NULL,
+  delivery_note_no VARCHAR(120),
+  vendor_name VARCHAR(255) NOT NULL,
+  invoice_date DATE NOT NULL,
+  due_date DATE,
+  amount_before_vat NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  vat_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  net_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  status VARCHAR(32) NOT NULL DEFAULT 'unpaid',
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_vendor_invoices DISABLE ROW LEVEL SECURITY;
+
+-- A7. ใบสำคัญจ่าย / หลักฐานการชำระเงิน
+CREATE TABLE IF NOT EXISTS acq_payment_vouchers (
+  id VARCHAR(64) PRIMARY KEY,
+  voucher_no VARCHAR(64) UNIQUE NOT NULL,
+  invoice_id VARCHAR(64),
+  invoice_no VARCHAR(64),
+  po_id VARCHAR(64) NOT NULL,
+  po_number VARCHAR(64) NOT NULL,
+  vendor_name VARCHAR(255) NOT NULL,
+  payment_date DATE NOT NULL,
+  payment_method VARCHAR(64) NOT NULL,
+  reference_no VARCHAR(120),
+  amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  paid_by VARCHAR(120) NOT NULL,
+  proof_file_name VARCHAR(255),
+  proof_mime_type VARCHAR(100),
+  proof_data_url TEXT,
+  substitute_receipt_id VARCHAR(64),
+  substitute_receipt_no VARCHAR(64),
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_payment_vouchers DISABLE ROW LEVEL SECURITY;
+
+-- A8. บิลเงินสด / ใบเสร็จรับเงินกรณีร้านค้าไม่มีใบเสร็จ
+CREATE TABLE IF NOT EXISTS acq_substitute_receipts (
+  id VARCHAR(64) PRIMARY KEY,
+  receipt_no VARCHAR(64) UNIQUE NOT NULL,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  po_id VARCHAR(64),
+  po_number VARCHAR(64),
+  payment_voucher_id VARCHAR(64),
+  payment_voucher_no VARCHAR(64),
+  receipt_date DATE NOT NULL,
+  vendor_logo_data_url TEXT,
+  vendor_header_name VARCHAR(255),
+  vendor_header_address TEXT,
+  vendor_header_contact VARCHAR(255),
+  payee_name VARCHAR(255) NOT NULL,
+  payee_id_card VARCHAR(64),
+  payee_address TEXT,
+  payee_phone VARCHAR(64),
+  payment_method VARCHAR(64) NOT NULL,
+  payment_method_label VARCHAR(120),
+  total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  reason TEXT,
+  payer_name VARCHAR(120),
+  approver_name VARCHAR(120),
+  notes TEXT,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_substitute_receipts DISABLE ROW LEVEL SECURITY;
+
+-- A9. รายการสินค้าในบิลเงินสด / ใบเสร็จรับเงิน
+CREATE TABLE IF NOT EXISTS acq_substitute_receipt_items (
+  id VARCHAR(64) PRIMARY KEY,
+  substitute_receipt_id VARCHAR(64) NOT NULL REFERENCES acq_substitute_receipts(id) ON DELETE CASCADE,
+  line_order INTEGER NOT NULL DEFAULT 1,
+  description VARCHAR(500) NOT NULL,
+  quantity NUMERIC(12, 2) NOT NULL DEFAULT 1.00,
+  unit VARCHAR(64) DEFAULT 'เล่ม',
+  unit_price NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00
+);
+ALTER TABLE acq_substitute_receipt_items DISABLE ROW LEVEL SECURITY;
+
+-- A10. คลังจัดเก็บเอกสารงบประมาณ / หนังสือขออนุมัติ / ใบสำคัญรับเงิน
+CREATE TABLE IF NOT EXISTS acq_budget_documents (
+  id VARCHAR(64) PRIMARY KEY,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  category VARCHAR(64) NOT NULL,
+  document_no VARCHAR(120) NOT NULL,
+  document_date DATE NOT NULL,
+  title VARCHAR(500) NOT NULL,
+  department VARCHAR(160),
+  reference_no VARCHAR(120),
+  amount NUMERIC(14, 2),
+  notes TEXT,
+  file_name VARCHAR(255),
+  file_mime_type VARCHAR(100),
+  file_data_url TEXT,
+  file_size BIGINT,
+  uploaded_by VARCHAR(120) NOT NULL,
+  uploaded_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_budget_documents DISABLE ROW LEVEL SECURITY;
+
+-- A11. การตั้งค่าข้อมูลหลักงานจัดหา / จัดซื้อ / การเงิน
+CREATE TABLE IF NOT EXISTS acq_master_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  receipt_conditions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  account_categories_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  expense_categories_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  budget_categories_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  payment_methods_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_master_settings DISABLE ROW LEVEL SECURITY;
+
+-- B1. สมุดบัญชีรายรับ-รายจ่าย / กระแสเงินสด
+CREATE TABLE IF NOT EXISTS fin_cashflow_entries (
+  id VARCHAR(80) PRIMARY KEY,
+  entry_type VARCHAR(16) NOT NULL,
+  entry_date DATE NOT NULL,
+  document_date DATE,
+  document_no VARCHAR(120),
+  category VARCHAR(160) NOT NULL,
+  item_type VARCHAR(160),
+  title VARCHAR(500) NOT NULL,
+  reference_no VARCHAR(120),
+  payment_method VARCHAR(32) NOT NULL DEFAULT 'cash',
+  payment_method_label VARCHAR(120),
+  amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  fund_id VARCHAR(64),
+  linked_receipt_id VARCHAR(64),
+  linked_po_id VARCHAR(64),
+  linked_member_account_key VARCHAR(120),
+  member_mbrid INTEGER,
+  member_barcode VARCHAR(64),
+  member_name VARCHAR(255),
+  member_department VARCHAR(160),
+  attachment_name VARCHAR(255),
+  attachment_mime_type VARCHAR(100),
+  attachment_data_url TEXT,
+  recorded_by VARCHAR(120) NOT NULL,
+  notes TEXT,
+  is_voided BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE fin_cashflow_entries DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_fin_cf_date ON fin_cashflow_entries(entry_date);
+
+-- B2. รายงานปิดยอดเงินสดประจำวัน
+CREATE TABLE IF NOT EXISTS fin_daily_cash_closings (
+  id VARCHAR(64) PRIMARY KEY,
+  closing_date DATE NOT NULL,
+  opening_float NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_cash_income NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_cash_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_transfer_income NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_transfer_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_net_transfer NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  expected_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  counted_drawer_cash NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  counted_bank_transfer NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  cash_variance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  transfer_variance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  variance NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  receipt_count INTEGER NOT NULL DEFAULT 0,
+  closed_by VARCHAR(120) NOT NULL,
+  closed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  notes TEXT
+);
+ALTER TABLE fin_daily_cash_closings DISABLE ROW LEVEL SECURITY;
+
+-- B3. เอกสารสรุปยอดรับชำระค่าปรับ
+CREATE TABLE IF NOT EXISTS fin_fine_summary_archives (
+  id VARCHAR(64) PRIMARY KEY,
+  doc_no VARCHAR(64) NOT NULL,
+  title VARCHAR(255) NOT NULL,
+  start_date DATE NOT NULL,
+  end_date DATE NOT NULL,
+  category_filter VARCHAR(120),
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  created_by VARCHAR(120) NOT NULL,
+  total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  record_count INTEGER NOT NULL DEFAULT 0,
+  notes TEXT,
+  records_json JSONB NOT NULL DEFAULT '[]'::jsonb
+);
+ALTER TABLE fin_fine_summary_archives DISABLE ROW LEVEL SECURITY;
+
+-- B4. ใบแจ้งหนี้ค่าปรับ / หนังสือชำรุด-สูญหาย
+CREATE TABLE IF NOT EXISTS fin_billing_notices (
+  id VARCHAR(64) PRIMARY KEY,
+  notice_no VARCHAR(64) UNIQUE NOT NULL,
+  member_mbrid INTEGER,
+  member_barcode VARCHAR(64) NOT NULL,
+  member_name VARCHAR(255) NOT NULL,
+  member_class VARCHAR(120),
+  reason_type VARCHAR(32) NOT NULL,
+  account_category VARCHAR(160),
+  incident_subtype VARCHAR(16),
+  book_title VARCHAR(500),
+  books_json JSONB,
+  overdue_days INTEGER DEFAULT 0,
+  overdue_fine_amount NUMERIC(14, 2) DEFAULT 0.00,
+  book_replacement_amount NUMERIC(14, 2) DEFAULT 0.00,
+  processing_fee NUMERIC(14, 2) DEFAULT 0.00,
+  compensation_option VARCHAR(32),
+  librarian_name VARCHAR(120),
+  description TEXT NOT NULL,
+  original_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  waived_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  net_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  status VARCHAR(32) NOT NULL DEFAULT 'unpaid',
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  due_date DATE NOT NULL,
+  receipt_no VARCHAR(64),
+  backend_fine_id VARCHAR(64),
+  waiver_reason TEXT,
+  approved_by VARCHAR(120),
+  payload_json JSONB
+);
+ALTER TABLE fin_billing_notices DISABLE ROW LEVEL SECURITY;
+
+-- B5. ใบเสร็จรับเงิน POS / E-Receipt
+CREATE TABLE IF NOT EXISTS fin_receipts (
+  id VARCHAR(64) PRIMARY KEY,
+  receipt_no VARCHAR(64) UNIQUE NOT NULL,
+  notice_id VARCHAR(64),
+  notice_no VARCHAR(64),
+  payer_name VARCHAR(255) NOT NULL,
+  payer_code VARCHAR(64) NOT NULL,
+  payer_class VARCHAR(120),
+  account_category VARCHAR(160),
+  items_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  payment_method VARCHAR(32) NOT NULL DEFAULT 'cash',
+  payment_method_label VARCHAR(120),
+  receipt_format VARCHAR(32) NOT NULL DEFAULT 'paper',
+  issued_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  issued_by VARCHAR(120) NOT NULL,
+  status VARCHAR(32) NOT NULL DEFAULT 'issued',
+  notes TEXT,
+  void_reason TEXT,
+  voided_by VARCHAR(120),
+  voided_at TIMESTAMP WITH TIME ZONE
+);
+ALTER TABLE fin_receipts DISABLE ROW LEVEL SECURITY;
+
+-- B6. ประวัติการยกเลิกใบเสร็จ / ยกเว้นค่าปรับ
+CREATE TABLE IF NOT EXISTS fin_void_waiver_audit_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  action_type VARCHAR(32) NOT NULL,
+  document_no VARCHAR(64) NOT NULL,
+  target_name VARCHAR(255) NOT NULL,
+  original_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  adjusted_amount NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  reason TEXT NOT NULL,
+  approved_by VARCHAR(120) NOT NULL,
+  logged_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE fin_void_waiver_audit_logs DISABLE ROW LEVEL SECURITY;
+
+-- B7. การตั้งค่ารายงานการเงินและการปิดยอด
+CREATE TABLE IF NOT EXISTS fin_report_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  default_opening_float NUMERIC(14, 2) NOT NULL DEFAULT 1000.00,
+  variance_alert_threshold NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  require_note_on_variance BOOLEAN NOT NULL DEFAULT TRUE,
+  auto_sync_member_fines BOOLEAN NOT NULL DEFAULT TRUE,
+  fine_summary_prefix VARCHAR(16) NOT NULL DEFAULT 'FNS',
+  closing_approver_title VARCHAR(255),
+  fine_summary_footer_note TEXT,
+  notice_prefix VARCHAR(16) NOT NULL DEFAULT 'INV',
+  lost_notice_prefix VARCHAR(16) NOT NULL DEFAULT 'LIB',
+  receipt_prefix VARCHAR(16) NOT NULL DEFAULT 'RCP',
+  default_processing_fee NUMERIC(14, 2) NOT NULL DEFAULT 50.00,
+  default_due_days INTEGER NOT NULL DEFAULT 14,
+  require_approver_for_waiver_void BOOLEAN NOT NULL DEFAULT TRUE,
+  bank_name VARCHAR(160),
+  bank_account_no VARCHAR(64),
+  bank_account_name VARCHAR(255),
+  prompt_pay_id VARCHAR(64),
+  notice_footer_note TEXT,
+  receipt_footer_note TEXT,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE fin_report_settings DISABLE ROW LEVEL SECURITY;
+
+-- C1. แบบเสนอโครงการ (Project Proposals)
+CREATE TABLE IF NOT EXISTS school_project_proposals (
+  id VARCHAR(64) PRIMARY KEY,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  sequence_no VARCHAR(32),
+  catalog_project_id VARCHAR(64),
+  title VARCHAR(500) NOT NULL,
+  responsible_name VARCHAR(255) NOT NULL,
+  responsible_position VARCHAR(255),
+  department VARCHAR(64) NOT NULL DEFAULT 'งานสนับสนุน',
+  plan_level VARCHAR(64) NOT NULL DEFAULT 'ทั้งสองระดับ',
+  nature VARCHAR(64) NOT NULL DEFAULT 'โครงการต่อเนื่อง',
+  status VARCHAR(32) NOT NULL DEFAULT 'draft',
+  linked_fund_id VARCHAR(255),
+  linked_fund_code VARCHAR(255),
+  linked_fund_name VARCHAR(255),
+  total_planned_income NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  total_planned_expense NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  target_average_percent NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+  policy_alignment JSONB,
+  rationale TEXT,
+  activities JSONB,
+  pdca_phases JSONB,
+  income_items JSONB,
+  expense_groups JSONB,
+  support_info JSONB,
+  expected_benefits JSONB,
+  executive_approvals JSONB,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE school_project_proposals DISABLE ROW LEVEL SECURITY;
+
+-- C2. รายงานผลการดำเนินงานและประเมินโครงการ
+CREATE TABLE IF NOT EXISTS school_project_evaluations (
+  id VARCHAR(64) PRIMARY KEY,
+  proposal_id VARCHAR(64) NOT NULL REFERENCES school_project_proposals(id) ON DELETE CASCADE,
+  fiscal_year VARCHAR(10) NOT NULL DEFAULT '2569',
+  memo_doc_no VARCHAR(120),
+  memo_date DATE,
+  objective_achieved VARCHAR(32) NOT NULL DEFAULT 'achieved',
+  schedule_status VARCHAR(32) NOT NULL DEFAULT 'on_time',
+  planned_expense_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  actual_expense_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+  outcome_average_percent NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+  opec_quality_level SMALLINT NOT NULL DEFAULT 5,
+  opec_quality_label VARCHAR(120),
+  income_rows JSONB,
+  expense_rows JSONB,
+  output_rows JSONB,
+  outcome_rows JSONB,
+  community_participation JSONB,
+  summary_notes JSONB,
+  photos JSONB,
+  attachments JSONB,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE school_project_evaluations DISABLE ROW LEVEL SECURITY;
+
+-- D1. บทความและข่าวประชาสัมพันธ์
+CREATE TABLE IF NOT EXISTS portal_articles_news (
+  id VARCHAR(64) PRIMARY KEY,
+  title VARCHAR(500) NOT NULL,
+  category VARCHAR(120) NOT NULL,
+  tags_json JSONB DEFAULT '[]'::jsonb,
+  summary TEXT,
+  content TEXT,
+  cover_image_url TEXT,
+  media_url TEXT,
+  attachments_json JSONB DEFAULT '[]'::jsonb,
+  linked_books_json JSONB DEFAULT '[]'::jsonb,
+  author VARCHAR(120),
+  published_at VARCHAR(32),
+  publish_status VARCHAR(32) NOT NULL DEFAULT 'published',
+  scheduled_at VARCHAR(32),
+  expires_at VARCHAR(32),
+  is_published BOOLEAN NOT NULL DEFAULT TRUE,
+  is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  featured_on_opac BOOLEAN NOT NULL DEFAULT FALSE,
+  views INTEGER NOT NULL DEFAULT 0,
+  last_viewed_at TIMESTAMP WITH TIME ZONE,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_articles_news DISABLE ROW LEVEL SECURITY;
+
+-- D2. การตั้งค่าหน้าสืบค้น OPAC
+CREATE TABLE IF NOT EXISTS portal_opac_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  opac_title VARCHAR(255) NOT NULL,
+  opac_subtitle TEXT,
+  opac_welcome_banner TEXT,
+  opac_url TEXT,
+  default_search_scope VARCHAR(32) NOT NULL DEFAULT 'all',
+  results_per_page INTEGER NOT NULL DEFAULT 20,
+  config_json JSONB NOT NULL,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_opac_settings DISABLE ROW LEVEL SECURITY;
+
+-- D3. การตั้งค่าธีมและหน้าจอระบบ
+CREATE TABLE IF NOT EXISTS portal_system_screen_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  layout_template VARCHAR(64) NOT NULL DEFAULT 'classic_portal',
+  accent_theme VARCHAR(32) NOT NULL DEFAULT 'amber',
+  font_family VARCHAR(64) NOT NULL DEFAULT 'Prompt',
+  banner_title VARCHAR(255),
+  config_json JSONB NOT NULL,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_system_screen_settings DISABLE ROW LEVEL SECURITY;
+
+-- D4. การตั้งค่าการแจ้งเตือน LINE / Email
+CREATE TABLE IF NOT EXISTS portal_notification_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  line_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  line_provider VARCHAR(32) NOT NULL DEFAULT 'messaging_api',
+  line_sender_name VARCHAR(120),
+  email_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  email_sender_name VARCHAR(160),
+  email_sender_address VARCHAR(160),
+  smtp_host VARCHAR(160),
+  smtp_port INTEGER NOT NULL DEFAULT 587,
+  auto_send_daily_time VARCHAR(10) DEFAULT '08:30',
+  templates_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  config_json JSONB NOT NULL,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE portal_notification_settings DISABLE ROW LEVEL SECURITY;
+
+-- D5. บันทึกการเข้าใช้บริการห้องสมุด
+CREATE TABLE IF NOT EXISTS library_attendance_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  mbrid INTEGER NOT NULL DEFAULT 0,
+  barcode VARCHAR(64) NOT NULL,
+  member_name VARCHAR(255) NOT NULL,
+  degree VARCHAR(160),
+  member_class VARCHAR(120),
+  image_url TEXT,
+  purpose VARCHAR(255),
+  checked_in_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE library_attendance_logs DISABLE ROW LEVEL SECURITY;
+
+-- D6. บันทึกการใช้บริการเครื่องคอมพิวเตอร์
+CREATE TABLE IF NOT EXISTS library_computer_usage_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  station_id VARCHAR(32) NOT NULL,
+  mbrid INTEGER NOT NULL DEFAULT 0,
+  barcode VARCHAR(64) NOT NULL,
+  member_name VARCHAR(255) NOT NULL,
+  degree VARCHAR(160),
+  purpose VARCHAR(255),
+  started_at TIMESTAMP WITH TIME ZONE NOT NULL,
+  ended_at TIMESTAMP WITH TIME ZONE,
+  status VARCHAR(32) NOT NULL DEFAULT 'active'
+);
+ALTER TABLE library_computer_usage_logs DISABLE ROW LEVEL SECURITY;
+
+-- D7. บันทึกประวัติการใช้งานระบบ
+CREATE TABLE IF NOT EXISTS system_usage_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  activity VARCHAR(500) NOT NULL,
+  user_name VARCHAR(120) NOT NULL,
+  ip_address VARCHAR(64),
+  category VARCHAR(64) NOT NULL DEFAULT 'system',
+  logged_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE system_usage_logs DISABLE ROW LEVEL SECURITY;
+
+-- D8. บันทึกประวัติการส่งแจ้งเตือน LINE / Email
+CREATE TABLE IF NOT EXISTS notification_delivery_logs (
+  id VARCHAR(64) PRIMARY KEY,
+  template_id VARCHAR(64),
+  template_title VARCHAR(255) NOT NULL,
+  channel VARCHAR(16) NOT NULL,
+  recipient_name VARCHAR(255) NOT NULL,
+  recipient_barcode VARCHAR(64),
+  recipient_contact VARCHAR(255),
+  book_title VARCHAR(500),
+  status VARCHAR(64) NOT NULL,
+  delivery_mode VARCHAR(16) NOT NULL DEFAULT 'preview',
+  sent_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+ALTER TABLE notification_delivery_logs DISABLE ROW LEVEL SECURITY;
+
+-- E1. หมายเหตุหนังสือชำรุด / ซ่อมแซม
+CREATE TABLE IF NOT EXISTS catalog_damaged_books_notes (
+  book_id VARCHAR(80) PRIMARY KEY,
+  note_text TEXT NOT NULL,
+  updated_by VARCHAR(120),
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE catalog_damaged_books_notes DISABLE ROW LEVEL SECURITY;
+
+-- E2. สถิติคำค้นหาบนหน้า OPAC
+CREATE TABLE IF NOT EXISTS opac_search_keyword_logs (
+  id BIGSERIAL PRIMARY KEY,
+  keyword VARCHAR(255) NOT NULL,
+  search_scope VARCHAR(32) NOT NULL DEFAULT 'all',
+  result_count INTEGER NOT NULL DEFAULT 0,
+  searched_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE opac_search_keyword_logs DISABLE ROW LEVEL SECURITY;
+
+-- E3. สถิติยอดเข้าชมรายละเอียดหนังสือบน OPAC
+CREATE TABLE IF NOT EXISTS opac_bib_view_counts (
+  book_id VARCHAR(80) PRIMARY KEY,
+  view_count INTEGER NOT NULL DEFAULT 0,
+  last_viewed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE opac_bib_view_counts DISABLE ROW LEVEL SECURITY;
+
+-- E4. การตั้งค่าเลขทะเบียนหนังสือแยกตามสาขา
+CREATE TABLE IF NOT EXISTS branch_accession_configs (
+  branch_name VARCHAR(160) PRIMARY KEY,
+  prefix VARCHAR(32) DEFAULT '',
+  digits INTEGER NOT NULL DEFAULT 10,
+  next_number VARCHAR(64) NOT NULL DEFAULT '0000000001',
+  config_json JSONB,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE branch_accession_configs DISABLE ROW LEVEL SECURITY;
+
+-- E5. รายการหนังสือแนะนำ
+CREATE TABLE IF NOT EXISTS recommended_books (
+  book_id VARCHAR(80) PRIMARY KEY,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE recommended_books DISABLE ROW LEVEL SECURITY;
+
+-- =========================================================================
+-- 13. Private Storage Bucket และตารางเก็บหลักฐานใบเสร็จ/สลิป (Signed URL 60 วินาที)
+-- =========================================================================
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'acquisition-proofs',
+  'acquisition-proofs',
+  FALSE,
+  10485760,
+  ARRAY['image/webp', 'image/jpeg', 'image/png', 'application/pdf']
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = FALSE,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+-- ตารางสำรองเก็บไฟล์บีบอัดกรณีเชื่อมต่อเฉพาะ anon key โดยจัดเก็บแยกจากตาราง PO/PV หลัก
+CREATE TABLE IF NOT EXISTS acq_proof_files (
+  storage_path VARCHAR(255) PRIMARY KEY,
+  mime_type VARCHAR(100) NOT NULL,
+  file_name VARCHAR(255) NOT NULL,
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  data_base64 TEXT NOT NULL,
+  uploaded_by VARCHAR(120),
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE acq_proof_files DISABLE ROW LEVEL SECURITY;
+

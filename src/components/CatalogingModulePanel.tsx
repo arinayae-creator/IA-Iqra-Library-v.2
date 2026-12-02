@@ -4081,6 +4081,32 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     } catch {}
     return {};
   });
+
+  // Hydrate damaged book notes from Supabase on mount so notes sync across sessions/devices
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const { data } = await supabase
+          .from('system_admin_configs')
+          .select('config_value')
+          .eq('config_key', 'catalog_damaged_books_notes')
+          .maybeSingle();
+        if (active && data?.config_value && typeof data.config_value === 'object') {
+          setDamageHistoryNotes((prev) => {
+            const merged = { ...(data.config_value as Record<string, { note: string; updatedAt: string }>), ...prev };
+            try {
+              localStorage.setItem('iab_damaged_books_notes', JSON.stringify(merged));
+            } catch {}
+            return merged;
+          });
+        }
+      } catch {}
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
   const [lostPriceModal, setLostPriceModal] = useState<{
     book: any;
     targetStatus: string;
@@ -4592,6 +4618,13 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       try {
         localStorage.setItem('iab_damaged_books_notes', JSON.stringify(updatedNotes));
       } catch {}
+      void fetch('/api/mysql/catalog/damaged-notes', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notes: { [String(book.id)]: (updatedNotes as Record<string, { note?: string }>)[String(book.id)]?.note || '' }
+        })
+      }).catch(() => {});
 
       setLastLostReportSummary({
         title: book.title || '-',
@@ -4683,6 +4716,13 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     try {
       localStorage.setItem('iab_damaged_books_notes', JSON.stringify(updatedNotes));
     } catch {}
+    void fetch('/api/mysql/catalog/damaged-notes', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        notes: { [String(found.id)]: (updatedNotes as Record<string, { note?: string }>)[String(found.id)]?.note || '' }
+      })
+    }).catch(() => {});
     showNotice(`เปลี่ยนสถานะหนังสือ "${found.title}" เป็น "${damageTargetStatus}" เรียบร้อยแล้ว`);
     setDamageBarcodeInput('');
     setDamageNoteInput('');

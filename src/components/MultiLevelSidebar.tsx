@@ -67,6 +67,7 @@ import {
 } from 'lucide-react';
 import { SystemAdminSubTab } from './SystemAdminPanel';
 import { SystemScreenConfig } from '../types/systemAdminPortal';
+import { MenuPermissionKey, mapMainTabToMenuKey } from '../utils/menuPermissions';
 
 export type MainTabType = 'home' | 'catalog' | 'circulation' | 'scanner' | 'marc21' | 'admin' | 'acquisition' | 'system_admin' | 'reports';
 
@@ -843,7 +844,7 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
               },
               {
                 id: 'sys_proc_budget_categories',
-                label: 'หมวดหมู่งบประมาณ',
+                label: 'ประเภทโครงการ',
                 mainTab: 'system_admin',
                 actionType: 'system_admin_subtab',
                 payload: 'procurement_settings',
@@ -1283,6 +1284,8 @@ interface MultiLevelSidebarProps {
   selectedCategory?: string;
   onSelectCategory?: (categoryName: string) => void;
   screenConfig?: SystemScreenConfig;
+  allowedMenuKeys?: Set<MenuPermissionKey>;
+  isProfileActive?: boolean;
 }
 
 export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
@@ -1296,7 +1299,9 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
   categories = [],
   selectedCategory = '',
   onSelectCategory,
-  screenConfig
+  screenConfig,
+  allowedMenuKeys,
+  isProfileActive = false
 }) => {
   // Resolve dynamic sidebar & accent colors from System Screen Config
   const resolvedSidebarBg = (() => {
@@ -1438,11 +1443,19 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
   const isMemberDetailActive = MEMBER_DETAIL_SUB_IDS.includes(activeSubItemId);
   const isMemberMgmtActive = MEMBER_MGMT_SUB_IDS.includes(activeSubItemId);
 
+  const isSidebarItemPermitted = (item: SubMenuItem): boolean => {
+    if (!allowedMenuKeys) return true;
+    const reqKey = mapMainTabToMenuKey(item.mainTab, item.id);
+    if (reqKey && !allowedMenuKeys.has(reqKey)) return false;
+    return true;
+  };
+
   // Collapsed Icon-Only Dark Sidebar
   if (collapsed) {
     const flatItems = currentTabNode.groups
       .flatMap(g => g.items)
       .filter(item => {
+        if (!isSidebarItemPermitted(item)) return false;
         if (activeTab === 'admin' && SET_A_IDS.includes(item.id)) {
           return isSetAActive;
         }
@@ -1476,10 +1489,12 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
           {/* Current Tab's Menu Icons Only */}
           <div className="flex flex-col items-center gap-2 w-full">
             {flatItems.map(item => {
-              const isItemActive = isPortalView
-                ? activeSubItemId === item.id
-                : (activeTab === 'system_admin' && item.payload === activeSystemAdminSubTab) ||
-                  activeSubItemId === item.id;
+              const isItemActive =
+                !isProfileActive &&
+                (isPortalView
+                  ? activeSubItemId === item.id
+                  : (activeTab === 'system_admin' && item.payload === activeSystemAdminSubTab) ||
+                    activeSubItemId === item.id);
 
               return (
                 <button
@@ -1498,16 +1513,6 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
                 </button>
               );
             })}
-          </div>
-        </div>
-
-        {/* Bottom Compact Profile Card */}
-        <div className="pt-4 flex justify-center">
-          <div
-            className="w-11 h-11 rounded-xl bg-white flex items-center justify-center text-[#161a2d] font-bold text-xs shadow-md"
-            title="อ.ฟารีดา อับดุลเลาะ (ผู้ดูแลระบบ / บรรณารักษ์)"
-          >
-            IAB
           </div>
         </div>
       </aside>
@@ -1569,6 +1574,7 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
           {currentTabNode.groups.map(group => {
             const rq = activeTab === 'reports' ? reportSidebarSearch.trim().toLowerCase() : '';
             const visibleItems = group.items.filter(item => {
+              if (!isSidebarItemPermitted(item)) return false;
               if (activeTab === 'admin' && SET_A_IDS.includes(item.id)) {
                 return isSetAActive;
               }
@@ -1837,23 +1843,6 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
               )}
             </div>
           )}
-        </div>
-      </div>
-
-      {/* Bottom Profile Card */}
-      <div className="p-4 pt-2">
-        <div className="bg-white dark:bg-slate-800/95 dark:border dark:border-slate-700/80 rounded-md p-3 flex items-center gap-3.5 shadow-lg transition-colors">
-          <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#0284c7] to-[#38bdf8] text-white flex items-center justify-center font-bold text-sm shrink-0 shadow-xs">
-            <User className="w-5 h-5" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-[15px] font-bold text-slate-900 dark:text-slate-100 truncate leading-snug">
-              IAB Librarian
-            </div>
-            <div className="text-xs font-semibold text-slate-600 dark:text-slate-300 truncate">
-              บรรณารักษ์วิชาชีพ
-            </div>
-          </div>
         </div>
       </div>
     </aside>

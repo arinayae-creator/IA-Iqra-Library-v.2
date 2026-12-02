@@ -25,6 +25,7 @@ import {
 interface BudgetControlRegisterProps {
   fiscalYear: string;
   annualCap: number;
+  projectLabel?: string;
   funds: FiscalFundBudget[];
   purchaseOrders: PurchaseOrder[];
   paymentVouchers: PaymentVoucher[];
@@ -40,6 +41,7 @@ type SortMode = 'code_asc' | 'category_asc' | 'allocated_desc' | 'remaining_asc'
 export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
   fiscalYear,
   annualCap,
+  projectLabel,
   funds,
   purchaseOrders,
   paymentVouchers,
@@ -125,8 +127,8 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
         ลำดับ: idx + 1,
         ปีงบประมาณ: f.fiscalYear,
         รหัสงบประมาณ: f.code,
-        หมวดหมู่: f.category,
-        รายการงบประมาณ: f.name,
+        ประเภทโครงการ: f.category,
+        ชื่อหมวดงบประมาณ_ประเภทค่าใช้จ่าย: f.name,
         วงเงินจัดสรร_บาท: f.allocatedAmount,
         ผูกพัน_PO_บาท: f.committedAmount,
         เบิกจ่ายจริง_บาท: f.spentAmount,
@@ -154,7 +156,7 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="ค้นหารหัสงบประมาณ, ชื่อรายการ, หมวดหมู่..."
+              placeholder="ค้นหารหัสงบประมาณ, ชื่อรายการ, โครงการ..."
               className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white dark:focus:bg-slate-900"
             />
           </div>
@@ -162,9 +164,9 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
           <select
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
-            className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg text-slate-700 dark:text-slate-200 cursor-pointer"
+            className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg text-slate-700 dark:text-slate-200 cursor-pointer max-w-[240px]"
           >
-            <option value="all">ทุกหมวดหมู่งบประมาณ</option>
+            <option value="all">ทุกประเภทโครงการ</option>
             {categories.map(cat => (
               <option key={cat} value={cat}>
                 {cat}
@@ -178,7 +180,7 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
             className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-lg text-slate-700 dark:text-slate-200 cursor-pointer"
           >
             <option value="code_asc">เรียงตามรหัสงบประมาณ (มาตรฐาน)</option>
-            <option value="category_asc">เรียงตามหมวดหมู่งบประมาณ</option>
+            <option value="category_asc">เรียงตามประเภทโครงการ</option>
             <option value="allocated_desc">เรียงตามวงเงินจัดสรร (มาก → น้อย)</option>
             <option value="remaining_asc">เรียงตามคงเหลือสุทธิ (น้อย → มาก)</option>
             <option value="usage_desc">เรียงตามอัตราใช้จ่าย (มาก → น้อย)</option>
@@ -229,7 +231,7 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
               onClick={onAddFund}
               className="px-4 py-2 bg-slate-900 dark:bg-slate-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Plus className="w-4 h-4" /> เพิ่มหมวดงบประมาณแรก
+              <Plus className="w-4 h-4" /> เพิ่มหมวดงบประมาณ / ประเภทค่าใช้จ่ายแรก
             </button>
           </div>
         ) : (
@@ -239,7 +241,7 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
                 <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50/90 dark:bg-slate-800/70 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                   <th className="py-3 px-3 text-center w-12">ลำดับ</th>
                   <th className="py-3 px-3 whitespace-nowrap">รหัสงบประมาณ</th>
-                  <th className="py-3 px-3 min-w-[230px]">หมวดหมู่ / รายการงบประมาณ</th>
+                  <th className="py-3 px-3 min-w-[230px]">ประเภทโครงการ / รายการงบประมาณ</th>
                   <th className="py-3 px-3 text-right whitespace-nowrap">วงเงินจัดสรร (฿)</th>
                   <th className="py-3 px-3 text-right whitespace-nowrap">ผูกพัน PO (฿)</th>
                   <th className="py-3 px-3 text-right whitespace-nowrap">เบิกจ่ายจริง (฿)</th>
@@ -394,7 +396,7 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
                                     {linkedPos.map(po => {
                                       const pv = paymentVouchers.find(v => v.poId === po.id);
                                       const isPaid = Boolean(pv);
-                                      const committedVal = !isPaid && (po.status === 'approved' || po.status === 'received') ? po.netTotal : 0;
+                                      const committedVal = !isPaid && (po.status === 'ordered' || po.status === 'received') ? po.netTotal : 0;
                                       const paidVal = pv ? pv.amount : 0;
                                       return (
                                         <tr key={po.id}>
@@ -420,8 +422,10 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
                                           <td className="py-2 px-3 font-semibold">
                                             {isPaid ? (
                                               <span className="text-emerald-700 dark:text-emerald-300">ตัดจ่ายแล้ว</span>
-                                            ) : po.status === 'approved' || po.status === 'received' ? (
+                                            ) : po.status === 'ordered' || po.status === 'received' ? (
                                               <span className="text-indigo-700 dark:text-indigo-300">ผูกพันงบ</span>
+                                            ) : po.status === 'approved' ? (
+                                              <span className="text-sky-700 dark:text-sky-300">อนุมัติแล้ว (รอสั่งซื้อ)</span>
                                             ) : (
                                               <span className="text-amber-700 dark:text-amber-300">รออนุมัติ</span>
                                             )}
@@ -467,7 +471,10 @@ export const BudgetControlRegister: React.FC<BudgetControlRegisterProps> = ({
         <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-700/80 bg-slate-50/60 dark:bg-slate-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
             <div>
-              <span className="text-slate-500 dark:text-slate-400">เพดานงบประจำปี {fiscalYear}: </span>
+              <span className="text-slate-500 dark:text-slate-400">
+                เพดานงบประจำปี {fiscalYear}
+                {projectLabel ? ` (${projectLabel})` : ''}:{' '}
+              </span>
               <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
                 ฿{formatThb(annualCap)}
               </span>

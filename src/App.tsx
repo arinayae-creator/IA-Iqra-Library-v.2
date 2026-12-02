@@ -76,6 +76,15 @@ import { CatalogingModulePanel } from './components/CatalogingModulePanel';
 import { AcquisitionFinancePanel } from './components/acquisition/AcquisitionFinancePanel';
 import { HomePortalView } from './components/HomePortalView';
 import { ReportsModulePanel } from './components/ReportsModulePanel';
+import { AdminAuthGate, AdminAuthSession } from './components/AdminAuthGate';
+import { StaffProfilePanel, type StaffProfileTab } from './components/StaffProfilePanel';
+import {
+  MenuPermissionKey,
+  getAllowedMenuKeys,
+  getDefaultNavigationForMenuKey,
+  mapMainTabToMenuKey,
+  normalizeMenuPermissions
+} from './utils/menuPermissions';
 import { applyGlobalPrintFontCssVars } from './utils/libraryDocumentSettings';
 import {
   normalizeStorageLocation,
@@ -287,7 +296,28 @@ function resolveLandingTarget(landingTab?: SystemLandingTabOption): {
   }
 }
 
+function resolvePortalRouteMode(pathname: string): 'opac' | 'admin' {
+  const normalized = (pathname || '/').trim().toLowerCase();
+  if (normalized === '/admin' || normalized.startsWith('/admin/')) {
+    return 'admin';
+  }
+  return 'opac';
+}
+
 export default function App() {
+  const [routeMode, setRouteMode] = useState<'opac' | 'admin'>(() =>
+    resolvePortalRouteMode(typeof window !== 'undefined' ? window.location.pathname : '/')
+  );
+  const [publicOpacView, setPublicOpacView] = useState<'home_opac' | 'home_overview'>('home_opac');
+  const [adminSession, setAdminSession] = useState<AdminAuthSession | null>(null);
+  const [isProfileViewOpen, setIsProfileViewOpen] = useState<boolean>(false);
+  const [profileInitialTab, setProfileInitialTab] = useState<StaffProfileTab>('personal');
+  const isPublicOpacMode = routeMode === 'opac';
+  const isAuthenticatedBackOffice = routeMode === 'admin' && Boolean(adminSession);
+  const allowedMenuKeys = React.useMemo(
+    () => getAllowedMenuKeys(adminSession?.permissions),
+    [adminSession?.permissions]
+  );
   const [sysScreenConfig, setSysScreenConfig] = useState<SystemScreenConfig>(() => {
     try {
       const saved = localStorage.getItem('iab_sys_screen_settings');
@@ -317,6 +347,56 @@ export default function App() {
   useEffect(() => {
     applyGlobalPrintFontCssVars(sysLibrarySettings);
   }, [sysLibrarySettings]);
+
+  // Listen for live user group permission updates from SystemAdminPanel
+  useEffect(() => {
+    const handleGroupsUpdated = (evt: Event) => {
+      const nextGroups = (evt as CustomEvent).detail;
+      if (!Array.isArray(nextGroups)) return;
+      setAdminSession((prev) => {
+        if (!prev) return prev;
+        const matched = nextGroups.find(
+          (g: any) =>
+            (prev.grp_id && Number(g.grp_id) === prev.grp_id) ||
+            (prev.groupCode && String(g.code || '').trim().toUpperCase() === prev.groupCode.toUpperCase()) ||
+            (prev.groupName && String(g.name || '').trim().toLowerCase() === prev.groupName.toLowerCase())
+        );
+        if (!matched) return prev;
+        const nextPerms = normalizeMenuPermissions(matched.permissions);
+        return {
+          ...prev,
+          groupName: matched.name || prev.groupName,
+          groupCode: matched.code || prev.groupCode,
+          permissions: nextPerms,
+        };
+      });
+    };
+    window.addEventListener('iab_user_groups_updated', handleGroupsUpdated);
+    return () => window.removeEventListener('iab_user_groups_updated', handleGroupsUpdated);
+  }, []);
+
+  // Automatically guard activeTab/activeSubItemId against current user's allowedMenuKeys
+  useEffect(() => {
+    if (!isAuthenticatedBackOffice || isProfileViewOpen) return;
+    const currentKey = mapMainTabToMenuKey(activeTab, activeSubItemId);
+    if (currentKey && !allowedMenuKeys.has(currentKey)) {
+      const order: MenuPermissionKey[] = [
+        'home',
+        'circulation',
+        'members',
+        'cataloging',
+        'acquisition',
+        'system_admin',
+        'reports',
+      ];
+      const firstAllowed = order.find((k) => allowedMenuKeys.has(k));
+      if (firstAllowed) {
+        const nav = getDefaultNavigationForMenuKey(firstAllowed);
+        setActiveTab(nav.tab);
+        setActiveSubItemId(nav.subItemId);
+      }
+    }
+  }, [isAuthenticatedBackOffice, isProfileViewOpen, activeTab, activeSubItemId, allowedMenuKeys]);
   const [sysStorageLocations, setSysStorageLocations] = useState<any[]>(() => {
     try {
       const saved = localStorage.getItem('iab_sys_storage_locations');
@@ -356,18 +436,7 @@ export default function App() {
       return 'th';
     }
   });
-  const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
-  const [loginPortalCategory, setLoginPortalCategory] = useState<LoginPortalCategory>('student_staff');
-  const [loggedInUser, setLoggedInUser] = useState<string | null>(() => {
-    try {
-      const saved = localStorage.getItem('iab_logged_in_user');
-      return saved && saved.trim() ? saved.trim() : null;
-    } catch {
-      return null;
-    }
-  });
-  const [loginUsernameInput, setLoginUsernameInput] = useState<string>('admin.fosiiz');
-  const [loginPasswordInput, setLoginPasswordInput] = useState<string>('');
+  const [loggedInUser, setLoggedInUser] = useState<string | null>(null);
   const [books, setBooks] = useState<Book[]>([]);
   const [categories, setCategories] = useState<Category[]>(() =>
     DEFAULT_STORAGE_LOCATIONS.map((loc, idx) => ({
@@ -431,26 +500,61 @@ export default function App() {
     root.style.setProperty('--iab-text-primary', isDarkTheme ? '#f1f5f9' : (sysScreenConfig.textPrimaryColor || '#1e293b'));
   }, [sysScreenConfig, resolvedSystemAccent, uiTheme]);
 
-  const handleOpenLoginModal = (portal: LoginPortalCategory) => {
-    setLoginPortalCategory(portal);
-    if (portal === 'librarian_admin') {
-      setLoginUsernameInput('admin.fosiiz');
-    } else if (portal === 'external') {
-      setLoginUsernameInput('guest.visitor');
-    } else {
-      setLoginUsernameInput('');
+  // Sync SPA browser navigation (/, /opac, /opac/index.php, /admin) without full reload
+  useEffect(() => {
+    try {
+      // Remove legacy client-side auth storage keys
+      localStorage.removeItem('iab_logged_in_user');
+      localStorage.removeItem('iab_logged_in_portal_type');
+    } catch {}
+    const onPopState = () => {
+      const nextMode = resolvePortalRouteMode(window.location.pathname);
+      setRouteMode(nextMode);
+      if (nextMode === 'opac') {
+        setPublicOpacView('home_opac');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateToPath = (targetPath: string) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
     }
-    setLoginPasswordInput('');
-    setShowLoginModal(true);
+    const nextMode = resolvePortalRouteMode(targetPath);
+    setRouteMode(nextMode);
+    if (nextMode === 'opac') {
+      stopCamera();
+      setPublicOpacView('home_opac');
+    }
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
   };
 
-  const handleLogout = () => {
+  const handleOpenLoginModal = (_portal: LoginPortalCategory) => {
+    navigateToPath('/admin');
+  };
+
+  const handleLogout = async () => {
+    const token = adminSession?.token;
+    setAdminSession(null);
+    setIsProfileViewOpen(false);
     setLoggedInUser(null);
     setRole('user');
     try {
       localStorage.removeItem('iab_logged_in_user');
       localStorage.removeItem('iab_logged_in_portal_type');
     } catch {}
+    if (token) {
+      try {
+        await fetch('/api/auth/admin/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      } catch {}
+    }
   };
 
   // Keep App master data and books synced live with System Administration changes & database master tables
@@ -477,31 +581,31 @@ export default function App() {
         setSysResourceTypes(master.resourceTypes);
         try { localStorage.setItem('iab_sys_resource_types', JSON.stringify(master.resourceTypes)); } catch {}
       }
-      if (master.userGroups && master.userGroups.length > 0) {
+      if (isAuthenticatedBackOffice && master.userGroups && master.userGroups.length > 0) {
         try {
           localStorage.setItem('iab_sys_user_groups', JSON.stringify(master.userGroups));
           window.dispatchEvent(new CustomEvent('iab_user_groups_updated', { detail: master.userGroups }));
         } catch {}
       }
-      if (master.systemUsers && master.systemUsers.length > 0) {
+      if (isAuthenticatedBackOffice && master.systemUsers && master.systemUsers.length > 0) {
         try {
           localStorage.setItem('iab_sys_users', JSON.stringify(master.systemUsers));
           window.dispatchEvent(new CustomEvent('iab_system_users_updated', { detail: master.systemUsers }));
         } catch {}
       }
-      if (master.memberTypes && master.memberTypes.length > 0) {
+      if (isAuthenticatedBackOffice && master.memberTypes && master.memberTypes.length > 0) {
         try {
           localStorage.setItem('iab_sys_member_types', JSON.stringify(master.memberTypes));
           window.dispatchEvent(new CustomEvent('iab_member_types_updated', { detail: master.memberTypes }));
         } catch {}
       }
-      if (master.gradesPositions && master.gradesPositions.length > 0) {
+      if (isAuthenticatedBackOffice && master.gradesPositions && master.gradesPositions.length > 0) {
         try {
           localStorage.setItem('iab_sys_grades_positions', JSON.stringify(master.gradesPositions));
           window.dispatchEvent(new CustomEvent('iab_grades_positions_updated', { detail: master.gradesPositions }));
         } catch {}
       }
-      if (Array.isArray(master.privileges)) {
+      if (isAuthenticatedBackOffice && Array.isArray(master.privileges)) {
         try {
           localStorage.setItem('iab_sys_privileges', JSON.stringify(master.privileges));
           window.dispatchEvent(new CustomEvent('iab_privileges_updated', { detail: master.privileges }));
@@ -515,24 +619,26 @@ export default function App() {
         });
       }
 
-      // Auto-reconcile books table on Supabase if collection_dm / branch_dm / material_type_dm was edited directly
-      reconcileBooksWithMasterTables({
-        storageLocations: master.storageLocations,
-        branches: master.branches,
-        resourceTypes: master.resourceTypes
-      }).then(res => {
-        if (!mounted) return;
-        const total = res.updatedStorageCount + res.updatedBranchCount + res.updatedResourceCount;
-        if (total > 0) {
-          clientAllBooksRef.current = [];
-          fetchBooks(1);
-        }
-      }).catch(() => {});
+      // Auto-reconcile books table on Supabase only in authenticated back-office
+      if (isAuthenticatedBackOffice) {
+        reconcileBooksWithMasterTables({
+          storageLocations: master.storageLocations,
+          branches: master.branches,
+          resourceTypes: master.resourceTypes
+        }).then(res => {
+          if (!mounted) return;
+          const total = res.updatedStorageCount + res.updatedBranchCount + res.updatedResourceCount;
+          if (total > 0) {
+            clientAllBooksRef.current = [];
+            fetchBooks(1);
+          }
+        }).catch(() => {});
+      }
     }).catch(() => {});
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [isAuthenticatedBackOffice]);
 
   useEffect(() => {
     const syncFromAdmin = (evt?: Event) => {
@@ -1034,15 +1140,20 @@ export default function App() {
     }
   };
 
-  // Fetch initial data
+  // Fetch initial catalog data (public OPAC + back-office)
   useEffect(() => {
     fetchBooks(1);
     fetchAllLibraryBooks();
     fetchCategories();
     fetchPublishers();
+  }, []);
+
+  // Fetch back-office-only history & sync metadata only after authenticated staff sign-in
+  useEffect(() => {
+    if (!isAuthenticatedBackOffice) return;
     fetchScanHistory();
     fetchSheetInfo();
-  }, []);
+  }, [isAuthenticatedBackOffice]);
 
   // Re-sync CatalogingModulePanel data whenever switching into Admin / MARC21 / Circulation tabs
   useEffect(() => {
@@ -4442,6 +4553,11 @@ export default function App() {
 
   const handleSelectSidebarSubItem = (item: SubMenuItem) => {
     hasUserNavigatedRef.current = true;
+    const reqKey = mapMainTabToMenuKey(item.mainTab, item.id);
+    if (reqKey && !allowedMenuKeys.has(reqKey)) {
+      return;
+    }
+    setIsProfileViewOpen(false);
     if (!(item.mainTab === 'admin' && item.payload === 'COVER_SCANNER')) {
       stopCamera();
     }
@@ -4542,6 +4658,52 @@ export default function App() {
         ? 1.12
         : 1;
 
+  if (routeMode === 'admin' && !adminSession) {
+    return (
+      <AdminAuthGate
+        libraryNameTh={sysScreenConfig.bannerTitle?.trim() || sysLibrarySettings.libraryNameTh}
+        institutionName={sysLibrarySettings.institutionName}
+        headerLogoUrl={sysScreenConfig.bannerLogoUrl || sysLibrarySettings.headerLogoUrl}
+        resolvedAccent={resolvedSystemAccent}
+        uiLang={uiLang}
+        onAuthenticated={(session) => {
+          setAdminSession(session);
+          setIsProfileViewOpen(false);
+          setLoggedInUser(session.username);
+          setRole(session.role);
+          const sessionAllowed = getAllowedMenuKeys(session.permissions);
+          const currentKey = mapMainTabToMenuKey(activeTab, activeSubItemId);
+          if (currentKey && !sessionAllowed.has(currentKey)) {
+            const order: MenuPermissionKey[] = [
+              'home',
+              'circulation',
+              'members',
+              'cataloging',
+              'acquisition',
+              'system_admin',
+              'reports',
+            ];
+            const firstAllowed = order.find((k) => sessionAllowed.has(k));
+            if (firstAllowed) {
+              const nav = getDefaultNavigationForMenuKey(firstAllowed);
+              setActiveTab(nav.tab);
+              setActiveSubItemId(nav.subItemId);
+            }
+          }
+          getClientIpAddress().then((ip) => {
+            recordSystemUsageActivity({
+              activity: `เข้าสู่ระบบหลังบ้าน (${session.groupName || (session.role === 'admin' ? 'ผู้ดูแลระบบ' : 'บรรณารักษ์')})`,
+              userName: session.username,
+              category: 'login',
+              ipAddress: ip
+            });
+          });
+        }}
+        onNavigateBackToOpac={() => navigateToPath('/opac')}
+      />
+    );
+  }
+
   return (
     <div
       data-template={sysScreenConfig.layoutTemplate || 'classic_portal'}
@@ -4582,13 +4744,13 @@ export default function App() {
         }
       `}</style>
 
-      {/* PAGE HEADER BANNER + TOP UTILITY BAR (บทบาท ▾ | Preview ▾ | Theme | EN/TH) */}
+      {/* PAGE HEADER BANNER + TOP UTILITY BAR */}
       <PageHeaderBanner
         uiLang={uiLang}
         onChangeLang={setUiLang}
         uiTheme={uiTheme}
         onToggleTheme={handleToggleUiTheme}
-        role={role}
+        role={isPublicOpacMode ? 'user' : role}
         onChangeRole={setRole}
         screenConfig={sysScreenConfig}
         libraryNameTh={sysLibrarySettings.libraryNameTh}
@@ -4603,19 +4765,129 @@ export default function App() {
         totalCopiesCount={totalCopiesCount}
         isSyncingSupabase={isSyncingSheet}
         onSyncSupabase={() => handleSyncSheet()}
-        loggedInUser={loggedInUser}
-        loginButtonEnabled={sysLibrarySettings.loginButtonEnabled !== false}
+        loggedInUser={isPublicOpacMode ? null : (adminSession?.fullName || adminSession?.username || loggedInUser)}
+        loggedInGroupName={isPublicOpacMode ? undefined : adminSession?.groupName}
+        userProfile={
+          !isPublicOpacMode && adminSession
+            ? {
+                username: adminSession.username,
+                fullName: adminSession.fullName || adminSession.username,
+                email: adminSession.email,
+                groupName: adminSession.groupName,
+                branch: adminSession.branch,
+                avatarUrl: adminSession.avatarUrl,
+              }
+            : undefined
+        }
+        onOpenMyProfile={(tab) => {
+          stopCamera();
+          setProfileInitialTab(tab || 'personal');
+          setIsProfileViewOpen(true);
+        }}
+        canSwitchRole={!isPublicOpacMode && adminSession?.role === 'admin'}
+        loginButtonEnabled={!isPublicOpacMode && sysLibrarySettings.loginButtonEnabled !== false}
         onOpenLoginModal={handleOpenLoginModal}
         onLogout={handleLogout}
+        publicOpacMode={isPublicOpacMode}
+        onNavigateToAdmin={() => navigateToPath('/admin')}
+        onNavigateToPublicOpac={() => navigateToPath('/opac')}
         onNavigateCatalog={() => {
-          hasUserNavigatedRef.current = true;
-          stopCamera();
-          setActiveTab('home');
-          setActiveSubItemId('home_opac');
+          if (isPublicOpacMode) {
+            setPublicOpacView('home_opac');
+          } else if (allowedMenuKeys.has('home')) {
+            hasUserNavigatedRef.current = true;
+            setIsProfileViewOpen(false);
+            stopCamera();
+            setActiveTab('home');
+            setActiveSubItemId('home_opac');
+          }
         }}
       />
 
-      {/* STICKY NAVIGATION BAR */}
+      {isPublicOpacMode ? (
+        <>
+          {/* PUBLIC OPAC FRONT-END NAVIGATION (No back-office tabs or menus) */}
+          <header
+            className="sticky top-0 z-40 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 shadow-xs print:hidden transition-colors"
+            style={{ backgroundColor: resolvedHeaderBg }}
+          >
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-[58px] py-2 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => setPublicOpacView('home_opac')}
+                  className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                    publicOpacView === 'home_opac'
+                      ? 'font-bold'
+                      : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  style={
+                    publicOpacView === 'home_opac'
+                      ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
+                      : undefined
+                  }
+                >
+                  <Search className="h-4 w-4" />
+                  <span>{isEn ? 'OPAC Catalog Search' : 'สืบค้นทรัพยากร (OPAC)'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPublicOpacView('home_overview')}
+                  className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                    publicOpacView === 'home_overview'
+                      ? 'font-bold'
+                      : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  style={
+                    publicOpacView === 'home_overview'
+                      ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
+                      : undefined
+                  }
+                >
+                  <Home className="h-4 w-4" />
+                  <span>{isEn ? 'Library News & Highlights' : 'ข่าวสารและหนังสือแนะนำ'}</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleToggleUiTheme}
+                aria-pressed={isDark}
+                aria-label={isDark ? (isEn ? 'Switch to light mode' : 'สลับเป็นโหมดสว่าง') : (isEn ? 'Switch to dark mode' : 'สลับเป็นโหมดมืด')}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isDark ? (
+                  <Sun className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : (
+                  <Moon className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
+                )}
+              </button>
+            </div>
+          </header>
+
+          {/* PUBLIC OPAC MAIN CONTAINER */}
+          <main className="flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0">
+            <HomePortalView
+              publicOpacMode={true}
+              activeSubItemId={publicOpacView}
+              onSelectSubItemId={(subId) =>
+                setPublicOpacView(subId === 'home_overview' ? 'home_overview' : 'home_opac')
+              }
+              books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+              categories={categories}
+              biblioStatuses={biblioStatuses}
+              librarySettings={sysLibrarySettings}
+              bannerLogoUrl={sysScreenConfig.bannerImageUrl}
+              resolvedAccent={resolvedSystemAccent}
+              uiLang={uiLang}
+              onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+            />
+          </main>
+        </>
+      ) : (
+      <>
+      {/* STICKY NAVIGATION BAR (BACK-OFFICE ONLY) */}
       <header
         className="sticky top-0 z-40 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 shadow-xs print:hidden transition-colors"
         style={{ backgroundColor: resolvedHeaderBg }}
@@ -4626,9 +4898,12 @@ export default function App() {
             type="button"
             onClick={() => {
               hasUserNavigatedRef.current = true;
+              setIsProfileViewOpen(false);
               stopCamera();
-              setActiveTab('home');
-              setActiveSubItemId('home_overview');
+              if (allowedMenuKeys.has('home')) {
+                setActiveTab('home');
+                setActiveSubItemId('home_overview');
+              }
             }}
             className="flex lg:hidden 2xl:flex items-center gap-2 text-left shrink-0 cursor-pointer group justify-self-start max-w-[200px]"
           >
@@ -4642,46 +4917,53 @@ export default function App() {
             </span>
           </button>
 
-          {/* Centered & Enlarged Nav Menu (7 Main Tabs) */}
+          {/* Centered & Enlarged Nav Menu (7 Main Tabs — Enforced by Group Permissions) */}
           <nav className="hidden lg:flex items-center justify-center gap-1 xl:gap-1.5">
             {/* 1. หน้าแรก */}
+            {allowedMenuKeys.has('home') && (
             <button
               onClick={() => {
                 hasUserNavigatedRef.current = true;
+                setIsProfileViewOpen(false);
                 stopCamera();
                 setActiveTab('home');
                 setActiveSubItemId('home_overview');
               }}
               className={`px-3 xl:px-3.5 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'home'
+                !isProfileViewOpen && activeTab === 'home'
                   ? 'font-bold'
                   : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               style={
-                activeTab === 'home'
+                !isProfileViewOpen && activeTab === 'home'
                   ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
                   : undefined
               }
             >
               <Home className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Home' : 'หน้าแรก'}
             </button>
+            )}
 
             {/* 2. ยืม-คืนหนังสือ */}
+            {allowedMenuKeys.has('circulation') && (
             <button
               onClick={() => {
                 hasUserNavigatedRef.current = true;
+                setIsProfileViewOpen(false);
                 stopCamera();
                 setActiveTab('circulation');
                 setSelectedCirculationMember(null);
                 setActiveSubItemId('mbr_search');
               }}
               className={`px-3 xl:px-3.5 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                !isProfileViewOpen &&
                 activeTab === 'circulation' &&
                 !['mbr_add', 'mbr_print_card', 'mbr_import', 'mbr_bulk_status', 'mbr_cancel', 'mbr_list'].includes(activeSubItemId)
                   ? 'font-bold'
                   : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               style={
+                !isProfileViewOpen &&
                 activeTab === 'circulation' &&
                 !['mbr_add', 'mbr_print_card', 'mbr_import', 'mbr_bulk_status', 'mbr_cancel', 'mbr_list'].includes(activeSubItemId)
                   ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
@@ -4690,23 +4972,28 @@ export default function App() {
             >
               <ArrowLeftRight className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Circulation' : 'ยืม-คืนหนังสือ'}
             </button>
+            )}
 
             {/* 3. จัดการสมาชิก */}
+            {allowedMenuKeys.has('members') && (
             <button
               onClick={() => {
                 hasUserNavigatedRef.current = true;
+                setIsProfileViewOpen(false);
                 stopCamera();
                 setActiveTab('circulation');
                 setSelectedCirculationMember(null);
                 setActiveSubItemId('mbr_list');
               }}
               className={`px-3 xl:px-3.5 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                !isProfileViewOpen &&
                 activeTab === 'circulation' &&
                 ['mbr_add', 'mbr_print_card', 'mbr_import', 'mbr_bulk_status', 'mbr_cancel', 'mbr_list'].includes(activeSubItemId)
                   ? 'font-bold'
                   : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               style={
+                !isProfileViewOpen &&
                 activeTab === 'circulation' &&
                 ['mbr_add', 'mbr_print_card', 'mbr_import', 'mbr_bulk_status', 'mbr_cancel', 'mbr_list'].includes(activeSubItemId)
                   ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
@@ -4715,70 +5002,79 @@ export default function App() {
             >
               <Users className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Members' : 'จัดการสมาชิก'}
             </button>
+            )}
 
             {/* 4. จัดการหนังสือ */}
+            {allowedMenuKeys.has('cataloging') && (
             <button
               onClick={() => {
                 hasUserNavigatedRef.current = true;
+                setIsProfileViewOpen(false);
                 stopCamera();
                 setActiveTab('admin');
                 setActiveSubItemId('adm_list');
               }}
               className={`px-3 xl:px-3.5 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'admin'
+                !isProfileViewOpen && activeTab === 'admin'
                   ? 'font-bold'
                   : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               style={
-                activeTab === 'admin'
+                !isProfileViewOpen && activeTab === 'admin'
                   ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
                   : undefined
               }
             >
               <Settings className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Cataloging' : 'จัดการหนังสือ'}
             </button>
+            )}
 
             {/* 5. งานจัดหาทรัพยากรสารสนเทศ */}
+            {allowedMenuKeys.has('acquisition') && (
             <button
               onClick={() => {
                 hasUserNavigatedRef.current = true;
+                setIsProfileViewOpen(false);
                 stopCamera();
                 setActiveTab('acquisition');
                 setActiveSubItemId('fin_budgets');
               }}
               className={`px-3 xl:px-3.5 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'acquisition'
+                !isProfileViewOpen && activeTab === 'acquisition'
                   ? 'font-bold'
                   : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               style={
-                activeTab === 'acquisition'
+                !isProfileViewOpen && activeTab === 'acquisition'
                   ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
                   : undefined
               }
             >
               <Wallet className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Acquisitions' : 'งานจัดหาทรัพยากรสารสนเทศ'}
             </button>
+            )}
 
-            {/* 6. งานดูแลระบบ พร้อมเมนูย่อย Dropdown */}
+            {/* 6. งานดูแลระบบ พร้อมเมนูย่อย Dropdown (ตามสิทธิ์กลุ่มผู้ใช้) */}
+            {allowedMenuKeys.has('system_admin') && (
             <div className="relative group">
               <button
                 type="button"
                 onClick={() => {
                   hasUserNavigatedRef.current = true;
+                  setIsProfileViewOpen(false);
                   stopCamera();
                   setActiveTab('system_admin');
                   setActiveSubItemId(getDefaultSubItemIdForAdminSubTab(activeSystemAdminSubTab));
                 }}
                 className={`px-3.5 xl:px-4 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                  activeTab === 'system_admin'
+                  !isProfileViewOpen && activeTab === 'system_admin'
                     ? 'bg-slate-900 dark:bg-slate-700 text-white font-bold shadow-xs'
                     : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <Sliders
                   className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]"
-                  style={{ color: activeTab === 'system_admin' ? resolvedSystemAccent : '#64748b' }}
+                  style={{ color: !isProfileViewOpen && activeTab === 'system_admin' ? resolvedSystemAccent : '#64748b' }}
                 />
                 <span>{isEn ? 'System Admin' : 'งานดูแลระบบ'}</span>
                 <ChevronDown className="h-4 w-4 opacity-70" />
@@ -4800,6 +5096,7 @@ export default function App() {
                       activeSystemAdminSubTab === 'notifications' ||
                       activeSystemAdminSubTab === 'manage_reports';
                     const isSubActive =
+                      !isProfileViewOpen &&
                       activeTab === 'system_admin' &&
                       (item.id === 'core_admin' ? !isPortalActive : activeSystemAdminSubTab === item.id);
 
@@ -4809,6 +5106,7 @@ export default function App() {
                         type="button"
                         onClick={() => {
                           hasUserNavigatedRef.current = true;
+                          setIsProfileViewOpen(false);
                           stopCamera();
                           setActiveTab('system_admin');
                           const nextTab =
@@ -4833,28 +5131,32 @@ export default function App() {
                 </div>
               </div>
             </div>
+            )}
 
             {/* 7. รายงาน */}
+            {allowedMenuKeys.has('reports') && (
             <button
               onClick={() => {
                 hasUserNavigatedRef.current = true;
+                setIsProfileViewOpen(false);
                 stopCamera();
                 setActiveTab('reports');
                 setActiveSubItemId('rpt_overview');
               }}
               className={`px-3 xl:px-3.5 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'reports'
+                !isProfileViewOpen && activeTab === 'reports'
                   ? 'font-bold'
                   : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               style={
-                activeTab === 'reports'
+                !isProfileViewOpen && activeTab === 'reports'
                   ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
                   : undefined
               }
             >
               <BarChart3 className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Reports' : 'รายงาน'}
             </button>
+            )}
           </nav>
 
           {/* Right Quick Theme Toggle on Sticky Navigation Header */}
@@ -4899,71 +5201,86 @@ export default function App() {
         </div>
       </header>
 
-      {/* MOBILE BAR MENU */}
+      {/* MOBILE BAR MENU (Enforced by Group Permissions) */}
       <div
         className="lg:hidden border-b border-slate-200 dark:border-slate-700/80 flex justify-around py-2.5 shadow-sm overflow-x-auto print:hidden"
         style={{ backgroundColor: resolvedHeaderBg }}
       >
+        {allowedMenuKeys.has('home') && (
         <button
-          onClick={() => { hasUserNavigatedRef.current = true; stopCamera(); setActiveTab('home'); setActiveSubItemId('home_overview'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${activeTab === 'home' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={activeTab === 'home' ? { color: resolvedSystemAccent } : undefined}
+          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('home'); setActiveSubItemId('home_overview'); }}
+          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'home' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+          style={!isProfileViewOpen && activeTab === 'home' ? { color: resolvedSystemAccent } : undefined}
         >
           <Home className="h-5 w-5 mb-0.5" />
           <span>{isEn ? 'Home' : 'หน้าแรก'}</span>
         </button>
+        )}
+        {allowedMenuKeys.has('circulation') && (
         <button
-          onClick={() => { hasUserNavigatedRef.current = true; stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_search'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? { color: resolvedSystemAccent } : undefined}
+          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_search'); }}
+          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+          style={!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? { color: resolvedSystemAccent } : undefined}
         >
           <ArrowLeftRight className="h-5 w-5 mb-0.5" />
           <span>{isEn ? 'Circulate' : 'ยืม-คืน'}</span>
         </button>
+        )}
+        {allowedMenuKeys.has('members') && (
         <button
-          onClick={() => { hasUserNavigatedRef.current = true; stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_list'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? { color: resolvedSystemAccent } : undefined}
+          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_list'); }}
+          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+          style={!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? { color: resolvedSystemAccent } : undefined}
         >
           <Users className="h-5 w-5 mb-0.5" />
           <span>{isEn ? 'Members' : 'สมาชิก'}</span>
         </button>
+        )}
+        {allowedMenuKeys.has('cataloging') && (
         <button
-          onClick={() => { hasUserNavigatedRef.current = true; stopCamera(); setActiveTab('admin'); setActiveSubItemId('adm_list'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${activeTab === 'admin' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={activeTab === 'admin' ? { color: resolvedSystemAccent } : undefined}
+          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('admin'); setActiveSubItemId('adm_list'); }}
+          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'admin' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+          style={!isProfileViewOpen && activeTab === 'admin' ? { color: resolvedSystemAccent } : undefined}
         >
           <Settings className="h-5 w-5 mb-0.5" />
           <span>{isEn ? 'Cataloging' : 'จัดการหนังสือ'}</span>
         </button>
+        )}
+        {allowedMenuKeys.has('acquisition') && (
         <button
-          onClick={() => { hasUserNavigatedRef.current = true; stopCamera(); setActiveTab('acquisition'); setActiveSubItemId('fin_budgets'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${activeTab === 'acquisition' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={activeTab === 'acquisition' ? { color: resolvedSystemAccent } : undefined}
+          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('acquisition'); setActiveSubItemId('fin_budgets'); }}
+          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'acquisition' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+          style={!isProfileViewOpen && activeTab === 'acquisition' ? { color: resolvedSystemAccent } : undefined}
         >
           <Wallet className="h-5 w-5 mb-0.5" />
           <span>{isEn ? 'Acquisitions' : 'งานจัดหาฯ'}</span>
         </button>
+        )}
+        {allowedMenuKeys.has('system_admin') && (
         <button
           onClick={() => {
             hasUserNavigatedRef.current = true;
+            setIsProfileViewOpen(false);
             stopCamera();
             setActiveTab('system_admin');
             setActiveSubItemId(getDefaultSubItemIdForAdminSubTab(activeSystemAdminSubTab));
           }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${activeTab === 'system_admin' ? 'text-slate-900 dark:text-slate-100 font-bold' : 'text-slate-500 dark:text-slate-400'}`}
+          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'system_admin' ? 'text-slate-900 dark:text-slate-100 font-bold' : 'text-slate-500 dark:text-slate-400'}`}
         >
           <Sliders className="h-5 w-5 mb-0.5" style={{ color: resolvedSystemAccent }} />
           <span>{isEn ? 'Admin' : 'งานดูแลระบบ'}</span>
         </button>
+        )}
+        {allowedMenuKeys.has('reports') && (
         <button
-          onClick={() => { hasUserNavigatedRef.current = true; stopCamera(); setActiveTab('reports'); setActiveSubItemId('rpt_overview'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${activeTab === 'reports' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={activeTab === 'reports' ? { color: resolvedSystemAccent } : undefined}
+          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('reports'); setActiveSubItemId('rpt_overview'); }}
+          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'reports' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+          style={!isProfileViewOpen && activeTab === 'reports' ? { color: resolvedSystemAccent } : undefined}
         >
           <BarChart3 className="h-5 w-5 mb-0.5" />
           <span>{isEn ? 'Reports' : 'รายงาน'}</span>
         </button>
+        )}
       </div>
 
       {/* WORKSPACE LAYOUT: LEFT MULTI-LEVEL COLLAPSIBLE SIDEBAR + MAIN VIEWPORT */}
@@ -4975,9 +5292,14 @@ export default function App() {
             activeSystemAdminSubTab={activeSystemAdminSubTab}
             collapsed={sidebarCollapsed}
             screenConfig={sysScreenConfig}
+            allowedMenuKeys={allowedMenuKeys}
+            isProfileActive={isProfileViewOpen}
             onToggleCollapse={() => setSidebarCollapsed(prev => !prev)}
             onSelectMainTab={(tab) => {
+              const reqKey = mapMainTabToMenuKey(tab);
+              if (reqKey && !allowedMenuKeys.has(reqKey)) return;
               hasUserNavigatedRef.current = true;
+              setIsProfileViewOpen(false);
               if (!(tab === 'admin' && activeSubItemId === 'adm_cover_scanner')) stopCamera();
               setActiveTab(tab);
             }}
@@ -4990,9 +5312,48 @@ export default function App() {
 
         {/* MAIN CONTAINER */}
         <main className="flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0">
+
+        {/* STAFF PROFILE VIEW */}
+        {isProfileViewOpen && adminSession && (
+          <StaffProfilePanel
+            session={adminSession}
+            initialTab={profileInitialTab}
+            libraryNameTh={sysScreenConfig.bannerTitle?.trim() || sysLibrarySettings.libraryNameTh}
+            institutionName={sysLibrarySettings.institutionName}
+            headerLogoUrl={sysScreenConfig.bannerLogoUrl || sysLibrarySettings.headerLogoUrl}
+            resolvedAccent={resolvedSystemAccent}
+            onProfileUpdated={(updatedSession) => {
+              setAdminSession(updatedSession);
+              setLoggedInUser(updatedSession.username);
+            }}
+            onClose={() => setIsProfileViewOpen(false)}
+          />
+        )}
+
+        {/* ACCESS DENIED FALLBACK WHEN USER GROUP HAS NO PERMITTED MENUS */}
+        {!isProfileViewOpen && allowedMenuKeys.size === 0 && (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-10 text-center max-w-lg mx-auto my-12 shadow-sm space-y-4">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+              <AlertTriangle className="w-7 h-7" />
+            </div>
+            <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              ไม่มีสิทธิ์เข้าถึงเมนูระบบ
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              กลุ่มผู้ใช้ของคุณ ({adminSession?.groupName || 'ไม่ระบุกลุ่ม'}) ยังไม่ได้รับสิทธิ์เข้าถึงเมนูใดในระบบ กรุณาติดต่อผู้ดูแลระบบเพื่อกำหนดสิทธิ์ในหน้ากลุ่มผู้ใช้ / สิทธิ์
+            </p>
+            <button
+              type="button"
+              onClick={() => setIsProfileViewOpen(true)}
+              className="px-5 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-700 text-white text-sm font-bold cursor-pointer hover:opacity-90 transition"
+            >
+              ดูและแก้ไขข้อมูลส่วนตัว
+            </button>
+          </div>
+        )}
         
         {/* TAB 1: HOME PORTAL (หน้าแรก + OPAC + สถิติผู้เข้าใช้บริการ + ลงชื่อใช้บริการคอมพิวเตอร์) */}
-        {activeTab === 'home' && (
+        {!isProfileViewOpen && activeTab === 'home' && allowedMenuKeys.has('home') && (
           <HomePortalView
             activeSubItemId={activeSubItemId}
             onSelectSubItemId={setActiveSubItemId}
@@ -5008,7 +5369,7 @@ export default function App() {
         )}
 
         {/* BOOK CATALOG (หนังสือทั้งหมด — ย้ายมาอยู่ที่แท็บซ้ายด้านล่างสุดของจัดการหนังสือ) */}
-        {(activeTab === 'catalog' || (activeTab === 'admin' && activeSubItemId === 'adm_all_books')) && (
+        {!isProfileViewOpen && allowedMenuKeys.has('cataloging') && (activeTab === 'catalog' || (activeTab === 'admin' && activeSubItemId === 'adm_all_books')) && (
           <div className="space-y-6">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div>
@@ -5334,7 +5695,11 @@ export default function App() {
         )}
 
         {/* TAB 2B: CIRCULATION & MEMBER MANAGEMENT */}
-        {activeTab === 'circulation' && (
+        {!isProfileViewOpen &&
+          activeTab === 'circulation' &&
+          (mapMainTabToMenuKey('circulation', activeSubItemId) === 'members'
+            ? allowedMenuKeys.has('members')
+            : allowedMenuKeys.has('circulation')) && (
           <CirculationMemberPanel
             activeSubItemId={activeSubItemId}
             onSelectSubItemId={setActiveSubItemId}
@@ -5358,7 +5723,7 @@ export default function App() {
         )}
 
         {/* COVER SCANNER VIEW INSIDE ADMIN (จัดการหนังสือ -> สแกนหน้าปก) */}
-        {activeTab === 'admin' && activeSubItemId === 'adm_cover_scanner' && (
+        {!isProfileViewOpen && allowedMenuKeys.has('cataloging') && activeTab === 'admin' && activeSubItemId === 'adm_cover_scanner' && (
           <div className="space-y-8">
             <div className="text-center max-w-3xl mx-auto space-y-3">
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
@@ -6151,7 +6516,7 @@ export default function App() {
         )}
 
         {/* TAB 3: MARC 21 GENERATOR */}
-        {activeTab === 'marc21' && (
+        {!isProfileViewOpen && allowedMenuKeys.has('cataloging') && activeTab === 'marc21' && (
           <Marc21Generator
             libraryBooks={allLibraryBooks.length > 0 ? allLibraryBooks : books}
             onBookAddedToLibrary={() => {
@@ -6169,7 +6534,7 @@ export default function App() {
         )}
 
         {/* TAB 4: ADMIN DASHBOARD (จัดการหนังสือ + สร้าง MARC 21 AI + สแกนหน้าปก) */}
-        {activeTab === 'admin' && activeSubItemId !== 'adm_cover_scanner' && activeSubItemId !== 'adm_all_books' && (
+        {!isProfileViewOpen && allowedMenuKeys.has('cataloging') && activeTab === 'admin' && activeSubItemId !== 'adm_cover_scanner' && activeSubItemId !== 'adm_all_books' && (
           activeSubItemId === 'adm_marc21_ai' ? (
             <Marc21Generator
               libraryBooks={allLibraryBooks.length > 0 ? allLibraryBooks : books}
@@ -6353,6 +6718,11 @@ export default function App() {
                     const nextRec = Array.from(new Set([newBook.id, ...(Array.isArray(savedRec) ? savedRec : [])]));
                     localStorage.setItem('iab_recommended_book_ids', JSON.stringify(nextRec));
                     window.dispatchEvent(new CustomEvent('iab_recommended_updated', { detail: nextRec }));
+                    fetch('/api/recommended-books', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ ids: nextRec }),
+                    }).catch(() => {});
                   } catch {}
                 }
                 clientAllBooksRef.current = [];
@@ -7159,7 +7529,7 @@ export default function App() {
         )}
 
         {/* TAB 5: ACQUISITION & BUDGET PROCUREMENT (งานจัดหาทรัพยากรสารสนเทศ) */}
-        {activeTab === 'acquisition' && (
+        {!isProfileViewOpen && activeTab === 'acquisition' && allowedMenuKeys.has('acquisition') && (
           <AcquisitionFinancePanel
             activeSubItemId={activeSubItemId}
             onSelectSubItemId={setActiveSubItemId}
@@ -7168,8 +7538,8 @@ export default function App() {
           />
         )}
 
-        {/* TAB 6: SYSTEM ADMINISTRATION (งานดูแลระบบ) */}
-        {activeTab === 'system_admin' && (
+        {/* TAB 6: SYSTEM ADMINISTRATION (งานดูแลระบบ — ตามสิทธิ์กลุ่มผู้ใช้) */}
+        {!isProfileViewOpen && activeTab === 'system_admin' && allowedMenuKeys.has('system_admin') && (
           <SystemAdminPanel
             activeSubTab={activeSystemAdminSubTab}
             onSelectSubTab={(subTab) => {
@@ -7192,11 +7562,12 @@ export default function App() {
             libraryBooks={clientAllBooksRef.current.length > 0 ? clientAllBooksRef.current : books}
             onSettingsChange={(updated) => setSysLibrarySettings(updated)}
             onNavigateToCatalogBib={navigateToCatalogBibliography}
+            adminAuthToken={adminSession?.token}
           />
         )}
 
         {/* TAB 7: REPORTS, BARCODE PRINTING, CASH FLOW & POS BILLING (รายงาน) */}
-        {activeTab === 'reports' && (
+        {!isProfileViewOpen && activeTab === 'reports' && allowedMenuKeys.has('reports') && (
           REPORT_FINANCE_SUB_IDS.includes(activeSubItemId) ? (
             <AcquisitionFinancePanel
               activeSubItemId={activeSubItemId}
@@ -7236,185 +7607,7 @@ export default function App() {
         )}
         </main>
       </div>
-
-      {/* LOGIN MODAL */}
-      {showLoginModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-700/80 shadow-2xl overflow-hidden">
-            <div
-              className="px-5 py-4 text-white flex items-center justify-between"
-              style={{ backgroundColor: sysScreenConfig.utilityBarBgColor || '#2b52a7' }}
-            >
-              <div className="flex items-center gap-2.5">
-                <img
-                  src={sysLibrarySettings.headerLogoUrl || 'https://i.postimg.cc/rwpf96n1/loko-h-xngsm-d-2.png'}
-                  alt="Logo"
-                  className="h-7 w-7 object-contain rounded bg-white dark:bg-slate-900 p-0.5"
-                />
-                <div>
-                  <span className="font-bold text-sm block leading-tight">
-                    {isEn ? 'Library Account Sign In' : 'เข้าสู่ระบบห้องสมุด'}
-                  </span>
-                  <span className="text-[11px] text-blue-100">
-                    {loginPortalCategory === 'external'
-                      ? isEn
-                        ? 'External Visitor Portal'
-                        : 'สำหรับบุคคลภายนอก'
-                      : loginPortalCategory === 'librarian_admin'
-                        ? isEn
-                          ? 'Librarian & System Admin Portal'
-                          : 'สำหรับบุคลากร / บรรณารักษ์ / ผู้ดูแลระบบ'
-                        : isEn
-                          ? 'Students & Internal Staff Portal'
-                          : 'สำหรับนักศึกษา / บุคลากร'}
-                  </span>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowLoginModal(false)}
-                className="text-blue-100 hover:text-white text-sm font-bold cursor-pointer p-1"
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* Portal Selector Tabs */}
-            <div className="px-5 pt-4">
-              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl text-[11px] font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setLoginPortalCategory('student_staff')}
-                  className={`py-1.5 px-2 rounded-lg transition cursor-pointer ${
-                    loginPortalCategory === 'student_staff'
-                      ? 'bg-white dark:bg-slate-900 text-[#2b52a7] dark:text-blue-300 shadow-xs font-bold'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {isEn ? 'Student/Staff' : 'นักศึกษา/บุคลากร'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLoginPortalCategory('external')}
-                  className={`py-1.5 px-2 rounded-lg transition cursor-pointer ${
-                    loginPortalCategory === 'external'
-                      ? 'bg-white dark:bg-slate-900 text-[#2b52a7] dark:text-blue-300 shadow-xs font-bold'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {isEn ? 'External' : 'บุคคลภายนอก'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLoginPortalCategory('librarian_admin')}
-                  className={`py-1.5 px-2 rounded-lg transition cursor-pointer ${
-                    loginPortalCategory === 'librarian_admin'
-                      ? 'bg-white dark:bg-slate-900 text-amber-700 dark:text-amber-300 shadow-xs font-bold'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {isEn ? 'Staff / Admin' : 'บรรณารักษ์/Admin'}
-                </button>
-              </div>
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const fallbackName =
-                  loginPortalCategory === 'external'
-                    ? 'guest.visitor'
-                    : loginPortalCategory === 'librarian_admin'
-                      ? 'admin.fosiiz'
-                      : 'student.member';
-                const cleanUsername = loginUsernameInput.trim() || fallbackName;
-                setLoggedInUser(cleanUsername);
-                try {
-                  localStorage.setItem('iab_logged_in_user', cleanUsername);
-                  localStorage.setItem('iab_logged_in_portal_type', loginPortalCategory);
-                } catch {}
-                setRole(loginPortalCategory === 'librarian_admin' ? 'admin' : 'user');
-                setShowLoginModal(false);
-                getClientIpAddress().then(ip => {
-                  const roleLabel =
-                    loginPortalCategory === 'librarian_admin'
-                      ? 'บรรณารักษ์/Admin'
-                      : loginPortalCategory === 'external'
-                        ? 'บุคคลภายนอก'
-                        : 'นักศึกษา/บุคลากร';
-                  recordSystemUsageActivity({
-                    activity: `เข้าสู่ระบบ (${roleLabel})`,
-                    userName: cleanUsername,
-                    category: 'login',
-                    ipAddress: ip
-                  });
-                });
-              }}
-              className="p-5 space-y-4 text-xs"
-            >
-              <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-200 block">
-                  {loginPortalCategory === 'external'
-                    ? isEn
-                      ? 'Visitor Username / Citizen ID / Card No.'
-                      : 'ชื่อผู้ใช้งานบุคคลภายนอก / เลขบัตรสมาชิก'
-                    : loginPortalCategory === 'librarian_admin'
-                      ? isEn
-                        ? 'Staff / Admin Username'
-                        : 'ชื่อผู้ใช้งานเจ้าหน้าที่ (Username)'
-                      : isEn
-                        ? 'Student / Staff ID or Username'
-                        : 'รหัสนักศึกษา / รหัสบุคลากร / Username'}
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={loginUsernameInput}
-                  onChange={(e) => setLoginUsernameInput(e.target.value)}
-                  placeholder={
-                    loginPortalCategory === 'external'
-                      ? isEn
-                        ? 'e.g. guest.visitor'
-                        : 'เช่น guest.visitor หรือเลขบัตรสมาชิก'
-                      : loginPortalCategory === 'librarian_admin'
-                        ? 'admin.fosiiz'
-                        : isEn
-                          ? 'e.g. 6901001'
-                          : 'เช่น 6901001 หรือชื่อผู้ใช้งาน'
-                  }
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg text-sm focus:outline-none focus:border-[#2b52a7]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-200 block">
-                  {isEn ? 'Password' : 'รหัสผ่าน (Password)'}
-                </label>
-                <input
-                  type="password"
-                  value={loginPasswordInput}
-                  onChange={(e) => setLoginPasswordInput(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg text-sm focus:outline-none focus:border-[#2b52a7]"
-                />
-              </div>
-              <div className="pt-2 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowLoginModal(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 font-semibold cursor-pointer"
-                >
-                  {isEn ? 'Cancel' : 'ยกเลิก'}
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 rounded-lg bg-[#2b52a7] hover:bg-[#22438d] text-white font-bold cursor-pointer"
-                >
-                  {isEn ? 'Sign In' : 'เข้าสู่ระบบ'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      </>
       )}
 
       {/* FOOTER (controlled by System Screen Settings) */}
@@ -7519,52 +7712,56 @@ export default function App() {
                           />
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleEnrichCover(selectedBookDetail.id)}
-                        disabled={enrichingBookId === selectedBookDetail.id}
-                        className="w-full mt-2 py-1.5 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer disabled:opacity-50"
-                      >
-                        <Sparkles className={`h-3.5 w-3.5 ${enrichingBookId === selectedBookDetail.id ? 'animate-spin text-amber-300' : ''}`} />
-                        <span>{enrichingBookId === selectedBookDetail.id ? 'กำลังค้นหาปก...' : '🌐 AI ดึงปกจริงจากเน็ต'}</span>
-                      </button>
-
-                      <div className="w-full mt-3 space-y-1 bg-slate-50 dark:bg-slate-800/60 p-2 rounded-xl border border-slate-200 dark:border-slate-700/80">
-                        <span className="text-[10px] text-slate-500 dark:text-slate-400 font-bold block text-left">วางลิงก์ภาพหน้าปกเอง:</span>
-                        <div className="flex gap-1">
-                          <input
-                            type="url"
-                            id="manual-cover-url-input"
-                            placeholder="https://..."
-                            defaultValue={
-                              (typeof selectedBookDetail.cover_image === 'string' && (
-                                selectedBookDetail.cover_image.includes('images.unsplash.com') || 
-                                selectedBookDetail.cover_image.includes('covers.openlibrary.org')
-                              )) 
-                                ? '' 
-                                : (typeof selectedBookDetail.cover_image === 'string' ? selectedBookDetail.cover_image : '')
-                            }
-                            className="flex-1 text-[10px] px-1.5 py-1 border border-slate-300 dark:border-slate-600 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500 font-mono bg-white dark:bg-slate-900"
-                          />
+                      {isAuthenticatedBackOffice && (
+                        <>
                           <button
                             type="button"
-                            disabled={isSavingCover}
-                            onClick={async () => {
-                              const input = document.getElementById('manual-cover-url-input') as HTMLInputElement;
-                              const url = input?.value.trim();
-                              if (!url) {
-                                alert('โปรดระบุ URL รูปภาพหน้าปกที่ถูกต้อง');
-                                return;
-                              }
-                              await handleUpdateCoverManually(selectedBookDetail.id, url);
-                              setCoverImageFailed(false);
-                            }}
-                            className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-[10px] font-bold transition cursor-pointer shrink-0 flex items-center justify-center gap-1 min-w-[52px]"
+                            onClick={() => handleEnrichCover(selectedBookDetail.id)}
+                            disabled={enrichingBookId === selectedBookDetail.id}
+                            className="w-full mt-2 py-1.5 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer disabled:opacity-50"
                           >
-                            {isSavingCover ? 'บันทึก...' : 'บันทึก'}
+                            <Sparkles className={`h-3.5 w-3.5 ${enrichingBookId === selectedBookDetail.id ? 'animate-spin text-amber-300' : ''}`} />
+                            <span>{enrichingBookId === selectedBookDetail.id ? 'กำลังค้นหาปก...' : '🌐 AI ดึงปกจริงจากเน็ต'}</span>
                           </button>
-                        </div>
-                      </div>
+
+                          <div className="w-full mt-3 space-y-1 bg-slate-50 dark:bg-slate-800/60 p-2 rounded-xl border border-slate-200 dark:border-slate-700/80">
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 font-bold block text-left">วางลิงก์ภาพหน้าปกเอง:</span>
+                            <div className="flex gap-1">
+                              <input
+                                type="url"
+                                id="manual-cover-url-input"
+                                placeholder="https://..."
+                                defaultValue={
+                                  (typeof selectedBookDetail.cover_image === 'string' && (
+                                    selectedBookDetail.cover_image.includes('images.unsplash.com') || 
+                                    selectedBookDetail.cover_image.includes('covers.openlibrary.org')
+                                  )) 
+                                    ? '' 
+                                    : (typeof selectedBookDetail.cover_image === 'string' ? selectedBookDetail.cover_image : '')
+                                }
+                                className="flex-1 text-[10px] px-1.5 py-1 border border-slate-300 dark:border-slate-600 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500 font-mono bg-white dark:bg-slate-900"
+                              />
+                              <button
+                                type="button"
+                                disabled={isSavingCover}
+                                onClick={async () => {
+                                  const input = document.getElementById('manual-cover-url-input') as HTMLInputElement;
+                                  const url = input?.value.trim();
+                                  if (!url) {
+                                    alert('โปรดระบุ URL รูปภาพหน้าปกที่ถูกต้อง');
+                                    return;
+                                  }
+                                  await handleUpdateCoverManually(selectedBookDetail.id, url);
+                                  setCoverImageFailed(false);
+                                }}
+                                className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-[10px] font-bold transition cursor-pointer shrink-0 flex items-center justify-center gap-1 min-w-[52px]"
+                              >
+                                {isSavingCover ? 'บันทึก...' : 'บันทึก'}
+                              </button>
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     <div className="flex-1 space-y-3">
@@ -8155,7 +8352,7 @@ export default function App() {
     )}
 
       {/* EDIT MODAL FOR ADMIN */}
-      {editingBook && (
+      {isAuthenticatedBackOffice && editingBook && (
         <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
           <form onSubmit={handleUpdateBook} className="bg-white dark:bg-slate-900 rounded-3xl max-w-4xl w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-700/80">
             <div className="p-6 border-b border-slate-100 dark:border-slate-800 flex justify-between items-center bg-slate-50 dark:bg-slate-800/60 sticky top-0 z-10">
