@@ -12,7 +12,7 @@ const MYSQL_RETRY_BACKOFF_MS = 60_000;
 const DEFAULT_MYSQL_DATABASE = 'library@iabs';
 
 const VALID_CONFIG_KEY_RE = /^[a-z0-9_]{1,64}$/;
-const PRIVATE_CONFIG_KEYS = new Set(['admin_auth_secret', 'staff_profiles']);
+const PRIVATE_CONFIG_KEYS = new Set(['admin_auth_secret', 'admin_session_secret', 'staff_profiles']);
 
 export function isValidConfigKey(key: string): boolean {
   if (typeof key !== 'string' || !VALID_CONFIG_KEY_RE.test(key)) return false;

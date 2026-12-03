@@ -82,14 +82,69 @@ interface StoredAdminCredential {
 }
 
 const PRIVATE_AUTH_CONFIG_KEY = 'admin_auth_secret';
+const PRIVATE_SIGNING_SECRET_KEY = 'admin_session_secret';
 const PRIVATE_PROFILES_CONFIG_KEY = 'staff_profiles';
 const TOKEN_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 const MIN_CLAIM_PASSWORD_LENGTH = 8;
 const MIN_STAFF_PASSWORD_LENGTH = 6;
 const MAX_AVATAR_DATA_URL_LENGTH = 350_000;
 
-const SESSION_SIGNING_SECRET =
-  process.env.SESSION_SIGNING_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+let activeSigningSecret: string = process.env.SESSION_SIGNING_SECRET?.trim() || '';
+let signingSecretPromise: Promise<string> | null = null;
+
+/**
+ * Ensures a single consistent 256-bit HMAC signing secret across all runtimes
+ * (both Express and stateless Vercel Serverless containers).
+ */
+async function ensureSessionSigningSecret(): Promise<string> {
+  if (activeSigningSecret) return activeSigningSecret;
+  if (signingSecretPromise) return signingSecretPromise;
+
+  signingSecretPromise = (async () => {
+    const envSecret = process.env.SESSION_SIGNING_SECRET?.trim();
+    if (envSecret) {
+      activeSigningSecret = envSecret;
+      return activeSigningSecret;
+    }
+
+    try {
+      const existing = await supabaseGetConfigWithMeta(PRIVATE_SIGNING_SECRET_KEY);
+      const storedSecret =
+        typeof existing?.value === 'string'
+          ? existing.value.trim()
+          : typeof (existing?.value as any)?.secret === 'string'
+            ? String((existing?.value as any).secret).trim()
+            : '';
+      if (storedSecret.length >= 32) {
+        activeSigningSecret = storedSecret;
+        return activeSigningSecret;
+      }
+
+      const generated = crypto.randomBytes(32).toString('hex');
+      await supabaseSaveConfigAndSync(PRIVATE_SIGNING_SECRET_KEY, {
+        secret: generated,
+        createdAt: new Date().toISOString(),
+      });
+      activeSigningSecret = generated;
+      return activeSigningSecret;
+    } catch {
+      activeSigningSecret = crypto.randomBytes(32).toString('hex');
+      return activeSigningSecret;
+    } finally {
+      signingSecretPromise = null;
+    }
+  })();
+
+  return signingSecretPromise;
+}
+
+function getCurrentSigningSecret(): string {
+  if (!activeSigningSecret) {
+    activeSigningSecret =
+      process.env.SESSION_SIGNING_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+  }
+  return activeSigningSecret;
+}
 
 const revokedTokenIds = new Set<string>();
 let inMemoryCredential: StoredAdminCredential | null = null;
@@ -201,7 +256,6 @@ function validateAvatarInput(raw: unknown): { valid: boolean; value: string; err
 }
 
 async function loadStaffProfilesStore(): Promise<Record<string, StaffProfileExtra>> {
-  if (inMemoryProfiles) return inMemoryProfiles;
   try {
     const meta = await supabaseGetConfigWithMeta(PRIVATE_PROFILES_CONFIG_KEY);
     if (meta?.value && typeof meta.value === 'object' && !Array.isArray(meta.value)) {
@@ -209,10 +263,9 @@ async function loadStaffProfilesStore(): Promise<Record<string, StaffProfileExtr
       return inMemoryProfiles;
     }
   } catch {
-    // Fallback to empty object
+    if (inMemoryProfiles) return inMemoryProfiles;
   }
-  inMemoryProfiles = {};
-  return inMemoryProfiles;
+  return inMemoryProfiles || {};
 }
 
 async function saveStaffProfilesStore(store: Record<string, StaffProfileExtra>): Promise<void> {
@@ -462,7 +515,7 @@ function signToken(payload: AdminSessionPayload): string {
   const body = base64UrlEncode(JSON.stringify(payload));
   const data = `${header}.${body}`;
   const sig = crypto
-    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .createHmac('sha256', getCurrentSigningSecret())
     .update(data)
     .digest();
   return `${data}.${base64UrlEncode(sig)}`;
@@ -475,7 +528,7 @@ export function verifyTokenString(token: string): AdminSessionPayload | null {
   const [header, body, sig] = parts;
   const data = `${header}.${body}`;
   const expectedSig = base64UrlEncode(
-    crypto.createHmac('sha256', SESSION_SIGNING_SECRET).update(data).digest()
+    crypto.createHmac('sha256', getCurrentSigningSecret()).update(data).digest()
   );
   if (!timingSafeStringEqual(sig, expectedSig)) return null;
 
@@ -493,14 +546,26 @@ export function verifyTokenString(token: string): AdminSessionPayload | null {
   }
 }
 
-export function extractBearerToken(req: Request): string | null {
-  const auth = req.headers.authorization;
+export interface AuthHttpRequest {
+  method?: string;
+  headers: Record<string, any>;
+  body?: any;
+}
+
+export interface AuthHttpResponse {
+  setHeader: (name: string, value: string) => any;
+  status: (code: number) => AuthHttpResponse;
+  json: (payload: any) => any;
+}
+
+export function extractBearerToken(req: AuthHttpRequest | Request): string | null {
+  const auth = req.headers?.authorization || req.headers?.Authorization;
   if (!auth || typeof auth !== 'string') return null;
   const match = auth.match(/^Bearer\s+(.+)$/i);
   return match ? match[1].trim() : null;
 }
 
-export function verifyAdminBearerToken(req: Request): AdminSessionPayload | null {
+export function verifyAdminBearerToken(req: AuthHttpRequest | Request): AdminSessionPayload | null {
   const token = extractBearerToken(req);
   if (!token) return null;
   return verifyTokenString(token);
@@ -582,9 +647,17 @@ function splitFullName(fullName: string): { firstName: string; lastName: string 
   return { firstName: parts[0], lastName: parts.slice(1).join(' ') };
 }
 
-export function registerAdminAuthRoutes(app: Express): void {
-  app.get('/api/auth/admin/status', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+export async function handleAdminAuthAction(
+  action: string,
+  req: AuthHttpRequest,
+  res: AuthHttpResponse
+): Promise<any> {
+  res.setHeader('Cache-Control', 'no-store');
+  await ensureSessionSigningSecret();
+  const method = String(req.method || 'GET').toUpperCase();
+  const cleanAction = String(action || '').trim().toLowerCase();
+
+  if (cleanAction === 'status' && method === 'GET') {
     try {
       const envPasscodeConfigured = Boolean(getEnvAdminPasscode());
       const [directory, stored, profilesStore] = await Promise.all([
@@ -647,11 +720,10 @@ export function registerAdminAuthRoutes(app: Express): void {
     } catch {
       return res.status(500).json({ success: false, error: 'Failed to inspect admin auth status' });
     }
-  });
+  }
 
   // One-time atomic first-run admin setup when neither ADMIN_PASSCODE nor active staff users exist
-  app.post('/api/auth/admin/claim', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'claim' && method === 'POST') {
     if (getEnvAdminPasscode()) {
       return res.status(409).json({
         success: false,
@@ -737,11 +809,10 @@ export function registerAdminAuthRoutes(app: Express): void {
     } finally {
       claimInProgress = false;
     }
-  });
+  }
 
   // Server-verified login backed by บัญชีผู้ใช้งานระบบ (staff) & กลุ่มผู้ใช้ / สิทธิ์ (staff_group)
-  app.post('/api/auth/admin/login', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'login' && method === 'POST') {
     try {
       const rawUsername = String(req.body?.username || '').trim();
       const rawPassword = String(req.body?.password || '');
@@ -810,14 +881,28 @@ export function registerAdminAuthRoutes(app: Express): void {
         const nowIso = new Date().toISOString();
 
         // Update last_change_dt and transparently upgrade legacy password format to scrypt$
+        // Falls back to updating last_change_dt only if `pwd` column is still VARCHAR(64)
         try {
-          const updatePayload: Record<string, any> = {
-            last_change_dt: nowIso,
-          };
           if (shouldUpgradeHash) {
-            updatePayload.pwd = hashPasswordScryptString(rawPassword);
+            const { error: upgradeErr } = await supabase
+              .from('staff')
+              .update({
+                pwd: hashPasswordScryptString(rawPassword),
+                last_change_dt: nowIso,
+              })
+              .eq('userid', matchedStaff.userid);
+            if (upgradeErr) {
+              await supabase
+                .from('staff')
+                .update({ last_change_dt: nowIso })
+                .eq('userid', matchedStaff.userid);
+            }
+          } else {
+            await supabase
+              .from('staff')
+              .update({ last_change_dt: nowIso })
+              .eq('userid', matchedStaff.userid);
           }
-          await supabase.from('staff').update(updatePayload).eq('userid', matchedStaff.userid);
         } catch {
           // Non-fatal metadata update failure
         }
@@ -963,11 +1048,10 @@ export function registerAdminAuthRoutes(app: Express): void {
         error: 'เกิดข้อผิดพลาดในการตรวจสอบสิทธิ์ผู้ใช้งานระบบ',
       });
     }
-  });
+  }
 
   // GET /api/auth/admin/profile — strictly scoped to authenticated session user
-  app.get('/api/auth/admin/profile', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'profile' && method === 'GET') {
     const session = verifyAdminBearerToken(req);
     if (!session) {
       return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบก่อนดูข้อมูลส่วนตัว' });
@@ -1028,11 +1112,10 @@ export function registerAdminAuthRoutes(app: Express): void {
     } catch {
       return res.status(500).json({ success: false, error: 'ไม่สามารถโหลดข้อมูลโปรไฟล์ได้' });
     }
-  });
+  }
 
   // PUT /api/auth/admin/profile — strictly scoped to authenticated session user, synced to staff table + staff_profiles
-  app.put('/api/auth/admin/profile', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'profile' && method === 'PUT') {
     const session = verifyAdminBearerToken(req);
     if (!session) {
       return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบก่อนแก้ไขข้อมูลส่วนตัว' });
@@ -1235,11 +1318,10 @@ export function registerAdminAuthRoutes(app: Express): void {
         error: 'เกิดข้อผิดพลาดในการบันทึกข้อมูลส่วนตัว',
       });
     }
-  });
+  }
 
   // POST /api/auth/admin/change-password — self-service password change requiring currentPassword verification
-  app.post('/api/auth/admin/change-password', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'change-password' && method === 'POST') {
     const session = verifyAdminBearerToken(req);
     if (!session) {
       return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบก่อนเปลี่ยนรหัสผ่าน' });
@@ -1310,9 +1392,13 @@ export function registerAdminAuthRoutes(app: Express): void {
         .eq('userid', matchedStaff.userid);
 
       if (error) {
+        const isTooLong =
+          error.code === '22001' || String(error.message || '').toLowerCase().includes('too long');
         return res.status(500).json({
           success: false,
-          error: 'ไม่สามารถอัปเดตรหัสผ่านใหม่ลงฐานข้อมูลได้',
+          error: isTooLong
+            ? 'คอลัมน์ pwd ในตาราง staff สั้นเกินไป กรุณารันคำสั่ง SQL: ALTER TABLE public.staff ALTER COLUMN pwd TYPE TEXT;'
+            : 'ไม่สามารถอัปเดตรหัสผ่านใหม่ลงฐานข้อมูลได้',
         });
       }
 
@@ -1349,11 +1435,10 @@ export function registerAdminAuthRoutes(app: Express): void {
         error: 'เกิดข้อผิดพลาดในการเปลี่ยนรหัสผ่าน',
       });
     }
-  });
+  }
 
   // GET /api/auth/admin/staff-profiles — authenticated staff avatar/address directory for บัญชีผู้ใช้งานระบบ
-  app.get('/api/auth/admin/staff-profiles', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'staff-profiles' && method === 'GET') {
     const session = verifyAdminBearerToken(req);
     if (!session) {
       return res.status(401).json({ success: false, error: 'Unauthorized' });
@@ -1382,11 +1467,10 @@ export function registerAdminAuthRoutes(app: Express): void {
     } catch {
       return res.status(500).json({ success: false, error: 'Failed to load staff profiles' });
     }
-  });
+  }
 
   // Authenticated server endpoint for setting/resetting a staff member's password with salted scrypt hash
-  app.post('/api/auth/admin/staff-password', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'staff-password' && method === 'POST') {
     const session = verifyAdminBearerToken(req);
     if (!session || session.role !== 'admin') {
       return res.status(403).json({
@@ -1426,9 +1510,13 @@ export function registerAdminAuthRoutes(app: Express): void {
 
       const { error } = await query;
       if (error) {
+        const isTooLong =
+          error.code === '22001' || String(error.message || '').toLowerCase().includes('too long');
         return res.status(500).json({
           success: false,
-          error: 'ไม่สามารถบันทึกรหัสผ่านที่เข้ารหัสลงฐานข้อมูลได้',
+          error: isTooLong
+            ? 'คอลัมน์ pwd ในตาราง staff สั้นเกินไป กรุณารันคำสั่ง SQL: ALTER TABLE public.staff ALTER COLUMN pwd TYPE TEXT;'
+            : 'ไม่สามารถบันทึกรหัสผ่านที่เข้ารหัสลงฐานข้อมูลได้',
         });
       }
 
@@ -1439,15 +1527,23 @@ export function registerAdminAuthRoutes(app: Express): void {
         error: 'เกิดข้อผิดพลาดในการบันทึกรหัสผ่านผู้ใช้งานระบบ',
       });
     }
-  });
+  }
 
-  app.post('/api/auth/admin/logout', (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
+  if (cleanAction === 'logout' && method === 'POST') {
     const session = verifyAdminBearerToken(req);
     if (session?.jti) {
       revokedTokenIds.add(session.jti);
     }
     return res.json({ success: true });
+  }
+
+  return res.status(404).json({ success: false, error: 'Auth endpoint not found' });
+}
+
+export function registerAdminAuthRoutes(app: Express): void {
+  ensureSessionSigningSecret().catch(() => {});
+  app.all('/api/auth/admin/:action', (req: Request, res: Response) => {
+    handleAdminAuthAction(req.params.action, req, res);
   });
 }
 
