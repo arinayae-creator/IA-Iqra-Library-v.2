@@ -85,7 +85,19 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
   useEffect(() => {
     let active = true;
     fetch('/api/auth/admin/status', { cache: 'no-store' })
-      .then((res) => res.json())
+      .then(async (res) => {
+        const rawText = await res.text();
+        let data: AuthStatusResponse | null = null;
+        try {
+          data = rawText ? (JSON.parse(rawText) as AuthStatusResponse) : null;
+        } catch {
+          data = null;
+        }
+        if (!res.ok || !data) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return data;
+      })
       .then((data: AuthStatusResponse) => {
         if (!active) return;
         const envConfigured = Boolean(data?.envPasscodeConfigured);
@@ -156,7 +168,22 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
           password,
         }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (!data) {
+        setErrorMsg(
+          isEn
+            ? `Authentication server returned an invalid response (HTTP ${res.status}).`
+            : `เซิร์ฟเวอร์ตรวจสอบสิทธิ์ไม่พร้อมใช้งานชั่วคราว (HTTP ${res.status}) กรุณาตรวจสอบการอัปเดตบน Vercel`
+        );
+        return;
+      }
 
       if (!res.ok || !data?.success || !data?.token) {
         if (data?.needsSetup) {
