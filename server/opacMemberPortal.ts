@@ -769,21 +769,23 @@ function resolvePrivilegeForLoan(
   const renewalLimit =
     matchedPriv && matchedPriv.renewal_limit !== undefined && matchedPriv.renewal_limit !== null
       ? Number(matchedPriv.renewal_limit)
-      : 2;
+      : 3;
+  const privLoanDays = matchedPriv?.loan_days ?? matchedPriv?.days_due_back;
+  const privFineRate = matchedPriv?.fine_per_day ?? matchedPriv?.daily_late_fee;
   const loanDays =
-    matchedPriv && matchedPriv.days_due_back !== undefined && matchedPriv.days_due_back !== null
-      ? Math.max(1, Number(matchedPriv.days_due_back))
+    privLoanDays !== undefined && privLoanDays !== null
+      ? Math.max(1, Number(privLoanDays))
       : matchedCol?.days_due_back
         ? Math.max(1, Number(matchedCol.days_due_back))
         : 7;
   const dailyFineRate =
     book?.fine_per_day !== undefined && book?.fine_per_day !== null && Number(book.fine_per_day) >= 0
       ? Number(book.fine_per_day)
-      : matchedPriv?.daily_late_fee !== undefined && matchedPriv?.daily_late_fee !== null
-        ? Number(matchedPriv.daily_late_fee)
+      : privFineRate !== undefined && privFineRate !== null
+        ? Number(privFineRate)
         : matchedCol?.daily_late_fee !== undefined && matchedCol?.daily_late_fee !== null
           ? Number(matchedCol.daily_late_fee)
-          : 5;
+          : 1;
 
   return { renewalLimit, loanDays, dailyFineRate, resourceType };
 }
@@ -3254,7 +3256,7 @@ export async function handleOpacMemberAndAnalyticsAction(
           supabase
             .from('system_admin_configs')
             .select('config_key, config_value')
-            .in('config_key', ['opac_search_keyword_logs', 'opac_bib_view_counts', 'book_copy_metadata']),
+            .in('config_key', ['opac_search_keyword_logs', 'opac_bib_view_counts', 'copy_metadata']),
           fetchPagedBooks(
             supabase,
             'id, title, author, category, resource_type, call_number, ddc, publication_year, isbn, accession_no, barcode, cover_image, status, updated_at'
@@ -3278,8 +3280,8 @@ export async function handleOpacMemberAndAnalyticsAction(
         configMap[row.config_key] = row.config_value;
       }
       const copyMetadata: Record<string, any> =
-        configMap.book_copy_metadata && typeof configMap.book_copy_metadata === 'object'
-          ? configMap.book_copy_metadata
+        configMap.copy_metadata && typeof configMap.copy_metadata === 'object'
+          ? configMap.copy_metadata
           : {};
       const statuses = Array.isArray(statusRes?.data) ? statusRes.data : [];
 

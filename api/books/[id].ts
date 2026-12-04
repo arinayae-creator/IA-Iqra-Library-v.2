@@ -40,9 +40,10 @@ export default async function handler(req: any, res: any) {
       const formatAcc = (v: unknown) => {
         const s = String(v ?? '').trim();
         if (!s) return '';
-        return /^\d+$/.test(s) ? s.padStart(8, '0') : s;
+        return /^\d+$/.test(s) && s.length < 10 ? s.padStart(10, '0') : s;
       };
       const formattedAcc = formatAcc(rawCode);
+      const formattedAcc8 = /^\d+$/.test(rawCode) && rawCode.length < 8 ? rawCode.padStart(8, '0') : '';
       const strippedZero = rawCode.replace(/^0+/, '');
 
       let matchedBook: any = null;
@@ -51,7 +52,7 @@ export default async function handler(req: any, res: any) {
         if (data) matchedBook = data;
       }
       if (!matchedBook) {
-        const candidates = Array.from(new Set([rawCode, formattedAcc, strippedZero].filter(Boolean)));
+        const candidates = Array.from(new Set([rawCode, formattedAcc, formattedAcc8, strippedZero].filter(Boolean)));
         for (const col of ['accession_no', 'barcode', 'id']) {
           const { data } = await supabase.from('books').select('*').in(col, candidates).limit(1);
           if (data && data.length > 0) {
@@ -68,31 +69,33 @@ export default async function handler(req: any, res: any) {
         });
       }
 
-      const [statusRes, metaRes] = await Promise.all([
+      const [statusRes, metaRes, customRes] = await Promise.all([
         supabase.from('biblio_status_dm').select('code, description'),
         supabase
           .from('system_admin_configs')
           .select('config_key, config_value')
-          .in('config_key', ['book_copy_metadata', 'return_cart_logs']),
+          .in('config_key', ['copy_metadata', 'book_copy_metadata', 'return_cart_logs']),
+        supabase.from('book_customizations').select('status').eq('id', matchedBook.id).maybeSingle(),
       ]);
 
       const statuses = statusRes.data || [];
       const cfgMap: Record<string, any> = {};
       for (const row of metaRes.data || []) cfgMap[row.config_key] = row.config_value;
-      const copyMeta: Record<string, any> =
-        cfgMap.book_copy_metadata && typeof cfgMap.book_copy_metadata === 'object'
-          ? { ...cfgMap.book_copy_metadata }
-          : {};
+      const legacyCopyMeta =
+        cfgMap.book_copy_metadata && typeof cfgMap.book_copy_metadata === 'object' ? cfgMap.book_copy_metadata : {};
+      const primaryCopyMeta =
+        cfgMap.copy_metadata && typeof cfgMap.copy_metadata === 'object' ? cfgMap.copy_metadata : {};
+      const copyMeta: Record<string, any> = { ...legacyCopyMeta, ...primaryCopyMeta };
 
       const rawAcc = String(matchedBook.accession_no || matchedBook.barcode || '').trim();
       const accFmt = formatAcc(rawAcc);
       const meta =
         copyMeta[matchedBook.id] ||
-        (rawAcc ? copyMeta[`acc_${rawAcc}`] : undefined) ||
         (accFmt ? copyMeta[`acc_${accFmt}`] : undefined) ||
+        (rawAcc ? copyMeta[`acc_${rawAcc}`] : undefined) ||
         {};
 
-      const prevStatus = String(matchedBook.status || '').trim();
+      const prevStatus = String(customRes?.data?.status || matchedBook.status || '').trim();
       const lowerStatus = prevStatus.toLowerCase();
       const isOut =
         lowerStatus === 'out' ||
@@ -154,9 +157,20 @@ export default async function handler(req: any, res: any) {
         }
       }
 
-      delete copyMeta[matchedBook.id];
-      if (rawAcc) delete copyMeta[`acc_${rawAcc}`];
-      if (accFmt) delete copyMeta[`acc_${accFmt}`];
+      const clearedEntry = {
+        ...meta,
+        borrower_name: '',
+        borrower_grade: '',
+        borrower_id: '',
+        due_date: '',
+        checkout_date: '',
+        checked_out_by: '',
+        renewal_count: 0,
+        updated_at: nowIso,
+      };
+      copyMeta[matchedBook.id] = clearedEntry;
+      if (accFmt) copyMeta[`acc_${accFmt}`] = clearedEntry;
+      if (rawAcc && rawAcc !== accFmt) copyMeta[`acc_${rawAcc}`] = clearedEntry;
 
       const existingLogs: any[] = Array.isArray(cfgMap.return_cart_logs) ? cfgMap.return_cart_logs : [];
       const newLog = {
@@ -186,7 +200,7 @@ export default async function handler(req: any, res: any) {
           .from('system_admin_configs')
           .upsert(
             [
-              { config_key: 'book_copy_metadata', config_value: copyMeta, updated_at: nowIso },
+              { config_key: 'copy_metadata', config_value: copyMeta, updated_at: nowIso },
               { config_key: 'return_cart_logs', config_value: nextLogs, updated_at: nowIso },
             ],
             { onConflict: 'config_key' }

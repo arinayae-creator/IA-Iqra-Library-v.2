@@ -2053,15 +2053,21 @@ function opacApplyCopyMeta(book: any, copyMetadata: Record<string, any>): any {
   const acc = opacFormatAcc(rawAcc);
   const meta =
     copyMetadata[book.id] ||
-    (rawAcc ? copyMetadata[`acc_${rawAcc}`] : undefined) ||
-    (acc ? copyMetadata[`acc_${acc}`] : undefined);
+    (acc ? copyMetadata[`acc_${acc}`] : undefined) ||
+    (rawAcc ? copyMetadata[`acc_${rawAcc}`] : undefined);
   if (!meta || typeof meta !== 'object') return book;
   return {
     ...book,
     due_date: book.due_date ? book.due_date : meta.due_date || '',
     checkout_date: book.checkout_date ? book.checkout_date : meta.checkout_date || '',
     borrower_name: book.borrower_name ? book.borrower_name : meta.borrower_name || '',
+    borrower_grade: book.borrower_grade ? book.borrower_grade : meta.borrower_grade || '',
     borrower_id: book.borrower_id ? book.borrower_id : meta.borrower_id || '',
+    checked_out_by: book.checked_out_by ? book.checked_out_by : meta.checked_out_by || '',
+    fine_per_day_custom:
+      book.fine_per_day_custom !== undefined
+        ? Boolean(book.fine_per_day_custom)
+        : Boolean(meta.fine_per_day_custom),
     renewal_count:
       book.renewal_count !== undefined && book.renewal_count !== null
         ? Number(book.renewal_count)
@@ -2416,13 +2422,43 @@ function opacFormatThaiShortYmd(ymd?: string | null): string {
 async function opacFetchPagedBooks(supabase: SupabaseClient, selectCols: string): Promise<any[]> {
   const all: any[] = [];
   const pageSize = 1000;
-  for (let from = 0; from < 10000; from += pageSize) {
-    const { data, error } = await supabase.from('books').select(selectCols).range(from, from + pageSize - 1);
-    if (error || !Array.isArray(data) || data.length === 0) break;
-    all.push(...data);
-    if (data.length < pageSize) break;
+  const [customRes] = await Promise.all([
+    supabase
+      .from('book_customizations')
+      .select('id, status, title, author, cover_image, call_number, category, resource_type, storage_location, accession_no, barcode')
+      .then((r) => r, () => ({ data: [], error: null })),
+    (async () => {
+      for (let from = 0; from < 25000; from += pageSize) {
+        const { data, error } = await supabase
+          .from('books')
+          .select(selectCols)
+          .order('id', { ascending: true })
+          .range(from, from + pageSize - 1);
+        if (error || !Array.isArray(data) || data.length === 0) break;
+        all.push(...data);
+        if (data.length < pageSize) break;
+      }
+    })(),
+  ]);
+
+  const customRows = Array.isArray((customRes as any)?.data) ? (customRes as any).data : [];
+  if (customRows.length === 0) return all;
+
+  const customMap = new Map<string, any>();
+  for (const row of customRows) {
+    if (row?.id) customMap.set(String(row.id), row);
   }
-  return all;
+  return all.map((b) => {
+    const custom = customMap.get(String(b?.id || ''));
+    if (!custom) return b;
+    const merged: Record<string, any> = { ...b };
+    for (const [k, v] of Object.entries(custom)) {
+      if (v !== null && v !== undefined && v !== '') {
+        merged[k] = v;
+      }
+    }
+    return merged;
+  });
 }
 
 function opacResolvePriv(memberClass: number, book: any, privRows: any[], matRows: any[], colRows: any[]) {
@@ -2430,8 +2466,11 @@ function opacResolvePriv(memberClass: number, book: any, privRows: any[], matRow
   const lowerRes = resourceType.toLowerCase();
   const matchedMat =
     (matRows || []).find((m) => String(m?.description || '').trim().toLowerCase() === lowerRes) ||
-    (matRows || []).find((m) => lowerRes.includes(String(m?.description || '').trim().toLowerCase()));
-  const matCd = Number(matchedMat?.code || 2);
+    (matRows || []).find((m) => {
+      const d = String(m?.description || '').trim().toLowerCase();
+      return d && (lowerRes.includes(d) || d.includes(lowerRes));
+    });
+  const matCd = Number(matchedMat?.code || 3);
   const matchedPriv =
     (privRows || []).find((p) => Number(p?.classification) === memberClass && Number(p?.material_cd) === matCd) ||
     (privRows || []).find((p) => Number(p?.classification) === memberClass) ||
@@ -2439,25 +2478,27 @@ function opacResolvePriv(memberClass: number, book: any, privRows: any[], matRow
   const matchedCol = (colRows || []).find(
     (c) => String(c?.description || '').trim().toLowerCase() === String(book?.category || '').trim().toLowerCase()
   );
+  const privLoanDays = matchedPriv?.loan_days ?? matchedPriv?.days_due_back;
+  const privFineRate = matchedPriv?.fine_per_day ?? matchedPriv?.daily_late_fee;
   return {
     renewalLimit:
       matchedPriv && matchedPriv.renewal_limit !== undefined && matchedPriv.renewal_limit !== null
         ? Number(matchedPriv.renewal_limit)
-        : 2,
+        : 3,
     loanDays:
-      matchedPriv && matchedPriv.days_due_back !== undefined && matchedPriv.days_due_back !== null
-        ? Math.max(1, Number(matchedPriv.days_due_back))
+      privLoanDays !== undefined && privLoanDays !== null
+        ? Math.max(1, Number(privLoanDays))
         : matchedCol?.days_due_back
           ? Math.max(1, Number(matchedCol.days_due_back))
           : 7,
     dailyFineRate:
       book?.fine_per_day !== undefined && book?.fine_per_day !== null && Number(book.fine_per_day) >= 0
         ? Number(book.fine_per_day)
-        : matchedPriv?.daily_late_fee !== undefined && matchedPriv?.daily_late_fee !== null
-          ? Number(matchedPriv.daily_late_fee)
+        : privFineRate !== undefined && privFineRate !== null
+          ? Number(privFineRate)
           : matchedCol?.daily_late_fee !== undefined && matchedCol?.daily_late_fee !== null
             ? Number(matchedCol.daily_late_fee)
-            : 5,
+            : 1,
     resourceType,
   };
 }
@@ -4422,7 +4463,7 @@ async function handleVercelOpacMemberAndAnalytics(
           supabase
             .from('system_admin_configs')
             .select('config_key, config_value')
-            .in('config_key', ['opac_search_keyword_logs', 'opac_bib_view_counts', 'book_copy_metadata']),
+            .in('config_key', ['opac_search_keyword_logs', 'opac_bib_view_counts', 'copy_metadata']),
           opacFetchPagedBooks(
             supabase,
             'id, title, author, category, resource_type, call_number, ddc, publication_year, isbn, accession_no, barcode, cover_image, status, updated_at'
@@ -4444,8 +4485,8 @@ async function handleVercelOpacMemberAndAnalytics(
       const configMap: Record<string, any> = {};
       for (const row of configsRes.data || []) configMap[row.config_key] = row.config_value;
       const copyMetadata: Record<string, any> =
-        configMap.book_copy_metadata && typeof configMap.book_copy_metadata === 'object'
-          ? configMap.book_copy_metadata
+        configMap.copy_metadata && typeof configMap.copy_metadata === 'object'
+          ? configMap.copy_metadata
           : {};
       const statuses = Array.isArray(statusRes?.data) ? statusRes.data : [];
 
@@ -4944,16 +4985,21 @@ async function vercelFetchAllRows(supabase: SupabaseClient, tableName: string, c
 async function vercelLoadCopyMetadata(supabase: SupabaseClient): Promise<Record<string, any>> {
   const { data } = await supabase
     .from('system_admin_configs')
-    .select('config_value')
-    .eq('config_key', 'book_copy_metadata')
-    .maybeSingle();
-  return data?.config_value && typeof data.config_value === 'object' ? { ...data.config_value } : {};
+    .select('config_key, config_value')
+    .in('config_key', ['copy_metadata', 'book_copy_metadata']);
+  const rows = Array.isArray(data) ? data : [];
+  const legacy = rows.find((r: any) => r?.config_key === 'book_copy_metadata')?.config_value;
+  const primary = rows.find((r: any) => r?.config_key === 'copy_metadata')?.config_value;
+  return {
+    ...(legacy && typeof legacy === 'object' && !Array.isArray(legacy) ? legacy : {}),
+    ...(primary && typeof primary === 'object' && !Array.isArray(primary) ? primary : {}),
+  };
 }
 
 async function vercelSaveCopyMetadata(supabase: SupabaseClient, copyMeta: Record<string, any>): Promise<void> {
   await supabase.from('system_admin_configs').upsert(
     {
-      config_key: 'book_copy_metadata',
+      config_key: 'copy_metadata',
       config_value: copyMeta,
       updated_at: new Date().toISOString(),
     },
@@ -5416,7 +5462,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         const member = vercelNormalizeMemberRecord(mData);
         const safeMem = opacSafeMember(mData);
         const [booksRaw, copyMeta, statusRes, histRes, accRes, holdsRes, staffRes, privConfig] = await Promise.all([
-          opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, cover_image'),
+          opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, storage_location, cover_image'),
           vercelLoadCopyMetadata(supabase),
           supabase.from('biblio_status_dm').select('code, description'),
           supabase.from('biblio_status_hist').select('*').eq('mbrid', mbrid).order('status_begin_dt', { ascending: false }).limit(200),
@@ -5436,9 +5482,17 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           if (opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem)) {
             const dueYmd = opacNormalizeYmd(b.due_date) || '';
             const overdueDays = dueYmd && todayYmd > dueYmd ? opacDiffDays(dueYmd, todayYmd) : 0;
-            const dailyRate = Number(b.fine_per_day ?? privConfig.finePerDay ?? 1) || 1;
+            const dailyRate =
+              b.fine_per_day !== null && b.fine_per_day !== undefined && !Number.isNaN(Number(b.fine_per_day))
+                ? Number(b.fine_per_day)
+                : Number(privConfig.finePerDay ?? 1);
+            const formattedAcc = opacFormatAcc(b.accession_no || b.barcode);
             activeLoans.push({
               ...b,
+              accession_no: formattedAcc || b.accession_no || '',
+              barcode: formattedAcc || b.barcode || b.accession_no || b.id,
+              storage_location: b.storage_location || b.category || '-',
+              checked_out_by: b.checked_out_by || '-',
               overdue_days: overdueDays,
               estimated_fine: Number((overdueDays * dailyRate).toFixed(2)),
               daily_rate: dailyRate,
@@ -5463,11 +5517,11 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             book_id: b?.id || '',
             book_title: b?.title || `รายการทรัพยากร #${h.copyid}`,
             book_author: b?.author || '',
-            book_barcode: b?.accession_no || b?.barcode || String(h.copyid),
+            book_barcode: b ? opacFormatAcc(b.accession_no || b.barcode) || b.accession_no || b.barcode || String(h.copyid) : String(h.copyid),
             call_number: b?.call_number || '',
-            storage_location: b?.category || '-',
+            storage_location: b?.storage_location || b?.category || '-',
             resource_type: b?.resource_type || '-',
-            operator_name: h.user_id ? staffMap.get(Number(h.user_id)) || '-' : '-',
+            operator_name: (h.user_id ? staffMap.get(Number(h.user_id)) : '') || b?.checked_out_by || '-',
           };
         });
         const accounts = accRes.data || [];
@@ -5626,7 +5680,10 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         const opName = String(operatorName || operatorUsername || 'เจ้าหน้าที่ห้องสมุด').trim();
         const nowIso = new Date().toISOString();
         const accKey = opacFormatAcc(targetBook.accession_no || targetBook.barcode);
+        const existingEntry =
+          copyMeta[targetBook.id] || (accKey ? copyMeta[`acc_${accKey}`] : undefined) || {};
         const metaEntry = {
+          ...existingEntry,
           borrower_name: fullName,
           borrower_grade: borrowerGrade,
           borrower_id: String(mbrid),
@@ -5635,6 +5692,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           fine_per_day: rate,
           checked_out_by: opName,
           renewal_count: 0,
+          updated_at: nowIso,
         };
         copyMeta[targetBook.id] = metaEntry;
         if (accKey) copyMeta[`acc_${accKey}`] = metaEntry;
