@@ -2,18 +2,27 @@ import { supabase } from '../supabaseClient';
 import fs from 'fs';
 import path from 'path';
 
+function applySafeCors(req: any, res: any, methods: string) {
+  const origin = String(req?.headers?.origin || '').trim();
+  const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').trim().toLowerCase();
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host.toLowerCase() === host) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } catch {}
+  }
+  res.setHeader('Access-Control-Allow-Methods', methods);
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, X-Requested-With');
+}
+
 export default async function handler(req: any, res: any) {
-  // CORS Headers
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+  applySafeCors(req, res, 'GET,OPTIONS');
 
   if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+    return res.status(204).end();
   }
 
   if (req.method !== 'GET') {
@@ -25,27 +34,26 @@ export default async function handler(req: any, res: any) {
     let cachedData: any = null;
     try {
       if (fs.existsSync(cachePath)) {
-        const raw = fs.readFileSync(cachePath, 'utf8');
-        cachedData = JSON.parse(raw);
+        cachedData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
       }
-    } catch (e) {
-      console.error('Error loading books_cache_v2.json in publishers serverless:', e);
-    }
+    } catch {}
 
-    // Query Supabase to combine real-time entries
-    let supaBooks: any[] = [];
+    const supaBooks: any[] = [];
+    const pageSize = 1000;
     try {
-      const { data, error } = await supabase.from('books').select('publisher');
-      if (!error && data) {
-        supaBooks = data;
+      for (let from = 0; from < 25000; from += pageSize) {
+        const { data, error } = await supabase
+          .from('books')
+          .select('publisher')
+          .order('id', { ascending: true })
+          .range(from, from + pageSize - 1);
+        if (error || !Array.isArray(data) || data.length === 0) break;
+        supaBooks.push(...data);
+        if (data.length < pageSize) break;
       }
-    } catch (err) {
-      console.warn('Supabase query error in publishers handler:', err);
-    }
+    } catch {}
 
     const pubSet = new Set<string>();
-
-    // 1. Add publishers from local cache
     if (cachedData && Array.isArray(cachedData.books)) {
       cachedData.books.forEach((b: any) => {
         const p = b.publisher;
@@ -54,16 +62,12 @@ export default async function handler(req: any, res: any) {
         }
       });
     }
-
-    // 2. Add publishers from Supabase
-    if (supaBooks && supaBooks.length > 0) {
-      supaBooks.forEach((sb: any) => {
-        const p = sb.publisher;
-        if (p && typeof p === 'string' && p.trim() && p.trim() !== 'ไม่ระบุสำนักพิมพ์' && p.trim() !== '-') {
-          pubSet.add(p.trim());
-        }
-      });
-    }
+    supaBooks.forEach((sb: any) => {
+      const p = sb.publisher;
+      if (p && typeof p === 'string' && p.trim() && p.trim() !== 'ไม่ระบุสำนักพิมพ์' && p.trim() !== '-') {
+        pubSet.add(p.trim());
+      }
+    });
 
     const publishers = Array.from(pubSet).sort((a, b) => a.localeCompare(b, 'th'));
     return res.status(200).json({ success: true, publishers });

@@ -591,11 +591,72 @@ export interface AuthHttpResponse {
   json: (payload: any) => any;
 }
 
+const ADMIN_SESSION_COOKIE_NAME = 'iab_admin_session';
+
+function isHttpsRequest(req: AuthHttpRequest | Request): boolean {
+  const headers: any = (req as any)?.headers || {};
+  const proto = String(headers['x-forwarded-proto'] || headers['X-Forwarded-Proto'] || '').toLowerCase();
+  if (proto.includes('https')) return true;
+  const origin = String(headers.origin || headers.Origin || '').toLowerCase();
+  return origin.startsWith('https://');
+}
+
+function setAdminSessionCookie(req: AuthHttpRequest | Request, res: AuthHttpResponse, token: string): void {
+  const secureAttrs = isHttpsRequest(req)
+    ? '; Secure; SameSite=None; Partitioned'
+    : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/api; HttpOnly; Max-Age=${TOKEN_TTL_SECONDS}${secureAttrs}`
+  );
+}
+
+function clearAdminSessionCookie(req: AuthHttpRequest | Request, res: AuthHttpResponse): void {
+  const secureAttrs = isHttpsRequest(req)
+    ? '; Secure; SameSite=None; Partitioned'
+    : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${ADMIN_SESSION_COOKIE_NAME}=; Path=/api; HttpOnly; Max-Age=0${secureAttrs}`
+  );
+}
+
+function isSameOriginOrNoOrigin(req: AuthHttpRequest | Request): boolean {
+  const headers: any = (req as any)?.headers || {};
+  const origin = String(headers.origin || headers.Origin || '').trim();
+  if (!origin) return true;
+  const host = String(headers['x-forwarded-host'] || headers.host || headers.Host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!host) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
 export function extractBearerToken(req: AuthHttpRequest | Request): string | null {
-  const auth = req.headers?.authorization || req.headers?.Authorization;
-  if (!auth || typeof auth !== 'string') return null;
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  return match ? match[1].trim() : null;
+  const headers: any = (req as any)?.headers || {};
+  const auth = headers.authorization || headers.Authorization;
+  if (auth && typeof auth === 'string') {
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (match) return match[1].trim();
+  }
+  const cookieHeader = headers.cookie || headers.Cookie;
+  if (cookieHeader && typeof cookieHeader === 'string' && isSameOriginOrNoOrigin(req)) {
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const key = part.slice(0, idx).trim();
+      if (key === ADMIN_SESSION_COOKIE_NAME) {
+        const val = decodeURIComponent(part.slice(idx + 1).trim());
+        if (val) return val;
+      }
+    }
+  }
+  return null;
 }
 
 export function verifyAdminBearerToken(req: AuthHttpRequest | Request): AdminSessionPayload | null {
@@ -822,6 +883,7 @@ export async function handleAdminAuthAction(
         groupName: 'ผู้ดูแลระบบ (Super Administrator)',
         permissions: ALL_CANONICAL_MENU_LABELS,
       });
+      setAdminSessionCookie(req, res, token);
       return res.status(201).json({
         success: true,
         token,
@@ -982,6 +1044,7 @@ export async function handleAdminAuthAction(
           branch: matchedStaff.branch,
           permissions: matchedStaff.permissions,
         });
+        setAdminSessionCookie(req, res, token);
 
         return res.json({
           success: true,
@@ -1016,6 +1079,7 @@ export async function handleAdminAuthAction(
           groupName: 'ผู้ดูแลระบบ (Server Passcode)',
           permissions: ALL_CANONICAL_MENU_LABELS,
         });
+        setAdminSessionCookie(req, res, token);
         return res.json({
           success: true,
           token,
@@ -1047,6 +1111,7 @@ export async function handleAdminAuthAction(
           groupName: 'ผู้ดูแลระบบ (Super Administrator)',
           permissions: ALL_CANONICAL_MENU_LABELS,
         });
+        setAdminSessionCookie(req, res, token);
         return res.json({
           success: true,
           token,
@@ -1317,6 +1382,7 @@ export async function handleAdminAuthAction(
         branch: matchedStaff?.branch || session.branch || 'ทุกสาขา',
         permissions: effectivePerms,
       });
+      setAdminSessionCookie(req, res, token);
 
       return res.json({
         success: true,
@@ -1648,6 +1714,7 @@ export async function handleAdminAuthAction(
     if (session?.jti) {
       revokedTokenIds.add(session.jti);
     }
+    clearAdminSessionCookie(req, res);
     return res.json({ success: true });
   }
 

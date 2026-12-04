@@ -26,6 +26,86 @@
       "destination": "/api/auth/admin/members-proxy?__route=/api/reservations/:id"
     },
     {
+      "source": "/api/db/config/:configKey",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/db/config/:configKey"
+    },
+    {
+      "source": "/api/mysql/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/mysql/:path*"
+    },
+    {
+      "source": "/api/biblio-statuses",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/biblio-statuses"
+    },
+    {
+      "source": "/api/recommended-books",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/recommended-books"
+    },
+    {
+      "source": "/api/fines",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/fines"
+    },
+    {
+      "source": "/api/fines/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/fines/:path*"
+    },
+    {
+      "source": "/api/reports/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/reports/:path*"
+    },
+    {
+      "source": "/api/attendance",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/attendance"
+    },
+    {
+      "source": "/api/attendance/:id",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/attendance/:id"
+    },
+    {
+      "source": "/api/computer-usage",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/computer-usage"
+    },
+    {
+      "source": "/api/computer-usage/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/computer-usage/:path*"
+    },
+    {
+      "source": "/api/authority-control",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/authority-control"
+    },
+    {
+      "source": "/api/authority-control/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/authority-control/:path*"
+    },
+    {
+      "source": "/api/scan-history",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/scan-history"
+    },
+    {
+      "source": "/api/system/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/system/:path*"
+    },
+    {
+      "source": "/api/client-ip",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/client-ip"
+    },
+    {
+      "source": "/api/usmarc-schema",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/usmarc-schema"
+    },
+    {
+      "source": "/api/admin/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/admin/:path*"
+    },
+    {
+      "source": "/api/notifications/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/notifications/:path*"
+    },
+    {
+      "source": "/api/books/:bookId/history",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/books/:bookId/history"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }

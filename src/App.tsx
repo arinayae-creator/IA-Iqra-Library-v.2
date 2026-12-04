@@ -55,6 +55,7 @@ import { supabase } from '../supabaseClient';
 import { Marc21Generator, parseMarcSubfield, formatAccessionNo, extractVolumeFromTitle, getBookCopyGroupKey } from './components/Marc21Generator';
 import { generateThaiCutter } from './utils/thaiCutter';
 import { formatFullCallNumber, extractBookCutter } from './utils/callNumber';
+import { installAdminFetchBridge, setActiveAdminFetchToken } from './utils/adminFetchBridge';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MultiLevelSidebar, MainTabType, SubMenuItem, MEMBER_DETAIL_SUB_IDS, REPORT_FINANCE_SUB_IDS } from './components/MultiLevelSidebar';
 import { PageHeaderBanner, UiLanguage, UiTheme, LoginPortalCategory } from './components/PageHeaderBanner';
@@ -355,6 +356,12 @@ export default function App() {
     };
   }, []);
   const [adminSession, setAdminSession] = useState<AdminAuthSession | null>(null);
+  useEffect(() => {
+    installAdminFetchBridge();
+  }, []);
+  useEffect(() => {
+    setActiveAdminFetchToken(adminSession?.token || null);
+  }, [adminSession?.token]);
   const [isProfileViewOpen, setIsProfileViewOpen] = useState<boolean>(false);
   const [profileInitialTab, setProfileInitialTab] = useState<StaffProfileTab>('personal');
   const isPublicOpacMode = routeMode === 'opac';
@@ -584,6 +591,7 @@ export default function App() {
 
   const handleLogout = async () => {
     const token = adminSession?.token;
+    setActiveAdminFetchToken(null);
     setAdminSession(null);
     setIsProfileViewOpen(false);
     setLoggedInUser(null);
@@ -4712,6 +4720,8 @@ export default function App() {
         resolvedAccent={resolvedSystemAccent}
         uiLang={uiLang}
         onAuthenticated={(session) => {
+          installAdminFetchBridge();
+          setActiveAdminFetchToken(session.token);
           setAdminSession(session);
           setIsProfileViewOpen(false);
           setLoggedInUser(session.username);

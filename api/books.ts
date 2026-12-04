@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { supabase } from '../supabaseClient';
 import fs from 'fs';
 import path from 'path';
@@ -10,11 +11,108 @@ export const config = {
   },
 };
 
+function applySafeCors(req: any, res: any, methods: string) {
+  const origin = String(req?.headers?.origin || '').trim();
+  const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').trim().toLowerCase();
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host.toLowerCase() === host) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } catch {
+      // Ignore invalid origin
+    }
+  }
+  res.setHeader('Access-Control-Allow-Methods', methods);
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, X-Requested-With');
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+function b64UrlDecode(input: string): string {
+  const norm = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  return Buffer.from(norm + pad, 'base64').toString('utf8');
+}
+
+function b64UrlEncode(buf: Buffer): string {
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+let cachedSigningSecret = '';
+async function verifyVercelAdminBearer(req: any): Promise<boolean> {
+  const headers: any = req?.headers || {};
+  const auth = headers.authorization || headers.Authorization;
+  let token = '';
+  if (auth && typeof auth === 'string') {
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    if (m) token = m[1].trim();
+  }
+  if (!token) {
+    const cookieHeader = headers.cookie || headers.Cookie;
+    const origin = String(headers.origin || headers.Origin || '').trim();
+    const host = String(headers['x-forwarded-host'] || headers.host || headers.Host || '').split(',')[0].trim().toLowerCase();
+    let sameOrigin = !origin;
+    if (origin && host) {
+      try { sameOrigin = new URL(origin).host.toLowerCase() === host; } catch { sameOrigin = false; }
+    }
+    if (cookieHeader && typeof cookieHeader === 'string' && sameOrigin) {
+      for (const part of cookieHeader.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx !== -1 && part.slice(0, idx).trim() === 'iab_admin_session') {
+          token = decodeURIComponent(part.slice(idx + 1).trim());
+          break;
+        }
+      }
+    }
+  }
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  let secret = String(process.env.SESSION_SECRET || '').trim() || cachedSigningSecret;
+  if (!secret) {
+    try {
+      const { data } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', 'admin_session_secret')
+        .maybeSingle();
+      const s = String((data?.config_value as any)?.secret || '').trim();
+      if (s.length >= 32) {
+        cachedSigningSecret = s;
+        secret = s;
+      }
+    } catch {}
+  }
+  if (!secret) return false;
+  const [header, body, sig] = parts;
+  const expected = b64UrlEncode(crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest());
+  const aBuf = Buffer.from(sig, 'utf8');
+  const bBuf = Buffer.from(expected, 'utf8');
+  if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) return false;
+  try {
+    const parsed = JSON.parse(b64UrlDecode(body));
+    if (!parsed || (parsed.role !== 'admin' && parsed.role !== 'librarian')) return false;
+    if (typeof parsed.exp !== 'number' || Math.floor(Date.now() / 1000) >= parsed.exp) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatAccessionNo(raw?: string | number | null): string {
+  const s = String(raw ?? '').trim();
+  if (!s || s === '-') return '';
+  if (/^\d+$/.test(s) && s.length < 10) return s.padStart(10, '0');
+  if (/^b\d+$/i.test(s)) return s.slice(1).padStart(10, '0');
+  return s;
+}
+
 function healBookRecord(b: any): any {
   if (!b) return b;
   const healed = { ...b };
-  
-  // 1. Heal Title if empty or null
+
   if (!healed.title || String(healed.title).trim() === '') {
     const descMatch = String(healed.description || '').match(/หนังสือ\s+["“'‘]([^"”'’]+)["”'’]/);
     if (descMatch) {
@@ -26,36 +124,27 @@ function healBookRecord(b: any): any {
     }
   }
 
-  // 2. Heal Author if empty, null or 'ไม่ระบุผู้แต่ง'
   if (!healed.author || String(healed.author).trim() === '' || healed.author === 'ไม่ระบุผู้แต่ง') {
     const descMatch = String(healed.description || '').match(/โดย\s+([^.]+?)\s+สำนักพิมพ์/);
     if (descMatch) {
       healed.author = descMatch[1].trim();
     } else if (healed.keywords) {
       const kw = String(healed.keywords).split(',');
-      if (kw.length > 1) {
-        healed.author = kw[1].trim();
-      }
+      if (kw.length > 1) healed.author = kw[1].trim();
     }
     if (!healed.author || String(healed.author).trim() === '') {
       healed.author = 'ไม่ระบุผู้แต่ง';
     }
   }
 
-  // 3. Heal Publisher if empty, null or 'ไม่ระบุสำนักพิมพ์'
   if (!healed.publisher || String(healed.publisher).trim() === '' || healed.publisher === 'ไม่ระบุสำนักพิมพ์') {
     const descMatch = String(healed.description || '').match(/สำนักพิมพ์\s+([^.]+?)$/);
     const kwMatch = String(healed.keywords || '').match(/สำนักพิมพ์\s+([^,]+)/);
-    if (descMatch) {
-      healed.publisher = descMatch[1].trim();
-    } else if (kwMatch) {
-      healed.publisher = kwMatch[1].trim();
-    } else {
-      healed.publisher = 'ไม่ระบุสำนักพิมพ์';
-    }
+    if (descMatch) healed.publisher = descMatch[1].trim();
+    else if (kwMatch) healed.publisher = kwMatch[1].trim();
+    else healed.publisher = 'ไม่ระบุสำนักพิมพ์';
   }
 
-  // 4. Heal Call Number if empty or null
   if (!healed.call_number || String(healed.call_number).trim() === '') {
     const ddcVal = healed.ddc || '000';
     const kw = String(healed.keywords || '').toLowerCase();
@@ -63,31 +152,74 @@ function healBookRecord(b: any): any {
     healed.call_number = `${ddcVal} ${cutMatch ? cutMatch[0] : ''}`.trim();
   }
 
-  // 5. Heal Category if empty or null
   if (!healed.category || String(healed.category).trim() === '') {
     const kw = String(healed.keywords || '').split(',');
-    if (kw.length > 4) {
-      healed.category = kw[4].trim();
-    } else {
-      healed.category = 'ทั่วไป';
-    }
+    if (kw.length > 4) healed.category = kw[4].trim();
+    else healed.category = 'ทั่วไป';
   }
 
+  const accFmt = formatAccessionNo(healed.accession_no || healed.barcode);
+  if (accFmt) {
+    healed.accession_no = accFmt;
+    if (!healed.barcode || /^\d+$/.test(String(healed.barcode).trim())) {
+      healed.barcode = accFmt;
+    }
+  }
   return healed;
 }
 
+function applyCopyMeta(b: any, copyMeta: Record<string, any>, recSet: Set<string>): any {
+  const acc = formatAccessionNo(b.accession_no || b.barcode);
+  const rawAcc = String(b.accession_no || b.barcode || '').trim();
+  const meta =
+    copyMeta[b.id] ||
+    (acc ? copyMeta[`acc_${acc}`] : undefined) ||
+    (rawAcc ? copyMeta[`acc_${rawAcc}`] : undefined);
+  const isRecByList = recSet.has(String(b.id));
+  if (!meta || typeof meta !== 'object') {
+    return isRecByList ? { ...b, is_recommended: true } : b;
+  }
+  return {
+    ...b,
+    copy_detail: b.copy_detail !== undefined && b.copy_detail !== '' ? b.copy_detail : (meta.copy_detail || ''),
+    max_hold_count: b.max_hold_count !== undefined ? b.max_hold_count : (meta.max_hold_count ?? 4),
+    due_date: b.due_date !== undefined && b.due_date !== '' ? b.due_date : (meta.due_date || ''),
+    checkout_date: b.checkout_date !== undefined && b.checkout_date !== '' ? b.checkout_date : (meta.checkout_date || ''),
+    borrower_name: b.borrower_name !== undefined && b.borrower_name !== '' ? b.borrower_name : (meta.borrower_name || ''),
+    borrower_grade: b.borrower_grade !== undefined && b.borrower_grade !== '' ? b.borrower_grade : (meta.borrower_grade || ''),
+    borrower_id: b.borrower_id !== undefined && b.borrower_id !== '' ? b.borrower_id : (meta.borrower_id || ''),
+    fine_per_day: b.fine_per_day !== undefined && b.fine_per_day !== null ? b.fine_per_day : (meta.fine_per_day ?? null),
+    fine_per_day_custom: b.fine_per_day_custom !== undefined ? Boolean(b.fine_per_day_custom) : Boolean(meta.fine_per_day_custom),
+    renewal_count: b.renewal_count !== undefined && b.renewal_count !== null ? Number(b.renewal_count) : Number(meta.renewal_count ?? 0),
+    checked_out_by: b.checked_out_by !== undefined && b.checked_out_by !== '' ? b.checked_out_by : (meta.checked_out_by || ''),
+    acquisition_source: b.acquisition_source && b.acquisition_source !== '-' ? b.acquisition_source : (meta.acquisition_source || b.acquisition_source || ''),
+    show_in_opac: b.show_in_opac !== undefined ? b.show_in_opac : (meta.show_in_opac !== undefined ? meta.show_in_opac : true),
+    is_recommended: b.is_recommended !== undefined ? b.is_recommended : (meta.is_recommended !== undefined ? meta.is_recommended : isRecByList),
+    marc_tags: Array.isArray(b.marc_tags) && b.marc_tags.length > 0 ? b.marc_tags : (Array.isArray(meta.marc_tags) ? meta.marc_tags : b.marc_tags),
+  };
+}
+
+async function fetchAllBooksPaged(): Promise<any[]> {
+  const all: any[] = [];
+  const pageSize = 1000;
+  for (let from = 0; from < 25000; from += pageSize) {
+    const { data, error } = await supabase
+      .from('books')
+      .select('*')
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error || !Array.isArray(data) || data.length === 0) break;
+    all.push(...data);
+    if (data.length < pageSize) break;
+  }
+  return all;
+}
+
 export default async function handler(req: any, res: any) {
-  // CORS Headers
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+  applySafeCors(req, res, 'GET,OPTIONS,POST');
 
   if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+    return res.status(204).end();
   }
 
   if (req.method === 'GET') {
@@ -96,77 +228,63 @@ export default async function handler(req: any, res: any) {
       const qCategory = req.query.category ? String(req.query.category) : '';
       const qPublisher = req.query.publisher ? String(req.query.publisher) : '';
       const qSort = req.query.sort ? String(req.query.sort) : 'title';
+      const isOpacReq = String(req.query.opac || '').toLowerCase() === 'true';
 
       const cachePath = path.join(process.cwd(), 'books_cache_v2.json');
       let cachedData: any = null;
       try {
         if (fs.existsSync(cachePath)) {
-          const raw = fs.readFileSync(cachePath, 'utf8');
-          cachedData = JSON.parse(raw);
+          cachedData = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
         }
-      } catch (e) {
-        console.error('Error loading books_cache_v2.json in serverless:', e);
-      }
+      } catch {}
 
-      // Query Supabase for real-time / newly added books
-      let supaBooks: any[] = [];
-      try {
-        const { data, error } = await supabase.from('books').select('*');
-        if (!error && data) {
-          supaBooks = data;
-        }
-      } catch (err) {
-        console.warn('Supabase query error in books handler:', err);
-      }
+      const [supaBooks, customRes, cfgRes, isAdmin] = await Promise.all([
+        fetchAllBooksPaged().catch(() => [] as any[]),
+        supabase.from('book_customizations').select('*').then((r) => r, () => ({ data: [] })),
+        supabase
+          .from('system_admin_configs')
+          .select('config_key, config_value')
+          .in('config_key', ['copy_metadata', 'book_copy_metadata', 'recommended_book_ids'])
+          .then((r) => r, () => ({ data: [] })),
+        verifyVercelAdminBearer(req).catch(() => false),
+      ]);
 
-      // Query customizations
-      let customData: any[] = [];
-      try {
-        const { data, error } = await supabase.from('book_customizations').select('*');
-        if (!error && data) {
-          customData = data;
-        }
-      } catch (err) {
-        console.warn('Supabase customization query error in books handler:', err);
-      }
+      const customData = Array.isArray((customRes as any)?.data) ? (customRes as any).data : [];
+      const cfgMap: Record<string, any> = {};
+      for (const r of (cfgRes as any)?.data || []) cfgMap[r.config_key] = r.config_value;
+      const copyMeta: Record<string, any> = {
+        ...(cfgMap.book_copy_metadata && typeof cfgMap.book_copy_metadata === 'object' ? cfgMap.book_copy_metadata : {}),
+        ...(cfgMap.copy_metadata && typeof cfgMap.copy_metadata === 'object' ? cfgMap.copy_metadata : {}),
+      };
+      const recSet = new Set<string>(
+        Array.isArray(cfgMap.recommended_book_ids) ? cfgMap.recommended_book_ids.map((x: any) => String(x)) : []
+      );
 
-      // Map and merge books
       const mergedBooksMap = new Map<string, any>();
 
-      // 1. Base books from local cache
       if (cachedData && Array.isArray(cachedData.books)) {
         cachedData.books.forEach((b: any) => {
           mergedBooksMap.set(b.id, { ...b, source: b.source || 'Google Sheet (MARC 21)' });
         });
       }
 
-      // 2. Merge from Supabase books (new books and edits)
-      if (supaBooks && supaBooks.length > 0) {
+      if (supaBooks.length > 0) {
         supaBooks.forEach((sb: any) => {
           const cb = mergedBooksMap.get(sb.id);
           const healedSb = healBookRecord(sb);
           if (!cb) {
-            mergedBooksMap.set(healedSb.id, {
-              ...healedSb,
-              source: healedSb.source || 'ฐานข้อมูล Supabase'
-            });
+            mergedBooksMap.set(healedSb.id, { ...healedSb, source: healedSb.source || 'ฐานข้อมูล Supabase' });
           } else {
-            // Keep newer one based on updated_at
             const sbTime = sb.updated_at ? new Date(sb.updated_at).getTime() : 0;
             const cbTime = cb.updated_at ? new Date(cb.updated_at).getTime() : 0;
             if (sbTime >= cbTime) {
-              mergedBooksMap.set(healedSb.id, {
-                ...cb,
-                ...healedSb,
-                source: healedSb.source || cb.source || 'ฐานข้อมูล Supabase'
-              });
+              mergedBooksMap.set(healedSb.id, { ...cb, ...healedSb, source: healedSb.source || cb.source || 'ฐานข้อมูล Supabase' });
             }
           }
         });
       }
 
-      // 3. Merge custom edits
-      if (customData && customData.length > 0) {
+      if (customData.length > 0) {
         customData.forEach((custom: any) => {
           if (mergedBooksMap.has(custom.id)) {
             const merged = { ...mergedBooksMap.get(custom.id) };
@@ -180,33 +298,130 @@ export default async function handler(req: any, res: any) {
         });
       }
 
-      let books = Array.from(mergedBooksMap.values()).map(b => {
+      const shouldGroup = String(req.query.group ?? '') !== 'false';
+      const recommendedOnly = String(req.query.recommended || '').toLowerCase() === 'true';
+
+      let books = Array.from(mergedBooksMap.values()).map((b) => {
         const healed = healBookRecord(b);
-        return {
-          ...healed,
-          accession_no: healed.accession_no || healed.barcode || ''
-        };
+        const enriched = applyCopyMeta(healed, copyMeta, recSet);
+        if (!isAdmin) {
+          const { borrower_name: _bn, borrower_id: _bi, borrower_grade: _bg, checked_out_by: _cb, ...publicBook } = enriched;
+          return publicBook;
+        }
+        return enriched;
       });
+      const totalCopies = books.length;
 
-      // Filter by category
+      if (isOpacReq) {
+        books = books.filter((b) => b.show_in_opac !== false);
+      }
+      if (recommendedOnly) {
+        books = books.filter((b) => Boolean(b.is_recommended) || recSet.has(String(b.id)));
+      }
+
+      if (shouldGroup) {
+        const cleanIdCode = (raw: any, mode: 'isbn' | 'issn'): string => {
+          const s = String(raw || '').replace(/[^0-9xX]/g, '').toUpperCase();
+          if (mode === 'isbn') return s.length === 10 || s.length === 13 ? s : '';
+          return s.length === 8 ? s : '';
+        };
+        const groupMap = new Map<string, any>();
+        for (const b of books) {
+          const isbnKey = cleanIdCode(b.isbn, 'isbn');
+          const issnKey = cleanIdCode(b.issn, 'issn');
+          const cleanTitle = String(b.title || b.title_245a || '').replace(/[:=;/\\.,\s]/g, '').toLowerCase();
+          const groupKey = isbnKey && issnKey
+            ? `isbn:${isbnKey}|issn:${issnKey}`
+            : isbnKey
+              ? `isbn:${isbnKey}`
+              : issnKey
+                ? `issn:${issnKey}`
+                : cleanTitle.length >= 3
+                  ? `title:${cleanTitle}`
+                  : `id:${b.id}`;
+
+          const rawAcc = String(b.accession_no || b.barcode || b.id || '').trim();
+          const acc = formatAccessionNo(rawAcc);
+          const copyObj = {
+            id: b.id,
+            accession_no: acc,
+            barcode: b.barcode || acc,
+            call_number: b.call_number || '',
+            status: b.status || 'อยู่บนชั้น',
+            library_branch: b.library_branch || '',
+            copy_detail: b.copy_detail || '',
+            max_hold_count: b.max_hold_count ?? 4,
+            due_date: b.due_date || '',
+            updated_at: b.updated_at || '',
+            created_at: b.created_at,
+          };
+
+          if (!groupMap.has(groupKey)) {
+            groupMap.set(groupKey, {
+              ...b,
+              accession_no: acc,
+              copy_count: 1,
+              copies_list: [copyObj],
+              accession_numbers: acc ? [acc] : [],
+            });
+          } else {
+            const existing = groupMap.get(groupKey)!;
+            existing.copy_count = (existing.copy_count || 1) + 1;
+            existing.copies_list.push(copyObj);
+            if (acc && !existing.accession_numbers.includes(acc)) {
+              existing.accession_numbers.push(acc);
+            }
+            if ((!existing.cover_image || existing.cover_image === '-') && b.cover_image && b.cover_image !== '-') {
+              existing.cover_image = b.cover_image;
+            }
+            if (!existing.call_number && b.call_number) existing.call_number = b.call_number;
+            if (!existing.ddc && b.ddc) existing.ddc = b.ddc;
+          }
+        }
+        const parseAccNum = (val: string) => {
+          const m = String(val).match(/\d+/);
+          return m ? parseInt(m[0], 10) : Infinity;
+        };
+        books = Array.from(groupMap.values()).map((gb) => {
+          if (Array.isArray(gb.copies_list)) {
+            gb.copies_list.sort((c1: any, c2: any) => {
+              const n1 = parseAccNum(c1.accession_no);
+              const n2 = parseAccNum(c2.accession_no);
+              if (n1 !== n2 && n1 !== Infinity && n2 !== Infinity) return n1 - n2;
+              return String(c1.accession_no).localeCompare(String(c2.accession_no));
+            });
+            gb.copies_list = gb.copies_list.map((c: any, idx: number) => ({ ...c, copy_no: idx + 1 }));
+          }
+          return gb;
+        });
+      }
+
       if (qCategory) {
-        books = books.filter(b => b.category === qCategory);
+        books = books.filter((b) => b.category === qCategory);
       }
 
-      // Filter by publisher
       if (qPublisher) {
-        books = books.filter(b => b.publisher === qPublisher);
+        books = books.filter((b) => b.publisher === qPublisher);
       }
 
-      // Filter by search query
       if (qSearch) {
-        books = books.filter(b => 
-          (b.title && b.title.toLowerCase().includes(qSearch)) || 
+        const qSearchClean = qSearch.replace(/^0+/, '');
+        const matchesAcc = (accVal: any) => {
+          if (!accVal) return false;
+          const str = String(accVal).toLowerCase();
+          if (str.includes(qSearch)) return true;
+          if (qSearchClean && str.replace(/^0+/, '').includes(qSearchClean)) return true;
+          return false;
+        };
+        books = books.filter((b) =>
+          (b.title && b.title.toLowerCase().includes(qSearch)) ||
           (b.subtitle && b.subtitle.toLowerCase().includes(qSearch)) ||
-          (b.author && b.author.toLowerCase().includes(qSearch)) || 
-          (b.isbn && b.isbn.toLowerCase().includes(qSearch)) || 
+          (b.author && b.author.toLowerCase().includes(qSearch)) ||
+          (b.isbn && b.isbn.toLowerCase().includes(qSearch)) ||
           (b.barcode && b.barcode.toLowerCase().includes(qSearch)) ||
-          (b.accession_no && String(b.accession_no).toLowerCase().includes(qSearch)) ||
+          matchesAcc(b.accession_no) ||
+          (Array.isArray(b.accession_numbers) && b.accession_numbers.some((acc: string) => matchesAcc(acc))) ||
+          (Array.isArray(b.copies_list) && b.copies_list.some((c: any) => matchesAcc(c.accession_no) || String(c.barcode || '').toLowerCase().includes(qSearch))) ||
           (b.publisher && b.publisher.toLowerCase().includes(qSearch)) ||
           (b.category && b.category.toLowerCase().includes(qSearch)) ||
           (b.subject && b.subject.toLowerCase().includes(qSearch)) ||
@@ -216,7 +431,6 @@ export default async function handler(req: any, res: any) {
         );
       }
 
-      // Accession Number Natural Sorting Helper
       const parseAccession = (val: any): { num: number; raw: string } => {
         if (val === undefined || val === null) return { num: Infinity, raw: '' };
         const s = String(val).trim();
@@ -225,16 +439,13 @@ export default async function handler(req: any, res: any) {
         return { num, raw: s };
       };
 
-      // Sort books
       if (qSort === 'accession' || qSort === 'accession_asc') {
         books.sort((a, b) => {
           const accA = a.accession_no || a.barcode || '';
           const accB = b.accession_no || b.barcode || '';
           const pA = parseAccession(accA);
           const pB = parseAccession(accB);
-          if (pA.num !== pB.num && pA.num !== Infinity && pB.num !== Infinity) {
-            return pA.num - pB.num;
-          }
+          if (pA.num !== pB.num && pA.num !== Infinity && pB.num !== Infinity) return pA.num - pB.num;
           return String(accA).localeCompare(String(accB), undefined, { numeric: true });
         });
       } else if (qSort === 'accession_desc') {
@@ -243,9 +454,7 @@ export default async function handler(req: any, res: any) {
           const accB = b.accession_no || b.barcode || '';
           const pA = parseAccession(accA);
           const pB = parseAccession(accB);
-          if (pA.num !== pB.num && pA.num !== Infinity && pB.num !== Infinity) {
-            return pB.num - pA.num;
-          }
+          if (pA.num !== pB.num && pA.num !== Infinity && pB.num !== Infinity) return pB.num - pA.num;
           return String(accB).localeCompare(String(accA), undefined, { numeric: true });
         });
       } else if (qSort === 'title') {
@@ -267,55 +476,62 @@ export default async function handler(req: any, res: any) {
           success: true,
           books: paginatedBooks,
           total,
+          totalCopies,
           page,
           limit: limitNum,
-          totalPages: Math.ceil(total / limitNum)
+          totalPages: Math.ceil(total / limitNum),
         });
-      } else {
-        return res.status(200).json({ success: true, books, total });
       }
+      return res.status(200).json({ success: true, books, total, totalCopies });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
     }
   }
 
   if (req.method === 'POST') {
+    const isAdmin = await verifyVercelAdminBearer(req);
+    if (!isAdmin) {
+      return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ / ผู้ดูแลระบบก่อนเพิ่มรายการหนังสือ' });
+    }
     try {
       const bookData = req.body;
-      if (!bookData.title || !bookData.author || !bookData.isbn) {
+      if (!bookData?.title || !bookData?.author || !bookData?.isbn) {
         return res.status(400).json({ success: false, error: 'Title, Author and ISBN are required.' });
       }
 
       const cleanIsbn = String(bookData.isbn || '').replace(/[^a-zA-Z0-9]/g, '');
       const bookId = bookData.id || `book_${cleanIsbn || Date.now()}`;
+      const accFmt = formatAccessionNo(bookData.accession_no || bookData.barcode);
+      const nowIso = new Date().toISOString();
 
       const data = {
         ...bookData,
         id: bookId,
-        created_at: bookData.created_at || new Date().toISOString(),
-        updated_at: new Date().toISOString()
+        accession_no: accFmt || bookData.accession_no || '',
+        barcode: accFmt || bookData.barcode || '',
+        created_at: bookData.created_at || nowIso,
+        updated_at: nowIso,
       };
 
-      // Save to Supabase (Source of Truth)
       const { error: bErr } = await supabase.from('books').upsert(data, { onConflict: 'id' });
-      if (bErr) {
-        throw new Error(bErr.message);
-      }
+      if (bErr) throw new Error(bErr.message);
 
-      // Save to Book Customizations to ensure it survives any spreadsheet syncs
-      await supabase.from('book_customizations').upsert({
-        id: bookId,
-        cover_image: data.cover_image,
-        illustration: data.illustration || data.cover_image,
-        cover_source: data.cover_source || 'manual',
-        status: data.status,
-        title: data.title,
-        author: data.author,
-        publisher: data.publisher,
-        category: data.category,
-        call_number: data.call_number,
-        updated_at: data.updated_at
-      }, { onConflict: 'id' });
+      await supabase.from('book_customizations').upsert(
+        {
+          id: bookId,
+          cover_image: data.cover_image,
+          illustration: data.illustration || data.cover_image,
+          cover_source: data.cover_source || 'manual',
+          status: data.status,
+          title: data.title,
+          author: data.author,
+          publisher: data.publisher,
+          category: data.category,
+          call_number: data.call_number,
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' }
+      );
 
       return res.status(201).json({ success: true, id: bookId, book: data });
     } catch (err: any) {

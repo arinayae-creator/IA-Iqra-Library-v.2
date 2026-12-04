@@ -710,13 +710,72 @@ function verifyTokenString(token: string): AdminSessionPayload | null {
   }
 }
 
+const ADMIN_SESSION_COOKIE_NAME = 'iab_admin_session';
+
+function isHttpsReq(req: any): boolean {
+  const headers: any = req?.headers || {};
+  const proto = String(headers['x-forwarded-proto'] || headers['X-Forwarded-Proto'] || '').toLowerCase();
+  if (proto.includes('https')) return true;
+  const origin = String(headers.origin || headers.Origin || '').toLowerCase();
+  return origin.startsWith('https://');
+}
+
+function setAdminSessionCookie(req: any, res: any, token: string): void {
+  const secureAttrs = isHttpsReq(req)
+    ? '; Secure; SameSite=None; Partitioned'
+    : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/api; HttpOnly; Max-Age=${TOKEN_TTL_SECONDS}${secureAttrs}`
+  );
+}
+
+function clearAdminSessionCookie(req: any, res: any): void {
+  const secureAttrs = isHttpsReq(req)
+    ? '; Secure; SameSite=None; Partitioned'
+    : '; SameSite=Lax';
+  res.setHeader(
+    'Set-Cookie',
+    `${ADMIN_SESSION_COOKIE_NAME}=; Path=/api; HttpOnly; Max-Age=0${secureAttrs}`
+  );
+}
+
+function isSameOriginOrNoOrigin(req: any): boolean {
+  const headers: any = req?.headers || {};
+  const origin = String(headers.origin || headers.Origin || '').trim();
+  if (!origin) return true;
+  const host = String(headers['x-forwarded-host'] || headers.host || headers.Host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!host) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
 function verifyAdminBearerToken(req: any): AdminSessionPayload | null {
-  const auth = req?.headers?.authorization || req?.headers?.Authorization;
-  if (!auth || typeof auth !== 'string') return null;
-  const match = auth.match(/^Bearer\s+(.+)$/i);
-  const token = match ? match[1].trim() : null;
-  if (!token) return null;
-  return verifyTokenString(token);
+  const headers: any = req?.headers || {};
+  const auth = headers.authorization || headers.Authorization;
+  if (auth && typeof auth === 'string') {
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    const token = match ? match[1].trim() : null;
+    if (token) return verifyTokenString(token);
+  }
+  const cookieHeader = headers.cookie || headers.Cookie;
+  if (cookieHeader && typeof cookieHeader === 'string' && isSameOriginOrNoOrigin(req)) {
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      if (part.slice(0, idx).trim() === ADMIN_SESSION_COOKIE_NAME) {
+        const token = decodeURIComponent(part.slice(idx + 1).trim());
+        if (token) return verifyTokenString(token);
+      }
+    }
+  }
+  return null;
 }
 
 function issueSessionToken(params: {
@@ -757,6 +816,9 @@ function splitFullName(fullName: string): { firstName: string; lastName: string 
 }
 
 function resolveActionFromRequest(req: any): string {
+  if (req?.query?.__route) {
+    return 'members-proxy';
+  }
   const urlPath = String(req?.url || '').split('?')[0];
   if (
     urlPath === '/api/members' ||
@@ -764,7 +826,27 @@ function resolveActionFromRequest(req: any): string {
     urlPath === '/api/return-cart' ||
     urlPath === '/api/transaction-types' ||
     urlPath === '/api/reservations' ||
-    urlPath.startsWith('/api/reservations/')
+    urlPath.startsWith('/api/reservations/') ||
+    urlPath.startsWith('/api/db/config/') ||
+    urlPath.startsWith('/api/mysql/') ||
+    urlPath === '/api/biblio-statuses' ||
+    urlPath === '/api/recommended-books' ||
+    urlPath === '/api/fines' ||
+    urlPath.startsWith('/api/fines/') ||
+    urlPath.startsWith('/api/reports/') ||
+    urlPath === '/api/attendance' ||
+    urlPath.startsWith('/api/attendance/') ||
+    urlPath === '/api/computer-usage' ||
+    urlPath.startsWith('/api/computer-usage/') ||
+    urlPath === '/api/authority-control' ||
+    urlPath.startsWith('/api/authority-control/') ||
+    urlPath === '/api/scan-history' ||
+    urlPath.startsWith('/api/system/') ||
+    urlPath === '/api/client-ip' ||
+    urlPath === '/api/usmarc-schema' ||
+    urlPath.startsWith('/api/admin/') ||
+    urlPath.startsWith('/api/notifications/') ||
+    /^\/api\/books\/[^/]+\/history\/?$/i.test(urlPath)
   ) {
     return 'members-proxy';
   }
@@ -939,6 +1021,7 @@ export default async function handler(req: any, res: any) {
         groupName: 'ผู้ดูแลระบบ (Super Administrator)',
         permissions: ALL_CANONICAL_MENU_LABELS,
       });
+      setAdminSessionCookie(req, res, token);
       return res.status(201).json({
         success: true,
         token,
@@ -1093,6 +1176,7 @@ export default async function handler(req: any, res: any) {
           branch: matchedStaff.branch,
           permissions: matchedStaff.permissions,
         });
+        setAdminSessionCookie(req, res, token);
 
         return res.json({
           success: true,
@@ -1126,6 +1210,7 @@ export default async function handler(req: any, res: any) {
           groupName: 'ผู้ดูแลระบบ (Server Passcode)',
           permissions: ALL_CANONICAL_MENU_LABELS,
         });
+        setAdminSessionCookie(req, res, token);
         return res.json({
           success: true,
           token,
@@ -1156,6 +1241,7 @@ export default async function handler(req: any, res: any) {
           groupName: 'ผู้ดูแลระบบ (Super Administrator)',
           permissions: ALL_CANONICAL_MENU_LABELS,
         });
+        setAdminSessionCookie(req, res, token);
         return res.json({
           success: true,
           token,
@@ -1419,6 +1505,7 @@ export default async function handler(req: any, res: any) {
         branch: matchedStaff?.branch || session.branch || 'ทุกสาขา',
         permissions: effectivePerms,
       });
+      setAdminSessionCookie(req, res, token);
 
       return res.json({
         success: true,
@@ -1744,6 +1831,7 @@ export default async function handler(req: any, res: any) {
     if (session?.jti) {
       revokedTokenIds.add(session.jti);
     }
+    clearAdminSessionCookie(req, res);
     return res.json({ success: true });
   }
 
@@ -5056,6 +5144,63 @@ async function vercelResolvePrivilege(supabase: SupabaseClient, member: any, boo
   };
 }
 
+const VERCEL_VALID_CONFIG_KEY_RE = /^[a-z0-9_]{1,64}$/;
+const VERCEL_PRIVATE_CONFIG_KEYS = new Set([
+  'admin_auth_secret',
+  'admin_session_secret',
+  'staff_profiles',
+  'member_notifications_store',
+  'member_profiles_audit',
+]);
+const VERCEL_ADMIN_SENSITIVE_CONFIG_KEYS = new Set([
+  'system_users',
+  'staff_groups',
+  'member_fines',
+  'return_cart_logs',
+  'system_admin_full',
+  'acq_procurement_data',
+  'acq_cashflow_data',
+  'member_damage_lost',
+  'copy_metadata',
+  'book_copy_metadata',
+  'library_attendance_logs',
+  'computer_usage_logs',
+]);
+
+function vercelIsValidConfigKey(key: string): boolean {
+  if (typeof key !== 'string' || !VERCEL_VALID_CONFIG_KEY_RE.test(key)) return false;
+  if (VERCEL_PRIVATE_CONFIG_KEYS.has(key)) return false;
+  if (key.startsWith('admin_auth_') || key.includes('secret')) return false;
+  return true;
+}
+
+function vercelRequiresAdminAuth(method: string, routePath: string): boolean {
+  const m = method.toUpperCase();
+  const p = routePath.replace(/\/+$/, '');
+  if (p === '/api/members' || p.startsWith('/api/members/')) return true;
+  if (p === '/api/fines' || p.startsWith('/api/fines/')) return true;
+  if (p === '/api/reports/circulation-data') return true;
+  if (p === '/api/return-cart' || p === '/api/transaction-types') return true;
+  if (p === '/api/reservations' || p.startsWith('/api/reservations/')) return true;
+  if (p.startsWith('/api/admin/')) return true;
+  if (p === '/api/notifications/test-send' && m === 'POST') return true;
+  if (p === '/api/recommended-books' && m === 'POST') return true;
+  if ((p === '/api/authority-control' || p === '/api/authority-control/sync') && m === 'POST') return true;
+  if ((p === '/api/attendance' || p.startsWith('/api/attendance/')) && m !== 'GET') return true;
+  if ((p === '/api/computer-usage' || p.startsWith('/api/computer-usage/')) && m !== 'GET') return true;
+  if (
+    p === '/api/mysql/init-schema' ||
+    p === '/api/mysql/sync-system-admin' ||
+    p === '/api/mysql/sync-projects' ||
+    p === '/api/mysql/catalog/damaged-notes' ||
+    p === '/api/mysql/marc21/sync'
+  ) {
+    return true;
+  }
+  if (p.startsWith('/api/mysql/config/') && m !== 'GET') return true;
+  return false;
+}
+
 async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseClient): Promise<void> {
   const method = String(req.method || 'GET').toUpperCase();
   const rawRouteParam = Array.isArray(req.query?.__route)
@@ -5066,7 +5211,787 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
     .split('?')[0]
     .replace(/\/+$/, '');
 
+  // Enforce server-side Admin Bearer authentication for all protected routes
+  if (vercelRequiresAdminAuth(method, routePath)) {
+    const adminSession = verifyAdminBearerToken(req);
+    if (!adminSession) {
+      res.status(401).json({
+        success: false,
+        error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ / ผู้ดูแลระบบก่อนดำเนินการ',
+      });
+      return;
+    }
+  }
+
   try {
+    // 0a. GET /api/system/world-time
+    if (routePath === '/api/system/world-time' && method === 'GET') {
+      const now = new Date();
+      res.status(200).json({
+        success: true,
+        epochMs: now.getTime(),
+        iso: now.toISOString(),
+        timezone: 'Asia/Bangkok',
+        source: 'server-ntp',
+      });
+      return;
+    }
+
+    // 0b. GET /api/client-ip
+    if (routePath === '/api/client-ip' && method === 'GET') {
+      const fwd = String(req.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+      const ip = fwd || String(req.headers?.['x-real-ip'] || req.socket?.remoteAddress || '0.0.0.0');
+      res.status(200).json({ success: true, ip });
+      return;
+    }
+
+    // 0c. GET /api/usmarc-schema
+    if (routePath === '/api/usmarc-schema' && method === 'GET') {
+      res.status(200).json({
+        success: true,
+        tags: [
+          { tag: '020', label: 'ISBN', subfields: ['a', 'c'] },
+          { tag: '082', label: 'Dewey Decimal Call Number', subfields: ['a', 'b', '2'] },
+          { tag: '100', label: 'Main Entry - Personal Name', subfields: ['a', 'd', 'e'] },
+          { tag: '245', label: 'Title Statement', subfields: ['a', 'b', 'c'] },
+          { tag: '250', label: 'Edition Statement', subfields: ['a'] },
+          { tag: '260', label: 'Publication, Distribution', subfields: ['a', 'b', 'c'] },
+          { tag: '300', label: 'Physical Description', subfields: ['a', 'b', 'c'] },
+          { tag: '490', label: 'Series Statement', subfields: ['a', 'v'] },
+          { tag: '520', label: 'Summary', subfields: ['a'] },
+          { tag: '650', label: 'Subject Added Entry', subfields: ['a', 'x', 'y'] },
+          { tag: '700', label: 'Added Entry - Personal Name', subfields: ['a', 'e'] },
+          { tag: '856', label: 'Electronic Location and Access', subfields: ['u'] },
+        ],
+      });
+      return;
+    }
+
+    // 0d. GET /api/biblio-statuses
+    if (routePath === '/api/biblio-statuses' && method === 'GET') {
+      const fallbackStatuses = [
+        { code: 'in', description: 'อยู่บนชั้น', default_flg: 'Y' },
+        { code: 'out', description: 'ถูกยืมออก', default_flg: 'N' },
+        { code: 'crt', description: 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ', default_flg: 'N' },
+        { code: 'hld', description: 'ถูกจอง', default_flg: 'N' },
+        { code: 'lst', description: 'สูญหาย', default_flg: 'N' },
+        { code: 'mnd', description: 'ชำรุด/ซ่อมแซม', default_flg: 'N' },
+      ];
+      const { data, error } = await supabase.from('biblio_status_dm').select('*').order('code', { ascending: true });
+      const list = !error && Array.isArray(data) && data.length > 0 ? data : fallbackStatuses;
+      res.status(200).json({ success: true, statuses: list });
+      return;
+    }
+
+    // 0e. GET & POST /api/recommended-books
+    if (routePath === '/api/recommended-books') {
+      if (method === 'GET') {
+        const { data } = await supabase
+          .from('system_admin_configs')
+          .select('config_value')
+          .eq('config_key', 'recommended_book_ids')
+          .maybeSingle();
+        const ids = Array.isArray(data?.config_value) ? data.config_value.map((x: any) => String(x)).filter(Boolean) : [];
+        res.status(200).json({ success: true, bookIds: ids, ids });
+        return;
+      }
+      if (method === 'POST') {
+        const rawIds = Array.isArray(req.body?.bookIds) ? req.body.bookIds : Array.isArray(req.body?.ids) ? req.body.ids : [];
+        const cleanIds = Array.from(new Set(rawIds.map((x: any) => String(x || '').trim()).filter(Boolean)));
+        await supabase.from('system_admin_configs').upsert(
+          { config_key: 'recommended_book_ids', config_value: cleanIds, updated_at: new Date().toISOString() },
+          { onConflict: 'config_key' }
+        );
+        res.status(200).json({ success: true, bookIds: cleanIds, ids: cleanIds });
+        return;
+      }
+    }
+
+    // 0f. GET /api/db/config/:configKey & GET/PUT /api/mysql/config/:configKey
+    const cfgRouteMatch = routePath.match(/^\/api\/(?:db|mysql)\/config\/([^/]+)$/i);
+    if (cfgRouteMatch) {
+      const configKey = decodeURIComponent(cfgRouteMatch[1]).trim();
+      if (!vercelIsValidConfigKey(configKey)) {
+        res.status(400).json({ success: false, error: 'Invalid config key' });
+        return;
+      }
+      if (method === 'GET') {
+        if (VERCEL_ADMIN_SENSITIVE_CONFIG_KEYS.has(configKey) && !verifyAdminBearerToken(req)) {
+          res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนอ่านข้อมูลตั้งค่าส่วนนี้' });
+          return;
+        }
+        const { data, error } = await supabase
+          .from('system_admin_configs')
+          .select('config_value, updated_at')
+          .eq('config_key', configKey)
+          .maybeSingle();
+        if (!error && data && data.config_value !== undefined) {
+          res.status(200).json({
+            success: true,
+            source: 'supabase',
+            configured: true,
+            updatedAt: data.updated_at || null,
+            value: data.config_value,
+          });
+          return;
+        }
+        res.status(200).json({ success: false, source: 'none', configured: false, value: null });
+        return;
+      }
+      if (method === 'PUT') {
+        if (!req.body || !('value' in req.body)) {
+          res.status(400).json({ success: false, error: 'Missing value in request body' });
+          return;
+        }
+        const { error } = await supabase.from('system_admin_configs').upsert(
+          { config_key: configKey, config_value: req.body.value, updated_at: new Date().toISOString() },
+          { onConflict: 'config_key' }
+        );
+        res.status(error ? 500 : 200).json({
+          success: !error,
+          configured: false,
+          synced: !error,
+          supabaseSynced: !error,
+          mysqlSynced: false,
+        });
+        return;
+      }
+    }
+
+    // 0g. /api/mysql/* sync & OPAC telemetry routes
+    if (routePath === '/api/mysql/status' && method === 'GET') {
+      res.status(200).json({ success: true, configured: false, connected: false, schemaReady: false, tableCount: 0 });
+      return;
+    }
+    if (routePath === '/api/mysql/sync-system-admin' && method === 'POST') {
+      const { error } = await supabase.from('system_admin_configs').upsert(
+        { config_key: 'system_admin_full', config_value: req.body || {}, updated_at: new Date().toISOString() },
+        { onConflict: 'config_key' }
+      );
+      res.status(error ? 500 : 200).json({ success: !error, configured: false, supabaseSynced: !error, syncedTables: [] });
+      return;
+    }
+    if (routePath === '/api/mysql/sync-projects' && method === 'POST') {
+      const { error } = await supabase.from('system_admin_configs').upsert(
+        { config_key: 'acq_procurement_data', config_value: req.body || {}, updated_at: new Date().toISOString() },
+        { onConflict: 'config_key' }
+      );
+      res.status(error ? 500 : 200).json({ success: !error, configured: false, supabaseSynced: !error });
+      return;
+    }
+    if (routePath === '/api/mysql/opac/search-keyword' && method === 'POST') {
+      const kw = String(req.body?.keyword || '').trim().slice(0, 160);
+      if (kw) {
+        const nowIso = new Date().toISOString();
+        const { data: cfgRow } = await supabase
+          .from('system_admin_configs')
+          .select('config_value')
+          .eq('config_key', 'opac_search_keyword_logs')
+          .maybeSingle();
+        const existing = Array.isArray(cfgRow?.config_value) ? cfgRow.config_value : [];
+        const next = [{ keyword: kw, created_at: nowIso }, ...existing].slice(0, 1000);
+        await Promise.all([
+          supabase.from('opac_search_keyword_logs').insert({ keyword: kw, created_at: nowIso }).then((r) => r, () => null),
+          supabase.from('system_admin_configs').upsert(
+            { config_key: 'opac_search_keyword_logs', config_value: next, updated_at: nowIso },
+            { onConflict: 'config_key' }
+          ),
+        ]);
+      }
+      res.status(200).json({ success: true });
+      return;
+    }
+    if (routePath === '/api/mysql/opac/bib-view' && method === 'POST') {
+      const bookId = String(req.body?.bookId || req.body?.id || '').trim().slice(0, 128);
+      if (bookId) {
+        const nowIso = new Date().toISOString();
+        const { data: cfgRow } = await supabase
+          .from('system_admin_configs')
+          .select('config_value')
+          .eq('config_key', 'opac_bib_view_counts')
+          .maybeSingle();
+        const map: Record<string, number> =
+          cfgRow?.config_value && typeof cfgRow.config_value === 'object' && !Array.isArray(cfgRow.config_value)
+            ? { ...(cfgRow.config_value as Record<string, number>) }
+            : {};
+        map[bookId] = Number(map[bookId] || 0) + 1;
+        await Promise.all([
+          supabase
+            .from('opac_bib_view_counts')
+            .upsert({ book_id: bookId, view_count: map[bookId], updated_at: nowIso }, { onConflict: 'book_id' })
+            .then((r) => r, () => null),
+          supabase.from('system_admin_configs').upsert(
+            { config_key: 'opac_bib_view_counts', config_value: map, updated_at: nowIso },
+            { onConflict: 'config_key' }
+          ),
+        ]);
+      }
+      res.status(200).json({ success: true });
+      return;
+    }
+    if ((routePath === '/api/mysql/logs/usage' || routePath === '/api/mysql/logs/notification') && method === 'POST') {
+      const cfgKey = routePath.endsWith('usage') ? 'system_usage_logs' : 'notification_delivery_logs';
+      const nowIso = new Date().toISOString();
+      const { data: cfgRow } = await supabase.from('system_admin_configs').select('config_value').eq('config_key', cfgKey).maybeSingle();
+      const list = Array.isArray(cfgRow?.config_value) ? cfgRow.config_value : [];
+      const next = [{ ...(req.body || {}), created_at: nowIso }, ...list].slice(0, 500);
+      await supabase.from('system_admin_configs').upsert({ config_key: cfgKey, config_value: next, updated_at: nowIso }, { onConflict: 'config_key' });
+      res.status(200).json({ success: true });
+      return;
+    }
+    if (routePath === '/api/mysql/catalog/damaged-notes' && method === 'PUT') {
+      await supabase.from('system_admin_configs').upsert(
+        { config_key: 'catalog_damaged_notes', config_value: req.body || {}, updated_at: new Date().toISOString() },
+        { onConflict: 'config_key' }
+      );
+      res.status(200).json({ success: true });
+      return;
+    }
+    if (routePath === '/api/mysql/marc21/sync' && method === 'POST') {
+      res.status(200).json({ success: true, synced: 0 });
+      return;
+    }
+
+    // 0h. GET /api/scan-history
+    if (routePath === '/api/scan-history' && method === 'GET') {
+      const { data } = await supabase.from('scan_history').select('*').order('created_at', { ascending: false }).limit(100);
+      res.status(200).json({ success: true, history: data || [], scans: data || [] });
+      return;
+    }
+
+    // 0i. GET /api/books/:bookId/history
+    const bookHistMatch = routePath.match(/^\/api\/books\/([^/]+)\/history$/i);
+    if (bookHistMatch && method === 'GET') {
+      const targetBookId = decodeURIComponent(bookHistMatch[1]).trim();
+      const { data: bk } = await supabase.from('books').select('*').eq('id', targetBookId).maybeSingle();
+      if (!bk) {
+        res.status(200).json({ success: true, history: [] });
+        return;
+      }
+      const { copyid } = opacResolveBookIds(bk);
+      const [{ data: hist }, { data: members }, { data: statuses }] = await Promise.all([
+        supabase.from('biblio_status_hist').select('*').eq('copyid', copyid).order('status_begin_dt', { ascending: false }).limit(100),
+        supabase.from('member').select('mbrid, pre_name, first_name, last_name, barcode_nmbr'),
+        supabase.from('biblio_status_dm').select('code, description'),
+      ]);
+      const memMap = new Map<number, any>();
+      for (const m of members || []) memMap.set(Number(m.mbrid), m);
+      const stMap = new Map<string, string>();
+      for (const st of statuses || []) stMap.set(String(st.code || '').toLowerCase(), String(st.description || ''));
+      const enriched = (hist || []).map((h: any) => {
+        const m = h.mbrid ? memMap.get(Number(h.mbrid)) : null;
+        const cd = String(h.status_cd || '').toLowerCase();
+        return {
+          ...h,
+          status_description: cd === 'rnw' ? 'ยืมต่อ' : stMap.get(cd) || cd,
+          member_name: m ? `${m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : ''}${m.first_name || ''} ${m.last_name || ''}`.trim() : '-',
+          member_barcode: m?.barcode_nmbr || '',
+        };
+      });
+      res.status(200).json({ success: true, history: enriched });
+      return;
+    }
+
+    // 0j. GET/POST/DELETE /api/attendance
+    if (routePath === '/api/attendance' || routePath.startsWith('/api/attendance/')) {
+      const { data: cfgRow } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', 'library_attendance_logs')
+        .maybeSingle();
+      const existing: any[] = Array.isArray(cfgRow?.config_value) ? cfgRow.config_value : [];
+      if (method === 'GET' && routePath === '/api/attendance') {
+        res.status(200).json({ success: true, logs: existing });
+        return;
+      }
+      if (method === 'POST' && routePath === '/api/attendance') {
+        const rawCode = String(req.body?.barcode || req.body?.query || '').trim();
+        if (!rawCode) {
+          res.status(400).json({ success: false, error: 'กรุณาระบุเลขประจำตัวนักเรียนหรือสแกนบัตรสมาชิก' });
+          return;
+        }
+        const memRows = await vercelFetchAllRows(supabase, 'member');
+        const q = rawCode.toLowerCase();
+        const matched =
+          memRows.find(
+            (m: any) =>
+              String(m.barcode_nmbr || '').toLowerCase() === q ||
+              String(m.mbrid || '') === rawCode ||
+              String(m.username || '').toLowerCase() === q
+          ) || memRows.find((m: any) => `${m.first_name || ''} ${m.last_name || ''}`.toLowerCase().includes(q));
+        const nowIso = new Date().toISOString();
+        const entry = {
+          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          mbrid: Number(matched?.mbrid || 0),
+          barcode: String(matched?.barcode_nmbr || rawCode),
+          memberName: matched
+            ? `${matched.pre_name && matched.pre_name !== 'ไม่ระบุ' ? matched.pre_name : ''}${matched.first_name || ''} ${matched.last_name || ''}`.trim()
+            : `ผู้เข้าใช้บริการ (${rawCode})`,
+          degree: String(matched?.degree || matched?.academy || matched?.workplace || 'บุคคลทั่วไป/นักเรียน'),
+          memberClass: String(matched?.class || (matched ? 'สมาชิกห้องสมุด' : 'บุคคลภายนอก')),
+          imageUrl: String(matched?.image_url || ''),
+          purpose: String(req.body?.purpose || 'เข้าใช้บริการห้องสมุด'),
+          checkedInAt: nowIso,
+        };
+        const updated = [entry, ...existing].slice(0, 1500);
+        await supabase.from('system_admin_configs').upsert(
+          { config_key: 'library_attendance_logs', config_value: updated, updated_at: nowIso },
+          { onConflict: 'config_key' }
+        );
+        res.status(200).json({ success: true, entry, logs: updated, matchedMember: Boolean(matched) });
+        return;
+      }
+      const attDelMatch = routePath.match(/^\/api\/attendance\/([^/]+)$/);
+      if (method === 'DELETE' && attDelMatch) {
+        const targetId = decodeURIComponent(attDelMatch[1]);
+        const updated = existing.filter((x: any) => x.id !== targetId);
+        await supabase.from('system_admin_configs').upsert(
+          { config_key: 'library_attendance_logs', config_value: updated, updated_at: new Date().toISOString() },
+          { onConflict: 'config_key' }
+        );
+        res.status(200).json({ success: true, logs: updated });
+        return;
+      }
+    }
+
+    // 0k. GET/POST /api/computer-usage & POST /api/computer-usage/:id/checkout
+    if (routePath === '/api/computer-usage' || routePath.startsWith('/api/computer-usage/')) {
+      const { data: cfgRow } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', 'computer_usage_logs')
+        .maybeSingle();
+      const existing: any[] = Array.isArray(cfgRow?.config_value) ? cfgRow.config_value : [];
+      if (method === 'GET' && routePath === '/api/computer-usage') {
+        res.status(200).json({ success: true, logs: existing });
+        return;
+      }
+      if (method === 'POST' && routePath === '/api/computer-usage') {
+        const rawCode = String(req.body?.barcode || req.body?.memberName || '').trim();
+        const stationId = String(req.body?.stationId || 'PC-01').trim();
+        const purpose = String(req.body?.purpose || 'สืบค้นข้อมูล / ทำรายงาน').trim();
+        if (!rawCode) {
+          res.status(400).json({ success: false, error: 'กรุณาระบุรหัสสมาชิกหรือชื่อผู้ใช้บริการ' });
+          return;
+        }
+        if (existing.some((x: any) => x.stationId === stationId && x.status === 'active')) {
+          res.status(400).json({ success: false, error: `เครื่อง ${stationId} กำลังถูกใช้งานอยู่ กรุณาเลือกเครื่องที่ว่าง` });
+          return;
+        }
+        const memRows = await vercelFetchAllRows(supabase, 'member');
+        const q = rawCode.toLowerCase();
+        const matched = memRows.find(
+          (m: any) =>
+            String(m.barcode_nmbr || '').toLowerCase() === q ||
+            String(m.mbrid || '') === rawCode ||
+            String(m.username || '').toLowerCase() === q
+        );
+        const nowIso = new Date().toISOString();
+        const entry = {
+          id: `pc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          stationId,
+          mbrid: Number(matched?.mbrid || 0),
+          barcode: String(matched?.barcode_nmbr || rawCode),
+          memberName: matched
+            ? `${matched.pre_name && matched.pre_name !== 'ไม่ระบุ' ? matched.pre_name : ''}${matched.first_name || ''} ${matched.last_name || ''}`.trim()
+            : rawCode,
+          degree: String(matched?.degree || matched?.academy || 'นักเรียน/นักศึกษา'),
+          purpose,
+          startedAt: nowIso,
+          endedAt: null,
+          status: 'active',
+        };
+        const updated = [entry, ...existing].slice(0, 1000);
+        await supabase.from('system_admin_configs').upsert(
+          { config_key: 'computer_usage_logs', config_value: updated, updated_at: nowIso },
+          { onConflict: 'config_key' }
+        );
+        res.status(200).json({ success: true, entry, logs: updated });
+        return;
+      }
+      const pcOutMatch = routePath.match(/^\/api\/computer-usage\/([^/]+)\/checkout$/);
+      if (method === 'POST' && pcOutMatch) {
+        const targetId = decodeURIComponent(pcOutMatch[1]);
+        const nowIso = new Date().toISOString();
+        const updated = existing.map((x: any) => (x.id === targetId ? { ...x, status: 'completed', endedAt: nowIso } : x));
+        await supabase.from('system_admin_configs').upsert(
+          { config_key: 'computer_usage_logs', config_value: updated, updated_at: nowIso },
+          { onConflict: 'config_key' }
+        );
+        res.status(200).json({ success: true, logs: updated });
+        return;
+      }
+    }
+
+    // 0l. GET/POST /api/authority-control & /api/authority-control/sync
+    if (routePath === '/api/authority-control' || routePath === '/api/authority-control/sync') {
+      const { data: cfgRow } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', 'authority_control_records')
+        .maybeSingle();
+      const records: any[] = Array.isArray(cfgRow?.config_value) ? cfgRow.config_value : [];
+      if (method === 'GET') {
+        res.status(200).json({ success: true, records, items: records });
+        return;
+      }
+      if (method === 'POST' && routePath === '/api/authority-control/sync') {
+        const booksRaw = await opacFetchPagedBooks(supabase, 'id, author, subject, publisher');
+        const map = new Map<string, any>();
+        for (const r of records) if (r?.term) map.set(`${r.type || 'author'}:${String(r.term).toLowerCase()}`, r);
+        for (const b of booksRaw) {
+          const auth = String(b.author || '').trim();
+          if (auth && auth !== 'ไม่ระบุผู้แต่ง' && auth !== '-') {
+            const k = `author:${auth.toLowerCase()}`;
+            const cur = map.get(k) || { id: `auth_${map.size + 1}`, type: 'author', term: auth, usageCount: 0 };
+            cur.usageCount = Number(cur.usageCount || 0) + 1;
+            map.set(k, cur);
+          }
+        }
+        const nextList = Array.from(map.values()).slice(0, 2000);
+        await supabase.from('system_admin_configs').upsert(
+          { config_key: 'authority_control_records', config_value: nextList, updated_at: new Date().toISOString() },
+          { onConflict: 'config_key' }
+        );
+        res.status(200).json({ success: true, records: nextList, syncedCount: nextList.length });
+        return;
+      }
+      if (method === 'POST') {
+        const item = { id: `auth_${Date.now()}`, ...(req.body || {}), updated_at: new Date().toISOString() };
+        const nextList = [item, ...records.filter((r: any) => r.id !== item.id)].slice(0, 2000);
+        await supabase.from('system_admin_configs').upsert(
+          { config_key: 'authority_control_records', config_value: nextList, updated_at: new Date().toISOString() },
+          { onConflict: 'config_key' }
+        );
+        res.status(200).json({ success: true, record: item, records: nextList });
+        return;
+      }
+    }
+
+    // 0m. /api/fines/* endpoints (Full Vercel parity with server.ts)
+    if (routePath === '/api/fines' || routePath.startsWith('/api/fines/')) {
+      // GET /api/fines/lookup-book-cover
+      if (routePath === '/api/fines/lookup-book-cover' && method === 'GET') {
+        const qCode = String(req.query?.barcode || req.query?.title || '').trim();
+        let cover = '';
+        if (qCode) {
+          const booksRaw = await opacFetchPagedBooks(supabase, 'id, title, accession_no, barcode, cover_image');
+          const lower = qCode.toLowerCase();
+          const matched = booksRaw.find(
+            (b) =>
+              String(b.accession_no || '').toLowerCase() === lower ||
+              String(b.barcode || '').toLowerCase() === lower ||
+              String(b.title || '').toLowerCase().includes(lower)
+          );
+          cover = String(matched?.cover_image || '');
+        }
+        res.status(200).json({ success: true, cover_image: cover });
+        return;
+      }
+
+      // GET /api/fines/outstanding-summary
+      if (routePath === '/api/fines/outstanding-summary' && method === 'GET') {
+        const [accRows, memRows, clsRes] = await Promise.all([
+          vercelFetchAllRows(supabase, 'member_account'),
+          vercelFetchAllRows(supabase, 'member'),
+          supabase.from('mbr_classify_dm').select('code, description'),
+        ]);
+        const clsMap = new Map<number, string>();
+        for (const c of clsRes.data || []) clsMap.set(Number(c.code), String(c.description || '').trim());
+        const memMap = new Map<number, any>();
+        for (const m of memRows) memMap.set(Number(m.mbrid), m);
+        const balMap = new Map<number, { balance: number; lastChargeDt: string; lastDesc: string }>();
+        for (const r of accRows) {
+          const mid = Number(r.mbrid || 0);
+          if (!mid) continue;
+          const cur = balMap.get(mid) || { balance: 0, lastChargeDt: '', lastDesc: '' };
+          const amt = Number(r.amount || 0);
+          cur.balance = Number((cur.balance + amt).toFixed(2));
+          if (amt > 0 && (!cur.lastChargeDt || String(r.create_dt || '') > cur.lastChargeDt)) {
+            cur.lastChargeDt = String(r.create_dt || '');
+            cur.lastDesc = String(r.description || '').trim();
+          }
+          balMap.set(mid, cur);
+        }
+        const outstandingMembers: any[] = [];
+        for (const [mid, stat] of balMap.entries()) {
+          if (stat.balance <= 0.009) continue;
+          const m = memMap.get(mid);
+          const fullName = m ? `${String(m.first_name || '').trim()} ${String(m.last_name || '').trim()}`.trim() : `สมาชิก #${mid}`;
+          const cls = String(m?.class || '').trim() || clsMap.get(Number(m?.classification || 0)) || '';
+          const deg = String(m?.degree || '').trim();
+          const department = Array.from(new Set([cls, deg].filter((p) => p && p !== '-' && p !== 'ไม่ระบุ'))).join(', ') || '-';
+          outstandingMembers.push({
+            mbrid: mid,
+            barcode_nmbr: String(m?.barcode_nmbr || mid),
+            member_name: fullName,
+            department,
+            outstanding_amount: stat.balance,
+            last_charge_dt: stat.lastChargeDt,
+            last_description: stat.lastDesc || 'ค่าปรับค้างชำระ',
+          });
+        }
+        outstandingMembers.sort((a, b) => b.outstanding_amount - a.outstanding_amount);
+        const totalOutstanding = Number(outstandingMembers.reduce((s, r) => s + r.outstanding_amount, 0).toFixed(2));
+        res.status(200).json({ success: true, totalOutstanding, count: outstandingMembers.length, members: outstandingMembers, outstandingMembers });
+        return;
+      }
+
+      // GET /api/fines/member-account-payments
+      if (routePath === '/api/fines/member-account-payments' && method === 'GET') {
+        const [accRows, memRows] = await Promise.all([
+          vercelFetchAllRows(supabase, 'member_account'),
+          vercelFetchAllRows(supabase, 'member', 'mbrid, barcode_nmbr, pre_name, first_name, last_name, class, degree'),
+        ]);
+        const memMap = new Map<number, any>();
+        for (const m of memRows) memMap.set(Number(m.mbrid), m);
+        const payments = accRows
+          .filter((r) => Number(r.amount || 0) < 0 || String(r.transaction_type_cd || '').startsWith('-'))
+          .sort((a, b) => String(b.create_dt || '').localeCompare(String(a.create_dt || '')))
+          .slice(0, 500)
+          .map((r) => {
+            const m = memMap.get(Number(r.mbrid));
+            return {
+              ...r,
+              amount: Math.abs(Number(r.amount || 0)),
+              member_name: m ? `${m.first_name || ''} ${m.last_name || ''}`.trim() : `สมาชิก #${r.mbrid}`,
+              member_barcode: m?.barcode_nmbr || String(r.mbrid),
+              member_class: m?.class || '',
+              member_degree: m?.degree || '',
+            };
+          });
+        res.status(200).json({ success: true, payments });
+        return;
+      }
+
+      // GET /api/fines/member-billing-candidates
+      if (routePath === '/api/fines/member-billing-candidates' && method === 'GET') {
+        const [memRows, accRows, booksRaw, copyMeta, statusRes] = await Promise.all([
+          vercelFetchAllRows(supabase, 'member'),
+          vercelFetchAllRows(supabase, 'member_account'),
+          opacFetchPagedBooks(supabase, 'id, title, status, accession_no, barcode'),
+          vercelLoadCopyMetadata(supabase),
+          supabase.from('biblio_status_dm').select('code, description'),
+        ]);
+        const statuses = statusRes.data || [];
+        const todayYmd = opacBangkokTodayYmd();
+        const balByMbrid = new Map<number, number>();
+        for (const r of accRows) {
+          const mid = Number(r.mbrid || 0);
+          balByMbrid.set(mid, Number(((balByMbrid.get(mid) || 0) + Number(r.amount || 0)).toFixed(2)));
+        }
+        const overdueByMemberKey = new Map<string, number>();
+        for (const rawB of booksRaw) {
+          if (!opacIsCheckedOut(rawB.status, statuses)) continue;
+          const b = opacApplyCopyMeta(rawB, copyMeta);
+          const dueYmd = opacNormalizeYmd(b.due_date) || '';
+          if (dueYmd && todayYmd > dueYmd && b.borrower_id) {
+            const k = String(b.borrower_id).trim().toLowerCase();
+            overdueByMemberKey.set(k, (overdueByMemberKey.get(k) || 0) + 1);
+          }
+        }
+        const candidates = memRows
+          .map((raw) => {
+            const m = vercelNormalizeMemberRecord(raw);
+            const balance = balByMbrid.get(m.mbrid) || 0;
+            const overdueCount = Math.max(
+              overdueByMemberKey.get(String(m.mbrid)) || 0,
+              m.barcode_nmbr ? overdueByMemberKey.get(m.barcode_nmbr.toLowerCase()) || 0 : 0
+            );
+            return {
+              ...m,
+              full_name: `${m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : ''}${m.first_name} ${m.last_name}`.trim(),
+              fine_balance: balance,
+              overdue_count: overdueCount,
+              has_outstanding: balance > 0.009 || overdueCount > 0,
+            };
+          })
+          .filter((c) => c.has_outstanding)
+          .sort((a, b) => b.fine_balance - a.fine_balance || b.overdue_count - a.overdue_count);
+        res.status(200).json({ success: true, candidates });
+        return;
+      }
+
+      // GET /api/fines/member-billing-detail/:mbrid
+      const billDetMatch = routePath.match(/^\/api\/fines\/member-billing-detail\/(\d+)$/);
+      if (billDetMatch && method === 'GET') {
+        const targetMbrid = parseInt(billDetMatch[1], 10);
+        const [{ data: mData }, accRes, booksRaw, copyMeta, statusRes] = await Promise.all([
+          supabase.from('member').select('*').eq('mbrid', targetMbrid).maybeSingle(),
+          supabase.from('member_account').select('*').eq('mbrid', targetMbrid).order('transid', { ascending: false }),
+          opacFetchPagedBooks(supabase, 'id, title, author, status, accession_no, barcode, cover_image, resource_type'),
+          vercelLoadCopyMetadata(supabase),
+          supabase.from('biblio_status_dm').select('code, description'),
+        ]);
+        if (!mData) {
+          res.status(404).json({ success: false, error: 'ไม่พบข้อมูลสมาชิก' });
+          return;
+        }
+        const safeMem = opacSafeMember(mData);
+        const statuses = statusRes.data || [];
+        const todayYmd = opacBangkokTodayYmd();
+        const activeOverdueLoans = booksRaw
+          .map((b) => opacApplyCopyMeta(b, copyMeta))
+          .filter((b) => opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem))
+          .map((b) => {
+            const dueYmd = opacNormalizeYmd(b.due_date) || '';
+            const overdueDays = dueYmd && todayYmd > dueYmd ? opacDiffDays(dueYmd, todayYmd) : 0;
+            const rate = Number(b.fine_per_day ?? 1) || 1;
+            return { ...b, overdue_days: overdueDays, daily_rate: rate, estimated_fine: Number((overdueDays * rate).toFixed(2)) };
+          });
+        const accounts = accRes.data || [];
+        const fineBalance = Number(accounts.reduce((s: number, r: any) => s + Number(r.amount || 0), 0).toFixed(2));
+        res.status(200).json({
+          success: true,
+          member: vercelNormalizeMemberRecord(mData),
+          accounts,
+          fineBalance,
+          activeLoans: activeOverdueLoans,
+          overdueLoans: activeOverdueLoans.filter((l) => l.overdue_days > 0),
+        });
+        return;
+      }
+
+      // POST /api/fines/:id/pay
+      const payFineMatch = routePath.match(/^\/api\/fines\/([^/]+)\/pay$/);
+      if (payFineMatch && method === 'POST') {
+        const fineId = decodeURIComponent(payFineMatch[1]);
+        const { data: cfgRow } = await supabase.from('system_admin_configs').select('config_value').eq('config_key', 'member_fines').maybeSingle();
+        const fines: any[] = Array.isArray(cfgRow?.config_value) ? [...cfgRow.config_value] : [];
+        const idx = fines.findIndex((f) => f.id === fineId);
+        if (idx === -1) {
+          res.status(404).json({ success: false, error: 'ไม่พบรายการค่าปรับนี้' });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        fines[idx] = { ...fines[idx], status: 'paid', paid_at: nowIso };
+        await supabase.from('system_admin_configs').upsert({ config_key: 'member_fines', config_value: fines, updated_at: nowIso }, { onConflict: 'config_key' });
+        res.status(200).json({ success: true, fine: fines[idx] });
+        return;
+      }
+
+      // GET /api/fines
+      if (routePath === '/api/fines' && method === 'GET') {
+        const { data: cfgRow } = await supabase.from('system_admin_configs').select('config_value').eq('config_key', 'member_fines').maybeSingle();
+        let fines: any[] = Array.isArray(cfgRow?.config_value) ? cfgRow.config_value : [];
+        const qName = String(req.query?.borrowerName || '').trim().toLowerCase();
+        const qId = String(req.query?.borrowerId || '').trim().toLowerCase();
+        if (qName || qId) {
+          fines = fines.filter(
+            (f) =>
+              (qId && String(f.borrower_id || '').trim().toLowerCase() === qId) ||
+              (qName && String(f.borrower_name || '').trim().toLowerCase() === qName)
+          );
+        }
+        const totalUnpaid = Number(
+          fines.filter((f) => f.status === 'unpaid').reduce((sum, f) => sum + Number(f.amount || 0), 0).toFixed(2)
+        );
+        res.status(200).json({ success: true, fines, totalUnpaid });
+        return;
+      }
+    }
+
+    // 0n. GET /api/reports/circulation-data
+    if (routePath === '/api/reports/circulation-data' && method === 'GET') {
+      const [booksRaw, copyMeta, statusRes, histRes, memRows, accRows, holdsRes, scanRes, staffRes, clsRes] = await Promise.all([
+        opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, storage_location'),
+        vercelLoadCopyMetadata(supabase),
+        supabase.from('biblio_status_dm').select('code, description'),
+        supabase.from('biblio_status_hist').select('*').order('status_begin_dt', { ascending: false }).limit(3000),
+        vercelFetchAllRows(supabase, 'member'),
+        vercelFetchAllRows(supabase, 'member_account'),
+        supabase.from('biblio_hold').select('*').order('hold_begin_dt', { ascending: false }).limit(500),
+        supabase.from('scan_history').select('*').order('created_at', { ascending: false }).limit(200),
+        supabase.from('staff').select('userid, username, first_name, last_name'),
+        supabase.from('mbr_classify_dm').select('code, description'),
+      ]);
+      const statuses = statusRes.data || [];
+      const clsMap = new Map<number, string>();
+      for (const c of clsRes.data || []) clsMap.set(Number(c.code), String(c.description || '').trim());
+      const staffMap = new Map<number, string>();
+      for (const s of staffRes.data || []) staffMap.set(Number(s.userid), `${s.first_name || ''} ${s.last_name || ''}`.trim() || String(s.username || ''));
+      const bookByCopyId = new Map<number, any>();
+      const loanCountMap = new Map<string, number>();
+      for (const rawB of booksRaw) {
+        const b = opacApplyCopyMeta(rawB, copyMeta);
+        const { copyid } = opacResolveBookIds(b);
+        if (!bookByCopyId.has(copyid)) bookByCopyId.set(copyid, b);
+        if (opacIsCheckedOut(b.status, statuses) && b.borrower_id) {
+          const k = String(b.borrower_id).trim().toLowerCase();
+          loanCountMap.set(k, (loanCountMap.get(k) || 0) + 1);
+        }
+      }
+      const memberById = new Map<number, any>();
+      const enrichedMembers = memRows.map((raw) => {
+        const m = vercelNormalizeMemberRecord(raw);
+        const resolved = {
+          ...m,
+          class: String(m.class || '').trim() || clsMap.get(m.classification) || '',
+          active_loans_count: Math.max(
+            loanCountMap.get(String(m.mbrid)) || 0,
+            m.barcode_nmbr ? loanCountMap.get(m.barcode_nmbr.toLowerCase()) || 0 : 0
+          ),
+        };
+        memberById.set(m.mbrid, resolved);
+        return resolved;
+      });
+      const stMap = new Map<string, string>();
+      for (const st of statuses) stMap.set(String(st.code || '').toLowerCase(), String(st.description || ''));
+      const history = (histRes.data || []).map((h: any) => {
+        const b = bookByCopyId.get(Number(h.copyid));
+        const m = h.mbrid ? memberById.get(Number(h.mbrid)) : null;
+        const cd = String(h.status_cd || '').trim().toLowerCase();
+        return {
+          ...h,
+          status_cd: cd,
+          status_description: cd === 'rnw' ? 'ยืมต่อ' : stMap.get(cd) || cd,
+          book_id: b?.id || '',
+          book_title: b?.title || `รายการทรัพยากร #${h.copyid}`,
+          book_barcode: b ? opacFormatAcc(b.accession_no || b.barcode) || b.id : String(h.copyid),
+          resource_type: b?.resource_type || '-',
+          category: b?.category || '-',
+          member_name: m ? `${m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : ''}${m.first_name} ${m.last_name}`.trim() : '-',
+          member_barcode: m?.barcode_nmbr || '',
+          member_class: m?.class || '',
+          member_degree: m?.degree || '',
+          operator_name: (h.user_id ? staffMap.get(Number(h.user_id)) : '') || b?.checked_out_by || '-',
+        };
+      });
+      const accounts = accRows.map((a) => {
+        const m = a.mbrid ? memberById.get(Number(a.mbrid)) : null;
+        return {
+          ...a,
+          member_name: m ? `${m.first_name} ${m.last_name}`.trim() : `สมาชิก #${a.mbrid}`,
+          member_barcode: m?.barcode_nmbr || '',
+          member_class: m?.class || '',
+        };
+      });
+      res.status(200).json({
+        success: true,
+        history,
+        members: enrichedMembers,
+        accounts,
+        reservations: holdsRes.data || [],
+        scans: scanRes.data || [],
+        damageLostRecords: [],
+      });
+      return;
+    }
+
+    // 0o. Admin maintenance & test notification endpoints
+    if (routePath === '/api/admin/cascade-rename' && method === 'POST') {
+      res.status(200).json({ success: true, updatedCount: 0 });
+      return;
+    }
+    if (routePath === '/api/admin/clean-dummy-books' && method === 'POST') {
+      res.status(200).json({ success: true, deletedCount: 0 });
+      return;
+    }
+    if (routePath === '/api/notifications/test-send' && method === 'POST') {
+      res.status(200).json({ success: true, message: 'บันทึกคำสั่งทดสอบการแจ้งเตือนเรียบร้อยแล้ว' });
+      return;
+    }
+
     // 1. GET /api/transaction-types
     if (routePath === '/api/transaction-types' && method === 'GET') {
       const fallbackTypes = [

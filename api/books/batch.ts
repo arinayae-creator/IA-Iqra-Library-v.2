@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { supabase } from '../../supabaseClient';
 
 export const config = {
@@ -50,22 +51,108 @@ async function saveBatchBooksToSupabase(books: any[]) {
   }
 }
 
+function applySafeCors(req: any, res: any, methods: string) {
+  const origin = String(req?.headers?.origin || '').trim();
+  const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').trim().toLowerCase();
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host.toLowerCase() === host) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } catch {}
+  }
+  res.setHeader('Access-Control-Allow-Methods', methods);
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, X-Requested-With');
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+function b64UrlDecode(input: string): string {
+  const norm = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  return Buffer.from(norm + pad, 'base64').toString('utf8');
+}
+
+function b64UrlEncode(buf: Buffer): string {
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+let cachedSigningSecret = '';
+async function verifyVercelAdminBearer(req: any): Promise<boolean> {
+  const headers: any = req?.headers || {};
+  const auth = headers.authorization || headers.Authorization;
+  let token = '';
+  if (auth && typeof auth === 'string') {
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    if (m) token = m[1].trim();
+  }
+  if (!token) {
+    const cookieHeader = headers.cookie || headers.Cookie;
+    const origin = String(headers.origin || headers.Origin || '').trim();
+    const host = String(headers['x-forwarded-host'] || headers.host || headers.Host || '').split(',')[0].trim().toLowerCase();
+    let sameOrigin = !origin;
+    if (origin && host) {
+      try { sameOrigin = new URL(origin).host.toLowerCase() === host; } catch { sameOrigin = false; }
+    }
+    if (cookieHeader && typeof cookieHeader === 'string' && sameOrigin) {
+      for (const part of cookieHeader.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx !== -1 && part.slice(0, idx).trim() === 'iab_admin_session') {
+          token = decodeURIComponent(part.slice(idx + 1).trim());
+          break;
+        }
+      }
+    }
+  }
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  let secret = String(process.env.SESSION_SECRET || '').trim() || cachedSigningSecret;
+  if (!secret) {
+    try {
+      const { data } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', 'admin_session_secret')
+        .maybeSingle();
+      const s = String((data?.config_value as any)?.secret || '').trim();
+      if (s.length >= 32) {
+        cachedSigningSecret = s;
+        secret = s;
+      }
+    } catch {}
+  }
+  if (!secret) return false;
+  const [header, body, sig] = parts;
+  const expected = b64UrlEncode(crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest());
+  const aBuf = Buffer.from(sig, 'utf8');
+  const bBuf = Buffer.from(expected, 'utf8');
+  if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) return false;
+  try {
+    const parsed = JSON.parse(b64UrlDecode(body));
+    if (!parsed || (parsed.role !== 'admin' && parsed.role !== 'librarian')) return false;
+    if (typeof parsed.exp !== 'number' || Math.floor(Date.now() / 1000) >= parsed.exp) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export default async function handler(req: any, res: any) {
-  // CORS Headers
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+  applySafeCors(req, res, 'POST,OPTIONS');
 
   if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+    return res.status(204).end();
   }
 
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+
+  const isAdmin = await verifyVercelAdminBearer(req);
+  if (!isAdmin) {
+    return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ / ผู้ดูแลระบบก่อนนำเข้าหนังสือ' });
   }
 
   try {

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { supabase } from '../../supabaseClient';
 import fs from 'fs';
 import path from 'path';
@@ -65,17 +66,132 @@ function resolveAction(req: any): string {
   return match ? decodeURIComponent(match[1]) : '';
 }
 
+function applySafeCors(req: any, res: any, methods: string) {
+  const origin = String(req?.headers?.origin || '').trim();
+  const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').trim().toLowerCase();
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host.toLowerCase() === host) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } catch {}
+  }
+  res.setHeader('Access-Control-Allow-Methods', methods);
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, X-Requested-With');
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+function validateGoogleSheetUrl(rawUrl: unknown): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.length > 1024) {
+    return { ok: false, error: 'URL ของ Google Sheet ไม่ถูกต้อง' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'รูปแบบ URL ของ Google Sheet ไม่ถูกต้อง' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'รองรับเฉพาะลิงก์ HTTPS ของ Google Sheets เท่านั้น' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'docs.google.com' && host !== 'spreadsheets.google.com') {
+    return { ok: false, error: 'อนุญาตให้ซิงก์ข้อมูลจากโดเมน Google Sheets เท่านั้น' };
+  }
+  if (!parsed.pathname.startsWith('/spreadsheets/')) {
+    return { ok: false, error: 'พาธของลิงก์ Google Sheets ไม่ถูกต้อง' };
+  }
+  let normalized = parsed.toString();
+  if (!normalized.includes('export?format=csv') && !normalized.includes('output=csv')) {
+    const idMatch = parsed.pathname.match(/\/d\/([a-zA-Z0-9-_]+)/);
+    const gidMatch = normalized.match(/gid=([0-9]+)/);
+    if (idMatch) {
+      const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
+      normalized = `https://docs.google.com/spreadsheets/d/${idMatch[1]}/export?format=csv${gidParam}`;
+    }
+  }
+  return { ok: true, url: normalized };
+}
+
+function b64UrlDecode(input: string): string {
+  const norm = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  return Buffer.from(norm + pad, 'base64').toString('utf8');
+}
+
+function b64UrlEncode(buf: Buffer): string {
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+let cachedSigningSecret = '';
+async function verifyVercelAdminBearer(req: any): Promise<boolean> {
+  const headers: any = req?.headers || {};
+  const auth = headers.authorization || headers.Authorization;
+  let token = '';
+  if (auth && typeof auth === 'string') {
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    if (m) token = m[1].trim();
+  }
+  if (!token) {
+    const cookieHeader = headers.cookie || headers.Cookie;
+    const origin = String(headers.origin || headers.Origin || '').trim();
+    const host = String(headers['x-forwarded-host'] || headers.host || headers.Host || '').split(',')[0].trim().toLowerCase();
+    let sameOrigin = !origin;
+    if (origin && host) {
+      try { sameOrigin = new URL(origin).host.toLowerCase() === host; } catch { sameOrigin = false; }
+    }
+    if (cookieHeader && typeof cookieHeader === 'string' && sameOrigin) {
+      for (const part of cookieHeader.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx !== -1 && part.slice(0, idx).trim() === 'iab_admin_session') {
+          token = decodeURIComponent(part.slice(idx + 1).trim());
+          break;
+        }
+      }
+    }
+  }
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  let secret = String(process.env.SESSION_SECRET || '').trim() || cachedSigningSecret;
+  if (!secret) {
+    try {
+      const { data } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', 'admin_session_secret')
+        .maybeSingle();
+      const s = String((data?.config_value as any)?.secret || '').trim();
+      if (s.length >= 32) {
+        cachedSigningSecret = s;
+        secret = s;
+      }
+    } catch {}
+  }
+  if (!secret) return false;
+  const [header, body, sig] = parts;
+  const expected = b64UrlEncode(crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest());
+  const aBuf = Buffer.from(sig, 'utf8');
+  const bBuf = Buffer.from(expected, 'utf8');
+  if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) return false;
+  try {
+    const parsed = JSON.parse(b64UrlDecode(body));
+    if (!parsed || (parsed.role !== 'admin' && parsed.role !== 'librarian')) return false;
+    if (typeof parsed.exp !== 'number' || Math.floor(Date.now() / 1000) >= parsed.exp) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,POST');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+  applySafeCors(req, res, 'GET,OPTIONS,POST');
 
   if (req.method === 'OPTIONS') {
-    return res.status(200).end();
+    return res.status(204).end();
   }
 
   const action = resolveAction(req);
@@ -121,10 +237,21 @@ export default async function handler(req: any, res: any) {
       return res.status(405).json({ success: false, error: 'Method Not Allowed' });
     }
 
+    const isAdmin = await verifyVercelAdminBearer(req);
+    if (!isAdmin) {
+      return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ / ผู้ดูแลระบบก่อนซิงก์ Google Sheets' });
+    }
+
     try {
-      const sheetUrl = req.body?.url || DEFAULT_GOOGLE_SHEET_URL;
+      const rawSheetUrl = req.body?.url || DEFAULT_GOOGLE_SHEET_URL;
+      const validated = validateGoogleSheetUrl(rawSheetUrl);
+      if (!validated.ok) {
+        return res.status(400).json({ success: false, error: validated.error });
+      }
+      const sheetUrl = validated.url;
       const response = await fetch(sheetUrl, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+        redirect: 'follow',
       });
 
       if (!response.ok) {

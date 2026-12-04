@@ -67,7 +67,7 @@ import {
   fetchProofObjectBytes,
   isValidProofStoragePath,
 } from './server/supabaseProofStorage';
-import { registerAdminAuthRoutes } from './server/adminAuth';
+import { registerAdminAuthRoutes, verifyAdminBearerToken } from './server/adminAuth';
 import { recordMemberNotification } from './server/opacMemberPortal';
 
 dotenv.config();
@@ -103,6 +103,101 @@ registerAdminAuthRoutes(app, {
       // Non-fatal cache sync
     }
   },
+});
+
+const ADMIN_SENSITIVE_CONFIG_KEYS = new Set([
+  'system_users',
+  'staff_groups',
+  'member_fines',
+  'return_cart_logs',
+  'system_admin_full',
+  'acq_procurement_data',
+  'acq_cashflow_data',
+  'member_damage_lost',
+  'copy_metadata',
+  'book_copy_metadata',
+  'library_attendance_logs',
+  'computer_usage_logs',
+]);
+
+function validateGoogleSheetUrl(rawUrl: unknown): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.length > 1024) {
+    return { ok: false, error: 'URL ของ Google Sheet ไม่ถูกต้อง' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'รูปแบบ URL ของ Google Sheet ไม่ถูกต้อง' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'รองรับเฉพาะลิงก์ HTTPS ของ Google Sheets เท่านั้น' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'docs.google.com' && host !== 'spreadsheets.google.com') {
+    return { ok: false, error: 'อนุญาตให้ซิงก์ข้อมูลจากโดเมน Google Sheets เท่านั้น' };
+  }
+  if (!parsed.pathname.startsWith('/spreadsheets/')) {
+    return { ok: false, error: 'พาธของลิงก์ Google Sheets ไม่ถูกต้อง' };
+  }
+  let normalized = parsed.toString();
+  if (!normalized.includes('export?format=csv') && !normalized.includes('output=csv')) {
+    const idMatch = parsed.pathname.match(/\/d\/([a-zA-Z0-9-_]+)/);
+    const gidMatch = normalized.match(/gid=([0-9]+)/);
+    if (idMatch) {
+      const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
+      normalized = `https://docs.google.com/spreadsheets/d/${idMatch[1]}/export?format=csv${gidParam}`;
+    }
+  }
+  return { ok: true, url: normalized };
+}
+
+function isProtectedAdminApiRoute(method: string, reqPath: string): boolean {
+  const m = method.toUpperCase();
+  const p = reqPath.replace(/\/+$/, '');
+  if (p.startsWith('/api/auth/admin/')) return false;
+  if (p === '/api/members' || p.startsWith('/api/members/')) return true;
+  if (p === '/api/fines' || p.startsWith('/api/fines/')) return true;
+  if (p === '/api/reports/circulation-data') return true;
+  if (p === '/api/return-cart' || p === '/api/transaction-types') return true;
+  if (p === '/api/reservations' || p.startsWith('/api/reservations/')) return true;
+  if (p.startsWith('/api/admin/')) return true;
+  if (p === '/api/sheets/sync' && m === 'POST') return true;
+  if (p === '/api/notifications/test-send' && m === 'POST') return true;
+  if (p === '/api/recommended-books' && m === 'POST') return true;
+  if ((p === '/api/authority-control' || p === '/api/authority-control/sync') && m === 'POST') return true;
+  if ((p === '/api/attendance' || p.startsWith('/api/attendance/')) && m !== 'GET') return true;
+  if ((p === '/api/computer-usage' || p.startsWith('/api/computer-usage/')) && m !== 'GET') return true;
+  if (
+    p === '/api/mysql/init-schema' ||
+    p === '/api/mysql/sync-system-admin' ||
+    p === '/api/mysql/sync-projects' ||
+    p === '/api/mysql/catalog/damaged-notes' ||
+    p === '/api/mysql/marc21/sync'
+  ) {
+    return true;
+  }
+  if (p.startsWith('/api/mysql/config/') && m !== 'GET') return true;
+  if (p === '/api/categories' && m === 'POST') return true;
+  if (p === '/api/books' && m !== 'GET') return true;
+  if (p.startsWith('/api/books/') && m !== 'GET') return true;
+  return false;
+}
+
+app.use('/api', (req, res, next) => {
+  const fullPath = `/api${req.path}`;
+  if (isProtectedAdminApiRoute(req.method, fullPath)) {
+    const session = verifyAdminBearerToken(req as any);
+    if (!session) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(401).json({
+        success: false,
+        error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ / ผู้ดูแลระบบก่อนดำเนินการ',
+      });
+    }
+  }
+  return next();
 });
 
 // --- Authoritative World Time (Thailand / Asia/Bangkok UTC+7) ---
@@ -2982,6 +3077,32 @@ app.get('/api/books', async (req, res) => {
       books.sort((a, b) => (a.author || '').localeCompare(b.author || '', 'th'));
     }
 
+    const isAdminRequest = Boolean(verifyAdminBearerToken(req as any));
+    const redactPublicBook = (book: any) => {
+      if (isAdminRequest || !book || typeof book !== 'object') return book;
+      const {
+        borrower_name: _bn,
+        borrower_id: _bi,
+        borrower_grade: _bg,
+        checked_out_by: _cb,
+        ...rest
+      } = book;
+      if (Array.isArray(rest.copies_list)) {
+        rest.copies_list = rest.copies_list.map((c: any) => {
+          if (!c || typeof c !== 'object') return c;
+          const {
+            borrower_name: _cbn,
+            borrower_id: _cbi,
+            borrower_grade: _cbg,
+            checked_out_by: _ccb,
+            ...cRest
+          } = c;
+          return cRest;
+        });
+      }
+      return rest;
+    };
+
     const page = parseInt(req.query.page as string) || 1;
     const limitNum = parseInt(req.query.limit as string) || 0;
     const total = books.length;
@@ -2989,7 +3110,7 @@ app.get('/api/books', async (req, res) => {
 
     if (limitNum > 0) {
       const startIndex = (page - 1) * limitNum;
-      const paginatedBooks = books.slice(startIndex, startIndex + limitNum);
+      const paginatedBooks = books.slice(startIndex, startIndex + limitNum).map(redactPublicBook);
       res.json({
         success: true,
         books: paginatedBooks,
@@ -3000,7 +3121,7 @@ app.get('/api/books', async (req, res) => {
         totalPages: Math.ceil(total / limitNum)
       });
     } else {
-      res.json({ success: true, books, total, totalCopies });
+      res.json({ success: true, books: books.map(redactPublicBook), total, totalCopies });
     }
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -3655,22 +3776,18 @@ app.get('/api/sheets/info', async (req, res) => {
 
 app.post('/api/sheets/sync', async (req, res) => {
   try {
-    let sheetUrl = req.body?.url || DEFAULT_GOOGLE_SHEET_URL;
-    // Auto-normalize edit URL to CSV export format
-    if (sheetUrl.includes('docs.google.com/spreadsheets') && !sheetUrl.includes('export?format=csv')) {
-      const idMatch = sheetUrl.match(/\/d\/([a-zA-Z0-9-_]+)/);
-      const gidMatch = sheetUrl.match(/gid=([0-9]+)/);
-      if (idMatch) {
-        const docId = idMatch[1];
-        const gidParam = gidMatch ? `&gid=${gidMatch[1]}` : '';
-        sheetUrl = `https://docs.google.com/spreadsheets/d/${docId}/export?format=csv${gidParam}`;
-      }
+    const rawSheetUrl = req.body?.url || DEFAULT_GOOGLE_SHEET_URL;
+    const validatedUrl = validateGoogleSheetUrl(rawSheetUrl);
+    if (!validatedUrl.ok) {
+      return res.status(400).json({ success: false, error: validatedUrl.error });
     }
+    const sheetUrl = validatedUrl.url;
 
     console.log(`[GoogleSheetSync] Triggered sync from: ${sheetUrl}`);
 
     const response = await fetch(sheetUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+      redirect: 'follow',
     });
 
     if (!response.ok) {
@@ -4335,12 +4452,24 @@ app.get('/api/books/:id', async (req, res) => {
     }
     const statuses = await fetchServerBiblioStatusesCached();
     const enriched = applyCopyMetadataToBook(book);
+    const isAdminRequest = Boolean(verifyAdminBearerToken(req as any));
+    let safeBook: any = {
+      ...enriched,
+      status: normalizeServerBookStatus(enriched.status, statuses)
+    };
+    if (!isAdminRequest) {
+      const {
+        borrower_name: _bn,
+        borrower_id: _bi,
+        borrower_grade: _bg,
+        checked_out_by: _cb,
+        ...rest
+      } = safeBook;
+      safeBook = rest;
+    }
     res.json({
       success: true,
-      book: {
-        ...enriched,
-        status: normalizeServerBookStatus(enriched.status, statuses)
-      }
+      book: safeBook
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -11912,6 +12041,9 @@ app.get('/api/db/config/:configKey', async (req, res) => {
   if (!isValidConfigKey(configKey)) {
     return res.status(400).json({ success: false, error: 'Invalid config key' });
   }
+  if (ADMIN_SENSITIVE_CONFIG_KEYS.has(configKey) && !verifyAdminBearerToken(req as any)) {
+    return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนอ่านข้อมูลตั้งค่าส่วนนี้' });
+  }
   try {
     const withTimeout = <T,>(promise: Promise<T | null>, ms: number): Promise<T | null> =>
       Promise.race([
@@ -11963,6 +12095,9 @@ app.get('/api/mysql/config/:configKey', async (req, res) => {
   const configKey = String(req.params.configKey || '').trim();
   if (!isValidConfigKey(configKey)) {
     return res.status(400).json({ success: false, error: 'Invalid config key' });
+  }
+  if (ADMIN_SENSITIVE_CONFIG_KEYS.has(configKey) && !verifyAdminBearerToken(req as any)) {
+    return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนอ่านข้อมูลตั้งค่าส่วนนี้' });
   }
   if (!isMySqlConfigured()) {
     return res.json({ success: false, configured: false, value: null });
