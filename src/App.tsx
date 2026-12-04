@@ -43,6 +43,9 @@ import {
   Users,
   Home,
   BarChart3,
+  BookMarked,
+  LogIn,
+  User,
   Sun,
   Moon
 } from 'lucide-react';
@@ -51,6 +54,7 @@ import { BrowserMultiFormatReader } from '@zxing/browser';
 import { supabase } from '../supabaseClient';
 import { Marc21Generator, parseMarcSubfield, formatAccessionNo, extractVolumeFromTitle, getBookCopyGroupKey } from './components/Marc21Generator';
 import { generateThaiCutter } from './utils/thaiCutter';
+import { formatFullCallNumber, extractBookCutter } from './utils/callNumber';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MultiLevelSidebar, MainTabType, SubMenuItem, MEMBER_DETAIL_SUB_IDS, REPORT_FINANCE_SUB_IDS } from './components/MultiLevelSidebar';
 import { PageHeaderBanner, UiLanguage, UiTheme, LoginPortalCategory } from './components/PageHeaderBanner';
@@ -75,6 +79,10 @@ import {
 import { CatalogingModulePanel } from './components/CatalogingModulePanel';
 import { AcquisitionFinancePanel } from './components/acquisition/AcquisitionFinancePanel';
 import { HomePortalView } from './components/HomePortalView';
+import { OpacMemberMyLibrary, type OpacMemberProfile, type OpacMemberSession } from './components/OpacMemberMyLibrary';
+import { OpacMemberProfilePanel } from './components/OpacMemberProfilePanel';
+import { OpacMemberNotificationBell } from './components/OpacMemberNotificationBell';
+import { OpacAnalyticsDashboard } from './components/OpacAnalyticsDashboard';
 import { ReportsModulePanel } from './components/ReportsModulePanel';
 import { AdminAuthGate, AdminAuthSession } from './components/AdminAuthGate';
 import { StaffProfilePanel, type StaffProfileTab } from './components/StaffProfilePanel';
@@ -308,7 +316,44 @@ export default function App() {
   const [routeMode, setRouteMode] = useState<'opac' | 'admin'>(() =>
     resolvePortalRouteMode(typeof window !== 'undefined' ? window.location.pathname : '/')
   );
-  const [publicOpacView, setPublicOpacView] = useState<'home_opac' | 'home_overview'>('home_opac');
+  const [publicOpacView, setPublicOpacView] = useState<
+    'home_opac' | 'home_overview' | 'my_library' | 'opac_analytics' | 'member_profile'
+  >('home_opac');
+  const [opacMemberProfileTab, setOpacMemberProfileTab] = useState<StaffProfileTab>('personal');
+  // Member Bearer token stored strictly in React memory (never localStorage/sessionStorage)
+  const [opacMemberSession, setOpacMemberSession] = useState<OpacMemberSession | null>(null);
+  const handleOpacMemberLogout = React.useCallback(() => {
+    const tokenToRevoke = opacMemberSession?.token;
+    setOpacMemberSession(null);
+    setPublicOpacView((prev) => (prev === 'member_profile' ? 'my_library' : prev));
+    if (tokenToRevoke) {
+      fetch('/api/auth/admin/member-logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenToRevoke}` },
+      }).catch(() => {});
+    }
+  }, [opacMemberSession?.token]);
+  const handleOpenOpacMemberProfile = React.useCallback((tab?: StaffProfileTab) => {
+    setOpacMemberProfileTab(tab || 'personal');
+    setPublicOpacView('member_profile');
+  }, []);
+  const handleOpacMemberProfileUpdated = React.useCallback((updatedMember: OpacMemberProfile) => {
+    setOpacMemberSession((prev) => (prev ? { ...prev, member: updatedMember } : prev));
+  }, []);
+  const [opacNotifRefreshNonce, setOpacNotifRefreshNonce] = useState<number>(0);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event?.data?.type === 'OPEN_MY_LIBRARY_NOTIFICATIONS') {
+        setPublicOpacView('my_library');
+        setOpacNotifRefreshNonce((n) => n + 1);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, []);
   const [adminSession, setAdminSession] = useState<AdminAuthSession | null>(null);
   const [isProfileViewOpen, setIsProfileViewOpen] = useState<boolean>(false);
   const [profileInitialTab, setProfileInitialTab] = useState<StaffProfileTab>('personal');
@@ -4789,6 +4834,32 @@ export default function App() {
         onOpenLoginModal={handleOpenLoginModal}
         onLogout={handleLogout}
         publicOpacMode={isPublicOpacMode}
+        memberProfile={
+          isPublicOpacMode && opacMemberSession
+            ? {
+                mbrid: opacMemberSession.member.mbrid,
+                barcode_nmbr: opacMemberSession.member.barcode_nmbr,
+                fullName: opacMemberSession.member.fullName,
+                classifyDescription: opacMemberSession.member.classifyDescription,
+                email: opacMemberSession.member.email,
+                image_url: opacMemberSession.member.image_url,
+              }
+            : null
+        }
+        onOpenMemberProfile={handleOpenOpacMemberProfile}
+        onMemberLogout={handleOpacMemberLogout}
+        memberNotificationBell={
+          isPublicOpacMode && opacMemberSession ? (
+            <OpacMemberNotificationBell
+              memberToken={opacMemberSession.token}
+              uiLang={uiLang}
+              resolvedAccent={resolvedSystemAccent}
+              refreshNonce={opacNotifRefreshNonce}
+              onOpenMyLibrary={() => setPublicOpacView('my_library')}
+              onUnauthorized={handleOpacMemberLogout}
+            />
+          ) : null
+        }
         onNavigateToAdmin={() => navigateToPath('/admin')}
         onNavigateToPublicOpac={() => navigateToPath('/opac')}
         onNavigateCatalog={() => {
@@ -4848,41 +4919,110 @@ export default function App() {
                   <Home className="h-4 w-4" />
                   <span>{isEn ? 'Library News & Highlights' : 'ข่าวสารและหนังสือแนะนำ'}</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPublicOpacView('opac_analytics')}
+                  className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                    publicOpacView === 'opac_analytics'
+                      ? 'font-bold'
+                      : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  style={
+                    publicOpacView === 'opac_analytics'
+                      ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
+                      : undefined
+                  }
+                >
+                  <BarChart3 className="h-4 w-4" />
+                  <span>{isEn ? 'Analytics' : 'สถิติและแนวโน้ม'}</span>
+                </button>
               </div>
 
-              <button
-                type="button"
-                onClick={handleToggleUiTheme}
-                aria-pressed={isDark}
-                aria-label={isDark ? (isEn ? 'Switch to light mode' : 'สลับเป็นโหมดสว่าง') : (isEn ? 'Switch to dark mode' : 'สลับเป็นโหมดมืด')}
-                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {isDark ? (
-                  <Sun className="w-4 h-4 text-amber-400 shrink-0" />
-                ) : (
-                  <Moon className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
-                )}
-              </button>
+              <div className="flex items-center shrink-0 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setPublicOpacView('my_library')}
+                  className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                    publicOpacView === 'my_library'
+                      ? 'font-bold'
+                      : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  style={
+                    publicOpacView === 'my_library'
+                      ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
+                      : undefined
+                  }
+                >
+                  {opacMemberSession ? (
+                    <>
+                      <BookMarked className="h-4 w-4" />
+                      <span>{isEn ? 'My Library' : 'ห้องสมุดของฉัน'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <LogIn className="h-4 w-4" />
+                      <span>{isEn ? 'Sign In' : 'เข้าสู่ระบบ'}</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </header>
 
           {/* PUBLIC OPAC MAIN CONTAINER */}
           <main className="flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0">
-            <HomePortalView
-              publicOpacMode={true}
-              activeSubItemId={publicOpacView}
-              onSelectSubItemId={(subId) =>
-                setPublicOpacView(subId === 'home_overview' ? 'home_overview' : 'home_opac')
-              }
-              books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
-              categories={categories}
-              biblioStatuses={biblioStatuses}
-              librarySettings={sysLibrarySettings}
-              bannerLogoUrl={sysScreenConfig.bannerImageUrl}
-              resolvedAccent={resolvedSystemAccent}
-              uiLang={uiLang}
-              onOpenBookDetail={(b) => setSelectedBookDetail(b)}
-            />
+            {publicOpacView === 'member_profile' && opacMemberSession ? (
+              <OpacMemberProfilePanel
+                session={opacMemberSession}
+                initialTab={opacMemberProfileTab}
+                libraryNameTh={sysLibrarySettings.libraryNameTh || 'ห้องสมุด IAB IQRA'}
+                resolvedAccent={resolvedSystemAccent}
+                uiLang={uiLang}
+                onProfileUpdated={handleOpacMemberProfileUpdated}
+                onClose={() => setPublicOpacView('my_library')}
+                onUnauthorized={handleOpacMemberLogout}
+              />
+            ) : publicOpacView === 'my_library' ? (
+              <OpacMemberMyLibrary
+                memberSession={opacMemberSession}
+                onLoginSuccess={(session) => setOpacMemberSession(session)}
+                onLogout={handleOpacMemberLogout}
+                books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+                resolvedAccent={resolvedSystemAccent}
+                uiLang={uiLang}
+                onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+                onOpenMemberProfile={handleOpenOpacMemberProfile}
+                onRenewSuccess={() => {
+                  fetchBooks();
+                  setOpacNotifRefreshNonce((n) => n + 1);
+                }}
+              />
+            ) : publicOpacView === 'opac_analytics' ? (
+              <OpacAnalyticsDashboard
+                books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+                resolvedAccent={resolvedSystemAccent}
+                uiLang={uiLang}
+                isDark={isDark}
+                onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+              />
+            ) : (
+              <HomePortalView
+                publicOpacMode={true}
+                activeSubItemId={publicOpacView}
+                onSelectSubItemId={(subId) =>
+                  setPublicOpacView(subId === 'home_overview' ? 'home_overview' : 'home_opac')
+                }
+                books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+                categories={categories}
+                biblioStatuses={biblioStatuses}
+                librarySettings={sysLibrarySettings}
+                bannerLogoUrl={sysScreenConfig.bannerImageUrl}
+                resolvedAccent={resolvedSystemAccent}
+                uiLang={uiLang}
+                onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+              />
+            )}
           </main>
         </>
       ) : (
@@ -7779,7 +7919,7 @@ export default function App() {
                         </div>
                         <div className="col-span-2 sm:col-span-1 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-lg border border-slate-200/70 dark:border-slate-700/80">
                           <span className="text-slate-500 dark:text-slate-400 font-bold block text-[11px]">เลขเรียกหนังสือ (Call Number)</span>
-                          <span className="text-slate-900 dark:text-slate-100 font-mono font-bold text-sm">{selectedBookDetail.call_number}</span>
+                          <span className="text-slate-900 dark:text-slate-100 font-mono font-bold text-sm">{formatFullCallNumber(selectedBookDetail) || selectedBookDetail.call_number || '-'}</span>
                         </div>
                         <div>
                           <span className="text-slate-400 font-semibold block">ผู้แต่งหลัก</span>
@@ -7810,7 +7950,7 @@ export default function App() {
                         <div>
                           <span className="text-slate-400 font-semibold block">เลขคัตเตอร์ (082 $b)</span>
                           <span className="text-slate-800 dark:text-slate-100 font-mono font-bold">
-                            {selectedBookDetail.call_sub || (selectedBookDetail.call_number && selectedBookDetail.call_number.split(' ').length > 1 ? selectedBookDetail.call_number.split(' ').slice(1).join(' ') : generateThaiCutter(selectedBookDetail.author || '', selectedBookDetail.title || ''))}
+                            {extractBookCutter(selectedBookDetail) || '-'}
                           </span>
                         </div>
                         {selectedBookDetail.writer && selectedBookDetail.writer !== selectedBookDetail.author && (
@@ -7889,7 +8029,14 @@ export default function App() {
 
                     const rawAcc = activeCopy.accession_no || selectedBookDetail.accession_no || selectedBookDetail.barcode || selectedBookDetail.id;
                     const displayAccNo = formatAccessionNo(rawAcc);
-                    const callNumber = activeCopy.call_number || selectedBookDetail.call_number || `${selectedBookDetail.ddc || ''} ${selectedBookDetail.call_sub || ''}`.trim() || '-';
+                    const callNumber =
+                      formatFullCallNumber(
+                        { ...selectedBookDetail, call_number: activeCopy.call_number || selectedBookDetail.call_number },
+                        copyNumber
+                      ) ||
+                      activeCopy.call_number ||
+                      selectedBookDetail.call_number ||
+                      '-';
                     const displayYear = selectedBookDetail.publication_year || '-';
                     const detectedVol = extractVolumeFromTitle(
                       selectedBookDetail.title,

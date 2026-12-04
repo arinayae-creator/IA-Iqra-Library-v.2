@@ -9,6 +9,16 @@ import {
   ALL_CANONICAL_MENU_LABELS,
   normalizeMenuPermissions,
 } from '../src/utils/menuPermissions';
+import { handleOpacMemberAndAnalyticsAction } from './opacMemberPortal';
+
+export type BookRenewedHook = (payload: {
+  bookId: string;
+  dueDate: string;
+  renewalCount: number;
+  updatedAt: string;
+}) => void;
+
+let registeredOnBookRenewed: BookRenewedHook | undefined;
 
 export type StaffRole = 'admin' | 'librarian';
 
@@ -510,7 +520,7 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(normalized + pad, 'base64').toString('utf8');
 }
 
-function signToken(payload: AdminSessionPayload): string {
+function signRawPayload(payload: Record<string, any>): string {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const body = base64UrlEncode(JSON.stringify(payload));
   const data = `${header}.${body}`;
@@ -519,6 +529,29 @@ function signToken(payload: AdminSessionPayload): string {
     .update(data)
     .digest();
   return `${data}.${base64UrlEncode(sig)}`;
+}
+
+function verifyRawBearerPayload(req: AuthHttpRequest | Request): Record<string, any> | null {
+  const token = extractBearerToken(req);
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [header, body, sig] = parts;
+  const data = `${header}.${body}`;
+  const expectedSig = base64UrlEncode(
+    crypto.createHmac('sha256', getCurrentSigningSecret()).update(data).digest()
+  );
+  if (!timingSafeStringEqual(sig, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(base64UrlDecode(body));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function signToken(payload: AdminSessionPayload): string {
+  return signRawPayload(payload);
 }
 
 export function verifyTokenString(token: string): AdminSessionPayload | null {
@@ -1428,7 +1461,36 @@ export async function handleAdminAuthAction(
         [pKey]: { ...existingExtra, editHistory: nextEditHistory },
       });
 
-      return res.json({ success: true, editHistory: nextEditHistory });
+      const lastPasswordResetLabel = new Date(nowIso).toLocaleDateString('th-TH');
+      try {
+        const usersMeta = await supabaseGetConfigWithMeta('system_users');
+        if (Array.isArray(usersMeta?.value)) {
+          const nextUsers = (usersMeta.value as any[]).map((u: any) => {
+            if (
+              String(u?.username || '').trim().toLowerCase() === matchedStaff.username.toLowerCase() ||
+              Number(u?.userid) === matchedStaff.userid
+            ) {
+              const { password: _pwd, pwd: _rawPwd, ...rest } = u || {};
+              return {
+                ...rest,
+                lastPasswordReset: lastPasswordResetLabel,
+                passwordUpdatedAt: nowIso,
+              };
+            }
+            return u;
+          });
+          await supabaseSaveConfigAndSync('system_users', nextUsers);
+        }
+      } catch {
+        // Non-fatal mirror sync
+      }
+
+      return res.json({
+        success: true,
+        editHistory: nextEditHistory,
+        passwordUpdatedAt: nowIso,
+        lastPasswordReset: lastPasswordResetLabel,
+      });
     } catch {
       return res.status(500).json({
         success: false,
@@ -1448,19 +1510,41 @@ export async function handleAdminAuthAction(
         loadStaffDirectoryFromDb(),
         loadStaffProfilesStore(),
       ]);
-      const safeMap: Record<string, { avatarUrl?: string; address?: string }> = {};
+      const safeMap: Record<
+        string,
+        { avatarUrl?: string; address?: string; lastPasswordReset?: string; passwordUpdatedAt?: string }
+      > = {};
+      const getLatestPwdAt = (hist?: StaffProfileHistoryEntry[]): string => {
+        if (!Array.isArray(hist)) return '';
+        const found = hist.find((h) => String(h?.action || '').includes('รหัสผ่าน'));
+        return found?.at ? String(found.at) : '';
+      };
       for (const [k, v] of Object.entries(profilesStore)) {
+        const pwdAt = getLatestPwdAt(v?.editHistory);
         safeMap[k] = {
           avatarUrl: v?.avatarUrl || '',
           address: v?.address || '',
+          ...(pwdAt
+            ? {
+                passwordUpdatedAt: pwdAt,
+                lastPasswordReset: new Date(pwdAt).toLocaleDateString('th-TH'),
+              }
+            : {}),
         };
       }
       for (const s of directory.staff) {
         const key = getProfileKey(s.username);
         const existing = safeMap[key] || {};
+        const pwdAt = getLatestPwdAt(s.editHistory) || existing.passwordUpdatedAt || '';
         safeMap[key] = {
           avatarUrl: s.avatarUrl || existing.avatarUrl || '',
           address: s.address || existing.address || '',
+          ...(pwdAt
+            ? {
+                passwordUpdatedAt: pwdAt,
+                lastPasswordReset: new Date(pwdAt).toLocaleDateString('th-TH'),
+              }
+            : {}),
         };
       }
       return res.json({ success: true, profiles: safeMap });
@@ -1497,10 +1581,11 @@ export async function handleAdminAuthAction(
     }
 
     try {
+      const nowIso = new Date().toISOString();
       const hashedPwd = hashPasswordScryptString(newPassword);
       let query = supabase
         .from('staff')
-        .update({ pwd: hashedPwd, last_change_dt: new Date().toISOString() });
+        .update({ pwd: hashedPwd, last_change_dt: nowIso });
 
       if (userid > 0) {
         query = query.eq('userid', userid);
@@ -1520,7 +1605,36 @@ export async function handleAdminAuthAction(
         });
       }
 
-      return res.json({ success: true });
+      const lastPasswordResetLabel = new Date(nowIso).toLocaleDateString('th-TH');
+      try {
+        const usersMeta = await supabaseGetConfigWithMeta('system_users');
+        if (Array.isArray(usersMeta?.value)) {
+          const nextUsers = (usersMeta.value as any[]).map((u: any) => {
+            const matchById = userid > 0 && Number(u?.userid) === userid;
+            const matchByName =
+              Boolean(username) &&
+              String(u?.username || '').trim().toLowerCase() === username.toLowerCase();
+            if (matchById || matchByName) {
+              const { password: _pwd, pwd: _rawPwd, ...rest } = u || {};
+              return {
+                ...rest,
+                lastPasswordReset: lastPasswordResetLabel,
+                passwordUpdatedAt: nowIso,
+              };
+            }
+            return u;
+          });
+          await supabaseSaveConfigAndSync('system_users', nextUsers);
+        }
+      } catch {
+        // Non-fatal mirror sync
+      }
+
+      return res.json({
+        success: true,
+        passwordUpdatedAt: nowIso,
+        lastPasswordReset: lastPasswordResetLabel,
+      });
     } catch {
       return res.status(500).json({
         success: false,
@@ -1537,10 +1651,29 @@ export async function handleAdminAuthAction(
     return res.json({ success: true });
   }
 
+  // Front-end OPAC Member Portal & Public Scan/Search Analytics actions
+  const handledByOpacPortal = await handleOpacMemberAndAnalyticsAction(cleanAction, req, res, {
+    supabase,
+    signPayload: signRawPayload,
+    verifyRawBearer: verifyRawBearerPayload,
+    timingSafeStringEqual,
+    revokedTokenIds,
+    onBookRenewed: registeredOnBookRenewed,
+  });
+  if (handledByOpacPortal) {
+    return;
+  }
+
   return res.status(404).json({ success: false, error: 'Auth endpoint not found' });
 }
 
-export function registerAdminAuthRoutes(app: Express): void {
+export function registerAdminAuthRoutes(
+  app: Express,
+  options?: { onBookRenewed?: BookRenewedHook }
+): void {
+  if (options?.onBookRenewed) {
+    registeredOnBookRenewed = options.onBookRenewed;
+  }
   ensureSessionSigningSecret().catch(() => {});
   app.all('/api/auth/admin/:action', (req: Request, res: Response) => {
     handleAdminAuthAction(req.params.action, req, res);

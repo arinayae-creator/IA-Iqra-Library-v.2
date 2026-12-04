@@ -142,7 +142,7 @@ export interface SystemScreenConfig {
   footerText: string;
 }
 
-export type NotificationChannelType = 'line' | 'email';
+export type NotificationChannelType = 'line' | 'email' | 'web_push';
 
 export interface NotificationTemplate {
   id: string;
@@ -324,7 +324,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     title: 'แจ้งเตือนก่อนครบกำหนดคืนหนังสือ',
     description: 'ส่งข้อความแจ้งเตือนสมาชิกล่วงหน้าก่อนถึงวันกำหนดคืนหนังสือ เพื่อป้องกันการค้างส่งและค่าปรับ',
     enabled: true,
-    channels: ['line', 'email'],
+    channels: ['line', 'email', 'web_push'],
     triggerTimingLabel: 'ก่อนถึงกำหนดคืน 1 วัน',
     daysOffset: -1,
     sendTime: '08:30',
@@ -340,7 +340,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     title: 'แจ้งเตือนหนังสือเกินกำหนดคืน (Overdue)',
     description: 'แจ้งเตือนสมาชิกเมื่อเลยกำหนดส่งคืนหนังสือ พร้อมแจ้งจำนวนวันเกินกำหนดและยอดค่าปรับสะสม',
     enabled: true,
-    channels: ['line', 'email'],
+    channels: ['line', 'email', 'web_push'],
     triggerTimingLabel: 'หลังเลยกำหนดคืน 1 วัน',
     daysOffset: 1,
     sendTime: '09:00',
@@ -356,7 +356,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     title: 'ยืนยันการยืมทรัพยากรสารสนเทศสำเร็จ',
     description: 'ส่งใบสรุปรายการยืมและวันกำหนดส่งคืนทันทีเมื่อทำรายการยืมเสร็จสิ้น',
     enabled: true,
-    channels: ['line'],
+    channels: ['line', 'web_push'],
     triggerTimingLabel: 'ทันทีหลังทำรายการยืม',
     daysOffset: 0,
     sendTime: '08:00',
@@ -372,7 +372,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     title: 'ยืนยันการรับคืนหนังสือเรียบร้อย',
     description: 'ส่งข้อความยืนยันเมื่อบรรณารักษ์สแกนรับคืนทรัพยากรเข้าสู่ระบบ',
     enabled: true,
-    channels: ['line'],
+    channels: ['line', 'web_push'],
     triggerTimingLabel: 'ทันทีหลังสแกนรับคืน',
     daysOffset: 0,
     sendTime: '08:00',
@@ -388,7 +388,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     title: 'แจ้งหนังสือที่จองพร้อมให้บริการแล้ว',
     description: 'แจ้งเตือนสมาชิกที่จองหนังสือไว้ให้มารับทรัพยากรภายในจำนวนวันที่กำหนด',
     enabled: true,
-    channels: ['line', 'email'],
+    channels: ['line', 'email', 'web_push'],
     triggerTimingLabel: 'ทันทีเมื่อหนังสือจองถูกนำคืน',
     daysOffset: 0,
     sendTime: '08:30',
@@ -404,7 +404,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     title: 'แจ้งเตือนบัตรสมาชิกใกล้หมดอายุ',
     description: 'แจ้งเตือนสมาชิกล่วงหน้าก่อนวันหมดอายุบัตรเพื่อติดต่อต่ออายุสมาชิก',
     enabled: false,
-    channels: ['email'],
+    channels: ['email', 'web_push'],
     triggerTimingLabel: 'ก่อนบัตรหมดอายุ 7 วัน',
     daysOffset: -7,
     sendTime: '09:00',
@@ -420,7 +420,7 @@ export const DEFAULT_NOTIFICATION_TEMPLATES: NotificationTemplate[] = [
     title: 'แจ้งเตือนยอดค้างชำระค่าปรับ / ชดใช้หนังสือชำรุด-สูญหาย',
     description: 'แจ้งสรุปยอดค่าปรับค้างชำระหรือค่าชดใช้หนังสือชำรุด/สูญหายให้สมาชิกทราบ',
     enabled: true,
-    channels: ['line', 'email'],
+    channels: ['line', 'email', 'web_push'],
     triggerTimingLabel: 'ส่งตามรอบหรือเมื่อมีการแจ้งชำรุด/หาย',
     daysOffset: 0,
     sendTime: '10:00',

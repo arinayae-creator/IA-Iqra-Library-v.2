@@ -2,6 +2,30 @@
   "version": 2,
   "rewrites": [
     {
+      "source": "/api/members",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/members"
+    },
+    {
+      "source": "/api/members/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/members/:path*"
+    },
+    {
+      "source": "/api/return-cart",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/return-cart"
+    },
+    {
+      "source": "/api/transaction-types",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/transaction-types"
+    },
+    {
+      "source": "/api/reservations",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/reservations"
+    },
+    {
+      "source": "/api/reservations/:id",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/reservations/:id"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }

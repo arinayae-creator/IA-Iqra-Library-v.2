@@ -31,6 +31,7 @@ interface NotificationManagerViewProps {
   activeSubItemId?: string;
   libraryName?: string;
   opacUrl?: string;
+  adminAuthToken?: string;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -38,6 +39,7 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
   activeSubItemId = 'notif_templates',
   libraryName,
   opacUrl,
+  adminAuthToken,
   onNotify
 }) => {
   const [config, setConfig] = useState<NotificationSettingsConfig>(() => {
@@ -66,6 +68,9 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
   const [showToken, setShowToken] = useState(false);
   const [isTestingSend, setIsTestingSend] = useState(false);
   const [testEmailTarget, setTestEmailTarget] = useState('library@iabs.ac.th');
+  const [opacTargetMode, setOpacTargetMode] = useState<'all' | 'member'>('all');
+  const [opacMemberTarget, setOpacMemberTarget] = useState('');
+  const [isSendingOpac, setIsSendingOpac] = useState(false);
   const [testResultLog, setTestResultLog] = useState<{
     ok: boolean;
     channel: string;
@@ -185,7 +190,7 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
       title: 'ต้นแบบข้อความแจ้งเตือนใหม่',
       description: 'กำหนดข้อความแจ้งเตือนเพิ่มเติมสำหรับสมาชิกห้องสมุด',
       enabled: true,
-      channels: ['line', 'email'],
+      channels: ['line', 'email', 'web_push'],
       triggerTimingLabel: 'กำหนดส่งตามรอบอัตโนมัติ',
       daysOffset: 0,
       sendTime: '08:30',
@@ -334,6 +339,106 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
       });
     } finally {
       setIsTestingSend(false);
+    }
+  };
+
+  const mapTemplateEventToOpacType = (eventKey: NotificationTemplate['eventKey']): {
+    type: string;
+    severity: 'info' | 'success' | 'warning' | 'urgent';
+  } => {
+    switch (eventKey) {
+      case 'return_reminder':
+        return { type: 'due_soon', severity: 'warning' };
+      case 'overdue_notice':
+        return { type: 'overdue', severity: 'urgent' };
+      case 'checkout_receipt':
+        return { type: 'checkout', severity: 'info' };
+      case 'return_confirmation':
+        return { type: 'return', severity: 'success' };
+      case 'reservation_ready':
+        return { type: 'pickup_ready', severity: 'success' };
+      case 'membership_expiry':
+        return { type: 'membership_expiry', severity: 'warning' };
+      case 'fine_notice':
+        return { type: 'fine_notice', severity: 'warning' };
+      default:
+        return { type: 'admin_broadcast', severity: 'info' };
+    }
+  };
+
+  const handleSendToOpacBell = async () => {
+    if (!selectedTemplate || isSendingOpac) return;
+    if (!adminAuthToken) {
+      onNotify('กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนส่งแจ้งเตือนไปยังหน้า OPAC', true);
+      return;
+    }
+    if (opacTargetMode === 'member' && !opacMemberTarget.trim()) {
+      onNotify('กรุณาระบุรหัสสมาชิกหรือบาร์โค้ดผู้รับ', true);
+      return;
+    }
+
+    setIsSendingOpac(true);
+    setTestResultLog(null);
+    const renderedMsg = interpolateNotificationTemplate(
+      selectedTemplate.lineMessage || selectedTemplate.emailBody,
+      libraryName,
+      opacUrl
+    )
+      .replace(/\s*\n\s*/g, ' · ')
+      .trim();
+    const mapped = mapTemplateEventToOpacType(selectedTemplate.eventKey);
+
+    try {
+      const resp = await fetch('/api/auth/admin/member-notifications-broadcast', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminAuthToken}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          targetMode: opacTargetMode,
+          memberIdentifier: opacTargetMode === 'member' ? opacMemberTarget.trim() : '',
+          type: mapped.type,
+          severity: mapped.severity,
+          title: selectedTemplate.title,
+          message: renderedMsg,
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      const ok = Boolean(resp.ok && json.success);
+      const resultMsg =
+        json.message ||
+        json.error ||
+        (ok ? 'ส่งแจ้งเตือนไปยังกระดิ่ง OPAC เรียบร้อยแล้ว' : 'ไม่สามารถส่งแจ้งเตือนไปยังหน้า OPAC ได้');
+
+      setTestResultLog({
+        ok,
+        channel: 'OPAC Bell / Web Push',
+        message: resultMsg,
+        rendered: renderedMsg,
+        timestamp: new Date().toLocaleTimeString('th-TH'),
+      });
+      if (ok) {
+        recordNotificationDelivery({
+          templateId: selectedTemplate.id,
+          templateTitle: selectedTemplate.title,
+          channel: 'LINE',
+          recipientName:
+            opacTargetMode === 'all'
+              ? 'สมาชิก OPAC ทุกคน (กระดิ่งแจ้งเตือน)'
+              : json.recipientName || opacMemberTarget.trim(),
+          recipientContact:
+            opacTargetMode === 'all' ? 'OPAC Notification Bell' : `OPAC #${opacMemberTarget.trim()}`,
+          status: 'ส่งสำเร็จ (Live)',
+          mode: 'live',
+        });
+      }
+      onNotify(resultMsg, !ok);
+    } catch {
+      onNotify('เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์ขณะส่งแจ้งเตือน OPAC', true);
+    } finally {
+      setIsSendingOpac(false);
     }
   };
 
@@ -626,7 +731,9 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
                     <span>·</span>
                     <span>
                       {tpl.channels.length > 0
-                        ? tpl.channels.map(c => (c === 'line' ? 'LINE' : 'อีเมล')).join(' + ')
+                        ? tpl.channels
+                            .map(c => (c === 'line' ? 'LINE' : c === 'web_push' ? 'OPAC Bell' : 'อีเมล'))
+                            .join(' + ')
                         : 'ยังไม่เลือกช่องทาง'}
                     </span>
                   </div>
@@ -692,7 +799,7 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80">
                   <div className="space-y-1.5">
                     <span className="font-bold text-slate-700 dark:text-slate-200 block">ช่องทางที่ใช้ส่งสำหรับเหตุการณ์นี้</span>
-                    <div className="flex items-center gap-4 pt-1">
+                    <div className="flex flex-wrap items-center gap-3.5 pt-1">
                       <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-slate-800 dark:text-slate-100">
                         <input
                           type="checkbox"
@@ -700,7 +807,7 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
                           onChange={() => toggleTemplateChannel(selectedTemplate, 'line')}
                           className="w-4 h-4 accent-emerald-600 cursor-pointer"
                         />
-                        <span>ส่งผ่าน LINE</span>
+                        <span>LINE</span>
                       </label>
                       <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-slate-800 dark:text-slate-100">
                         <input
@@ -709,7 +816,16 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
                           onChange={() => toggleTemplateChannel(selectedTemplate, 'email')}
                           className="w-4 h-4 accent-indigo-600 cursor-pointer"
                         />
-                        <span>ส่งผ่านอีเมล</span>
+                        <span>อีเมล</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-slate-800 dark:text-slate-100">
+                        <input
+                          type="checkbox"
+                          checked={selectedTemplate.channels.includes('web_push')}
+                          onChange={() => toggleTemplateChannel(selectedTemplate, 'web_push')}
+                          className="w-4 h-4 accent-amber-600 cursor-pointer"
+                        />
+                        <span>กระดิ่ง OPAC / Web Push</span>
                       </label>
                     </div>
                   </div>
@@ -924,6 +1040,46 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
                   </div>
                 </div>
               )}
+
+              {/* Direct Send to OPAC Notification Bell & Web Push */}
+              <div className="p-4 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/70 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <h5 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                    ส่งแจ้งเตือนเข้ากระดิ่งแจ้งเตือนหน้า OPAC & Web Push (ส่งถึงสมาชิกทันที)
+                  </h5>
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <select
+                      value={opacTargetMode}
+                      onChange={e => setOpacTargetMode(e.target.value === 'member' ? 'member' : 'all')}
+                      className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-100"
+                    >
+                      <option value="all">สมาชิก OPAC ทุกคน (ประกาศทั้งหมด)</option>
+                      <option value="member">ส่งเฉพาะรหัสสมาชิก</option>
+                    </select>
+                    {opacTargetMode === 'member' && (
+                      <input
+                        type="text"
+                        value={opacMemberTarget}
+                        onChange={e => setOpacMemberTarget(e.target.value)}
+                        placeholder="รหัสสมาชิก / บาร์โค้ด เช่น 691377"
+                        className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-mono text-xs text-slate-800 dark:text-slate-100 w-56"
+                      />
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSendingOpac}
+                    onClick={handleSendToOpacBell}
+                    className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Bell className="w-3.5 h-3.5" />
+                    <span>{isSendingOpac ? 'กำลังส่งแจ้งเตือน...' : 'ส่งเข้ากระดิ่ง OPAC / Web Push'}</span>
+                  </button>
+                </div>
+              </div>
 
               {/* Test Send Bar */}
               <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800">

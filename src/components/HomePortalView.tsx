@@ -41,6 +41,7 @@ import {
   formatThailandClock,
   useThailandClock
 } from '../utils/thailandTime';
+import { formatFullCallNumber } from '../utils/callNumber';
 
 export interface AttendanceLogEntry {
   id: string;
@@ -648,13 +649,21 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
         if (opacScope === 'author') return String(b.author || '').toLowerCase().includes(q) || String(b.co_authors || '').toLowerCase().includes(q);
         if (opacScope === 'subject') return String(b.subject || '').toLowerCase().includes(q);
         if (opacScope === 'isbn') return String(b.isbn || '').toLowerCase().includes(q);
-        if (opacScope === 'call_number') return String(b.call_number || '').toLowerCase().includes(q) || String(b.ddc || '').toLowerCase().includes(q);
+        if (opacScope === 'call_number') {
+          const fullCall = formatFullCallNumber(b).toLowerCase();
+          return (
+            String(b.call_number || '').toLowerCase().includes(q) ||
+            fullCall.includes(q) ||
+            String(b.ddc || '').toLowerCase().includes(q)
+          );
+        }
         return (
           String(b.title || '').toLowerCase().includes(q) ||
           String(b.author || '').toLowerCase().includes(q) ||
           String(b.subject || '').toLowerCase().includes(q) ||
           String(b.isbn || '').toLowerCase().includes(q) ||
           String(b.call_number || '').toLowerCase().includes(q) ||
+          formatFullCallNumber(b).toLowerCase().includes(q) ||
           String(b.accession_no || '').toLowerCase().includes(q) ||
           String(b.barcode || '').toLowerCase().includes(q)
         );
@@ -1404,7 +1413,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
                         />
                       ) : (
                         <div className="w-full h-full bg-gradient-to-br from-slate-700 to-slate-900 text-white p-2 flex flex-col justify-between">
-                          <span className="text-[10px] font-mono text-amber-300">{book.call_number || '000'}</span>
+                          <span className="text-[10px] font-mono text-amber-300">{formatFullCallNumber(book) || book.call_number || '000'}</span>
                           <span className="text-[11px] font-bold line-clamp-3 leading-tight">{book.title}</span>
                         </div>
                       )}
@@ -1420,7 +1429,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
                         ผู้แต่ง: {book.author || '-'}
                       </p>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
-                        <span>เลขเรียก: {book.call_number || '-'}</span>
+                        <span>เลขเรียก: {formatFullCallNumber(book) || book.call_number || '-'}</span>
                         <span aria-hidden="true">·</span>
                         <span>ทะเบียน: {book.accession_no || book.barcode || '-'}</span>
                         <span aria-hidden="true">·</span>
@@ -1731,7 +1740,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
                       />
                     ) : (
                       <div className="w-full h-full bg-gradient-to-br from-slate-800 to-slate-950 text-white p-3 flex flex-col justify-between">
-                        <span className="text-[10px] font-mono text-amber-300">{book.call_number || '000'}</span>
+                        <span className="text-[10px] font-mono text-amber-300">{formatFullCallNumber(book) || book.call_number || '000'}</span>
                         <span className="text-xs font-bold line-clamp-3">{book.title}</span>
                       </div>
                     )}

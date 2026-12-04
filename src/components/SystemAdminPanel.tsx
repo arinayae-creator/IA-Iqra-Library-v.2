@@ -663,7 +663,10 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   });
 
   const [staffProfilesMap, setStaffProfilesMap] = useState<
-    Record<string, { avatarUrl?: string; address?: string }>
+    Record<
+      string,
+      { avatarUrl?: string; address?: string; lastPasswordReset?: string; passwordUpdatedAt?: string }
+    >
   >({});
 
   useEffect(() => {
@@ -687,8 +690,11 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       setStaffProfilesMap(prev => ({
         ...prev,
         [unameLower]: {
-          avatarUrl: detail.avatarUrl || '',
-          address: detail.address || ''
+          ...prev[unameLower],
+          avatarUrl: detail.avatarUrl !== undefined ? detail.avatarUrl : prev[unameLower]?.avatarUrl || '',
+          address: detail.address !== undefined ? detail.address : prev[unameLower]?.address || '',
+          ...(detail.lastPasswordReset ? { lastPasswordReset: detail.lastPasswordReset } : {}),
+          ...(detail.passwordUpdatedAt ? { passwordUpdatedAt: detail.passwordUpdatedAt } : {})
         }
       }));
       setSystemUsers((prev: any[]) =>
@@ -698,7 +704,9 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                 ...u,
                 fullName: detail.fullName || u.fullName,
                 email: detail.email !== undefined ? detail.email : u.email,
-                phone: detail.phone !== undefined ? detail.phone : u.phone
+                phone: detail.phone !== undefined ? detail.phone : u.phone,
+                ...(detail.lastPasswordReset ? { lastPasswordReset: detail.lastPasswordReset } : {}),
+                ...(detail.passwordUpdatedAt ? { passwordUpdatedAt: detail.passwordUpdatedAt } : {})
               }
             : u
         )
@@ -2488,6 +2496,9 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       return;
     }
 
+    let resetDateLabel = new Date().toLocaleDateString('th-TH');
+    let resetIso = new Date().toISOString();
+
     if (adminAuthToken) {
       try {
         const res = await fetch('/api/auth/admin/staff-password', {
@@ -2507,18 +2518,31 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
           triggerToast(data?.error || 'ไม่สามารถอัปเดตรหัสผ่านที่เข้ารหัสได้', true);
           return;
         }
+        if (data.lastPasswordReset) resetDateLabel = data.lastPasswordReset;
+        if (data.passwordUpdatedAt) resetIso = data.passwordUpdatedAt;
       } catch {
         triggerToast('เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์เพื่อรีเซ็ตรหัสผ่าน', true);
         return;
       }
     }
 
+    const unameLower = String(passwordModalUser.username || '').trim().toLowerCase();
+    setStaffProfilesMap(prev => ({
+      ...prev,
+      [unameLower]: {
+        ...prev[unameLower],
+        lastPasswordReset: resetDateLabel,
+        passwordUpdatedAt: resetIso
+      }
+    }));
+
     const nextUsers = systemUsers.map((u: any) => {
       if (u.id !== passwordModalUser.id) return u;
       const { password: _omittedPwd, ...rest } = u;
       return {
         ...rest,
-        lastPasswordReset: new Date().toLocaleDateString('th-TH')
+        lastPasswordReset: resetDateLabel,
+        passwordUpdatedAt: resetIso
       };
     });
     setSystemUsers(nextUsers);
@@ -3596,7 +3620,14 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                       </td>
                       <td className="py-3.5 px-4 text-slate-700 dark:text-slate-200">{u.groupName}</td>
                       <td className="py-3.5 px-4 text-slate-600 dark:text-slate-300">{u.branch}</td>
-                      <td className="py-3.5 px-4 font-mono text-slate-500 dark:text-slate-400 tabular-nums">{u.lastLogin}</td>
+                      <td className="py-3.5 px-4 font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                        <div>{u.lastLogin}</div>
+                        {(profileExtra?.lastPasswordReset || u.lastPasswordReset) && (
+                          <div className="text-[10px] font-sans font-semibold text-emerald-700 dark:text-emerald-300 mt-0.5">
+                            เปลี่ยนรหัสผ่านล่าสุด: {profileExtra?.lastPasswordReset || u.lastPasswordReset}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-3.5 px-4">
                         <button
                           type="button"
@@ -4764,12 +4795,13 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         />
       )}
 
-      {/* SUB-TAB 16: จัดการแจ้งเตือน (LINE / Email Templates) */}
+      {/* SUB-TAB 16: จัดการแจ้งเตือน (LINE / Email / OPAC Web Push Templates) */}
       {activeSubTab === 'notifications' && (
         <NotificationManagerView
           activeSubItemId={activeSubItemId}
           libraryName={librarySettings.libraryNameTh}
           opacUrl={librarySettings.opacUrl}
+          adminAuthToken={adminAuthToken}
           onNotify={(msg, isErr) => triggerToast(msg, isErr)}
         />
       )}

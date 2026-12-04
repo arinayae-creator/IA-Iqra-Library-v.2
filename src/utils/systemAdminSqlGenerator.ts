@@ -3654,6 +3654,22 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
               minute: '2-digit'
             })
           : '-';
+        let editHist: any[] = [];
+        if (Array.isArray(row.edit_history)) {
+          editHist = row.edit_history;
+        } else if (typeof row.edit_history === 'string' && row.edit_history.trim()) {
+          try {
+            const parsed = JSON.parse(row.edit_history);
+            if (Array.isArray(parsed)) editHist = parsed;
+          } catch {}
+        }
+        const latestPwdEntry = editHist.find((h: any) =>
+          String(h?.action || '').includes('รหัสผ่าน')
+        );
+        const passwordUpdatedAt = latestPwdEntry?.at ? String(latestPwdEntry.at) : '';
+        const lastPasswordReset = passwordUpdatedAt
+          ? new Date(passwordUpdatedAt).toLocaleDateString('th-TH')
+          : '';
         return {
           id: `usr_${uid}`,
           userid: uid,
@@ -3669,6 +3685,7 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
           groupName: String(row.group_name || grpNameMap.get(Number(row.grp_id || 1)) || '').trim(),
           branch: String(row.branch || 'ทุกสาขา').trim(),
           lastLogin: lastDt,
+          ...(lastPasswordReset ? { lastPasswordReset, passwordUpdatedAt } : {}),
           status: row.suspended_flg === 'Y' ? 'ระงับชั่วคราว' : 'ใช้งานปกติ',
           create_dt: row.create_dt
         };

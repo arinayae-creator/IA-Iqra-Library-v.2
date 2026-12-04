@@ -1,0 +1,947 @@
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import {
+  Bell,
+  BellRing,
+  BellOff,
+  CheckCheck,
+  Clock,
+  AlertTriangle,
+  ShieldAlert,
+  RotateCw,
+  AlertCircle,
+  BookOpen,
+  BookmarkCheck,
+  BookmarkX,
+  CheckCircle2,
+  PackageCheck,
+  RefreshCw,
+  Send,
+  X,
+  Trash2,
+  Megaphone,
+  CreditCard,
+  Wallet,
+} from 'lucide-react';
+
+export type MemberNotificationType =
+  | 'due_soon'
+  | 'overdue'
+  | 'overdue_14'
+  | 'renewed'
+  | 'renewal_limit_3'
+  | 'checkout'
+  | 'reserve'
+  | 'cancel_reserve'
+  | 'return'
+  | 'pickup_ready'
+  | 'membership_expiry'
+  | 'fine_notice'
+  | 'admin_broadcast';
+
+export interface MemberNotificationItem {
+  id: string;
+  type: MemberNotificationType;
+  severity: 'info' | 'success' | 'warning' | 'urgent';
+  title: string;
+  message: string;
+  bookId?: string;
+  bookTitle?: string;
+  createdAt: string;
+  read: boolean;
+}
+
+interface OpacMemberNotificationBellProps {
+  memberToken: string;
+  uiLang?: 'th' | 'en';
+  resolvedAccent?: string;
+  refreshNonce?: number;
+  onOpenMyLibrary?: () => void;
+  onUnauthorized?: () => void;
+}
+
+const PUSH_PREF_STORAGE_KEY = 'opac_member_webpush_enabled_v1';
+const PUSH_SEEN_IDS_STORAGE_KEY = 'opac_member_webpush_seen_ids_v1';
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function readSeenPushIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(PUSH_SEEN_IDS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveSeenPushIds(ids: Set<string>) {
+  try {
+    localStorage.setItem(PUSH_SEEN_IDS_STORAGE_KEY, JSON.stringify(Array.from(ids).slice(-200)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatRelativeOrThaiDate(iso?: string, isEn?: boolean): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso.slice(0, 16);
+  const diffMs = Date.now() - dt.getTime();
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return isEn ? 'Just now' : 'เมื่อสักครู่';
+  if (diffMin < 60) return isEn ? `${diffMin}m ago` : `${diffMin} นาทีที่แล้ว`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return isEn ? `${diffHr}h ago` : `${diffHr} ชม. ที่แล้ว`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return isEn ? `${diffDay}d ago` : `${diffDay} วันที่แล้ว`;
+  try {
+    return dt.toLocaleDateString(isEn ? 'en-GB' : 'th-TH', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+function getNotificationMeta(type: MemberNotificationType): {
+  Icon: React.ComponentType<{ className?: string }>;
+  iconBg: string;
+  iconColor: string;
+  category: 'due' | 'loan' | 'reserve';
+} {
+  switch (type) {
+    case 'overdue_14':
+      return {
+        Icon: ShieldAlert,
+        iconBg: 'bg-red-100 dark:bg-red-950/60',
+        iconColor: 'text-red-600 dark:text-red-400',
+        category: 'due',
+      };
+    case 'overdue':
+      return {
+        Icon: AlertTriangle,
+        iconBg: 'bg-rose-100 dark:bg-rose-950/60',
+        iconColor: 'text-rose-600 dark:text-rose-400',
+        category: 'due',
+      };
+    case 'due_soon':
+      return {
+        Icon: Clock,
+        iconBg: 'bg-amber-100 dark:bg-amber-950/60',
+        iconColor: 'text-amber-600 dark:text-amber-400',
+        category: 'due',
+      };
+    case 'renewal_limit_3':
+      return {
+        Icon: AlertCircle,
+        iconBg: 'bg-orange-100 dark:bg-orange-950/60',
+        iconColor: 'text-orange-600 dark:text-orange-400',
+        category: 'loan',
+      };
+    case 'renewed':
+      return {
+        Icon: RotateCw,
+        iconBg: 'bg-emerald-100 dark:bg-emerald-950/60',
+        iconColor: 'text-emerald-600 dark:text-emerald-400',
+        category: 'loan',
+      };
+    case 'checkout':
+      return {
+        Icon: BookOpen,
+        iconBg: 'bg-indigo-100 dark:bg-indigo-950/60',
+        iconColor: 'text-indigo-600 dark:text-indigo-400',
+        category: 'loan',
+      };
+    case 'return':
+      return {
+        Icon: CheckCircle2,
+        iconBg: 'bg-emerald-100 dark:bg-emerald-950/60',
+        iconColor: 'text-emerald-600 dark:text-emerald-400',
+        category: 'loan',
+      };
+    case 'reserve':
+      return {
+        Icon: BookmarkCheck,
+        iconBg: 'bg-sky-100 dark:bg-sky-950/60',
+        iconColor: 'text-sky-600 dark:text-sky-400',
+        category: 'reserve',
+      };
+    case 'cancel_reserve':
+      return {
+        Icon: BookmarkX,
+        iconBg: 'bg-slate-200 dark:bg-slate-800',
+        iconColor: 'text-slate-600 dark:text-slate-300',
+        category: 'reserve',
+      };
+    case 'pickup_ready':
+      return {
+        Icon: PackageCheck,
+        iconBg: 'bg-teal-100 dark:bg-teal-950/60',
+        iconColor: 'text-teal-600 dark:text-teal-400',
+        category: 'reserve',
+      };
+    case 'membership_expiry':
+      return {
+        Icon: CreditCard,
+        iconBg: 'bg-amber-100 dark:bg-amber-950/60',
+        iconColor: 'text-amber-700 dark:text-amber-400',
+        category: 'due',
+      };
+    case 'fine_notice':
+      return {
+        Icon: Wallet,
+        iconBg: 'bg-rose-100 dark:bg-rose-950/60',
+        iconColor: 'text-rose-600 dark:text-rose-400',
+        category: 'due',
+      };
+    case 'admin_broadcast':
+    default:
+      return {
+        Icon: Megaphone,
+        iconBg: 'bg-violet-100 dark:bg-violet-950/60',
+        iconColor: 'text-violet-600 dark:text-violet-400',
+        category: 'loan',
+      };
+  }
+}
+
+export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProps> = ({
+  memberToken,
+  uiLang = 'th',
+  resolvedAccent = '#2563eb',
+  refreshNonce = 0,
+  onOpenMyLibrary,
+  onUnauthorized,
+}) => {
+  const isEn = uiLang === 'en';
+  const [open, setOpen] = useState(false);
+  const [notifications, setNotifications] = useState<MemberNotificationItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [filterTab, setFilterTab] = useState<'all' | 'due' | 'loan' | 'reserve'>('all');
+  const [vapidPublicKey, setVapidPublicKey] = useState<string | null>(null);
+  const [pushSupported] = useState<boolean>(
+    () => typeof window !== 'undefined' && 'Notification' in window
+  );
+  const [permission, setPermission] = useState<NotificationPermission>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'default'
+  );
+  const [pushEnabled, setPushEnabled] = useState<boolean>(() => {
+    try {
+      return (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted' &&
+        localStorage.getItem(PUSH_PREF_STORAGE_KEY) !== 'off'
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState<string | null>(null);
+  const [markingAll, setMarkingAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
+
+  const ensureServiceWorker = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
+    if (swRegRef.current) return swRegRef.current;
+    try {
+      const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      swRegRef.current = reg;
+      return reg;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const showBrowserNotification = useCallback(
+    async (title: string, body: string, tag: string) => {
+      if (typeof window === 'undefined' || !('Notification' in window)) return false;
+      if (Notification.permission !== 'granted') return false;
+      try {
+        const reg = await ensureServiceWorker();
+        if (reg && typeof reg.showNotification === 'function') {
+          await reg.showNotification(title, {
+            body,
+            tag,
+            icon: '/favicon.ico',
+            badge: '/favicon.ico',
+            data: { url: '/opac' },
+          });
+          return true;
+        }
+      } catch {
+        // Fallback to window.Notification
+      }
+      try {
+        const n = new Notification(title, { body, tag, icon: '/favicon.ico' });
+        n.onclick = () => {
+          window.focus();
+          onOpenMyLibrary?.();
+          n.close();
+        };
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [ensureServiceWorker, onOpenMyLibrary]
+  );
+
+  const fetchNotifications = useCallback(
+    async (allowBrowserAlert = true) => {
+      if (!memberToken) return;
+      setLoading(true);
+      try {
+        const res = await fetch('/api/auth/admin/member-notifications', {
+          headers: {
+            Authorization: `Bearer ${memberToken}`,
+            Accept: 'application/json',
+          },
+        });
+        if (res.status === 401) {
+          onUnauthorized?.();
+          return;
+        }
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || !json.success) return;
+
+        const list: MemberNotificationItem[] = Array.isArray(json.notifications)
+          ? json.notifications
+          : [];
+        setNotifications(list);
+        if (typeof json.vapidPublicKey === 'string' && json.vapidPublicKey) {
+          setVapidPublicKey(json.vapidPublicKey);
+        }
+
+        // Dispatch browser/mobile OS notifications for newly discovered unread items
+        if (
+          allowBrowserAlert &&
+          pushEnabled &&
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        ) {
+          const seen = readSeenPushIds();
+          const newUnread = list.filter((item) => !item.read && !seen.has(item.id));
+          if (newUnread.length > 0) {
+            for (const item of newUnread.slice(0, 2)) {
+              void showBrowserNotification(item.title, item.message, item.id);
+            }
+            for (const item of newUnread) seen.add(item.id);
+            saveSeenPushIds(seen);
+          }
+        }
+      } catch {
+        // Non-fatal network error
+      } finally {
+        setLoading(false);
+      }
+    },
+    [memberToken, onUnauthorized, pushEnabled, showBrowserNotification]
+  );
+
+  useEffect(() => {
+    void fetchNotifications(true);
+    const interval = window.setInterval(() => {
+      void fetchNotifications(true);
+    }, 45000);
+    return () => window.clearInterval(interval);
+  }, [fetchNotifications, refreshNonce]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [open]);
+
+  const unreadCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const filteredNotifications = useMemo(() => {
+    if (filterTab === 'all') return notifications;
+    return notifications.filter((n) => getNotificationMeta(n.type).category === filterTab);
+  }, [notifications, filterTab]);
+
+  const markIdsRead = async (ids: string[]) => {
+    if (!memberToken || ids.length === 0) return;
+    const idSet = new Set(ids);
+    setNotifications((prev) => prev.map((n) => (idSet.has(n.id) ? { ...n, read: true } : n)));
+    try {
+      await fetch('/api/auth/admin/member-notifications-read', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${memberToken}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ ids }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    const unreadIds = notifications.filter((n) => !n.read).map((n) => n.id);
+    if (unreadIds.length === 0 || markingAll) return;
+    setMarkingAll(true);
+    try {
+      await markIdsRead(unreadIds);
+    } finally {
+      setMarkingAll(false);
+    }
+  };
+
+  const handleDeleteNotification = async (e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    if (!memberToken || !id) return;
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+    try {
+      await fetch('/api/auth/admin/member-notifications-clear', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${memberToken}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ ids: [id], clearAll: false }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleClearAllNotifications = async () => {
+    if (!memberToken || clearingAll || notifications.length === 0) return;
+    setClearingAll(true);
+    const allIds = notifications.map((n) => n.id);
+    setNotifications([]);
+    setConfirmClearAll(false);
+    try {
+      await fetch('/api/auth/admin/member-notifications-clear', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${memberToken}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ ids: allIds, clearAll: true }),
+      });
+    } catch {
+      // Non-fatal
+    } finally {
+      setClearingAll(false);
+    }
+  };
+
+  const handleNotificationClick = (item: MemberNotificationItem) => {
+    if (!item.read) {
+      void markIdsRead([item.id]);
+    }
+    setOpen(false);
+    onOpenMyLibrary?.();
+  };
+
+  const handleToggleWebPush = async () => {
+    if (!pushSupported || pushBusy) return;
+    setPushBusy(true);
+    setPushFeedback(null);
+
+    try {
+      if (pushEnabled) {
+        try {
+          localStorage.setItem(PUSH_PREF_STORAGE_KEY, 'off');
+        } catch {
+          // ignore
+        }
+        try {
+          const reg = await ensureServiceWorker();
+          const sub = await reg?.pushManager?.getSubscription();
+          if (sub) {
+            await fetch('/api/auth/admin/member-push-subscribe', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${memberToken}`,
+              },
+              body: JSON.stringify({ action: 'unsubscribe', endpoint: sub.endpoint }),
+            });
+            await sub.unsubscribe().catch(() => {});
+          }
+        } catch {
+          // Non-fatal
+        }
+        setPushEnabled(false);
+        setPushFeedback(
+          isEn
+            ? 'Browser/mobile push alerts paused.'
+            : 'ปิดการเด้งแจ้งเตือนนอกหน้าเว็บแล้ว'
+        );
+        return;
+      }
+
+      const perm = await Notification.requestPermission();
+      setPermission(perm);
+      if (perm !== 'granted') {
+        setPushEnabled(false);
+        setPushFeedback(
+          perm === 'denied'
+            ? isEn
+              ? 'Notification permission is blocked in browser settings.'
+              : 'เบราว์เซอร์บล็อกสิทธิ์แจ้งเตือนไว้ กรุณาเปิดอนุญาตในการตั้งค่าเบราว์เซอร์'
+            : isEn
+              ? 'Permission request was dismissed.'
+              : 'ยังไม่ได้อนุญาตการแจ้งเตือน'
+        );
+        return;
+      }
+
+      try {
+        localStorage.setItem(PUSH_PREF_STORAGE_KEY, 'on');
+      } catch {
+        // ignore
+      }
+
+      const reg = await ensureServiceWorker();
+      if (reg && 'PushManager' in window && vapidPublicKey) {
+        try {
+          let sub = await reg.pushManager.getSubscription();
+          if (!sub) {
+            sub = await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+            });
+          }
+          const subJson = sub.toJSON();
+          if (subJson?.endpoint && subJson?.keys?.p256dh && subJson?.keys?.auth) {
+            await fetch('/api/auth/admin/member-push-subscribe', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${memberToken}`,
+              },
+              body: JSON.stringify({
+                action: 'subscribe',
+                subscription: {
+                  endpoint: subJson.endpoint,
+                  keys: {
+                    p256dh: subJson.keys.p256dh,
+                    auth: subJson.keys.auth,
+                  },
+                },
+                deviceLabel: navigator.userAgent.slice(0, 60),
+              }),
+            });
+          }
+        } catch {
+          // Local Service Worker notifications still work even without PushManager
+        }
+      }
+
+      // Mark current notifications as seen so enabling doesn't spam historical items
+      const seen = readSeenPushIds();
+      for (const n of notifications) seen.add(n.id);
+      saveSeenPushIds(seen);
+
+      setPushEnabled(true);
+      await showBrowserNotification(
+        isEn ? 'Library Alerts Enabled' : 'เปิดการแจ้งเตือนห้องสมุดแล้ว',
+        isEn
+          ? 'You will now receive due-date, loan, renewal, and reservation pickup alerts.'
+          : 'ระบบจะแจ้งเตือนวันครบกำหนดส่ง การยืม-คืน ต่ออายุ และการรับหนังสือจองให้ทราบทันที',
+        `welcome_push_${Date.now()}`
+      );
+      setPushFeedback(
+        isEn
+          ? 'Browser & mobile push notifications enabled.'
+          : 'เปิดเด้งแจ้งเตือนผ่านเบราว์เซอร์และมือถือเรียบร้อยแล้ว'
+      );
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setPushFeedback(null);
+    try {
+      const shown = await showBrowserNotification(
+        isEn ? 'IAB IQRA Library Alert Test' : 'ทดสอบแจ้งเตือนห้องสมุด IAB IQRA LIBRARY',
+        isEn
+          ? 'Your browser/mobile notification channel is active and ready.'
+          : 'ระบบแจ้งเตือนนอกหน้าเว็บผ่านเบราว์เซอร์และมือถือพร้อมใช้งานแล้ว',
+        `test_local_${Date.now()}`
+      );
+      if (vapidPublicKey) {
+        void fetch('/api/auth/admin/member-push-subscribe', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${memberToken}`,
+          },
+          body: JSON.stringify({ action: 'test' }),
+        }).catch(() => {});
+      }
+      setPushFeedback(
+        shown
+          ? isEn
+            ? 'Test notification sent to your device.'
+            : 'ส่งการแจ้งเตือนทดสอบไปยังอุปกรณ์ของคุณแล้ว'
+          : isEn
+            ? 'Please allow browser notifications first.'
+            : 'กรุณากดเปิดสิทธิ์แจ้งเตือนบนเบราว์เซอร์ก่อนทดสอบ'
+      );
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next) void fetchNotifications(false);
+        }}
+        aria-label={isEn ? 'Notifications' : 'การแจ้งเตือน'}
+        aria-expanded={open}
+        title={isEn ? 'Library Notifications' : 'การแจ้งเตือนห้องสมุด'}
+        className="relative flex items-center justify-center w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 text-white transition-all cursor-pointer"
+      >
+        {unreadCount > 0 ? (
+          <BellRing className="w-4 h-4 text-amber-200" />
+        ) : (
+          <Bell className="w-4 h-4 text-white" />
+        )}
+        {unreadCount > 0 && (
+          <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-none flex items-center justify-center border border-white shadow-sm tabular-nums">
+            {unreadCount > 99 ? '99+' : unreadCount}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <div className="absolute right-0 mt-2.5 w-[calc(100vw-1.5rem)] sm:w-[410px] max-w-[420px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 shadow-2xl overflow-hidden z-[90] text-slate-800 dark:text-slate-100">
+          {/* Header */}
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/80 dark:bg-slate-900">
+            <div className="flex items-center gap-2 min-w-0">
+              <Bell className="w-4 h-4 shrink-0" style={{ color: resolvedAccent }} />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                {isEn ? 'Notifications' : 'การแจ้งเตือนห้องสมุด'}
+              </h3>
+              {unreadCount > 0 && (
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 tabular-nums">
+                  {unreadCount} {isEn ? 'unread' : 'ใหม่'}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {unreadCount > 0 && (
+                <button
+                  type="button"
+                  disabled={markingAll}
+                  onClick={handleMarkAllRead}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <CheckCheck className="w-3.5 h-3.5" />
+                  <span>{isEn ? 'Read all' : 'อ่านทั้งหมด'}</span>
+                </button>
+              )}
+              {notifications.length > 0 && !confirmClearAll && (
+                <button
+                  type="button"
+                  disabled={clearingAll}
+                  onClick={() => setConfirmClearAll(true)}
+                  title={isEn ? 'Clear all notifications' : 'ล้างการแจ้งเตือนทั้งหมด'}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{isEn ? 'Clear' : 'ล้างทั้งหมด'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void fetchNotifications(false)}
+                disabled={loading}
+                aria-label={isEn ? 'Refresh' : 'รีเฟรช'}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmClearAll(false);
+                  setOpen(false);
+                }}
+                aria-label={isEn ? 'Close' : 'ปิด'}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {confirmClearAll && (
+            <div className="px-4 py-2.5 bg-rose-50 dark:bg-rose-950/40 border-b border-rose-200 dark:border-rose-900/60 flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-rose-800 dark:text-rose-200">
+                {isEn ? 'Clear all notifications?' : 'ยืนยันล้างการแจ้งเตือนทั้งหมด?'}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAll(false)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold cursor-pointer"
+                >
+                  {isEn ? 'Cancel' : 'ยกเลิก'}
+                </button>
+                <button
+                  type="button"
+                  disabled={clearingAll}
+                  onClick={handleClearAllNotifications}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {isEn ? 'Confirm Clear' : 'ยืนยันล้าง'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Web Push Notification Control Bar */}
+          {pushSupported && (
+            <div className="px-4 py-2.5 bg-indigo-50/70 dark:bg-indigo-950/30 border-b border-indigo-100 dark:border-indigo-900/50 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                    {pushEnabled ? (
+                      <BellRing className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    ) : (
+                      <BellOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {isEn ? 'Browser & Mobile Push Alerts' : 'เด้งแจ้งเตือนผ่านเบราว์เซอร์/มือถือ'}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {pushEnabled
+                      ? isEn
+                        ? 'Active — alerts pop up outside the page'
+                        : 'เปิดใช้งานอยู่ — แจ้งเตือนเด้งนอกหน้าเว็บทันที'
+                      : permission === 'denied'
+                        ? isEn
+                          ? 'Blocked in browser settings'
+                          : 'ถูกบล็อกในการตั้งค่าเบราว์เซอร์'
+                        : isEn
+                          ? 'Enable to get due-date & pickup alerts on your device'
+                          : 'เปิดรับแจ้งเตือนกำหนดส่ง-รับหนังสือบนอุปกรณ์ของคุณ'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {pushEnabled && (
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={handleSendTestPush}
+                      title={isEn ? 'Send test notification' : 'ทดสอบเด้งแจ้งเตือน'}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-slate-700 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Send className="w-3 h-3" />
+                      <span>{isEn ? 'Test' : 'ทดสอบ'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={pushBusy}
+                    onClick={handleToggleWebPush}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                      pushEnabled
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                        : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                    }`}
+                  >
+                    {pushBusy
+                      ? '...'
+                      : pushEnabled
+                        ? isEn
+                          ? 'On'
+                          : 'เปิดอยู่'
+                        : isEn
+                          ? 'Enable'
+                          : 'เปิดแจ้งเตือน'}
+                  </button>
+                </div>
+              </div>
+              {pushFeedback && (
+                <p className="text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                  {pushFeedback}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Category Filter Tabs */}
+          <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto bg-white dark:bg-slate-900">
+            {(
+              [
+                { id: 'all', label: isEn ? 'All' : 'ทั้งหมด' },
+                { id: 'due', label: isEn ? 'Due / Overdue' : 'ครบ/เกินกำหนด' },
+                { id: 'loan', label: isEn ? 'Loans & Renew' : 'ยืม-คืน/ต่ออายุ' },
+                { id: 'reserve', label: isEn ? 'Holds & Pickup' : 'จอง/รับหนังสือ' },
+              ] as const
+            ).map((tab) => {
+              const active = filterTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilterTab(tab.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Notification Feed */}
+          <div className="max-h-[55vh] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
+            {loading && notifications.length === 0 ? (
+              <div className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                <RefreshCw className="w-5 h-5 mx-auto mb-2 animate-spin text-slate-400" />
+                {isEn ? 'Loading notifications...' : 'กำลังโหลดการแจ้งเตือน...'}
+              </div>
+            ) : filteredNotifications.length === 0 ? (
+              <div className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                <Bell className="w-7 h-7 mx-auto mb-2 text-slate-300 dark:text-slate-600" />
+                <p className="font-medium text-slate-700 dark:text-slate-300">
+                  {isEn ? 'No notifications in this category' : 'ไม่มีการแจ้งเตือนในหมวดนี้'}
+                </p>
+              </div>
+            ) : (
+              filteredNotifications.map((item) => {
+                const { Icon, iconBg, iconColor } = getNotificationMeta(item.type);
+                return (
+                  <div
+                    key={item.id}
+                    className={`group relative flex items-start gap-2 px-4 py-3 transition-colors ${
+                      item.read
+                        ? 'bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                        : 'bg-sky-50/60 dark:bg-sky-950/20 hover:bg-sky-50 dark:hover:bg-sky-950/35'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleNotificationClick(item)}
+                      className="flex-1 min-w-0 text-left flex items-start gap-3 cursor-pointer"
+                    >
+                      <div
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${iconBg} ${iconColor}`}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <p
+                            className={`text-xs leading-snug ${
+                              item.read
+                                ? 'font-semibold text-slate-700 dark:text-slate-300'
+                                : 'font-bold text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {item.title}
+                          </p>
+                          {!item.read && (
+                            <span
+                              className="w-2 h-2 rounded-full bg-rose-500 shrink-0 mt-1"
+                              aria-label="unread"
+                            />
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400">
+                          {item.message}
+                        </p>
+                        <p className="mt-1 text-[10.5px] text-slate-400 dark:text-slate-500 tabular-nums">
+                          {formatRelativeOrThaiDate(item.createdAt, isEn)}
+                        </p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => void handleDeleteNotification(e, item.id)}
+                      aria-label={isEn ? 'Delete notification' : 'ลบการแจ้งเตือนนี้'}
+                      title={isEn ? 'Delete' : 'ลบรายการนี้'}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition cursor-pointer shrink-0 mt-0.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Footer */}
+          {onOpenMyLibrary && (
+            <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex items-center justify-between">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {isEn
+                  ? `${notifications.length} total alerts`
+                  : `ทั้งหมด ${notifications.length} รายการ`}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenMyLibrary();
+                }}
+                className="text-xs font-semibold hover:underline cursor-pointer"
+                style={{ color: resolvedAccent }}
+              >
+                {isEn ? 'Open My Library →' : 'ไปยังห้องสมุดของฉัน →'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

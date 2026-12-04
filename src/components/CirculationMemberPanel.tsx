@@ -38,6 +38,7 @@ import {
 import { MEMBER_DETAIL_SUB_IDS } from './MultiLevelSidebar';
 import { isCheckedOutStatus, resolveBiblioStatusDescription, isAvailableBiblioStatus, BiblioStatusItem } from '../utils/systemAdminSqlGenerator';
 import { ReturnBookScanView } from './ReturnBookScanView';
+import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import {
   buildLibraryContactLine,
   getLibraryDocumentSettings,
@@ -254,12 +255,16 @@ const MemberAvatar: React.FC<{ member: Partial<MemberRecord>; sizeClass?: string
   textClass = 'text-xl'
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
-  const validImg = isRenderableImageUrl(member.image_url) && !imgFailed;
+  const resolvedSrc = resolveStaffAvatarSrc(member.image_url);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [member.image_url]);
+  const validImg = isRenderableImageUrl(resolvedSrc) && !imgFailed;
 
-  if (validImg) {
+  if (validImg && resolvedSrc) {
     return (
       <img
-        src={member.image_url}
+        src={resolvedSrc}
         alt={getMemberFullName(member)}
         referrerPolicy="no-referrer"
         onError={() => setImgFailed(true)}

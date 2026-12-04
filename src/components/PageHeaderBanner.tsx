@@ -73,6 +73,17 @@ interface PageHeaderBannerProps {
   publicOpacMode?: boolean;
   onNavigateToAdmin?: () => void;
   onNavigateToPublicOpac?: () => void;
+  memberProfile?: {
+    mbrid: number;
+    barcode_nmbr: string;
+    fullName: string;
+    classifyDescription: string;
+    email?: string;
+    image_url?: string;
+  } | null;
+  onOpenMemberProfile?: (tab?: StaffProfileTab) => void;
+  onMemberLogout?: () => void;
+  memberNotificationBell?: React.ReactNode;
 }
 
 const UkFlagIcon: React.FC<{ className?: string }> = ({ className = 'w-6 h-4' }) => (
@@ -129,7 +140,11 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
   onNavigateCatalog,
   publicOpacMode = false,
   onNavigateToAdmin,
-  onNavigateToPublicOpac
+  onNavigateToPublicOpac,
+  memberProfile = null,
+  onOpenMemberProfile,
+  onMemberLogout,
+  memberNotificationBell
 }) => {
   const [openMenu, setOpenMenu] = useState<'preview' | 'profile' | null>(null);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
@@ -142,6 +157,13 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
     userProfile?.groupName?.trim() || loggedInGroupName || (role === 'admin' ? 'ผู้ดูแลระบบ' : 'บรรณารักษ์');
   const profileDisplayEmail = userProfile?.email?.trim() || userProfile?.username || '';
   const profileInitials = profileDisplayName.slice(0, 2).toUpperCase();
+
+  const resolvedMemberAvatar = resolveStaffAvatarSrc(memberProfile?.image_url);
+  const memberDisplayName = memberProfile?.fullName?.trim() || memberProfile?.barcode_nmbr || 'สมาชิกห้องสมุด';
+  const memberCodeLabel = memberProfile?.barcode_nmbr?.trim() || (memberProfile ? `#${memberProfile.mbrid}` : '');
+  const memberTypeLabel = memberProfile?.classifyDescription?.trim() || 'สมาชิกห้องสมุด';
+  const memberEmailLabel = memberProfile?.email?.trim() || '';
+  const memberInitials = memberDisplayName.slice(0, 2).toUpperCase();
 
   useEffect(() => {
     setBannerImgFailed(false);
@@ -218,7 +240,7 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
         className="relative z-50 border-b border-white/15 text-white transition-colors"
         style={{ backgroundColor: utilityBarBg }}
       >
-        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 h-11 flex items-center justify-between gap-4">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 min-h-11 py-1 flex items-center justify-between gap-4">
           {/* Left quiet institutional caption */}
           <div className="hidden md:flex items-center gap-2 text-xs text-blue-100/90 truncate">
             <span>{institutionName || (isEn ? 'Ibn Abbas Academic Institute' : 'สถาบันการศึกษาอิบนุอับบาส')}</span>
@@ -561,6 +583,237 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                       onClick={() => {
                         setOpenMenu(null);
                         onLogout();
+                      }}
+                      className="mt-5 w-full py-2.5 px-4 rounded-full border border-rose-500 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                    >
+                      <Power className="w-4 h-4 shrink-0" />
+                      <span>{isEn ? 'Sign Out' : 'ออกจากระบบ'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 5.5 Top-Right OPAC Member Notification Bell */}
+            {publicOpacMode && memberNotificationBell && (
+              <div className="flex items-center pl-2 border-l border-white/25">
+                {memberNotificationBell}
+              </div>
+            )}
+
+            {/* 6. Top-Right OPAC Member Profile Card & Popover (beside Language Switcher) */}
+            {publicOpacMode && memberProfile && (
+              <div className="relative flex items-center pl-2.5 border-l border-white/25">
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu(prev => (prev === 'profile' ? null : 'profile'))}
+                  aria-expanded={openMenu === 'profile'}
+                  aria-label={isEn ? 'Open member profile menu' : 'เปิดเมนูโปรไฟล์สมาชิก'}
+                  title={`${memberCodeLabel} · ${memberDisplayName} (${memberTypeLabel})`}
+                  className={`flex items-center gap-2.5 pl-1 pr-2 py-0.5 rounded-full transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
+                    openMenu === 'profile'
+                      ? 'bg-white/20 ring-1 ring-amber-300/80'
+                      : 'hover:bg-white/10'
+                  }`}
+                >
+                  <span
+                    className={`relative w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition ${
+                      openMenu === 'profile'
+                        ? 'ring-2 ring-amber-300'
+                        : 'ring-2 ring-emerald-400/90'
+                    }`}
+                  >
+                    <span className="w-full h-full rounded-full overflow-hidden bg-gradient-to-tr from-sky-500 to-cyan-300 flex items-center justify-center text-white font-bold text-xs shadow-sm">
+                      {resolvedMemberAvatar ? (
+                        <img
+                          src={resolvedMemberAvatar}
+                          alt={memberDisplayName}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <span>{memberInitials}</span>
+                      )}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2"
+                      style={{ borderColor: utilityBarBg }}
+                    />
+                  </span>
+
+                  <div className="hidden sm:flex flex-col items-start text-left leading-tight max-w-[230px] min-w-0">
+                    <div className="flex items-center gap-1.5 w-full min-w-0">
+                      {memberCodeLabel && (
+                        <span className="font-mono text-[10px] font-bold text-amber-200 tabular-nums shrink-0">
+                          {memberCodeLabel}
+                        </span>
+                      )}
+                      <span className="text-xs font-bold text-white truncate">
+                        {memberDisplayName}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-blue-100/90 truncate max-w-full">
+                      {memberTypeLabel}
+                    </span>
+                  </div>
+
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-white/80 shrink-0 transition-transform ${
+                      openMenu === 'profile' ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {openMenu === 'profile' && (
+                  <div className="absolute right-0 top-full mt-2 w-[315px] sm:w-[340px] bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 rounded-2xl shadow-2xl border border-slate-200/90 dark:border-slate-700 p-5 z-50">
+                    {/* Popover Title */}
+                    <h3 className="text-[15px] font-bold text-slate-900 dark:text-white mb-4">
+                      {isEn ? 'Member Profile' : 'โปรไฟล์ผู้ใช้งาน'}
+                    </h3>
+
+                    {/* Member Summary Block */}
+                    <div className="flex items-center gap-3.5">
+                      <div className="w-16 h-16 rounded-full overflow-hidden ring-2 ring-emerald-500/35 bg-gradient-to-tr from-sky-500 to-cyan-300 text-white flex items-center justify-center font-bold text-lg shrink-0 shadow-sm">
+                        {resolvedMemberAvatar ? (
+                          <img
+                            src={resolvedMemberAvatar}
+                            alt={memberDisplayName}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <span>{memberInitials}</span>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="text-[15px] font-bold text-slate-900 dark:text-white truncate leading-snug">
+                          {memberDisplayName}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 min-w-0">
+                          <Award className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
+                          <span className="truncate">
+                            {memberCodeLabel ? `${memberCodeLabel} · ` : ''}{memberTypeLabel}
+                          </span>
+                        </div>
+                        {memberEmailLabel && (
+                          <div className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 min-w-0">
+                            <Mail className="w-3.5 h-3.5 text-slate-700 dark:text-slate-300 shrink-0" />
+                            <span className="truncate">{memberEmailLabel}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-200/80 dark:border-slate-800 my-4" />
+
+                    {/* Action Items */}
+                    <div className="space-y-2">
+                      {/* 1. โปรไฟล์ของฉัน */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenMemberProfile?.('personal');
+                        }}
+                        className="w-full text-left flex items-center gap-3.5 p-2 -mx-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/80 transition cursor-pointer group"
+                      >
+                        <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 group-hover:bg-slate-300/70 dark:group-hover:bg-slate-700 transition">
+                          <User className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight">
+                            {isEn ? 'My Profile' : 'โปรไฟล์ของฉัน'}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            {isEn ? 'Account settings & avatar' : 'ตั้งค่าบัญชีผู้ใช้'}
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* 2. บัตรประจำตัว */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenMemberProfile?.('id_card');
+                        }}
+                        className="w-full text-left flex items-center gap-3.5 p-2 -mx-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/80 transition cursor-pointer group"
+                      >
+                        <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 group-hover:bg-slate-300/70 dark:group-hover:bg-slate-700 transition">
+                          <CreditCard className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight">
+                            {isEn ? 'Member ID Card' : 'บัตรประจำตัว'}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            {isEn ? 'Digital library member card' : 'ข้อมูลบัตรประจำตัวสมาชิก'}
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* 3. Illustrated Day/Night Theme Switch Row */}
+                      <div className="flex items-center gap-3.5 pt-1">
+                        <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+                          {isDark ? <Moon className="w-5 h-5" /> : <Sun className="w-5 h-5" />}
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isDark}
+                          aria-label={isDark ? 'สลับเป็นโหมดสว่าง' : 'สลับเป็นโหมดมืด'}
+                          onClick={onToggleTheme}
+                          className={`relative w-[92px] h-[38px] rounded-full overflow-hidden border transition-all duration-300 cursor-pointer shadow-inner focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                            isDark
+                              ? 'bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-800 border-slate-700'
+                              : 'bg-gradient-to-r from-sky-600 via-sky-500 to-sky-300 border-sky-200'
+                          }`}
+                        >
+                          {!isDark ? (
+                            <svg
+                              viewBox="0 0 92 38"
+                              className="absolute inset-0 w-full h-full pointer-events-none"
+                              aria-hidden="true"
+                            >
+                              <circle cx="52" cy="18" r="16" fill="#7dd3fc" fillOpacity="0.35" />
+                              <circle cx="72" cy="32" r="12" fill="#e0f2fe" />
+                              <circle cx="84" cy="24" r="11" fill="#f0f9ff" />
+                              <circle cx="58" cy="36" r="10" fill="#ffffff" />
+                              <circle cx="76" cy="36" r="9" fill="#ffffff" />
+                            </svg>
+                          ) : (
+                            <svg
+                              viewBox="0 0 92 38"
+                              className="absolute inset-0 w-full h-full pointer-events-none"
+                              aria-hidden="true"
+                            >
+                              <circle cx="16" cy="12" r="1.4" fill="#fde68a" />
+                              <circle cx="28" cy="24" r="1.1" fill="#ffffff" />
+                              <circle cx="38" cy="10" r="1.3" fill="#e0e7ff" />
+                              <circle cx="20" cy="28" r="0.9" fill="#cbd5e1" />
+                              <circle cx="44" cy="22" r="1" fill="#fde68a" />
+                            </svg>
+                          )}
+                          <span
+                            className={`absolute top-1 w-[30px] h-[30px] rounded-full transition-all duration-300 shadow-md flex items-center justify-center ${
+                              isDark
+                                ? 'left-[57px] bg-slate-200'
+                                : 'left-1 bg-amber-300 ring-2 ring-amber-200/70'
+                            }`}
+                          >
+                            {isDark && (
+                              <span className="w-2 h-2 rounded-full bg-slate-300/90 -translate-x-1 -translate-y-0.5" />
+                            )}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Sign Out Outline Button */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onMemberLogout?.();
                       }}
                       className="mt-5 w-full py-2.5 px-4 rounded-full border border-rose-500 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
                     >

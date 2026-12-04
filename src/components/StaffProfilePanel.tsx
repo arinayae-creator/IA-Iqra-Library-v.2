@@ -150,14 +150,15 @@ export const StaffProfilePanel: React.FC<StaffProfilePanelProps> = ({
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Change Password Modal
-  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  // Inline Change Password fields in ประวัติส่วนตัว
+  const [showCurrentPwdPrompt, setShowCurrentPwdPrompt] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPwdFields, setShowPwdFields] = useState(false);
-  const [pwdSaving, setPwdSaving] = useState(false);
   const [pwdError, setPwdError] = useState<string | null>(null);
+  const currentPwdInputRef = useRef<HTMLInputElement | null>(null);
+  const newPwdInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToastMessage = (type: 'success' | 'error', message: string) => {
     setToast({ type, message });
@@ -204,80 +205,252 @@ export const StaffProfilePanel: React.FC<StaffProfilePanelProps> = ({
     setEmail(profile.email || '');
     setAddress(profile.address || '');
     setAvatarUrl(profile.avatarUrl || '');
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setPwdError(null);
+    setShowCurrentPwdPrompt(false);
     showToastMessage('success', 'คืนค่าข้อมูลตามที่บันทึกไว้ล่าสุดแล้ว');
+  };
+
+  const syncLocalSystemUsersMetadata = (patch: {
+    userid?: number;
+    username: string;
+    fullName: string;
+    email: string;
+    phone: string;
+    address: string;
+    avatarUrl: string;
+    lastPasswordReset?: string;
+    passwordUpdatedAt?: string;
+  }) => {
+    try {
+      const raw = localStorage.getItem('iab_sys_users');
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      const unameLower = patch.username.trim().toLowerCase();
+      const updated = parsed.map((u: any) => {
+        const match =
+          String(u?.username || '').trim().toLowerCase() === unameLower ||
+          (patch.userid && Number(u?.userid) === patch.userid);
+        if (!match) return u;
+        const { password: _pwd, pwd: _rawPwd, ...rest } = u || {};
+        return {
+          ...rest,
+          fullName: patch.fullName,
+          email: patch.email,
+          phone: patch.phone,
+          address: patch.address,
+          avatarUrl: patch.avatarUrl,
+          ...(patch.lastPasswordReset ? { lastPasswordReset: patch.lastPasswordReset } : {}),
+          ...(patch.passwordUpdatedAt ? { passwordUpdatedAt: patch.passwordUpdatedAt } : {}),
+        };
+      });
+      localStorage.setItem('iab_sys_users', JSON.stringify(updated));
+    } catch {
+      // Ignore storage fallback error
+    }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!fullName.trim()) {
+    setPwdError(null);
+
+    const trimmedFullName = fullName.trim();
+    const trimmedPhone = phone.trim();
+    const trimmedEmail = email.trim();
+    const trimmedAddress = address.trim();
+
+    if (!trimmedFullName) {
       showToastMessage('error', 'กรุณากรอกชื่อ-นามสกุลผู้ใช้งาน');
       return;
     }
-    setSaving(true);
-    try {
-      const res = await fetch('/api/auth/admin/profile', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: JSON.stringify({
-          fullName: fullName.trim(),
-          phone: phone.trim(),
-          email: email.trim(),
-          address: address.trim(),
-          avatarUrl,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data?.success) {
-        showToastMessage('error', data?.error || 'ไม่สามารถบันทึกข้อมูลส่วนตัวได้');
+
+    const wantsPasswordChange = Boolean(newPassword || confirmPassword);
+    if (wantsPasswordChange) {
+      if (newPassword.length < 6 || newPassword.length > 128) {
+        const msg = 'รหัสผ่านใหม่ต้องมีความยาว 6–128 ตัวอักษร';
+        setPwdError(msg);
+        showToastMessage('error', msg);
+        newPwdInputRef.current?.focus();
         return;
       }
+      if (newPassword !== confirmPassword) {
+        const msg = 'รหัสผ่านใหม่และยืนยันรหัสผ่านไม่ตรงกัน';
+        setPwdError(msg);
+        showToastMessage('error', msg);
+        return;
+      }
+      if (!currentPassword) {
+        const msg = 'กรุณากรอกรหัสผ่านปัจจุบันเพื่อยืนยันตัวตนก่อนเปลี่ยนรหัสผ่าน';
+        setPwdError(msg);
+        setShowCurrentPwdPrompt(true);
+        showToastMessage('error', msg);
+        window.setTimeout(() => currentPwdInputRef.current?.focus(), 50);
+        return;
+      }
+    }
 
-      const updated: StaffProfileData = data.profile;
-      setProfile(updated);
-      setFullName(updated.fullName);
-      setPhone(updated.phone);
-      setEmail(updated.email);
-      setAddress(updated.address);
-      setAvatarUrl(updated.avatarUrl);
+    const profileChanged =
+      trimmedFullName !== (profile.fullName || '') ||
+      trimmedPhone !== (profile.phone || '') ||
+      trimmedEmail !== (profile.email || '') ||
+      trimmedAddress !== (profile.address || '') ||
+      avatarUrl !== (profile.avatarUrl || '');
 
-      const nextSession: AdminAuthSession = {
-        ...session,
-        token: data.token || session.token,
-        expiresAt: data.expiresAt || session.expiresAt,
-        userid: updated.userid || session.userid,
-        username: updated.username,
-        fullName: updated.fullName,
-        email: updated.email,
-        phone: updated.phone,
-        address: updated.address,
-        avatarUrl: updated.avatarUrl,
-        grp_id: updated.grp_id ?? session.grp_id,
-        groupName: updated.groupName || session.groupName,
-        groupCode: updated.groupCode || session.groupCode,
-        branch: updated.branch || session.branch,
-        permissions: updated.permissions || session.permissions,
-      };
-      onProfileUpdated(nextSession);
+    setSaving(true);
+    try {
+      let pwdUpdatedInfo: { passwordUpdatedAt?: string; lastPasswordReset?: string } = {};
+      let latestEditHistory = profile.editHistory;
 
-      // Broadcast so SystemAdminPanel (บัญชีผู้ใช้งานระบบ) refreshes immediately
-      window.dispatchEvent(
-        new CustomEvent('iab_staff_profile_updated', {
-          detail: {
-            userid: updated.userid,
-            username: updated.username,
-            fullName: updated.fullName,
-            email: updated.email,
-            phone: updated.phone,
-            address: updated.address,
-            avatarUrl: updated.avatarUrl,
+      // 1. Update password first if user entered a new password
+      if (wantsPasswordChange) {
+        const pwdRes = await fetch('/api/auth/admin/change-password', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.token}`,
           },
-        })
-      );
+          body: JSON.stringify({ currentPassword, newPassword }),
+        });
+        const pwdData = await pwdRes.json().catch(() => ({}));
+        if (!pwdRes.ok || !pwdData?.success) {
+          const errMsg = pwdData?.error || 'ไม่สามารถเปลี่ยนรหัสผ่านได้';
+          setPwdError(errMsg);
+          showToastMessage('error', errMsg);
+          return;
+        }
+        if (Array.isArray(pwdData.editHistory)) {
+          latestEditHistory = pwdData.editHistory;
+          setProfile((prev) => ({ ...prev, editHistory: pwdData.editHistory }));
+        }
+        pwdUpdatedInfo = {
+          passwordUpdatedAt: pwdData.passwordUpdatedAt || new Date().toISOString(),
+          lastPasswordReset: pwdData.lastPasswordReset || new Date().toLocaleDateString('th-TH'),
+        };
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setPwdError(null);
+        setShowCurrentPwdPrompt(false);
+      }
 
-      showToastMessage('success', 'บันทึกข้อมูลส่วนตัวและเชื่อมโยงกับบัญชีผู้ใช้งานระบบเรียบร้อยแล้ว');
+      // 2. Update profile metadata if not password-only OR if profile fields changed
+      if (!wantsPasswordChange || profileChanged) {
+        const res = await fetch('/api/auth/admin/profile', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.token}`,
+          },
+          body: JSON.stringify({
+            fullName: trimmedFullName,
+            phone: trimmedPhone,
+            email: trimmedEmail,
+            address: trimmedAddress,
+            avatarUrl,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success) {
+          showToastMessage('error', data?.error || 'ไม่สามารถบันทึกข้อมูลส่วนตัวได้');
+          return;
+        }
+
+        const updated: StaffProfileData = data.profile;
+        setProfile(updated);
+        setFullName(updated.fullName);
+        setPhone(updated.phone);
+        setEmail(updated.email);
+        setAddress(updated.address);
+        setAvatarUrl(updated.avatarUrl);
+
+        const nextSession: AdminAuthSession = {
+          ...session,
+          token: data.token || session.token,
+          expiresAt: data.expiresAt || session.expiresAt,
+          userid: updated.userid || session.userid,
+          username: updated.username,
+          fullName: updated.fullName,
+          email: updated.email,
+          phone: updated.phone,
+          address: updated.address,
+          avatarUrl: updated.avatarUrl,
+          grp_id: updated.grp_id ?? session.grp_id,
+          groupName: updated.groupName || session.groupName,
+          groupCode: updated.groupCode || session.groupCode,
+          branch: updated.branch || session.branch,
+          permissions: updated.permissions || session.permissions,
+        };
+        onProfileUpdated(nextSession);
+
+        syncLocalSystemUsersMetadata({
+          userid: updated.userid,
+          username: updated.username,
+          fullName: updated.fullName,
+          email: updated.email,
+          phone: updated.phone,
+          address: updated.address,
+          avatarUrl: updated.avatarUrl,
+          ...pwdUpdatedInfo,
+        });
+
+        window.dispatchEvent(
+          new CustomEvent('iab_staff_profile_updated', {
+            detail: {
+              userid: updated.userid,
+              username: updated.username,
+              fullName: updated.fullName,
+              email: updated.email,
+              phone: updated.phone,
+              address: updated.address,
+              avatarUrl: updated.avatarUrl,
+              ...pwdUpdatedInfo,
+            },
+          })
+        );
+
+        showToastMessage(
+          'success',
+          wantsPasswordChange
+            ? 'บันทึกข้อมูลส่วนตัว เปลี่ยนรหัสผ่าน และอัปเดตฐานข้อมูลและตั้งค่าผู้ใช้งานระบบเรียบร้อยแล้ว'
+            : 'บันทึกข้อมูลส่วนตัวและเชื่อมโยงกับบัญชีผู้ใช้งานระบบเรียบร้อยแล้ว'
+        );
+      } else {
+        // Password-only update
+        syncLocalSystemUsersMetadata({
+          userid: profile.userid,
+          username: profile.username,
+          fullName: profile.fullName,
+          email: profile.email,
+          phone: profile.phone,
+          address: profile.address,
+          avatarUrl: profile.avatarUrl,
+          ...pwdUpdatedInfo,
+        });
+
+        window.dispatchEvent(
+          new CustomEvent('iab_staff_profile_updated', {
+            detail: {
+              userid: profile.userid,
+              username: profile.username,
+              fullName: profile.fullName,
+              email: profile.email,
+              phone: profile.phone,
+              address: profile.address,
+              avatarUrl: profile.avatarUrl,
+              editHistory: latestEditHistory,
+              ...pwdUpdatedInfo,
+            },
+          })
+        );
+
+        showToastMessage(
+          'success',
+          'เปลี่ยนรหัสผ่านสำเร็จ และอัปเดตลงฐานข้อมูลและตั้งค่าผู้ใช้งานระบบเรียบร้อยแล้ว'
+        );
+      }
     } catch {
       showToastMessage('error', 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์เพื่อบันทึกข้อมูลได้');
     } finally {
@@ -321,52 +494,6 @@ export const StaffProfilePanel: React.FC<StaffProfilePanelProps> = ({
     } finally {
       setUploadingAvatar(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
-
-  const handleChangePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPwdError(null);
-    if (!currentPassword) {
-      setPwdError('กรุณากรอกรหัสผ่านปัจจุบัน');
-      return;
-    }
-    if (newPassword.length < 6) {
-      setPwdError('รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 6 ตัวอักษร');
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      setPwdError('รหัสผ่านใหม่และยืนยันรหัสผ่านไม่ตรงกัน');
-      return;
-    }
-
-    setPwdSaving(true);
-    try {
-      const res = await fetch('/api/auth/admin/change-password', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.token}`,
-        },
-        body: JSON.stringify({ currentPassword, newPassword }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data?.success) {
-        setPwdError(data?.error || 'ไม่สามารถเปลี่ยนรหัสผ่านได้');
-        return;
-      }
-      if (Array.isArray(data.editHistory)) {
-        setProfile((prev) => ({ ...prev, editHistory: data.editHistory }));
-      }
-      setShowPasswordModal(false);
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      showToastMessage('success', 'เปลี่ยนรหัสผ่านสำเร็จ และบันทึกแบบเข้ารหัสลงบัญชีผู้ใช้งานระบบแล้ว');
-    } catch {
-      setPwdError('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ กรุณาลองใหม่อีกครั้ง');
-    } finally {
-      setPwdSaving(false);
     }
   };
 
@@ -496,16 +623,147 @@ export const StaffProfilePanel: React.FC<StaffProfilePanelProps> = ({
                     type="button"
                     onClick={() => {
                       setPwdError(null);
-                      setCurrentPassword('');
-                      setNewPassword('');
-                      setConfirmPassword('');
-                      setShowPasswordModal(true);
+                      setShowCurrentPwdPrompt(true);
+                      window.setTimeout(() => {
+                        if (!currentPassword) {
+                          currentPwdInputRef.current?.focus();
+                        } else {
+                          newPwdInputRef.current?.focus();
+                        }
+                      }, 40);
                     }}
                     className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full bg-amber-400 hover:bg-amber-500 text-slate-900 font-bold text-sm shadow-xs transition cursor-pointer shrink-0"
                   >
                     <RefreshCw className="w-4 h-4" />
                     <span>เปลี่ยนรหัสผ่าน</span>
                   </button>
+                </div>
+              </div>
+
+              {(showCurrentPwdPrompt || Boolean(newPassword || confirmPassword || currentPassword)) && (
+                <div className="grid grid-cols-1 sm:grid-cols-[160px_1fr] items-start gap-2 sm:gap-4">
+                  <label className="text-sm font-bold text-slate-800 dark:text-slate-200 pt-2.5 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-amber-500" />
+                    <span>รหัสผ่านปัจจุบัน</span>
+                  </label>
+                  <div className="space-y-1.5">
+                    <div className="relative">
+                      <input
+                        ref={currentPwdInputRef}
+                        type={showPwdFields ? 'text' : 'password'}
+                        value={currentPassword}
+                        onChange={(e) => {
+                          setCurrentPassword(e.target.value);
+                          if (pwdError) setPwdError(null);
+                        }}
+                        autoComplete="current-password"
+                        placeholder="กรอกรหัสผ่านปัจจุบันเพื่อยืนยันตัวตน"
+                        className="w-full px-4 py-2.5 pr-11 rounded-full border border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPwdFields((v) => !v)}
+                        className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        title={showPwdFields ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
+                      >
+                        {showPwdFields ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300 font-medium px-2">
+                      ระบุรหัสผ่านปัจจุบันเพื่อยืนยันตัวตนเมื่อเปลี่ยนรหัสผ่านใหม่
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* เปลี่ยนรหัสผ่าน (รหัสผ่านใหม่) */}
+              <div className="grid grid-cols-1 sm:grid-cols-[160px_1fr] items-center gap-2 sm:gap-4">
+                <label className="text-sm font-bold text-slate-800 dark:text-slate-200">
+                  เปลี่ยนรหัสผ่าน
+                </label>
+                <div className="relative">
+                  <input
+                    ref={newPwdInputRef}
+                    type={showPwdFields ? 'text' : 'password'}
+                    value={newPassword}
+                    onChange={(e) => {
+                      setNewPassword(e.target.value);
+                      if (e.target.value) setShowCurrentPwdPrompt(true);
+                      if (pwdError) setPwdError(null);
+                    }}
+                    autoComplete="new-password"
+                    placeholder="กรอกรหัสผ่านใหม่ อย่างน้อย 6 ตัวอักษร (เว้นว่างหากไม่เปลี่ยน)"
+                    className="w-full px-4 py-2.5 pr-11 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPwdFields((v) => !v)}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    title={showPwdFields ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
+                  >
+                    {showPwdFields ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {/* ยืนยันรหัสผ่าน */}
+              <div className="grid grid-cols-1 sm:grid-cols-[160px_1fr] items-start gap-2 sm:gap-4">
+                <label className="text-sm font-bold text-slate-800 dark:text-slate-200 pt-2.5">
+                  ยืนยันรหัสผ่าน
+                </label>
+                <div className="space-y-1.5">
+                  <div className="relative">
+                    <input
+                      type={showPwdFields ? 'text' : 'password'}
+                      value={confirmPassword}
+                      onChange={(e) => {
+                        setConfirmPassword(e.target.value);
+                        if (e.target.value) setShowCurrentPwdPrompt(true);
+                        if (pwdError) setPwdError(null);
+                      }}
+                      autoComplete="new-password"
+                      placeholder="กรอกรหัสผ่านใหม่อีกครั้งเพื่อยืนยัน"
+                      className={`w-full px-4 py-2.5 pr-11 rounded-full border bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm focus:outline-none focus:ring-2 ${
+                        confirmPassword && newPassword !== confirmPassword
+                          ? 'border-rose-400 dark:border-rose-600 focus:ring-rose-500/30 focus:border-rose-500'
+                          : confirmPassword && newPassword === confirmPassword && newPassword.length >= 6
+                            ? 'border-emerald-400 dark:border-emerald-600 focus:ring-emerald-500/30 focus:border-emerald-500'
+                            : 'border-slate-200 dark:border-slate-700 focus:ring-blue-500/30 focus:border-blue-500'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPwdFields((v) => !v)}
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      title={showPwdFields ? 'ซ่อนรหัสผ่าน' : 'แสดงรหัสผ่าน'}
+                    >
+                      {showPwdFields ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+
+                  {pwdError ? (
+                    <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold px-2 flex items-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{pwdError}</span>
+                    </p>
+                  ) : newPassword && confirmPassword ? (
+                    newPassword === confirmPassword ? (
+                      newPassword.length >= 6 ? (
+                        <p className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold px-2 flex items-center gap-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>รหัสผ่านใหม่และการยืนยันรหัสผ่านตรงกัน</span>
+                        </p>
+                      ) : (
+                        <p className="text-xs text-amber-600 dark:text-amber-400 font-semibold px-2">
+                          รหัสผ่านใหม่ต้องมีอย่างน้อย 6 ตัวอักษร
+                        </p>
+                      )
+                    ) : (
+                      <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold px-2">
+                        รหัสผ่านใหม่และยืนยันรหัสผ่านยังไม่ตรงกัน
+                      </p>
+                    )
+                  ) : null}
                 </div>
               </div>
 
@@ -925,113 +1183,6 @@ export const StaffProfilePanel: React.FC<StaffProfilePanelProps> = ({
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* CHANGE PASSWORD MODAL */}
-      {showPasswordModal && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setShowPasswordModal(false)}
-        >
-          <div
-            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl w-full max-w-md overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Lock className="w-4 h-4 text-amber-500" />
-                <span>เปลี่ยนรหัสผ่านผู้ใช้งาน</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setShowPasswordModal(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleChangePassword} className="p-5 space-y-4">
-              {pwdError && (
-                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{pwdError}</span>
-                </div>
-              )}
-
-              <div className="space-y-1">
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                  รหัสผ่านปัจจุบัน *
-                </label>
-                <div className="relative">
-                  <input
-                    type={showPwdFields ? 'text' : 'password'}
-                    required
-                    value={currentPassword}
-                    onChange={(e) => setCurrentPassword(e.target.value)}
-                    placeholder="กรอกรหัสผ่านปัจจุบัน"
-                    className="w-full px-3.5 py-2.5 pr-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPwdFields((v) => !v)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                  >
-                    {showPwdFields ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                  รหัสผ่านใหม่ (อย่างน้อย 6 ตัวอักษร) *
-                </label>
-                <input
-                  type={showPwdFields ? 'text' : 'password'}
-                  required
-                  minLength={6}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="กำหนดรหัสผ่านใหม่"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                  ยืนยันรหัสผ่านใหม่ *
-                </label>
-                <input
-                  type={showPwdFields ? 'text' : 'password'}
-                  required
-                  minLength={6}
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="กรอกรหัสผ่านใหม่อีกครั้ง"
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </div>
-
-              <div className="pt-2 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowPasswordModal(false)}
-                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
-                >
-                  ยกเลิก
-                </button>
-                <button
-                  type="submit"
-                  disabled={pwdSaving}
-                  className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                >
-                  {pwdSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>บันทึกรหัสผ่านใหม่</span>
-                </button>
-              </div>
-            </form>
           </div>
         </div>
       )}

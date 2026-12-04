@@ -14,6 +14,7 @@ import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import marc21Handler, { generateMarcTagsFromRecord } from './api/generate-marc21';
 import uctalHandler from './api/uctal-search';
+import { formatFullCallNumber } from './src/utils/callNumber';
 import {
   isMySqlConfigured,
   isValidConfigKey,
@@ -67,6 +68,7 @@ import {
   isValidProofStoragePath,
 } from './server/supabaseProofStorage';
 import { registerAdminAuthRoutes } from './server/adminAuth';
+import { recordMemberNotification } from './server/opacMemberPortal';
 
 dotenv.config();
 process.env.TZ = 'Asia/Bangkok';
@@ -76,7 +78,32 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
-registerAdminAuthRoutes(app);
+registerAdminAuthRoutes(app, {
+  onBookRenewed: ({ bookId, dueDate, renewalCount, updatedAt }) => {
+    try {
+      const idx = cachedBooks.findIndex((b) => String(b.id) === String(bookId));
+      if (idx !== -1) {
+        const updatedBook = {
+          ...cachedBooks[idx],
+          due_date: dueDate,
+          renewal_count: renewalCount,
+          updated_at: updatedAt,
+        };
+        cachedBooks[idx] = updatedBook;
+        const cleanAcc = formatAccessionNo(updatedBook.accession_no || updatedBook.barcode);
+        const prevMeta =
+          cachedCopyMetadata[bookId] || (cleanAcc ? cachedCopyMetadata[`acc_${cleanAcc}`] : {}) || {};
+        const nextMeta = { ...prevMeta, due_date: dueDate, renewal_count: renewalCount, updated_at: updatedAt };
+        cachedCopyMetadata[bookId] = nextMeta;
+        if (cleanAcc) cachedCopyMetadata[`acc_${cleanAcc}`] = nextMeta;
+        saveCacheToDisk();
+        broadcastRealtime({ type: 'BOOK_UPDATED', payload: updatedBook });
+      }
+    } catch {
+      // Non-fatal cache sync
+    }
+  },
+});
 
 // --- Authoritative World Time (Thailand / Asia/Bangkok UTC+7) ---
 let cachedWorldTimeOffsetMs = 0;
@@ -1003,8 +1030,13 @@ function healBookRecord(b: any): any {
     }
   }
 
-  // 4. Heal Call Number if empty or null
-  if (!healed.call_number || String(healed.call_number).trim() === '') {
+  // 4. Heal Call Number if empty, null, or contains literal "null"/"undefined" tokens
+  const cleanedCallTokens = String(healed.call_number || '')
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => tok && !/^(null|undefined|nan)$/i.test(tok));
+  healed.call_number = cleanedCallTokens.join(' ').trim();
+  if (!healed.call_number) {
     healed.call_number = healed.ddc || '000';
   }
 
@@ -4836,6 +4868,31 @@ app.post('/api/books/return', async (req, res) => {
     });
     if (resolvedMbrid) {
       await supabase.from('member').update({ last_activity_dt: nowIso.slice(0, 19).replace('T', ' ') }).eq('mbrid', resolvedMbrid);
+      void recordMemberNotification(supabase, {
+        mbrid: resolvedMbrid,
+        type: 'return',
+        severity: 'success',
+        title: 'แจ้งเตือนการคืนหนังสือ',
+        message: `คืนหนังสือ "${updatedBook.title || updatedBook.id}" เรียบร้อยแล้ว${fineAmount > 0 ? ` (ค่าปรับ ${fineAmount} บาท)` : ''}`,
+        bookId: updatedBook.id,
+        bookTitle: updatedBook.title || '',
+      }).catch(() => {});
+    }
+    try {
+      const nextHold = await findOtherActiveBiblioHold(updatedBook, 0);
+      if (nextHold && Number(nextHold.mbrid) > 0) {
+        void recordMemberNotification(supabase, {
+          mbrid: Number(nextHold.mbrid),
+          type: 'pickup_ready',
+          severity: 'success',
+          title: 'แจ้งเตือนมารับหนังสือจอง',
+          message: `หนังสือ "${updatedBook.title || updatedBook.id}" ที่คุณจองไว้คืนเข้าห้องสมุดแล้ว พร้อมให้ติดต่อรับหนังสือ`,
+          bookId: updatedBook.id,
+          bookTitle: updatedBook.title || '',
+        }).catch(() => {});
+      }
+    } catch {
+      // ignore next-hold lookup failures
     }
 
     const logEntry: ReturnCartLogEntry = {
@@ -5549,6 +5606,15 @@ app.post('/api/books/checkout', async (req, res) => {
     });
     if (resolvedCheckoutMbrid > 0) {
       await supabase.from('member').update({ last_activity_dt: nowIso.slice(0, 19).replace('T', ' ') }).eq('mbrid', resolvedCheckoutMbrid);
+      void recordMemberNotification(supabase, {
+        mbrid: resolvedCheckoutMbrid,
+        type: 'checkout',
+        severity: 'info',
+        title: 'แจ้งเตือนการยืมหนังสือออก',
+        message: `ยืมหนังสือ "${updatedBook.title || updatedBook.id}" เรียบร้อยแล้ว${normalizedDue ? ` กำหนดส่งคืน ${normalizedDue}` : ''}`,
+        bookId: updatedBook.id,
+        bookTitle: updatedBook.title || '',
+      }).catch(() => {});
     }
 
     try {
@@ -7194,7 +7260,7 @@ async function fetchBiblioHoldRecords(options?: {
           book_id: matchedBook?.id || '',
           barcode: matchedBook ? formatAccessionNo(matchedBook.accession_no) || matchedBook.barcode || matchedBook.id : String(copyid),
           title: matchedBook?.title || `รายการทรัพยากร #${copyid}`,
-          call_number: matchedBook?.call_number || '',
+          call_number: matchedBook ? formatFullCallNumber(matchedBook) || matchedBook.call_number || '' : '',
           resource_type: matInfo.resourceType,
           material_cd: matInfo.materialCd,
           status: 'active' as const,
@@ -9059,6 +9125,15 @@ app.post('/api/members/:mbrid/checkout', async (req, res) => {
       userId: staffInfo.userid
     });
     await supabase.from('member').update({ last_activity_dt: toDbDatetimeString(nowIso) }).eq('mbrid', member.mbrid);
+    void recordMemberNotification(supabase, {
+      mbrid: member.mbrid,
+      type: 'checkout',
+      severity: 'info',
+      title: 'แจ้งเตือนการยืมหนังสือออก',
+      message: `ยืมหนังสือ "${updatedBook.title || updatedBook.id}" เรียบร้อยแล้ว กำหนดส่งคืน ${normalizedDue}`,
+      bookId: updatedBook.id,
+      bookTitle: updatedBook.title || '',
+    }).catch(() => {});
 
     try {
       await supabase.from('books').update({ status: outStatus, updated_at: nowIso }).eq('id', updatedBook.id);
@@ -9150,6 +9225,26 @@ app.post('/api/members/:mbrid/renew', async (req, res) => {
       userId: staffInfo.userid
     });
     await supabase.from('member').update({ last_activity_dt: toDbDatetimeString(nowIso) }).eq('mbrid', mbrid);
+    void recordMemberNotification(supabase, {
+      mbrid,
+      type: 'renewed',
+      severity: 'success',
+      title: 'แจ้งเตือนการต่ออายุ',
+      message: `ต่ออายุหนังสือ "${updatedBook.title || updatedBook.id}" สำเร็จ (ครั้งที่ ${nextRenewalCount}) กำหนดส่งใหม่ ${nextDue}`,
+      bookId: updatedBook.id,
+      bookTitle: updatedBook.title || '',
+    }).catch(() => {});
+    if (nextRenewalCount >= 3) {
+      void recordMemberNotification(supabase, {
+        mbrid,
+        type: 'renewal_limit_3',
+        severity: 'warning',
+        title: 'แจ้งเตือนการต่ออายุครบ 3 ครั้ง',
+        message: `หนังสือ "${updatedBook.title || updatedBook.id}" ต่ออายุครบ ${nextRenewalCount} ครั้งแล้ว ไม่สามารถต่ออายุเพิ่มได้`,
+        bookId: updatedBook.id,
+        bookTitle: updatedBook.title || '',
+      }).catch(() => {});
+    }
 
     broadcastRealtime({ type: 'BOOK_UPDATED', payload: updatedBook });
     res.json({ success: true, book: updatedBook, renewalCount: nextRenewalCount, dueDate: nextDue, appliedPrivilege: priv });
@@ -9326,6 +9421,26 @@ app.post('/api/members/:mbrid/reserve', async (req, res) => {
     };
 
     void mysqlUpsertReservation(reservation).catch(() => {});
+    void recordMemberNotification(supabase, {
+      mbrid,
+      type: 'reserve',
+      severity: 'info',
+      title: 'แจ้งเตือนการจองหนังสือ',
+      message: `จองหนังสือ "${existingBook.title || existingBook.id}" สำเร็จ กำหนดรับหนังสือภายใน ${expiresAt}`,
+      bookId: existingBook.id,
+      bookTitle: existingBook.title || '',
+    }).catch(() => {});
+    if (!checkedOutNow) {
+      void recordMemberNotification(supabase, {
+        mbrid,
+        type: 'pickup_ready',
+        severity: 'success',
+        title: 'แจ้งเตือนมารับหนังสือจอง',
+        message: `หนังสือ "${existingBook.title || existingBook.id}" พร้อมให้รับที่ห้องสมุดแล้ว กรุณามารับภายใน ${expiresAt}`,
+        bookId: existingBook.id,
+        bookTitle: existingBook.title || '',
+      }).catch(() => {});
+    }
     res.json({ success: true, reservation, appliedPrivilege: priv });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -9349,7 +9464,7 @@ app.delete('/api/reservations/:id', async (req, res) => {
         .eq('bibid', bibid)
         .eq('copyid', copyid)
         .eq('holdid', holdid)
-        .select('holdid');
+        .select('holdid, mbrid, copyid, bibid');
       deletedRows = result.data;
       delErr = result.error;
     } else if (/^\d+$/.test(resId)) {
@@ -9358,7 +9473,7 @@ app.delete('/api/reservations/:id', async (req, res) => {
         .from('biblio_hold')
         .delete()
         .eq('holdid', holdid)
-        .select('holdid');
+        .select('holdid, mbrid, copyid, bibid');
       deletedRows = result.data;
       delErr = result.error;
     } else {
@@ -9372,6 +9487,25 @@ app.delete('/api/reservations/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'ไม่พบรายการจองที่ต้องการยกเลิก' });
     }
     void mysqlDeleteReservation(resId).catch(() => {});
+    for (const row of deletedRows) {
+      const affectedMbrid = Number((row as any)?.mbrid || 0);
+      if (affectedMbrid > 0) {
+        const matchedBook = cachedBooks.find(
+          (b) =>
+            String(b.id) === `book_reg_${row.copyid}` ||
+            Number((b as any).copyid || 0) === Number(row.copyid || 0)
+        );
+        void recordMemberNotification(supabase, {
+          mbrid: affectedMbrid,
+          type: 'cancel_reserve',
+          severity: 'info',
+          title: 'แจ้งเตือนการยกเลิกจองหนังสือ',
+          message: `ยกเลิกการจองหนังสือ "${matchedBook?.title || `รายการ #${row.holdid}`}" เรียบร้อยแล้ว`,
+          bookId: matchedBook?.id || '',
+          bookTitle: matchedBook?.title || '',
+        }).catch(() => {});
+      }
+    }
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
