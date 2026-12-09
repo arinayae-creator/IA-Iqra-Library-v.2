@@ -418,7 +418,13 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
       if (!res.ok || !json.success || !json.token || !json.member) {
         setLoginError(
           json.error ||
-            (isEn ? 'Invalid member credentials.' : 'รหัสสมาชิกหรือรหัสผ่านไม่ถูกต้อง')
+            (res.status >= 500
+              ? isEn
+                ? `Authentication server temporarily unavailable (HTTP ${res.status}). Please try again.`
+                : `เซิร์ฟเวอร์ตรวจสอบสิทธิ์ไม่พร้อมใช้งานชั่วคราว (HTTP ${res.status}) กรุณาลองใหม่อีกครั้ง`
+              : isEn
+                ? 'Invalid member credentials.'
+                : 'รหัสสมาชิกหรือรหัสผ่านไม่ถูกต้อง')
         );
         return;
       }

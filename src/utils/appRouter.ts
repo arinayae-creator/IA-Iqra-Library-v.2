@@ -321,6 +321,14 @@ function normalizePathname(rawPathname: string): string {
   return trimmed === '' ? '/' : trimmed;
 }
 
+function safeDecodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export function resolvePortalRouteMode(pathname: string): PortalRouteMode {
   const normalized = normalizePathname(pathname).toLowerCase();
   if (normalized === '/admin' || normalized.startsWith('/admin/')) {
@@ -399,7 +407,7 @@ export function parseAppPath(
         ...base,
         routeMode: 'opac',
         publicOpacView: 'home_opac',
-        bookId: decodeURIComponent(segments[2]),
+        bookId: safeDecodeSegment(segments[2]),
       };
     }
     if (section === 'login') {
@@ -463,7 +471,7 @@ export function parseAppPath(
         routeMode: 'admin',
         activeTab: 'home',
         activeSubItemId: 'home_opac',
-        bookId: decodeURIComponent(segments[2]),
+        bookId: safeDecodeSegment(segments[2]),
         hasExplicitAdminSubRoute: true,
       };
     }

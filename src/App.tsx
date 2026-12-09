@@ -598,7 +598,10 @@ export default function App() {
   const [sysScreenConfig, setSysScreenConfig] = useState<SystemScreenConfig>(() => {
     try {
       const saved = localStorage.getItem('iab_sys_screen_settings');
-      return saved ? { ...DEFAULT_SYSTEM_SCREEN_CONFIG, ...JSON.parse(saved) } : DEFAULT_SYSTEM_SCREEN_CONFIG;
+      const parsed = saved ? JSON.parse(saved) : null;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? { ...DEFAULT_SYSTEM_SCREEN_CONFIG, ...parsed }
+        : DEFAULT_SYSTEM_SCREEN_CONFIG;
     } catch {
       return DEFAULT_SYSTEM_SCREEN_CONFIG;
     }
@@ -624,7 +627,10 @@ export default function App() {
   const [sysLibrarySettings, setSysLibrarySettings] = useState(() => {
     try {
       const saved = localStorage.getItem('iab_sys_library_settings');
-      return saved ? { ...DEFAULT_LIBRARY_SETTINGS, ...JSON.parse(saved) } : DEFAULT_LIBRARY_SETTINGS;
+      const parsed = saved ? JSON.parse(saved) : null;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? { ...DEFAULT_LIBRARY_SETTINGS, ...parsed }
+        : DEFAULT_LIBRARY_SETTINGS;
     } catch {
       return DEFAULT_LIBRARY_SETTINGS;
     }
@@ -1276,10 +1282,14 @@ export default function App() {
 
     const hasLegacyBookQuery = window.location.search.includes('book=');
     if (currentNormalized !== targetPath || hasLegacyBookQuery) {
-      if (!hasInitializedUrlRef.current) {
-        window.history.replaceState({}, '', targetPath);
-      } else {
-        window.history.pushState({}, '', targetPath);
+      try {
+        if (!hasInitializedUrlRef.current) {
+          window.history.replaceState({}, '', targetPath);
+        } else {
+          window.history.pushState({}, '', targetPath);
+        }
+      } catch {
+        // Ignore SecurityError in restricted/sandboxed browser contexts
       }
     }
     hasInitializedUrlRef.current = true;
@@ -5205,7 +5215,7 @@ export default function App() {
   if (routeMode === 'admin' && !adminSession) {
     return (
       <AdminAuthGate
-        libraryNameTh={sysScreenConfig.bannerTitle?.trim() || sysLibrarySettings.libraryNameTh}
+        libraryNameTh={String(sysScreenConfig.bannerTitle || '').trim() || sysLibrarySettings.libraryNameTh}
         institutionName={sysLibrarySettings.institutionName}
         headerLogoUrl={sysScreenConfig.bannerLogoUrl || sysLibrarySettings.headerLogoUrl}
         resolvedAccent={resolvedSystemAccent}
