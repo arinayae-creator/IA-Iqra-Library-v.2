@@ -4,6 +4,7 @@ import * as webpushModule from 'web-push';
 
 const webpush: typeof webpushModule = (webpushModule as any).default || webpushModule;
 import { formatFullCallNumber } from '../src/utils/callNumber';
+import { handleEbookAction } from './ebookService';
 
 export interface MemberSessionPayload {
   sub: string;
@@ -63,6 +64,7 @@ export interface OpacPortalDeps {
   supabase: SupabaseClient;
   signPayload: (payload: Record<string, any>) => string;
   verifyRawBearer: (req: any) => Record<string, any> | null;
+  verifyAdminBearer?: (req: any) => Record<string, any> | null;
   timingSafeStringEqual: (a: string, b: string) => boolean;
   revokedTokenIds: Set<string>;
   onBookRenewed?: (payload: {
@@ -77,8 +79,45 @@ const MEMBER_TOKEN_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 const EMPTY_MD5 = 'd41d8cd98f00b204e9800998ecf8427e';
 const MEMBER_PROFILES_CONFIG_KEY = 'member_profiles_audit';
 const MEMBER_NOTIFICATIONS_CONFIG_KEY = 'member_notifications_store';
+const ADMIN_NOTIFICATIONS_CONFIG_KEY = 'admin_notifications_store';
 const MAX_AVATAR_DATA_URL_LENGTH = 350_000;
 const MIN_MEMBER_PASSWORD_LENGTH = 4;
+
+interface StoredAdminReserveAlert {
+  id: string;
+  type: 'self_reserve';
+  holdid: number;
+  bibid: number;
+  copyid: number;
+  mbrid: number;
+  member_name: string;
+  member_barcode: string;
+  member_class: string;
+  book_id: string;
+  book_title: string;
+  book_barcode: string;
+  call_number: string;
+  storage_location: string;
+  library_branch: string;
+  book_status: string;
+  is_on_shelf: boolean;
+  reserved_at: string;
+  expires_at: string;
+  created_at: string;
+  acknowledged?: boolean;
+  acknowledged_by?: string;
+  acknowledged_at?: string;
+}
+
+interface AdminNotificationStore {
+  reserveAlerts?: StoredAdminReserveAlert[];
+  readIds?: string[];
+  acknowledgedHoldIds?: number[];
+}
+
+// Short-lived cache for lightweight OPAC holds summary to minimize Supabase Egress
+let cachedHoldsSummary: { ts: number; holds: any[]; holdMaxDays: number } | null = null;
+const HOLDS_SUMMARY_TTL_MS = 15_000;
 
 export type MemberNotificationType =
   | 'due_soon'
@@ -136,6 +175,9 @@ interface MemberNotificationBucket {
 // Valid columns that actually exist on the Supabase `books` table
 const BOOKS_SAFE_SELECT =
   'id, title, subtitle, author, isbn, barcode, accession_no, call_number, ddc, publication_year, category, resource_type, cover_image, status, library_branch, storage_location, updated_at';
+// Lightweight projection for notification checks (omits cover_image to minimize Supabase Egress)
+const BOOKS_LITE_SELECT =
+  'id, title, author, barcode, accession_no, call_number, ddc, publication_year, category, resource_type, status, storage_location, updated_at';
 
 function getBangkokTodayYmd(): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -318,6 +360,12 @@ function applyCopyMetadata(book: any, copyMetadata: Record<string, any>): any {
     checkout_date: book.checkout_date ? book.checkout_date : meta.checkout_date || '',
     borrower_name: book.borrower_name ? book.borrower_name : meta.borrower_name || '',
     borrower_id: book.borrower_id ? book.borrower_id : meta.borrower_id || '',
+    max_hold_count:
+      book.max_hold_count !== undefined && book.max_hold_count !== null
+        ? Number(book.max_hold_count)
+        : meta.max_hold_count !== undefined && meta.max_hold_count !== null
+          ? Number(meta.max_hold_count)
+          : 4,
     renewal_count:
       book.renewal_count !== undefined && book.renewal_count !== null
         ? Number(book.renewal_count)
@@ -602,6 +650,74 @@ async function saveMemberNotificationStore(
   }
 }
 
+async function loadAdminNotificationStore(
+  supabase: SupabaseClient
+): Promise<AdminNotificationStore> {
+  try {
+    const { data, error } = await supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', ADMIN_NOTIFICATIONS_CONFIG_KEY)
+      .maybeSingle();
+    if (!error && data?.config_value && typeof data.config_value === 'object' && !Array.isArray(data.config_value)) {
+      return data.config_value as AdminNotificationStore;
+    }
+  } catch {
+    // Ignore
+  }
+  return { reserveAlerts: [], readIds: [], acknowledgedHoldIds: [] };
+}
+
+async function saveAdminNotificationStore(
+  supabase: SupabaseClient,
+  store: AdminNotificationStore
+): Promise<void> {
+  try {
+    const trimmed: AdminNotificationStore = {
+      reserveAlerts: Array.isArray(store.reserveAlerts) ? store.reserveAlerts.slice(0, 200) : [],
+      readIds: Array.isArray(store.readIds) ? Array.from(new Set(store.readIds)).slice(-400) : [],
+      acknowledgedHoldIds: Array.isArray(store.acknowledgedHoldIds)
+        ? Array.from(new Set(store.acknowledgedHoldIds)).slice(-300)
+        : [],
+    };
+    await supabase.from('system_admin_configs').upsert(
+      [
+        {
+          config_key: ADMIN_NOTIFICATIONS_CONFIG_KEY,
+          config_value: trimmed,
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      { onConflict: 'config_key' }
+    );
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function recordAdminSelfReserveAlert(
+  supabase: SupabaseClient,
+  alert: Omit<StoredAdminReserveAlert, 'id' | 'type' | 'created_at'>
+): Promise<void> {
+  try {
+    const store = await loadAdminNotificationStore(supabase);
+    const existing = Array.isArray(store.reserveAlerts) ? store.reserveAlerts : [];
+    const nextAlert: StoredAdminReserveAlert = {
+      ...alert,
+      id: `admin_res_${alert.holdid || Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: 'self_reserve',
+      created_at: new Date().toISOString(),
+    };
+    store.reserveAlerts = [
+      nextAlert,
+      ...existing.filter((x) => Number(x.holdid) !== Number(alert.holdid)),
+    ].slice(0, 200);
+    await saveAdminNotificationStore(supabase, store);
+  } catch {
+    // Non-fatal
+  }
+}
+
 async function dispatchWebPushToSubscriptions(
   subscriptions: MemberPushSubscriptionRecord[],
   payload: { title: string; body: string; tag: string; url?: string }
@@ -718,19 +834,43 @@ function formatThaiShortYmd(ymd?: string | null): string {
   return `${dy} ${thMonths[Math.max(0, Math.min(11, mo - 1))]} ${beYr}`;
 }
 
+const PAGED_BOOKS_CACHE_TTL_MS = 180_000;
+const pagedBooksCache = new Map<string, { ts: number; rows: any[] }>();
+const pagedBooksInFlight = new Map<string, Promise<any[]>>();
+
+const OPAC_ANALYTICS_RAW_TTL_MS = 300_000;
+let expressOpacAnalyticsCache: { ts: number; data: any } | null = null;
+let expressOpacAnalyticsInFlight: Promise<any> | null = null;
+
 async function fetchPagedBooks(supabase: SupabaseClient, selectCols: string): Promise<any[]> {
-  const all: any[] = [];
-  const pageSize = 1000;
-  for (let from = 0; from < 10000; from += pageSize) {
-    const { data, error } = await supabase
-      .from('books')
-      .select(selectCols)
-      .range(from, from + pageSize - 1);
-    if (error || !Array.isArray(data) || data.length === 0) break;
-    all.push(...data);
-    if (data.length < pageSize) break;
+  const now = Date.now();
+  const cached = pagedBooksCache.get(selectCols);
+  if (cached && now - cached.ts < PAGED_BOOKS_CACHE_TTL_MS) {
+    return cached.rows;
   }
-  return all;
+  const existing = pagedBooksInFlight.get(selectCols);
+  if (existing) {
+    return existing;
+  }
+  const task = (async () => {
+    const all: any[] = [];
+    const pageSize = 1000;
+    for (let from = 0; from < 25000; from += pageSize) {
+      const { data, error } = await supabase
+        .from('books')
+        .select(selectCols)
+        .range(from, from + pageSize - 1);
+      if (error || !Array.isArray(data) || data.length === 0) break;
+      all.push(...data);
+      if (data.length < pageSize) break;
+    }
+    pagedBooksCache.set(selectCols, { ts: Date.now(), rows: all });
+    return all;
+  })().finally(() => {
+    pagedBooksInFlight.delete(selectCols);
+  });
+  pagedBooksInFlight.set(selectCols, task);
+  return task;
 }
 
 function resolvePrivilegeForLoan(
@@ -739,7 +879,14 @@ function resolvePrivilegeForLoan(
   privRows: any[],
   matRows: any[],
   colRows: any[]
-): { renewalLimit: number; loanDays: number; dailyFineRate: number; resourceType: string } {
+): {
+  renewalLimit: number;
+  loanDays: number;
+  dailyFineRate: number;
+  resourceType: string;
+  materialCd: number;
+  maxReservations: number;
+} {
   const resourceType = String(book?.resource_type || 'หนังสือทั่วไป').trim();
   const lowerRes = resourceType.toLowerCase();
 
@@ -747,9 +894,10 @@ function resolvePrivilegeForLoan(
     (m) => String(m?.description || '').trim().toLowerCase() === lowerRes
   );
   if (!matchedMat) {
-    matchedMat = (matRows || []).find((m) =>
-      lowerRes.includes(String(m?.description || '').trim().toLowerCase())
-    );
+    matchedMat = (matRows || []).find((m) => {
+      const desc = String(m?.description || '').trim().toLowerCase();
+      return desc.length > 0 && (lowerRes.includes(desc) || desc.includes(lowerRes));
+    });
   }
   const matCd = Number(matchedMat?.code || 2);
 
@@ -770,6 +918,13 @@ function resolvePrivilegeForLoan(
     matchedPriv && matchedPriv.renewal_limit !== undefined && matchedPriv.renewal_limit !== null
       ? Number(matchedPriv.renewal_limit)
       : 3;
+  const maxReservations =
+    matchedPriv &&
+    (matchedPriv.max_reservations !== undefined && matchedPriv.max_reservations !== null
+      ? Number(matchedPriv.max_reservations)
+      : matchedPriv.maxReservations !== undefined && matchedPriv.maxReservations !== null
+        ? Number(matchedPriv.maxReservations)
+        : 3);
   const privLoanDays = matchedPriv?.loan_days ?? matchedPriv?.days_due_back;
   const privFineRate = matchedPriv?.fine_per_day ?? matchedPriv?.daily_late_fee;
   const loanDays =
@@ -787,7 +942,14 @@ function resolvePrivilegeForLoan(
           ? Number(matchedCol.daily_late_fee)
           : 1;
 
-  return { renewalLimit, loanDays, dailyFineRate, resourceType };
+  return {
+    renewalLimit,
+    loanDays,
+    dailyFineRate,
+    resourceType,
+    materialCd: matCd,
+    maxReservations: Number.isFinite(maxReservations) ? Math.max(0, maxReservations) : 3,
+  };
 }
 
 function isLoanBelongingToMember(book: any, member: SafeMemberProfile): boolean {
@@ -875,6 +1037,25 @@ export async function handleOpacMemberAndAnalyticsAction(
 ): Promise<boolean> {
   const method = String(req.method || 'GET').toUpperCase();
   const { supabase } = deps;
+
+  // ==========================================================================
+  // 0. E-Book Cataloging Metadata, Member Self-Borrowing & Protected Reader
+  // ==========================================================================
+  if (cleanAction.startsWith('ebook-')) {
+    const handledEbook = await handleEbookAction(cleanAction, req, res, {
+      supabase,
+      verifyAdmin: (r) => {
+        if (deps.verifyAdminBearer && deps.verifyAdminBearer(r)) return true;
+        return verifyStaffSession(r, deps).ok;
+      },
+      verifyMember: (r) => {
+        const m = verifyMemberSession(r, deps);
+        if (!m) return null;
+        return { mbrid: m.mbrid, barcode: m.barcode, fullName: m.fullName };
+      },
+    });
+    if (handledEbook) return true;
+  }
 
   // ==========================================================================
   // 1. POST /api/auth/admin/member-login
@@ -2378,6 +2559,7 @@ export async function handleOpacMemberAndAnalyticsAction(
         bookTitle: cancelledTitle,
       });
 
+      cachedHoldsSummary = null;
       res.json({
         success: true,
         holdid: Number(targetHold.holdid),
@@ -2389,6 +2571,764 @@ export async function handleOpacMemberAndAnalyticsAction(
       res.status(500).json({
         success: false,
         error: 'เกิดข้อผิดพลาดในการยกเลิกรายการจองหนังสือ',
+      });
+      return true;
+    }
+  }
+
+  // ==========================================================================
+  // 5b2. POST /api/auth/admin/member-reserve (Self-reservation with full policy enforcement + admin alert)
+  // ==========================================================================
+  if (cleanAction === 'member-reserve' && method === 'POST') {
+    const session = verifyMemberSession(req, deps);
+    if (!session) {
+      res.status(401).json({
+        success: false,
+        error: 'กรุณาเข้าสู่ระบบสมาชิกก่อนทำการจองหนังสือ',
+      });
+      return true;
+    }
+
+    const rawCode = String(
+      req.body?.bookId || req.body?.code || req.body?.barcode || req.body?.accession_no || ''
+    ).trim();
+    if (!rawCode) {
+      res.status(400).json({ success: false, error: 'กรุณาระบุหนังสือที่ต้องการจอง' });
+      return true;
+    }
+
+    try {
+      const formattedAcc = formatAccessionNo(rawCode);
+      const candidates = Array.from(
+        new Set([rawCode, formattedAcc, rawCode.replace(/^0+/, '')].filter(Boolean))
+      );
+
+      let targetBookRaw: any = null;
+      for (const col of ['id', 'accession_no', 'barcode']) {
+        const { data } = await supabase.from('books').select('*').in(col, candidates).limit(1);
+        if (data && data.length > 0) {
+          targetBookRaw = data[0];
+          break;
+        }
+      }
+
+      if (!targetBookRaw) {
+        res.status(404).json({
+          success: false,
+          error: 'ไม่พบข้อมูลหนังสือรายการนี้ในฐานข้อมูลห้องสมุด',
+        });
+        return true;
+      }
+
+      const [memberRes, matRes, privRes, colRes, configsRes, settingsRes, allHoldsRes, booksLite] =
+        await Promise.all([
+          supabase.from('member').select('*').eq('mbrid', session.mbrid).maybeSingle(),
+          supabase.from('material_type_dm').select('code, description'),
+          supabase.from('checkout_privs').select('*'),
+          supabase.from('collection_dm').select('*'),
+          supabase
+            .from('system_admin_configs')
+            .select('config_key, config_value')
+            .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'opac_settings', 'member_privileges']),
+          supabase.from('settings').select('hold_max_days').limit(1),
+          supabase.from('biblio_hold').select('holdid, bibid, copyid, mbrid, hold_begin_dt'),
+          fetchPagedBooks(supabase, BOOKS_LITE_SELECT),
+        ]);
+
+      const memberRow = memberRes.data;
+      if (!memberRow) {
+        res.status(404).json({ success: false, error: 'ไม่พบข้อมูลบัญชีสมาชิก' });
+        return true;
+      }
+      if (String(memberRow.is_active || 'Y').trim().toUpperCase() === 'N') {
+        res.status(403).json({
+          success: false,
+          error: 'บัญชีสมาชิกของท่านถูกระงับการใช้งาน ไม่สามารถจองหนังสือได้',
+        });
+        return true;
+      }
+
+      const configMap: Record<string, any> = {};
+      for (const row of configsRes.data || []) {
+        configMap[row.config_key] = row.config_value;
+      }
+      const copyMetadata: Record<string, any> =
+        configMap.copy_metadata && typeof configMap.copy_metadata === 'object'
+          ? configMap.copy_metadata
+          : {};
+      const biblioStatuses: any[] = Array.isArray(configMap.biblio_statuses)
+        ? configMap.biblio_statuses
+        : [];
+
+      const targetBook = applyCopyMetadata(targetBookRaw, copyMetadata);
+      const memberProfile = toSafeMemberProfile(memberRow);
+      const checkedOutNow = isCheckedOutStatus(targetBook.status, biblioStatuses);
+
+      if (checkedOutNow && isLoanBelongingToMember(targetBook, memberProfile)) {
+        res.status(400).json({
+          success: false,
+          error: 'ท่านกำลังยืมหนังสือเล่มนี้อยู่แล้ว ไม่สามารถจองซ้ำได้',
+        });
+        return true;
+      }
+
+      const { bibid, copyid } = resolveBookNumericIds(targetBook);
+      const allHolds = Array.isArray(allHoldsRes.data) ? allHoldsRes.data : [];
+
+      // 1. Prevent duplicate reservation by the same member on this book/copy
+      const dupHold = allHolds.find(
+        (h: any) =>
+          Number(h.mbrid) === session.mbrid &&
+          (Number(h.copyid) === copyid || (bibid > 0 && Number(h.bibid) === bibid))
+      );
+      if (dupHold) {
+        res.status(409).json({
+          success: false,
+          error: 'ท่านได้จองหนังสือเล่มนี้ไว้เรียบร้อยแล้ว',
+        });
+        return true;
+      }
+
+      // 2. Enforce copy-level max_hold_count (จำนวนที่จองได้สูงสุด จากหน้าแก้ไขรายการตัวเล่ม)
+      const maxHoldCountRaw = Number(targetBook.max_hold_count ?? 4);
+      const maxHoldCount = Number.isFinite(maxHoldCountRaw) ? Math.max(0, Math.floor(maxHoldCountRaw)) : 4;
+      if (maxHoldCount <= 0) {
+        res.status(400).json({
+          success: false,
+          error: 'ตัวเล่มนี้ไม่ได้เปิดสิทธิ์ให้จอง (จำนวนที่จองได้สูงสุด = 0)',
+        });
+        return true;
+      }
+
+      const activeCopyHolds = allHolds.filter(
+        (h: any) => Number(h.copyid) === copyid && (bibid <= 0 || Number(h.bibid) === bibid)
+      ).length;
+      if (activeCopyHolds >= maxHoldCount) {
+        res.status(409).json({
+          success: false,
+          error: `คิวจองตัวเล่มนี้เต็มแล้ว (${activeCopyHolds}/${maxHoldCount} คิว)`,
+        });
+        return true;
+      }
+
+      // 3. Enforce system admin member privilege: จองได้สูงสุด (เล่ม) (checkout_privs.max_reservations)
+      const privRows = Array.isArray(privRes.data) && privRes.data.length > 0
+        ? privRes.data
+        : Array.isArray(configMap.member_privileges)
+          ? configMap.member_privileges
+          : [];
+      const matRows = Array.isArray(matRes.data) ? matRes.data : [];
+      const colRows = Array.isArray(colRes.data) ? colRes.data : [];
+
+      const priv = resolvePrivilegeForLoan(
+        memberProfile.classification,
+        targetBook,
+        privRows,
+        matRows,
+        colRows
+      );
+
+      if (priv.maxReservations <= 0) {
+        res.status(400).json({
+          success: false,
+          error: `สิทธิ์สมาชิกประเภท "${memberProfile.classifyDescription}" ไม่อนุญาตให้จองทรัพยากรประเภท "${priv.resourceType}" (จองได้สูงสุด 0 เล่ม)`,
+        });
+        return true;
+      }
+
+      // Map book numeric IDs to material_cd to accurately count member's active holds of same resource type
+      const copyIdToBook = new Map<number, any>();
+      const bibIdToBook = new Map<number, any>();
+      for (const bk of booksLite || []) {
+        const ids = resolveBookNumericIds(bk);
+        if (ids.copyid > 0) copyIdToBook.set(ids.copyid, bk);
+        if (ids.bibid > 0 && !bibIdToBook.has(ids.bibid)) bibIdToBook.set(ids.bibid, bk);
+      }
+
+      const memberActiveHolds = allHolds.filter((h: any) => Number(h.mbrid) === session.mbrid);
+      const sameTypeActiveHolds = memberActiveHolds.filter((h: any) => {
+        const matchedBk =
+          copyIdToBook.get(Number(h.copyid)) || bibIdToBook.get(Number(h.bibid));
+        if (!matchedBk) return true;
+        const holdPriv = resolvePrivilegeForLoan(
+          memberProfile.classification,
+          matchedBk,
+          privRows,
+          matRows,
+          colRows
+        );
+        return holdPriv.materialCd === priv.materialCd;
+      }).length;
+
+      if (sameTypeActiveHolds >= priv.maxReservations) {
+        res.status(409).json({
+          success: false,
+          error: `ท่านจองทรัพยากรประเภท "${priv.resourceType}" ครบสิทธิ์สูงสุดแล้ว (${sameTypeActiveHolds}/${priv.maxReservations} เล่ม)`,
+        });
+        return true;
+      }
+
+      // 4. Enforce system admin ระยะเวลาสูงสุดในการจอง (library_settings.maxReservationDays / hold_max_days)
+      const holdMaxDaysRaw = Number(
+        configMap.library_settings?.maxReservationDays ??
+          configMap.library_settings?.holdMaxDays ??
+          (Array.isArray(settingsRes?.data) && settingsRes.data[0]?.hold_max_days) ??
+          configMap.opac_settings?.maxReservationDays ??
+          7
+      );
+      const holdMaxDays =
+        Number.isFinite(holdMaxDaysRaw) && holdMaxDaysRaw > 0 ? Math.floor(holdMaxDaysRaw) : 7;
+
+      const todayYmd = getBangkokTodayYmd();
+      const dueDateYmd = checkedOutNow ? normalizeDateToYmd(targetBook.due_date) : null;
+      const expiresAt =
+        checkedOutNow && dueDateYmd && dueDateYmd > todayYmd
+          ? addDaysToYmd(dueDateYmd, holdMaxDays)
+          : addDaysToYmd(todayYmd, holdMaxDays);
+
+      const nowIso = new Date().toISOString();
+      const holdBeginDt = toDbDatetimeString(nowIso);
+
+      const { data: insertedHold, error: holdErr } = await supabase
+        .from('biblio_hold')
+        .insert({
+          bibid,
+          copyid,
+          hold_begin_dt: holdBeginDt,
+          mbrid: session.mbrid,
+        })
+        .select('*')
+        .single();
+
+      if (holdErr || !insertedHold) {
+        res.status(500).json({
+          success: false,
+          error: holdErr?.message || 'ไม่สามารถบันทึกรายการจองหนังสือได้ กรุณาลองใหม่อีกครั้ง',
+        });
+        return true;
+      }
+
+      cachedHoldsSummary = null;
+
+      try {
+        await supabase.from('biblio_status_hist').insert({
+          bibid,
+          copyid,
+          status_cd: 'hld',
+          status_begin_dt: holdBeginDt,
+          due_back_dt: `${expiresAt} 00:00:00`,
+          mbrid: session.mbrid,
+        });
+      } catch {
+        // Non-fatal history log
+      }
+
+      try {
+        await supabase
+          .from('member')
+          .update({ last_activity_dt: holdBeginDt })
+          .eq('mbrid', session.mbrid);
+      } catch {
+        // Non-fatal
+      }
+
+      const isOnShelf = !checkedOutNow;
+      const bookBarcode =
+        formatAccessionNo(targetBook.accession_no) || String(targetBook.barcode || targetBook.id || '');
+      const storageLoc = String(targetBook.storage_location || targetBook.category || '-').trim();
+      const libraryBranch = String(targetBook.library_branch || 'ห้องสมุดหลัก').trim();
+
+      // Record member notification
+      void recordMemberNotification(supabase, {
+        mbrid: session.mbrid,
+        type: isOnShelf ? 'pickup_ready' : 'reserve',
+        severity: isOnShelf ? 'success' : 'info',
+        title: isOnShelf ? 'จองหนังสือสำเร็จ (แจ้งเจ้าหน้าที่เก็บหนังสือแล้ว)' : 'แจ้งเตือนการจองหนังสือสำเร็จ',
+        message: isOnShelf
+          ? `ท่านได้จองหนังสือ "${targetBook.title || rawCode}" (อยู่บนชั้น) เจ้าหน้าที่ได้รับแจ้งเตือนเพื่อนำหนังสือเก็บไว้ให้แล้ว กรุณามารับภายในวันที่ ${expiresAt} (ระยะเวลาจอง ${holdMaxDays} วัน)`
+          : `ท่านได้ทำการจองหนังสือ "${targetBook.title || rawCode}" (คิวที่ ${activeCopyHolds + 1}/${maxHoldCount}) กำหนดรับหนังสือภายในวันที่ ${expiresAt}`,
+        bookId: String(targetBook.id || rawCode),
+        bookTitle: String(targetBook.title || ''),
+      });
+
+      // Record Admin Notification (so staff know immediately — especially to pull on-shelf books!)
+      await recordAdminSelfReserveAlert(supabase, {
+        holdid: Number(insertedHold.holdid),
+        bibid: Number(insertedHold.bibid),
+        copyid: Number(insertedHold.copyid),
+        mbrid: session.mbrid,
+        member_name: memberProfile.fullName,
+        member_barcode: memberProfile.barcode_nmbr || String(session.mbrid),
+        member_class: memberProfile.classifyDescription,
+        book_id: String(targetBook.id || rawCode),
+        book_title: String(targetBook.title || rawCode),
+        book_barcode: bookBarcode,
+        call_number: String(targetBook.call_number || '-'),
+        storage_location: storageLoc,
+        library_branch: libraryBranch,
+        book_status: String(targetBook.status || (isOnShelf ? 'อยู่บนชั้น' : 'ถูกยืม')),
+        is_on_shelf: isOnShelf,
+        reserved_at: holdBeginDt,
+        expires_at: expiresAt,
+      });
+
+      res.status(200).json({
+        success: true,
+        is_on_shelf: isOnShelf,
+        admin_notified: true,
+        hold_max_days: holdMaxDays,
+        copy_hold_count: activeCopyHolds + 1,
+        copy_max_hold_count: maxHoldCount,
+        member_active_holds: sameTypeActiveHolds + 1,
+        member_max_reservations: priv.maxReservations,
+        reservation: {
+          id: `hold_${insertedHold.bibid}_${insertedHold.copyid}_${insertedHold.holdid}`,
+          holdid: Number(insertedHold.holdid),
+          bibid: Number(insertedHold.bibid),
+          copyid: Number(insertedHold.copyid),
+          mbrid: session.mbrid,
+          book_id: String(targetBook.id || rawCode),
+          barcode: bookBarcode,
+          title: String(targetBook.title || ''),
+          reserved_at: holdBeginDt,
+          expires_at: expiresAt,
+          is_on_shelf: isOnShelf,
+        },
+      });
+      return true;
+    } catch {
+      res.status(500).json({
+        success: false,
+        error: 'เกิดข้อผิดพลาดในการจองหนังสือ กรุณาลองใหม่อีกครั้ง',
+      });
+      return true;
+    }
+  }
+
+  // ==========================================================================
+  // 5b3. GET /api/auth/admin/opac-holds-summary (Lightweight hold counts & member quota for OPAC UI)
+  // ==========================================================================
+  if (cleanAction === 'opac-holds-summary' && method === 'GET') {
+    try {
+      const nowMs = Date.now();
+      let holds: any[] = [];
+      let holdMaxDays = 7;
+
+      if (cachedHoldsSummary && nowMs - cachedHoldsSummary.ts < HOLDS_SUMMARY_TTL_MS) {
+        holds = cachedHoldsSummary.holds;
+        holdMaxDays = cachedHoldsSummary.holdMaxDays;
+      } else {
+        const [holdsRes, cfgRes, settingsRes] = await Promise.all([
+          supabase.from('biblio_hold').select('holdid, bibid, copyid, mbrid, hold_begin_dt'),
+          supabase
+            .from('system_admin_configs')
+            .select('config_key, config_value')
+            .in('config_key', ['library_settings', 'opac_settings']),
+          supabase.from('settings').select('hold_max_days').limit(1),
+        ]);
+        holds = Array.isArray(holdsRes.data) ? holdsRes.data : [];
+        const cfgMap: Record<string, any> = {};
+        for (const r of cfgRes.data || []) cfgMap[r.config_key] = r.config_value;
+        const rawDays = Number(
+          cfgMap.library_settings?.maxReservationDays ??
+            cfgMap.library_settings?.holdMaxDays ??
+            (Array.isArray(settingsRes?.data) && settingsRes.data[0]?.hold_max_days) ??
+            cfgMap.opac_settings?.maxReservationDays ??
+            7
+        );
+        holdMaxDays = Number.isFinite(rawDays) && rawDays > 0 ? Math.floor(rawDays) : 7;
+        cachedHoldsSummary = { ts: nowMs, holds, holdMaxDays };
+      }
+
+      const copyHoldCounts: Record<string, number> = {};
+      const bibHoldCounts: Record<string, number> = {};
+      for (const h of holds) {
+        const bKey = String(Number(h.bibid || 0));
+        const cKey = String(Number(h.copyid || 0));
+        const pairKey = `${bKey}_${cKey}`;
+        copyHoldCounts[pairKey] = (copyHoldCounts[pairKey] || 0) + 1;
+        if (cKey !== '0') {
+          copyHoldCounts[`c_${cKey}`] = (copyHoldCounts[`c_${cKey}`] || 0) + 1;
+        }
+        if (bKey !== '0') {
+          bibHoldCounts[bKey] = (bibHoldCounts[bKey] || 0) + 1;
+        }
+      }
+
+      const session = verifyMemberSession(req, deps);
+      let myHolds: Array<{ holdid: number; bibid: number; copyid: number; hold_begin_dt: string }> = [];
+      let memberMaxReservations: Record<string, number> = {};
+      let defaultMaxReservations = 3;
+
+      if (session) {
+        myHolds = holds
+          .filter((h: any) => Number(h.mbrid) === session.mbrid)
+          .map((h: any) => ({
+            holdid: Number(h.holdid || 0),
+            bibid: Number(h.bibid || 0),
+            copyid: Number(h.copyid || 0),
+            hold_begin_dt: String(h.hold_begin_dt || ''),
+          }));
+
+        const [memberRes, privRes, matRes] = await Promise.all([
+          supabase.from('member').select('classification').eq('mbrid', session.mbrid).maybeSingle(),
+          supabase.from('checkout_privs').select('*'),
+          supabase.from('material_type_dm').select('code, description'),
+        ]);
+        const cls = Number(memberRes.data?.classification || 1);
+        const matByCode = new Map<number, string>();
+        for (const m of matRes.data || []) {
+          matByCode.set(Number(m.code), String(m.description || '').trim().toLowerCase());
+        }
+        for (const p of privRes.data || []) {
+          if (Number(p.classification) !== cls) continue;
+          const maxR = Number(p.max_reservations ?? 3);
+          const desc = matByCode.get(Number(p.material_cd));
+          if (desc) memberMaxReservations[desc] = maxR;
+          if (Number(p.material_cd) === 2) defaultMaxReservations = maxR;
+        }
+      }
+
+      res.json({
+        success: true,
+        holdMaxDays,
+        copyHoldCounts,
+        bibHoldCounts,
+        myHolds,
+        memberMaxReservations,
+        defaultMaxReservations,
+      });
+      return true;
+    } catch {
+      res.status(500).json({ success: false, error: 'ไม่สามารถโหลดข้อมูลการจองได้' });
+      return true;
+    }
+  }
+
+  // ==========================================================================
+  // 5b4. GET /api/auth/admin/admin-notifications (Staff Bell: Overdue 14+ days & Member Self-Reserves)
+  // ==========================================================================
+  if (cleanAction === 'admin-notifications' && method === 'GET') {
+    const staff = verifyStaffSession(req, deps);
+    if (!staff.ok) {
+      res.status(staff.status).json({
+        success: false,
+        error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ / ผู้ดูแลระบบก่อนดูการแจ้งเตือน',
+      });
+      return true;
+    }
+
+    try {
+      const [booksLite, configsRes, holdsRes, membersRes, adminStore] = await Promise.all([
+        fetchPagedBooks(supabase, BOOKS_LITE_SELECT),
+        supabase
+          .from('system_admin_configs')
+          .select('config_key, config_value')
+          .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings']),
+        supabase
+          .from('biblio_hold')
+          .select('holdid, bibid, copyid, mbrid, hold_begin_dt, user_id')
+          .order('hold_begin_dt', { ascending: false })
+          .limit(200),
+        supabase
+          .from('member')
+          .select('mbrid, barcode_nmbr, pre_name, first_name, last_name, degree, class, home_phone'),
+        loadAdminNotificationStore(supabase),
+      ]);
+
+      const configMap: Record<string, any> = {};
+      for (const r of configsRes.data || []) configMap[r.config_key] = r.config_value;
+      const copyMetadata: Record<string, any> =
+        configMap.copy_metadata && typeof configMap.copy_metadata === 'object'
+          ? configMap.copy_metadata
+          : {};
+      const biblioStatuses: any[] = Array.isArray(configMap.biblio_statuses)
+        ? configMap.biblio_statuses
+        : [];
+      const holdMaxDaysRaw = Number(
+        configMap.library_settings?.maxReservationDays ??
+          configMap.library_settings?.holdMaxDays ??
+          7
+      );
+      const holdMaxDays =
+        Number.isFinite(holdMaxDaysRaw) && holdMaxDaysRaw > 0 ? Math.floor(holdMaxDaysRaw) : 7;
+
+      const todayYmd = getBangkokTodayYmd();
+      const readSet = new Set<string>(Array.isArray(adminStore.readIds) ? adminStore.readIds : []);
+      const ackHoldSet = new Set<number>(
+        Array.isArray(adminStore.acknowledgedHoldIds) ? adminStore.acknowledgedHoldIds : []
+      );
+
+      const memberById = new Map<number, any>();
+      const memberByBarcode = new Map<string, any>();
+      for (const m of membersRes.data || []) {
+        if (m.mbrid) memberById.set(Number(m.mbrid), m);
+        if (m.barcode_nmbr) memberByBarcode.set(String(m.barcode_nmbr).trim().toLowerCase(), m);
+      }
+
+      const bookByCopyId = new Map<number, any>();
+      const bookByBibId = new Map<number, any>();
+      const overdueItems: Array<{
+        id: string;
+        category: 'overdue_14plus';
+        severity: 'urgent';
+        book_id: string;
+        book_title: string;
+        book_barcode: string;
+        call_number: string;
+        mbrid: number;
+        member_name: string;
+        member_barcode: string;
+        member_grade: string;
+        member_phone: string;
+        due_date: string;
+        overdue_days: number;
+        created_at: string;
+        read: boolean;
+      }> = [];
+
+      for (const rawBk of booksLite || []) {
+        const bk = applyCopyMetadata(rawBk, copyMetadata);
+        const ids = resolveBookNumericIds(bk);
+        if (ids.copyid > 0) bookByCopyId.set(ids.copyid, bk);
+        if (ids.bibid > 0 && !bookByBibId.has(ids.bibid)) bookByBibId.set(ids.bibid, bk);
+
+        if (!isCheckedOutStatus(bk.status, biblioStatuses)) continue;
+        const dueYmd = normalizeDateToYmd(bk.due_date);
+        if (!dueYmd) continue;
+        const overdueDays = diffDaysYmd(dueYmd, todayYmd);
+        if (overdueDays < 14) continue;
+
+        const rawBorrowerId = String(bk.borrower_id || '').trim();
+        const matchedMember =
+          (/^\d+$/.test(rawBorrowerId) ? memberById.get(parseInt(rawBorrowerId, 10)) : undefined) ||
+          (rawBorrowerId ? memberByBarcode.get(rawBorrowerId.toLowerCase()) : undefined);
+        const memberName = matchedMember
+          ? buildFullName(matchedMember)
+          : String(bk.borrower_name || rawBorrowerId || 'ไม่ระบุชื่อสมาชิก');
+        const memberBarcode = matchedMember
+          ? String(matchedMember.barcode_nmbr || matchedMember.mbrid)
+          : rawBorrowerId;
+
+        const alertId = `overdue14_${bk.id}_${dueYmd}`;
+        overdueItems.push({
+          id: alertId,
+          category: 'overdue_14plus',
+          severity: 'urgent',
+          book_id: String(bk.id || ''),
+          book_title: String(bk.title || '-'),
+          book_barcode: formatAccessionNo(bk.accession_no) || String(bk.barcode || bk.id || '-'),
+          call_number: String(bk.call_number || '-'),
+          mbrid: matchedMember ? Number(matchedMember.mbrid) : 0,
+          member_name: memberName,
+          member_barcode: memberBarcode,
+          member_grade: String(matchedMember?.degree || bk.borrower_grade || ''),
+          member_phone: String(matchedMember?.home_phone || ''),
+          due_date: dueYmd,
+          overdue_days: overdueDays,
+          created_at: `${dueYmd}T00:00:00.000Z`,
+          read: readSet.has(alertId),
+        });
+      }
+
+      overdueItems.sort((a, b) => b.overdue_days - a.overdue_days);
+
+      // Build self-reservation alerts (combine stored alerts + live active holds)
+      const activeHolds = Array.isArray(holdsRes.data) ? holdsRes.data : [];
+      const activeHoldIdSet = new Set<number>(activeHolds.map((h: any) => Number(h.holdid || 0)));
+      const storedByHoldId = new Map<number, StoredAdminReserveAlert>();
+      for (const a of adminStore.reserveAlerts || []) {
+        if (a && Number(a.holdid) > 0) {
+          storedByHoldId.set(Number(a.holdid), a);
+        }
+      }
+
+      const selfReserveItems: Array<{
+        id: string;
+        category: 'self_reserve';
+        severity: 'warning' | 'info';
+        holdid: number;
+        mbrid: number;
+        member_name: string;
+        member_barcode: string;
+        member_class: string;
+        book_id: string;
+        book_title: string;
+        book_barcode: string;
+        call_number: string;
+        storage_location: string;
+        library_branch: string;
+        is_on_shelf: boolean;
+        reserved_at: string;
+        expires_at: string;
+        created_at: string;
+        acknowledged: boolean;
+        read: boolean;
+      }> = [];
+
+      const seenHoldIds = new Set<number>();
+
+      // 1) Stored self-reserve alerts that are still active (or recent within 14 days)
+      for (const a of adminStore.reserveAlerts || []) {
+        const hid = Number(a.holdid || 0);
+        if (hid > 0 && seenHoldIds.has(hid)) continue;
+        // Include if still an active hold OR created within the last 7 days
+        const isActive = hid > 0 && activeHoldIdSet.has(hid);
+        const createdMs = Date.parse(a.created_at || '');
+        const isRecent = Number.isFinite(createdMs) && Date.now() - createdMs <= 7 * 86_400_000;
+        if (!isActive && !isRecent) continue;
+        if (hid > 0) seenHoldIds.add(hid);
+
+        const ack = Boolean(a.acknowledged) || (hid > 0 && ackHoldSet.has(hid));
+        selfReserveItems.push({
+          id: a.id || `admin_res_${hid}`,
+          category: 'self_reserve',
+          severity: a.is_on_shelf ? 'warning' : 'info',
+          holdid: hid,
+          mbrid: Number(a.mbrid || 0),
+          member_name: a.member_name || 'สมาชิกห้องสมุด',
+          member_barcode: a.member_barcode || String(a.mbrid || ''),
+          member_class: a.member_class || '',
+          book_id: a.book_id || '',
+          book_title: a.book_title || '-',
+          book_barcode: a.book_barcode || '-',
+          call_number: a.call_number || '-',
+          storage_location: a.storage_location || '-',
+          library_branch: a.library_branch || '',
+          is_on_shelf: Boolean(a.is_on_shelf),
+          reserved_at: a.reserved_at || a.created_at,
+          expires_at: a.expires_at || '',
+          created_at: a.created_at || a.reserved_at,
+          acknowledged: ack,
+          read: ack || readSet.has(a.id || `admin_res_${hid}`),
+        });
+      }
+
+      // 2) Live self-reserve rows in biblio_hold where user_id is null/0 (self-reserved via OPAC)
+      for (const h of activeHolds) {
+        const hid = Number(h.holdid || 0);
+        if (hid <= 0 || seenHoldIds.has(hid)) continue;
+        // If user_id is set and non-zero, it was placed by a staff member; self-reservations have null/0 user_id
+        if (h.user_id !== null && h.user_id !== undefined && Number(h.user_id) > 0) continue;
+        seenHoldIds.add(hid);
+
+        const bk = bookByCopyId.get(Number(h.copyid)) || bookByBibId.get(Number(h.bibid));
+        const mem = memberById.get(Number(h.mbrid));
+        const isOnShelf = bk ? !isCheckedOutStatus(bk.status, biblioStatuses) : false;
+        const beginYmd = normalizeDateToYmd(h.hold_begin_dt) || todayYmd;
+        const alertId = `admin_res_${hid}`;
+        const ack = ackHoldSet.has(hid);
+
+        selfReserveItems.push({
+          id: alertId,
+          category: 'self_reserve',
+          severity: isOnShelf ? 'warning' : 'info',
+          holdid: hid,
+          mbrid: Number(h.mbrid || 0),
+          member_name: mem ? buildFullName(mem) : `สมาชิก #${h.mbrid}`,
+          member_barcode: String(mem?.barcode_nmbr || h.mbrid || ''),
+          member_class: String(mem?.class || ''),
+          book_id: String(bk?.id || ''),
+          book_title: String(bk?.title || `รายการจอง #${hid}`),
+          book_barcode: bk ? formatAccessionNo(bk.accession_no) || String(bk.barcode || bk.id) : '-',
+          call_number: String(bk?.call_number || '-'),
+          storage_location: String(bk?.storage_location || bk?.category || '-'),
+          library_branch: String(bk?.library_branch || ''),
+          is_on_shelf: isOnShelf,
+          reserved_at: String(h.hold_begin_dt || ''),
+          expires_at: addDaysToYmd(beginYmd, holdMaxDays),
+          created_at: String(h.hold_begin_dt || new Date().toISOString()),
+          acknowledged: ack,
+          read: ack || readSet.has(alertId),
+        });
+      }
+
+      selfReserveItems.sort((a, b) =>
+        String(b.created_at || '').localeCompare(String(a.created_at || ''))
+      );
+
+      const unreadOverdueCount = overdueItems.filter((x) => !x.read).length;
+      const unreadReserveCount = selfReserveItems.filter((x) => !x.read).length;
+      const onShelfReserveCount = selfReserveItems.filter((x) => x.is_on_shelf && !x.acknowledged).length;
+
+      res.json({
+        success: true,
+        overdueItems,
+        selfReserveItems,
+        counts: {
+          total: overdueItems.length + selfReserveItems.length,
+          unread: unreadOverdueCount + unreadReserveCount,
+          overdue14: overdueItems.length,
+          unreadOverdue14: unreadOverdueCount,
+          selfReserve: selfReserveItems.length,
+          unreadSelfReserve: unreadReserveCount,
+          onShelfPending: onShelfReserveCount,
+        },
+        generatedAt: new Date().toISOString(),
+      });
+      return true;
+    } catch {
+      res.status(500).json({
+        success: false,
+        error: 'ไม่สามารถโหลดรายการแจ้งเตือนเจ้าหน้าที่ได้',
+      });
+      return true;
+    }
+  }
+
+  // ==========================================================================
+  // 5b5. POST /api/auth/admin/admin-notifications-read (Acknowledge / Mark read)
+  // ==========================================================================
+  if (cleanAction === 'admin-notifications-read' && method === 'POST') {
+    const staff = verifyStaffSession(req, deps);
+    if (!staff.ok) {
+      res.status(staff.status).json({
+        success: false,
+        error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนดำเนินการ',
+      });
+      return true;
+    }
+
+    try {
+      const store = await loadAdminNotificationStore(supabase);
+      const ids: string[] = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+        : req.body?.id
+          ? [String(req.body.id).trim()]
+          : [];
+      const holdid = Number(req.body?.holdid || 0);
+
+      const readSet = new Set<string>(Array.isArray(store.readIds) ? store.readIds : []);
+      for (const id of ids) readSet.add(id);
+      store.readIds = Array.from(readSet);
+
+      if (holdid > 0) {
+        const ackSet = new Set<number>(
+          Array.isArray(store.acknowledgedHoldIds) ? store.acknowledgedHoldIds : []
+        );
+        ackSet.add(holdid);
+        store.acknowledgedHoldIds = Array.from(ackSet);
+        if (Array.isArray(store.reserveAlerts)) {
+          store.reserveAlerts = store.reserveAlerts.map((a) =>
+            Number(a.holdid) === holdid
+              ? {
+                  ...a,
+                  acknowledged: true,
+                  acknowledged_by: staff.fullName,
+                  acknowledged_at: new Date().toISOString(),
+                }
+              : a
+          );
+        }
+      }
+
+      await saveAdminNotificationStore(supabase, store);
+      res.json({ success: true });
+      return true;
+    } catch {
+      res.status(500).json({
+        success: false,
+        error: 'ไม่สามารถอัปเดตสถานะการแจ้งเตือนได้',
       });
       return true;
     }
@@ -2451,7 +3391,7 @@ export async function handleOpacMemberAndAnalyticsAction(
         supabase.from('checkout_privs').select('*'),
         supabase.from('material_type_dm').select('code, description'),
         supabase.from('collection_dm').select('*'),
-        fetchPagedBooks(supabase, BOOKS_SAFE_SELECT),
+        fetchPagedBooks(supabase, BOOKS_LITE_SELECT),
         loadMemberNotificationStore(supabase),
       ]);
 
@@ -3233,8 +4173,15 @@ export async function handleOpacMemberAndAnalyticsAction(
         return rows;
       };
 
-      const [scansRes, kwTableRes, viewsTableRes, configsRes, booksRaw, histRows, memberRows, statusRes] =
-        await Promise.all([
+      const loadExpressAnalyticsSnapshot = async () => {
+        const now = Date.now();
+        if (expressOpacAnalyticsCache && now - expressOpacAnalyticsCache.ts < OPAC_ANALYTICS_RAW_TTL_MS) {
+          return expressOpacAnalyticsCache.data;
+        }
+        if (expressOpacAnalyticsInFlight) {
+          return expressOpacAnalyticsInFlight;
+        }
+        const task = Promise.all([
           supabase
             .from('scan_history')
             .select(
@@ -3259,7 +4206,7 @@ export async function handleOpacMemberAndAnalyticsAction(
             .in('config_key', ['opac_search_keyword_logs', 'opac_bib_view_counts', 'copy_metadata']),
           fetchPagedBooks(
             supabase,
-            'id, title, author, category, resource_type, call_number, ddc, publication_year, isbn, accession_no, barcode, cover_image, status, updated_at'
+            'id, title, author, category, storage_location, resource_type, call_number, ddc, publication_year, isbn, accession_no, barcode, cover_image, status, updated_at'
           ),
           fetchPagedTable('biblio_status_hist', 'bibid, copyid, status_cd, status_begin_dt, mbrid', 15000).catch(
             () => []
@@ -3273,7 +4220,20 @@ export async function handleOpacMemberAndAnalyticsAction(
             .from('biblio_status_dm')
             .select('code, description')
             .then((r) => r, () => ({ data: [] })),
-        ]);
+        ])
+          .then((tuple) => {
+            expressOpacAnalyticsCache = { ts: Date.now(), data: tuple };
+            return tuple;
+          })
+          .finally(() => {
+            expressOpacAnalyticsInFlight = null;
+          });
+        expressOpacAnalyticsInFlight = task;
+        return task;
+      };
+
+      const [scansRes, kwTableRes, viewsTableRes, configsRes, booksRaw, histRows, memberRows, statusRes] =
+        await loadExpressAnalyticsSnapshot();
 
       const configMap: Record<string, any> = {};
       for (const row of configsRes.data || []) {
@@ -3807,6 +4767,52 @@ export async function handleOpacMemberAndAnalyticsAction(
       const availableGrades = Array.from(allGradeGroupSet).sort((a, b) => a.localeCompare(b, 'th'));
       const availableRooms = Array.from(allRoomSet).sort((a, b) => a.localeCompare(b, 'th'));
 
+      // Top Categories Book sorted by total borrow count (across all recorded borrows)
+      const borrowedCatAgg = new Map<
+        string,
+        { category: string; borrowCount: number; bookIds: Set<string>; sampleBookId: string; sampleCoverImage: string }
+      >();
+      const isGoodCover = (v: unknown) => {
+        const s = String(v || '').trim();
+        return Boolean(s && s !== '-' && s !== 'null' && s !== 'undefined' && (s.startsWith('http://') || s.startsWith('https://') || s.startsWith('/') || s.startsWith('data:image/')));
+      };
+      for (const ev of circEvents) {
+        if (ev.kind !== 'borrow') continue;
+        const matchedBook =
+          (ev.bookId ? bookById.get(ev.bookId) : undefined) ||
+          (ev.copyid > 0 ? bookByCopyId.get(ev.copyid) : undefined) ||
+          (ev.bibid > 0 ? bookByBibId.get(ev.bibid) : undefined);
+        if (!matchedBook) continue;
+        const rawCat = String(matchedBook.storage_location || matchedBook.category || '').trim();
+        const catName = rawCat && rawCat !== '-' ? rawCat : 'ทั่วไป';
+        const prev = borrowedCatAgg.get(catName) || {
+          category: catName,
+          borrowCount: 0,
+          bookIds: new Set<string>(),
+          sampleBookId: String(matchedBook.id || ''),
+          sampleCoverImage: isGoodCover(matchedBook.cover_image) ? String(matchedBook.cover_image) : '',
+        };
+        prev.borrowCount += 1;
+        if (matchedBook.id) prev.bookIds.add(String(matchedBook.id));
+        if (!prev.sampleCoverImage && isGoodCover(matchedBook.cover_image)) {
+          prev.sampleBookId = String(matchedBook.id || '');
+          prev.sampleCoverImage = String(matchedBook.cover_image);
+        }
+        borrowedCatAgg.set(catName, prev);
+      }
+      const topBorrowedCategories = Array.from(borrowedCatAgg.values())
+        .filter((c) => c.borrowCount > 0)
+        .sort((a, b) => b.borrowCount - a.borrowCount || b.bookIds.size - a.bookIds.size || a.category.localeCompare(b.category, 'th'))
+        .slice(0, 16)
+        .map((c) => ({
+          category: c.category,
+          borrowCount: c.borrowCount,
+          bookCount: c.bookIds.size,
+          sampleBookId: c.sampleBookId,
+          sampleCoverImage: c.sampleCoverImage,
+        }));
+
+      res.setHeader('Cache-Control', 'public, s-maxage=120, stale-while-revalidate=600');
       res.json({
         success: true,
         totals: {
@@ -3825,6 +4831,7 @@ export async function handleOpacMemberAndAnalyticsAction(
         topSearchedKeywords,
         topSearchedBooks,
         categoryDistribution,
+        topBorrowedCategories,
         activityTimeline,
         recentScans,
         dailyCirculationTrend,

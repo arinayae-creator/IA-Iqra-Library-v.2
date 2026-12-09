@@ -158,6 +158,13 @@ function healBookRecord(b: any): any {
     else healed.category = 'ทั่วไป';
   }
 
+  const raw505 = healed['505 Contents'] ?? healed.note_contents_505 ?? healed.contents_505 ?? healed.contents ?? '';
+  const clean505 = String(raw505).trim() === '-' ? '' : String(raw505).trim();
+  if (clean505) {
+    healed.note_contents_505 = clean505;
+    healed['505 Contents'] = clean505;
+  }
+
   const accFmt = formatAccessionNo(healed.accession_no || healed.barcode);
   if (accFmt) {
     healed.accession_no = accFmt;
@@ -199,6 +206,23 @@ function applyCopyMeta(b: any, copyMeta: Record<string, any>, recSet: Set<string
   };
 }
 
+const BOOKS_CACHE_TTL_MS = 120_000;
+let booksSnapshotCache: {
+  ts: number;
+  supaBooks: any[];
+  customData: any[];
+  cfgRows: any[];
+} | null = null;
+let booksSnapshotInFlight: Promise<{
+  supaBooks: any[];
+  customData: any[];
+  cfgRows: any[];
+}> | null = null;
+
+function invalidateBooksSnapshotCache() {
+  booksSnapshotCache = null;
+}
+
 async function fetchAllBooksPaged(): Promise<any[]> {
   const all: any[] = [];
   const pageSize = 1000;
@@ -215,6 +239,40 @@ async function fetchAllBooksPaged(): Promise<any[]> {
   return all;
 }
 
+async function getCachedBooksSnapshot(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && booksSnapshotCache && now - booksSnapshotCache.ts < BOOKS_CACHE_TTL_MS) {
+    return booksSnapshotCache;
+  }
+  if (!forceRefresh && booksSnapshotInFlight) {
+    return booksSnapshotInFlight;
+  }
+  const promise = Promise.all([
+    fetchAllBooksPaged().catch(() => [] as any[]),
+    supabase.from('book_customizations').select('*').then((r) => r, () => ({ data: [] })),
+    supabase
+      .from('system_admin_configs')
+      .select('config_key, config_value')
+      .in('config_key', ['copy_metadata', 'book_copy_metadata', 'recommended_book_ids'])
+      .then((r) => r, () => ({ data: [] })),
+  ])
+    .then(([supaBooks, customRes, cfgRes]) => {
+      const snap = {
+        ts: Date.now(),
+        supaBooks,
+        customData: Array.isArray((customRes as any)?.data) ? (customRes as any).data : [],
+        cfgRows: Array.isArray((cfgRes as any)?.data) ? (cfgRes as any).data : [],
+      };
+      booksSnapshotCache = snap;
+      return snap;
+    })
+    .finally(() => {
+      booksSnapshotInFlight = null;
+    });
+  booksSnapshotInFlight = promise;
+  return promise;
+}
+
 export default async function handler(req: any, res: any) {
   applySafeCors(req, res, 'GET,OPTIONS,POST');
 
@@ -229,6 +287,7 @@ export default async function handler(req: any, res: any) {
       const qPublisher = req.query.publisher ? String(req.query.publisher) : '';
       const qSort = req.query.sort ? String(req.query.sort) : 'title';
       const isOpacReq = String(req.query.opac || '').toLowerCase() === 'true';
+      const forceRefresh = String(req.query.refresh || '').toLowerCase() === 'true';
 
       const cachePath = path.join(process.cwd(), 'books_cache_v2.json');
       let cachedData: any = null;
@@ -238,20 +297,15 @@ export default async function handler(req: any, res: any) {
         }
       } catch {}
 
-      const [supaBooks, customRes, cfgRes, isAdmin] = await Promise.all([
-        fetchAllBooksPaged().catch(() => [] as any[]),
-        supabase.from('book_customizations').select('*').then((r) => r, () => ({ data: [] })),
-        supabase
-          .from('system_admin_configs')
-          .select('config_key, config_value')
-          .in('config_key', ['copy_metadata', 'book_copy_metadata', 'recommended_book_ids'])
-          .then((r) => r, () => ({ data: [] })),
+      const [snapshot, isAdmin] = await Promise.all([
+        getCachedBooksSnapshot(forceRefresh),
         verifyVercelAdminBearer(req).catch(() => false),
       ]);
 
-      const customData = Array.isArray((customRes as any)?.data) ? (customRes as any).data : [];
+      const supaBooks = snapshot.supaBooks;
+      const customData = snapshot.customData;
       const cfgMap: Record<string, any> = {};
-      for (const r of (cfgRes as any)?.data || []) cfgMap[r.config_key] = r.config_value;
+      for (const r of snapshot.cfgRows) cfgMap[r.config_key] = r.config_value;
       const copyMeta: Record<string, any> = {
         ...(cfgMap.book_copy_metadata && typeof cfgMap.book_copy_metadata === 'object' ? cfgMap.book_copy_metadata : {}),
         ...(cfgMap.copy_metadata && typeof cfgMap.copy_metadata === 'object' ? cfgMap.copy_metadata : {}),
@@ -469,6 +523,13 @@ export default async function handler(req: any, res: any) {
       const limitNum = parseInt(req.query.limit as string) || 0;
       const total = books.length;
 
+      // Enable Vercel Edge CDN caching for public GET requests to prevent repetitive Supabase Egress
+      if (!isAdmin && !forceRefresh) {
+        res.setHeader('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
+      } else {
+        res.setHeader('Cache-Control', 'private, max-age=15');
+      }
+
       if (limitNum > 0) {
         const startIndex = (page - 1) * limitNum;
         const paginatedBooks = books.slice(startIndex, startIndex + limitNum);
@@ -504,16 +565,31 @@ export default async function handler(req: any, res: any) {
       const accFmt = formatAccessionNo(bookData.accession_no || bookData.barcode);
       const nowIso = new Date().toISOString();
 
-      const data = {
+      const raw505 = bookData['505 Contents'] ?? bookData.note_contents_505 ?? '';
+      const val505 = String(raw505).trim() === '-' ? '' : String(raw505).trim();
+      const data: any = {
         ...bookData,
         id: bookId,
         accession_no: accFmt || bookData.accession_no || '',
         barcode: accFmt || bookData.barcode || '',
+        ...(val505 ? { '505 Contents': val505, note_contents_505: val505 } : {}),
         created_at: bookData.created_at || nowIso,
         updated_at: nowIso,
       };
 
-      const { error: bErr } = await supabase.from('books').upsert(data, { onConflict: 'id' });
+      const supaPayload = { ...data };
+      let bErr: any = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const resUpsert = await supabase.from('books').upsert(supaPayload, { onConflict: 'id' });
+        bErr = resUpsert.error;
+        if (!bErr) break;
+        const m = bErr.message?.match(/Could not find the '([^']+)' column/);
+        if (bErr.code === 'PGRST204' && m && m[1]) {
+          delete supaPayload[m[1]];
+          continue;
+        }
+        break;
+      }
       if (bErr) throw new Error(bErr.message);
 
       await supabase.from('book_customizations').upsert(
@@ -533,6 +609,7 @@ export default async function handler(req: any, res: any) {
         { onConflict: 'id' }
       );
 
+      invalidateBooksSnapshotCache();
       return res.status(201).json({ success: true, id: bookId, book: data });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });

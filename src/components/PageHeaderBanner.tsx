@@ -20,12 +20,6 @@ import {
 } from 'lucide-react';
 import defaultHeaderBannerImg from '../assets/images/library_header_banner_1795332126353.jpg';
 import { SystemScreenConfig } from '../types/systemAdminPortal';
-import {
-  formatThailandClock,
-  formatThailandFullDate,
-  formatThailandShortDate,
-  useThailandClock
-} from '../utils/thailandTime';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import type { StaffProfileTab } from './StaffProfilePanel';
 
@@ -84,6 +78,7 @@ interface PageHeaderBannerProps {
   onOpenMemberProfile?: (tab?: StaffProfileTab) => void;
   onMemberLogout?: () => void;
   memberNotificationBell?: React.ReactNode;
+  adminNotificationBell?: React.ReactNode;
 }
 
 const UkFlagIcon: React.FC<{ className?: string }> = ({ className = 'w-6 h-4' }) => (
@@ -144,12 +139,12 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
   memberProfile = null,
   onOpenMemberProfile,
   onMemberLogout,
-  memberNotificationBell
+  memberNotificationBell,
+  adminNotificationBell
 }) => {
   const [openMenu, setOpenMenu] = useState<'preview' | 'profile' | null>(null);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
   const menuContainerRef = useRef<HTMLDivElement>(null);
-  const { now: thailandNow } = useThailandClock();
   const resolvedProfileAvatar = resolveStaffAvatarSrc(userProfile?.avatarUrl);
   const profileDisplayName =
     userProfile?.fullName?.trim() || userProfile?.username || loggedInUser || 'ผู้ใช้งานระบบ';
@@ -252,35 +247,8 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
             )}
           </div>
 
-          {/* Right Utility Controls: [Thailand Live Clock] | Preview ▼ | [UK][TH] | Profile Avatar */}
+          {/* Right Utility Controls: Preview ▼ | [UK][TH] | Profile Avatar */}
           <div className="flex items-center gap-2.5 sm:gap-4 ml-auto text-xs sm:text-[13px] font-medium">
-            {/* 0. Real-time Thailand World Clock (Asia/Bangkok, UTC+7) */}
-            <div
-              className={`inline-flex items-center gap-1.5 text-white/95 whitespace-nowrap shrink-0 select-none ${
-                showPreviewDropdown || (publicOpacMode && onNavigateToAdmin)
-                  ? 'pr-2.5 sm:pr-4 border-r border-white/25'
-                  : ''
-              }`}
-              title={
-                isEn
-                  ? `Thailand Standard Time (UTC+7 · Asia/Bangkok) — ${formatThailandFullDate(thailandNow, 'en')} ${formatThailandClock(thailandNow)}`
-                  : `เวลาประเทศไทย (UTC+7 · Asia/Bangkok) — ${formatThailandFullDate(thailandNow, 'th')} เวลา ${formatThailandClock(thailandNow)} น.`
-              }
-              aria-label={isEn ? 'Thailand real-time clock' : 'เวลาประเทศไทยแบบเรียลไทม์'}
-            >
-              <Clock className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
-              <span className="hidden lg:inline text-blue-100/95 font-normal">
-                {formatThailandShortDate(thailandNow, uiLang)}
-              </span>
-              <span className="hidden lg:inline text-blue-200/60" aria-hidden="true">·</span>
-              <span className="font-mono font-semibold tabular-nums tracking-tight text-white">
-                {formatThailandClock(thailandNow)}
-              </span>
-              <span className="text-[11px] text-amber-200/95 font-medium">
-                {isEn ? 'ICT' : 'น.'}
-              </span>
-            </div>
-
             {/* 0.5 Portal Switcher: Staff Portal (/admin) on public OPAC */}
             {publicOpacMode && onNavigateToAdmin && (
               <button
@@ -399,6 +367,13 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                 <ThaiFlagIcon className="w-6 h-4 rounded-[2px] shadow-xs block" />
               </button>
             </div>
+
+            {/* 4. Top-Right Staff Notification Bell (beside Language Switcher) */}
+            {!publicOpacMode && adminNotificationBell && (
+              <div className="flex items-center pl-2 border-l border-white/25">
+                {adminNotificationBell}
+              </div>
+            )}
 
             {/* 5. Top-Right Staff Profile Avatar & Dropdown Popover (beside Language Switcher) */}
             {!publicOpacMode && userProfile && (

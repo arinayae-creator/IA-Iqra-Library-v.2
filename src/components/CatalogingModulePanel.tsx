@@ -43,6 +43,11 @@ import {
   Building,
   XCircle
 } from 'lucide-react';
+import {
+  EbookMarcSection,
+  createEmptyEbookFormState,
+  type EbookFormState,
+} from './EbookMarcSection';
 import { DEFAULT_STORAGE_LOCATIONS, DEFAULT_RESOURCE_TYPES, DEFAULT_BRANCHES } from './SystemAdminPanel';
 import {
   Marc21Record,
@@ -585,6 +590,108 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       fetchBookReservations(selectedBook.id);
     }
   }, [activeSubItemId, selectedBook?.id]);
+
+  // E-book (MARC Tag 538 & 856 + Google Drive File) state for Cataloging Add / Edit / Manage views
+  const [addEbookForm, setAddEbookForm] = useState<EbookFormState>(createEmptyEbookFormState);
+  const [editEbookForm, setEditEbookForm] = useState<EbookFormState>(createEmptyEbookFormState);
+  const [isLoadingEditEbook, setIsLoadingEditEbook] = useState(false);
+  const [editEbookHadSavedRecord, setEditEbookHadSavedRecord] = useState(false);
+
+  useEffect(() => {
+    const shouldFetchEbook =
+      Boolean(selectedBook?.id) &&
+      (activeSubItemId === 'adm_edit_bib' ||
+        activeSubItemId === 'adm_manage_bib' ||
+        activeSubItemId === 'adm_back');
+    if (!shouldFetchEbook || !selectedBook?.id) {
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingEditEbook(true);
+    fetch(`/api/auth/admin/ebook-admin-detail?bookId=${encodeURIComponent(selectedBook.id)}`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.success && data?.ebook) {
+          const eb = data.ebook;
+          setEditEbookForm({
+            tag_538: String(eb.tag_538 || ''),
+            tag_856_url: String(eb.tag_856_url || ''),
+            tag_856_label: String(eb.tag_856_label || ''),
+            file_name: String(eb.file_name || ''),
+            drive_file_id: String(eb.drive_file_id || ''),
+            drive_folder_id: String(eb.drive_folder_id || '13v6q4MVwQrV9httopfmQkIBDxWA9bBan'),
+            mime_type: String(eb.mime_type || ''),
+            file_size: Number(eb.file_size || 0),
+            loan_days: Number(eb.loan_days || 7),
+          });
+          setEditEbookHadSavedRecord(true);
+        } else {
+          setEditEbookForm(createEmptyEbookFormState());
+          setEditEbookHadSavedRecord(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setEditEbookForm(createEmptyEbookFormState());
+          setEditEbookHadSavedRecord(false);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingEditEbook(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSubItemId, selectedBook?.id]);
+
+  const persistEbookMetadataForBook = async (
+    bookId: string,
+    formState: EbookFormState,
+    hadExisting: boolean
+  ): Promise<void> => {
+    const hasEbookPayload = Boolean(
+      formState.drive_file_id.trim() || formState.tag_856_url.trim()
+    );
+    try {
+      if (hasEbookPayload) {
+        const res = await fetch('/api/auth/admin/ebook-save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            book_id: bookId,
+            tag_538: formState.tag_538.trim(),
+            tag_856_url: formState.tag_856_url.trim(),
+            tag_856_label: formState.tag_856_label.trim(),
+            file_name: formState.file_name.trim(),
+            drive_file_id: formState.drive_file_id.trim(),
+            drive_folder_id: formState.drive_folder_id.trim() || '13v6q4MVwQrV9httopfmQkIBDxWA9bBan',
+            mime_type: formState.mime_type.trim(),
+            file_size: Number(formState.file_size || 0),
+            loan_days: Number(formState.loan_days || 7),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success) {
+          showNotice(`บันทึกข้อมูลบรรณานุกรมแล้ว แต่บันทึก E-book ไม่สำเร็จ: ${data?.error || res.status}`);
+        } else {
+          setEditEbookHadSavedRecord(true);
+        }
+      } else if (hadExisting) {
+        await fetch('/api/auth/admin/ebook-delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bookId }),
+        });
+        setEditEbookHadSavedRecord(false);
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('iab_ebook_index_updated'));
+      }
+    } catch {
+      showNotice('ไม่สามารถเชื่อมต่อบริการบันทึกข้อมูล E-book ได้ในขณะนี้');
+    }
+  };
 
   const handleCancelBookReservation = async (resId: string) => {
     if (!selectedBook?.id) return;
@@ -1817,6 +1924,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       dimensions_300c: nextDim,
       series: nextSeries,
       note_contents_505: nextNote505,
+      '505 Contents': nextNote505,
       description: nextDesc,
       price: nextPrice,
       subject: next650s[0] || '',
@@ -3209,7 +3317,13 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       all650Subjects: allSubjects,
       added_entry_700: clean700s.join(' ; ') || '-',
       contributors_700: clean700s,
+      system_details_538: addEbookForm.tag_538.trim() || '-',
       electronic_856: bibForm.cover_image.trim() || '-',
+      ebook_label_856:
+        addEbookForm.drive_file_id || addEbookForm.tag_856_url.trim()
+          ? addEbookForm.tag_856_label.trim() || 'ยืมอ่าน E-book ผ่านระบบห้องสมุด'
+          : '-',
+      ebook_file_name: addEbookForm.file_name.trim() || '-',
       cover_image: bibForm.cover_image.trim() || '',
       copies: bibForm.copies || '1',
       acquisition_source: bibForm.acquisition_source.trim() || 'สั่งซื้อ',
@@ -3232,7 +3346,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     };
     baseRec.marc_tags = generateMarcTagsFromRecord(baseRec);
     return baseRec;
-  }, [bibForm, localBiblioStatuses, includeYearInCutter]);
+  }, [bibForm, localBiblioStatuses, includeYearInCutter, addEbookForm]);
 
   const handleSaveNewBib = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3296,13 +3410,19 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
         library_branch: bibForm.library_branch,
         illustration_300b: bibForm.illustration,
         dimensions_300c: bibForm.dimensions_300c,
-        note_contents_505: bibForm.note_contents_505,
+        note_contents_505: bibForm.note_contents_505.trim(),
+        '505 Contents': bibForm.note_contents_505.trim(),
         issn_022: bibForm.issn_022.trim(),
         marc_tags: bibFormMarcRecordPreview.marc_tags,
+        system_details_538: addEbookForm.tag_538.trim(),
         electronic_856: bibForm.cover_image.trim(),
         status: bibForm.status || getDefaultBiblioStatus(localBiblioStatuses),
         date_added: new Date().toLocaleDateString('th-TH')
       });
+
+      if (addEbookForm.drive_file_id.trim() || addEbookForm.tag_856_url.trim()) {
+        await persistEbookMetadataForBook(bookId, addEbookForm, false);
+      }
 
       if (bibForm.is_recommended) {
         const nextRec = Array.from(new Set([bookId, ...recommendedIds]));
@@ -3319,6 +3439,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
 
       showNotice(`เพิ่มรายการบรรณานุกรม MARC 21 "${bibForm.title}" (เลขทะเบียน ${formattedAcc}) เรียบร้อยแล้ว`);
       setBibForm(createInitialBibForm());
+      setAddEbookForm(createEmptyEbookFormState());
       setIsCutterManual(false);
       identifierAutoFilledRef.current = false;
       lastLookupKeyRef.current = '';
@@ -4161,8 +4282,12 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
   }, [books, selectedBook]);
 
   // Live Biblio Status History (biblio_status_hist + biblio_status_dm + member) for adm_bib_history
+  const [bibHistorySubTab, setBibHistorySubTab] = useState<'book' | 'ebook'>('book');
   const [bibHistoryRows, setBibHistoryRows] = useState<any[]>([]);
   const [isLoadingBibHistory, setIsLoadingBibHistory] = useState(false);
+  const [bibEbookHistoryRows, setBibEbookHistoryRows] = useState<any[]>([]);
+  const [bibEbookSummary, setBibEbookSummary] = useState<any | null>(null);
+  const [isLoadingBibEbookHistory, setIsLoadingBibEbookHistory] = useState(false);
 
   const fetchBibHistory = async (targetBook?: any, copiesList?: any[]) => {
     const bookToQuery = targetBook || selectedBook;
@@ -4190,9 +4315,47 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     }
   };
 
+  const fetchBibEbookHistory = async (targetBook?: any, copiesList?: any[]) => {
+    const bookToQuery = targetBook || selectedBook;
+    if (!bookToQuery?.id) {
+      setBibEbookHistoryRows([]);
+      setBibEbookSummary(null);
+      return;
+    }
+    setIsLoadingBibEbookHistory(true);
+    try {
+      const idSet = new Set(
+        [bookToQuery.id, ...(copiesList || relatedCopies).map((c: any) => c.id)]
+          .filter(Boolean)
+          .map((x) => String(x).trim())
+      );
+      const res = await fetch('/api/auth/admin/ebook-admin-loans');
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        const matchedLoans = Array.isArray(data.loans)
+          ? data.loans.filter((loan: any) => idSet.has(String(loan?.book_id || '').trim()))
+          : [];
+        setBibEbookHistoryRows(matchedLoans);
+        const matchedEbook = Array.isArray(data.availableEbooks)
+          ? data.availableEbooks.find((item: any) => idSet.has(String(item?.book_id || '').trim())) || null
+          : null;
+        setBibEbookSummary(matchedEbook);
+      } else {
+        setBibEbookHistoryRows([]);
+        setBibEbookSummary(null);
+      }
+    } catch {
+      setBibEbookHistoryRows([]);
+      setBibEbookSummary(null);
+    } finally {
+      setIsLoadingBibEbookHistory(false);
+    }
+  };
+
   useEffect(() => {
     if (activeSubItemId === 'adm_bib_history' && selectedBook?.id) {
       fetchBibHistory(selectedBook, relatedCopies);
+      fetchBibEbookHistory(selectedBook, relatedCopies);
     }
   }, [activeSubItemId, selectedBook?.id, relatedCopies.length]);
 
@@ -5616,6 +5779,55 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                 )}
               </div>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 p-3 bg-teal-50/35 dark:bg-teal-950/20">
+              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">
+                538 / 856 ไฟล์และลิงก์ E-book :
+              </div>
+              <div className="sm:col-span-8 font-medium space-y-1">
+                {isLoadingEditEbook ? (
+                  <span className="inline-flex items-center gap-1.5 text-slate-500">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    กำลังตรวจสอบข้อมูล E-book...
+                  </span>
+                ) : editEbookForm.drive_file_id || editEbookForm.tag_856_url.trim() ? (
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-600 text-white text-[11px] font-bold">
+                        <BookOpen className="w-3 h-3" />
+                        พร้อมให้สมาชิกยืมอ่าน E-book ({editEbookForm.loan_days || 7} วัน)
+                      </span>
+                      {editEbookForm.file_name && (
+                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          ไฟล์: {editEbookForm.file_name}
+                        </span>
+                      )}
+                      {editEbookForm.tag_856_url.trim() && (
+                        <span className="text-[11px] text-teal-700 dark:text-teal-300 font-semibold">
+                          • มีลิงก์ URL (856 $u)
+                        </span>
+                      )}
+                    </div>
+                    {editEbookForm.tag_538.trim() && (
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                        <span className="font-semibold">538 $a:</span> {editEbookForm.tag_538}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400">
+                    <span>ยังไม่ได้แนบไฟล์หรือลิงก์ E-book (จะไม่แสดงปุ่มยืม E-book ในหน้าบ้าน OPAC)</span>
+                    <button
+                      type="button"
+                      onClick={() => onSelectSubItemId('adm_edit_bib')}
+                      className="text-teal-700 dark:text-teal-300 underline font-semibold cursor-pointer"
+                    >
+                      เพิ่ม E-book (Tag 538/856)
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Middle Section 2: ปกหนังสือ */}
@@ -5790,7 +6002,10 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
               extractBookMarcTagSubfieldValue(selectedBook, '300', 'b');
             const val300c = cleanDetail(selectedBook.dimensions_300c) || extractBookMarcTagSubfieldValue(selectedBook, '300', 'c');
             const val490 = cleanDetail(selectedBook.series) || extractBookMarcTagSubfieldValue(selectedBook, '490', 'a');
-            const val505 = cleanDetail(selectedBook.note_contents_505) || extractBookMarcTagSubfieldValue(selectedBook, '505', 'a');
+            const val505 =
+              cleanDetail(selectedBook.note_contents_505) ||
+              cleanDetail(selectedBook['505 Contents']) ||
+              extractBookMarcTagSubfieldValue(selectedBook, '505', 'a');
             const val520 =
               cleanDetail(selectedBook.description) ||
               cleanDetail(selectedBook.summary_520) ||
@@ -6123,7 +6338,9 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
         const edit505Val =
           selectedBook.note_contents_505 !== undefined
             ? (selectedBook.note_contents_505 === '-' ? '' : selectedBook.note_contents_505 || '')
-            : extractBookMarcTagSubfieldValue(selectedBook, '505', 'a');
+            : selectedBook['505 Contents'] !== undefined
+              ? (selectedBook['505 Contents'] === '-' ? '' : selectedBook['505 Contents'] || '')
+              : extractBookMarcTagSubfieldValue(selectedBook, '505', 'a');
         const edit520Val =
           selectedBook.description !== undefined
             ? (selectedBook.description === '-' ? '' : selectedBook.description || '')
@@ -6237,7 +6454,13 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                 added_entry_700: joined700 || '-',
                 contributors_700: clean700s,
                 acquisition_source: acqSource,
+                system_details_538: editEbookForm.tag_538.trim() || '-',
                 electronic_856: selectedBook.cover_image || '-',
+                ebook_label_856:
+                  editEbookForm.drive_file_id || editEbookForm.tag_856_url.trim()
+                    ? editEbookForm.tag_856_label.trim() || 'ยืมอ่าน E-book ผ่านระบบห้องสมุด'
+                    : '-',
+                ebook_file_name: editEbookForm.file_name.trim() || '-',
                 cover_image: selectedBook.cover_image || '',
                 extra_marc_fields: cleanExtraFields,
                 col2: selectedBook.library_branch || '',
@@ -6263,8 +6486,10 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                 dimensions_300c: final300c,
                 series: final490,
                 note_contents_505: final505,
+                '505 Contents': final505,
                 description: final520,
                 summary_520: final520,
+                system_details_538: editEbookForm.tag_538.trim(),
                 subject: clean650s[0] || '',
                 subject_2: clean650s[1] || '',
                 subject_3: clean650s[2] || '',
@@ -6287,6 +6512,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
               };
               setSelectedBook(bookToSave);
               await onEditBook(bookToSave);
+              await persistEbookMetadataForBook(bookToSave.id, editEbookForm, editEbookHadSavedRecord);
 
               const nextRecIds = isEditRecommended
                 ? Array.from(new Set([bookToSave.id, ...recommendedIds]))
@@ -6816,7 +7042,13 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                   <textarea
                     rows={3}
                     value={edit505Val}
-                    onChange={e => setSelectedBook({ ...selectedBook, note_contents_505: e.target.value })}
+                    onChange={e =>
+                      setSelectedBook({
+                        ...selectedBook,
+                        note_contents_505: e.target.value,
+                        '505 Contents': e.target.value,
+                      })
+                    }
                     placeholder="เช่น บทที่ 1 ... -- บทที่ 2 ... -- บทที่ 3 ..."
                     className="w-[450px] max-w-full px-2.5 py-1.5 border border-slate-300 dark:border-slate-600 rounded text-xs leading-relaxed"
                   />
@@ -7016,6 +7248,17 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                     />
                   )}
                 </div>
+              </div>
+
+              {/* 538 & 856 E-book URL / Google Drive File Upload */}
+              <div className="pt-2">
+                <EbookMarcSection
+                  variant="edit"
+                  value={editEbookForm}
+                  onChange={setEditEbookForm}
+                  isLoadingExisting={isLoadingEditEbook}
+                  onNotice={showNotice}
+                />
               </div>
 
               {/* 990 แหล่งที่ได้รับ */}
@@ -7640,17 +7883,20 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                 ประวัติการบันทึกและแก้ไขระเบียน (History)
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                {selectedBook.title} · ประวัติสถานะจากตาราง biblio_status_hist และ biblio_status_dm
+                {selectedBook.title} · แยกแท็บประวัติยืม-คืนหนังสือตัวเล่ม และประวัติการยืม-คืน E-book
               </p>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => fetchBibHistory(selectedBook, relatedCopies)}
-                disabled={isLoadingBibHistory}
+                onClick={() => {
+                  fetchBibHistory(selectedBook, relatedCopies);
+                  fetchBibEbookHistory(selectedBook, relatedCopies);
+                }}
+                disabled={isLoadingBibHistory || isLoadingBibEbookHistory}
                 className="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold rounded hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1 cursor-pointer disabled:opacity-50"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingBibHistory ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${(isLoadingBibHistory || isLoadingBibEbookHistory) ? 'animate-spin' : ''}`} />
                 <span>รีเฟรช</span>
               </button>
               <button
@@ -7663,84 +7909,236 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
             </div>
           </div>
 
-          {isLoadingBibHistory ? (
-            <div className="py-10 text-center text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
-              <Loader2 className="w-4 h-4 animate-spin text-emerald-700 dark:text-emerald-300" />
-              <span>กำลังโหลดประวัติจากฐานข้อมูล...</span>
-            </div>
-          ) : bibHistoryRows.length === 0 ? (
-            <div className="py-10 text-center text-slate-500 dark:text-slate-400">
-              ยังไม่มีประวัติการยืม-คืนสำหรับหนังสือรายการนี้ในตาราง biblio_status_hist
-            </div>
-          ) : (
-            <div className="border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-[#e8f4f0] dark:bg-emerald-950/35 border-b border-[#d5e8e1] dark:border-emerald-900/50 text-slate-800 dark:text-slate-100 font-bold">
-                  <tr>
-                    <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">วันที่</th>
-                    <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">เลขรหัสบาร์โค้ด</th>
-                    <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">New Status</th>
-                    <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">Member</th>
-                    <th className="py-2.5 px-3">Due Date</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-700/80 tabular-nums">
-                  {bibHistoryRows.map((row, idx) => {
-                    const beginDt = row.status_begin_dt ? new Date(String(row.status_begin_dt).replace(' ', 'T')) : null;
-                    const datePart =
-                      beginDt && !Number.isNaN(beginDt.getTime())
-                        ? beginDt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: 'numeric' })
-                        : String(row.status_begin_dt || '-').slice(0, 10);
-                    const timePart =
-                      beginDt && !Number.isNaN(beginDt.getTime())
-                        ? beginDt.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false })
-                        : '';
-                    const dueDt = row.due_back_dt ? new Date(String(row.due_back_dt).replace(' ', 'T')) : null;
-                    const dueFormatted =
-                      dueDt && !Number.isNaN(dueDt.getTime())
-                        ? dueDt.toLocaleDateString('th-TH', { day: 'numeric', month: 'long', year: 'numeric' })
-                        : row.due_back_dt
-                        ? String(row.due_back_dt).slice(0, 10)
-                        : '';
-                    const newStatusDisplay =
-                      row.new_status || resolveBiblioStatusDescription(row.status_cd, localBiblioStatuses);
+          {/* Sub-Tabs: หนังสือตัวเล่ม vs E-book */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setBibHistorySubTab('book')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
+                bibHistorySubTab === 'book'
+                  ? 'bg-emerald-700 text-white shadow-xs'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <span>ประวัติหนังสือ ({bibHistoryRows.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBibHistorySubTab('ebook')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
+                bibHistorySubTab === 'ebook'
+                  ? 'bg-teal-600 text-white shadow-xs'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <span>ประวัติ E-book ({bibEbookHistoryRows.length})</span>
+            </button>
+          </div>
 
-                    return (
-                      <tr key={`${row.bibid}_${row.copyid}_${row.status_begin_dt}_${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
-                        <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 whitespace-nowrap text-slate-800 dark:text-slate-100">
-                          {timePart ? `${datePart}/${timePart} น.` : datePart}
-                        </td>
-                        <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 font-mono text-slate-800 dark:text-slate-100">
-                          {row.barcode || String(row.copyid).padStart(10, '0')}
-                        </td>
-                        <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 text-slate-800 dark:text-slate-100">
-                          {newStatusDisplay}
-                        </td>
-                        <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80">
-                          {row.mbrid > 0 && row.member_name ? (
-                            onOpenMemberProfile ? (
-                              <button
-                                type="button"
-                                onClick={() => onOpenMemberProfile(Number(row.mbrid))}
-                                className="text-emerald-700 dark:text-emerald-300 underline hover:text-emerald-900 dark:hover:text-emerald-200 font-medium cursor-pointer text-left"
-                              >
-                                {row.member_name}
-                              </button>
+          {bibHistorySubTab === 'book' ? (
+            isLoadingBibHistory ? (
+              <div className="py-10 text-center text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-700 dark:text-emerald-300" />
+                <span>กำลังโหลดประวัติหนังสือจากฐานข้อมูล...</span>
+              </div>
+            ) : bibHistoryRows.length === 0 ? (
+              <div className="py-10 text-center text-slate-500 dark:text-slate-400">
+                ยังไม่มีประวัติการยืม-คืนสำหรับหนังสือรายการนี้ในตาราง biblio_status_hist
+              </div>
+            ) : (
+              <div className="border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="bg-[#e8f4f0] dark:bg-emerald-950/35 border-b border-[#d5e8e1] dark:border-emerald-900/50 text-slate-800 dark:text-slate-100 font-bold">
+                    <tr>
+                      <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">วันที่</th>
+                      <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">เลขรหัสบาร์โค้ด</th>
+                      <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">New Status</th>
+                      <th className="py-2.5 px-3 border-r border-[#d5e8e1] dark:border-emerald-900/50">Member</th>
+                      <th className="py-2.5 px-3">Due Date</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-700/80 tabular-nums">
+                    {bibHistoryRows.map((row, idx) => {
+                      const beginDt = row.status_begin_dt ? new Date(String(row.status_begin_dt).replace(' ', 'T')) : null;
+                      const datePart =
+                        beginDt && !Number.isNaN(beginDt.getTime())
+                          ? beginDt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: 'numeric' })
+                          : String(row.status_begin_dt || '-').slice(0, 10);
+                      const timePart =
+                        beginDt && !Number.isNaN(beginDt.getTime())
+                          ? beginDt.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false })
+                          : '';
+                      const dueDt = row.due_back_dt ? new Date(String(row.due_back_dt).replace(' ', 'T')) : null;
+                      const dueFormatted =
+                        dueDt && !Number.isNaN(dueDt.getTime())
+                          ? dueDt.toLocaleDateString('th-TH', { day: 'numeric', month: 'long', year: 'numeric' })
+                          : row.due_back_dt
+                          ? String(row.due_back_dt).slice(0, 10)
+                          : '';
+                      const newStatusDisplay =
+                        row.new_status || resolveBiblioStatusDescription(row.status_cd, localBiblioStatuses);
+
+                      return (
+                        <tr key={`${row.bibid}_${row.copyid}_${row.status_begin_dt}_${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                          <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 whitespace-nowrap text-slate-800 dark:text-slate-100">
+                            {timePart ? `${datePart}/${timePart} น.` : datePart}
+                          </td>
+                          <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 font-mono text-slate-800 dark:text-slate-100">
+                            {row.barcode || String(row.copyid).padStart(10, '0')}
+                          </td>
+                          <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 text-slate-800 dark:text-slate-100">
+                            {newStatusDisplay}
+                          </td>
+                          <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80">
+                            {row.mbrid > 0 && row.member_name ? (
+                              onOpenMemberProfile ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenMemberProfile(Number(row.mbrid))}
+                                  className="text-emerald-700 dark:text-emerald-300 underline hover:text-emerald-900 dark:hover:text-emerald-200 font-medium cursor-pointer text-left"
+                                >
+                                  {row.member_name}
+                                </button>
+                              ) : (
+                                <span className="text-emerald-700 dark:text-emerald-300 underline font-medium">{row.member_name}</span>
+                              )
                             ) : (
-                              <span className="text-emerald-700 dark:text-emerald-300 underline font-medium">{row.member_name}</span>
-                            )
-                          ) : (
-                            <span className="text-slate-400">-</span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap text-slate-800 dark:text-slate-100">
-                          {dueFormatted}
-                        </td>
+                              <span className="text-slate-400">-</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-slate-800 dark:text-slate-100">
+                            {dueFormatted}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : (
+            <div className="space-y-3">
+              {/* E-book Summary Banner */}
+              {bibEbookSummary ? (
+                <div className="rounded-xl border border-teal-200 dark:border-teal-800/70 bg-teal-50/70 dark:bg-teal-950/30 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2 py-0.5 rounded bg-teal-600 text-white text-[10px] font-bold">
+                        E-BOOK แนบในระเบียนนี้
+                      </span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100">
+                        {bibEbookSummary.file_name || bibEbookSummary.tag_856_label || selectedBook.title}
+                      </span>
+                    </div>
+                    {bibEbookSummary.tag_538 && (
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        Tag 538: {bibEbookSummary.tag_538}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                    <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-200">
+                      กำลังยืมอยู่: {Number(bibEbookSummary.active_borrowers_count || 0)} / {Number(bibEbookSummary.max_concurrent_borrowers || 10)} คน
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                      ระยะเวลายืม {bibEbookSummary.loan_days || 7} วัน · คืนอัตโนมัติ (ไม่มีค่าปรับ)
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/40 p-3 text-[11px] text-slate-600 dark:text-slate-300">
+                  รายการบรรณานุกรมนี้ยังไม่ได้แนบไฟล์หรือลิงก์ E-book (สามารถแนบได้ที่หน้าแก้ไขระเบียนในแท็ก 538 และ 856)
+                </div>
+              )}
+
+              {isLoadingBibEbookHistory ? (
+                <div className="py-10 text-center text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-teal-600 dark:text-teal-300" />
+                  <span>กำลังโหลดประวัติการยืม-คืน E-book...</span>
+                </div>
+              ) : bibEbookHistoryRows.length === 0 ? (
+                <div className="py-10 text-center text-slate-500 dark:text-slate-400">
+                  ยังไม่มีประวัติการยืม-คืน E-book สำหรับหนังสือรายการนี้
+                </div>
+              ) : (
+                <div className="border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-teal-50/90 dark:bg-teal-950/40 border-b border-teal-200 dark:border-teal-900/60 text-slate-800 dark:text-slate-100 font-bold">
+                      <tr>
+                        <th className="py-2.5 px-3 border-r border-teal-200/70 dark:border-teal-900/50">วันที่ยืม</th>
+                        <th className="py-2.5 px-3 border-r border-teal-200/70 dark:border-teal-900/50">สถานะ E-book</th>
+                        <th className="py-2.5 px-3 border-r border-teal-200/70 dark:border-teal-900/50">สมาชิก</th>
+                        <th className="py-2.5 px-3 border-r border-teal-200/70 dark:border-teal-900/50">กำหนดส่งคืน</th>
+                        <th className="py-2.5 px-3 border-r border-teal-200/70 dark:border-teal-900/50">วันที่คืน / คืนอัตโนมัติ</th>
+                        <th className="py-2.5 px-3 border-r border-teal-200/70 dark:border-teal-900/50 text-center">เปิดอ่าน</th>
+                        <th className="py-2.5 px-3">ผู้ให้บริการ</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-700/80 tabular-nums">
+                      {bibEbookHistoryRows.map((row: any, idx: number) => {
+                        const formatDt = (val?: string | null) => {
+                          if (!val) return '-';
+                          const d = new Date(val);
+                          if (Number.isNaN(d.getTime())) return String(val).slice(0, 10);
+                          return `${d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: 'numeric' })} ${d.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', hour12: false })} น.`;
+                        };
+                        const statusMeta =
+                          row.status === 'active'
+                            ? { label: 'กำลังยืมอยู่', cls: 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-200' }
+                            : row.status === 'expired'
+                            ? { label: 'คืนอัตโนมัติ (ครบกำหนด)', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200' }
+                            : { label: 'คืนแล้ว', cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200' };
+
+                        return (
+                          <tr key={`${row.id || row.book_id}_${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 whitespace-nowrap text-slate-800 dark:text-slate-100">
+                              {formatDt(row.borrowed_at)}
+                            </td>
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 whitespace-nowrap">
+                              <span className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${statusMeta.cls}`}>
+                                {statusMeta.label}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80">
+                              {Number(row.mbrid) > 0 ? (
+                                onOpenMemberProfile ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenMemberProfile(Number(row.mbrid))}
+                                    className="text-emerald-700 dark:text-emerald-300 underline hover:text-emerald-900 dark:hover:text-emerald-200 font-medium cursor-pointer text-left"
+                                  >
+                                    {row.member_name || `สมาชิก #${row.mbrid}`}
+                                    {row.member_barcode ? ` (${row.member_barcode})` : ''}
+                                  </button>
+                                ) : (
+                                  <span className="font-medium text-slate-800 dark:text-slate-100">
+                                    {row.member_name || `สมาชิก #${row.mbrid}`}
+                                    {row.member_barcode ? ` (${row.member_barcode})` : ''}
+                                  </span>
+                                )
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 whitespace-nowrap text-slate-800 dark:text-slate-100">
+                              {formatDt(row.due_date)}
+                            </td>
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 whitespace-nowrap text-slate-700 dark:text-slate-200">
+                              {row.returned_at ? formatDt(row.returned_at) : '-'}
+                            </td>
+                            <td className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-700/80 text-center font-semibold text-slate-700 dark:text-slate-200">
+                              {Number(row.read_count || 0)} ครั้ง
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap text-slate-600 dark:text-slate-300">
+                              {row.operator_name || 'ยืมด้วยตนเอง (OPAC)'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -9808,6 +10206,14 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                         />
                       )}
                     </div>
+
+                    {/* 538 & 856 E-book URL / Google Drive File Upload */}
+                    <EbookMarcSection
+                      variant="add"
+                      value={addEbookForm}
+                      onChange={setAddEbookForm}
+                      onNotice={showNotice}
+                    />
 
                     {/* ฟิลด์ MARC 21 เพิ่มเติม (USMARC) */}
                     <div className="md:col-span-3 p-4 rounded-2xl bg-indigo-50/30 dark:bg-indigo-950/40 border border-indigo-200/70 dark:border-indigo-800/70 space-y-2.5">

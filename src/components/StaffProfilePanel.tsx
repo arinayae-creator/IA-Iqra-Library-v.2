@@ -75,6 +75,7 @@ interface StaffProfilePanelProps {
   resolvedAccent: string;
   onProfileUpdated: (updatedSession: AdminAuthSession) => void;
   onClose?: () => void;
+  onTabChange?: (tab: StaffProfileTab) => void;
 }
 
 type ProfileTab = StaffProfileTab;
@@ -106,6 +107,7 @@ export const StaffProfilePanel: React.FC<StaffProfilePanelProps> = ({
   resolvedAccent,
   onProfileUpdated,
   onClose,
+  onTabChange,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<ProfileTab>(initialTab);
 
@@ -550,7 +552,10 @@ export const StaffProfilePanel: React.FC<StaffProfilePanelProps> = ({
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveSubTab(tab.id)}
+                  onClick={() => {
+                    setActiveSubTab(tab.id);
+                    onTabChange?.(tab.id);
+                  }}
                   className={`py-4 px-3 text-sm sm:text-[15px] whitespace-nowrap transition-colors border-b-2 cursor-pointer ${
                     isActive
                       ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white font-bold'

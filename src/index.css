@@ -50,6 +50,26 @@ body, button, input, select, textarea {
   font-family: var(--iab-font-family);
 }
 
+@keyframes dashed-ring-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-dashed-ring-spin {
+  animation: dashed-ring-spin 22s linear infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-dashed-ring-spin {
+    animation: none;
+  }
+}
+
 @media print {
   @page {
     size: A4 portrait;

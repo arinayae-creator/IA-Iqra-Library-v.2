@@ -40,11 +40,29 @@ async function saveBatchBooksToSupabase(books: any[]) {
       cover_image: b.cover_image || null,
       cover_source: b.cover_source || null,
       description: b.description || null,
+      '505 Contents': b['505 Contents'] || b.note_contents_505 || null,
       status: b.status || 'พร้อมให้บริการ',
       source: b.source || 'Imported Excel/CSV',
       updated_at: b.updated_at || new Date().toISOString()
     }));
-    const { error } = await supabase.from('books').upsert(chunk, { onConflict: 'id' });
+    let chunkToSave = chunk;
+    let error: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const resUp = await supabase.from('books').upsert(chunkToSave, { onConflict: 'id' });
+      error = resUp.error;
+      if (!error) break;
+      const m = error.message?.match(/Could not find the '([^']+)' column/);
+      if (error.code === 'PGRST204' && m && m[1]) {
+        const missingCol = m[1];
+        chunkToSave = chunkToSave.map((item: any) => {
+          const copy = { ...item };
+          delete copy[missingCol];
+          return copy;
+        });
+        continue;
+      }
+      break;
+    }
     if (error) {
       console.warn(`[Supabase Batch] Chunk upsert error:`, error.message);
     }
@@ -201,6 +219,7 @@ export default async function handler(req: any, res: any) {
         accession_no: String(b.accession_no || b.barcode || '').trim(),
         cover_image: String(b.cover_image || 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&q=80&w=600').trim(),
         description: String(b.description || 'นำเข้าจากระบบพอร์ตไฟล์').trim(),
+        '505 Contents': String(b['505 Contents'] || b.note_contents_505 || '').trim() || null,
         status: b.status === 'ถูกยืมแล้ว' || b.status === 'ปรับปรุง' ? b.status : 'พร้อมให้บริการ',
         price: String(b.price || '').trim(),
         series: String(b.series || '').trim(),

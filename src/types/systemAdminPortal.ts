@@ -474,57 +474,82 @@ export function interpolateNotificationTemplate(templateText: string, libraryNam
   return result;
 }
 
+const PORTAL_CONFIG_CACHE_TTL_MS = 300_000;
+const portalConfigCache = new Map<string, { ts: number; value: any }>();
+const portalConfigInFlight = new Map<string, Promise<any>>();
+
 export async function loadPortalConfigFromDb<T>(configKey: string, localKey: string, fallback: T): Promise<T> {
+  const now = Date.now();
+  const cached = portalConfigCache.get(configKey);
+  if (cached && now - cached.ts < PORTAL_CONFIG_CACHE_TTL_MS) {
+    return cached.value as T;
+  }
+  const existingTask = portalConfigInFlight.get(configKey);
+  if (existingTask) {
+    return existingTask as Promise<T>;
+  }
+
   let localVal: T | null = null;
   try {
     const raw = localStorage.getItem(localKey);
     if (raw) localVal = JSON.parse(raw) as T;
   } catch {}
 
-  try {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+  const task = (async (): Promise<T> => {
     try {
-      const dbRes = await fetch(`/api/db/config/${encodeURIComponent(configKey)}`, {
-        cache: 'no-store',
-        ...(controller ? { signal: controller.signal } : {})
-      });
-      if (dbRes.ok) {
-        const dbJson = await dbRes.json();
-        if (dbJson?.success && dbJson?.value !== null && dbJson?.value !== undefined) {
-          const val = dbJson.value as T;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+      try {
+        const dbRes = await fetch(`/api/db/config/${encodeURIComponent(configKey)}`, {
+          ...(controller ? { signal: controller.signal } : {})
+        });
+        if (dbRes.ok) {
+          const dbJson = await dbRes.json();
+          if (dbJson?.success && dbJson?.value !== null && dbJson?.value !== undefined) {
+            const val = dbJson.value as T;
+            try {
+              localStorage.setItem(localKey, JSON.stringify(val));
+            } catch {}
+            portalConfigCache.set(configKey, { ts: Date.now(), value: val });
+            return val;
+          }
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {}
+
+    try {
+      if (supabase) {
+        const { data, error } = await supabase
+          .from('system_admin_configs')
+          .select('config_value')
+          .eq('config_key', configKey)
+          .maybeSingle();
+        if (!error && data?.config_value !== undefined && data?.config_value !== null) {
+          const val = data.config_value as T;
           try {
             localStorage.setItem(localKey, JSON.stringify(val));
           } catch {}
+          portalConfigCache.set(configKey, { ts: Date.now(), value: val });
           return val;
         }
       }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  } catch {}
+    } catch {}
 
-  try {
-    if (supabase) {
-      const { data, error } = await supabase
-        .from('system_admin_configs')
-        .select('config_value')
-        .eq('config_key', configKey)
-        .maybeSingle();
-      if (!error && data?.config_value !== undefined && data?.config_value !== null) {
-        const val = data.config_value as T;
-        try {
-          localStorage.setItem(localKey, JSON.stringify(val));
-        } catch {}
-        return val;
-      }
-    }
-  } catch {}
+    const resolved = localVal !== null ? localVal : fallback;
+    portalConfigCache.set(configKey, { ts: Date.now(), value: resolved });
+    return resolved;
+  })().finally(() => {
+    portalConfigInFlight.delete(configKey);
+  });
 
-  return localVal !== null ? localVal : fallback;
+  portalConfigInFlight.set(configKey, task);
+  return task;
 }
 
 export async function savePortalConfigToDb<T>(configKey: string, localKey: string, value: T, eventName?: string): Promise<boolean> {
+  portalConfigCache.set(configKey, { ts: Date.now(), value });
   try {
     localStorage.setItem(localKey, JSON.stringify(value));
     if (eventName) {

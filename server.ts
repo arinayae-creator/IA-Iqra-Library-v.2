@@ -841,6 +841,8 @@ let cachedCopyMetadata: Record<string, {
   titles_246?: string[];
   contributors_700?: string[];
   extra_marc_fields?: any[];
+  note_contents_505?: string;
+  '505 Contents'?: string;
   marc_tags?: any[];
   updated_at?: string;
 }> = {};
@@ -1013,12 +1015,34 @@ async function saveBatchBooksToSupabase(books: any[]) {
       cover_image: b.cover_image || null,
       cover_source: b.cover_source || null,
       description: b.description || null,
+      '505 Contents': (() => {
+        const raw = b['505 Contents'] ?? b.note_contents_505 ?? '';
+        const s = String(raw || '').trim();
+        return s && s !== '-' ? s : null;
+      })(),
       status: b.status || 'พร้อมให้บริการ',
       source: b.source || 'Google Sheet (MARC 21)',
       updated_at: b.updated_at || new Date().toISOString()
     }));
     try {
-      const { error } = await supabase.from('books').upsert(chunk, { onConflict: 'id' });
+      let chunkToSave = chunk;
+      let error: any = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const resUp = await supabase.from('books').upsert(chunkToSave, { onConflict: 'id' });
+        error = resUp.error;
+        if (!error) break;
+        const m = error.message?.match(/Could not find the '([^']+)' column/);
+        if (error.code === 'PGRST204' && m && m[1]) {
+          const missingCol = m[1];
+          chunkToSave = chunkToSave.map((item: any) => {
+            const copy = { ...item };
+            delete copy[missingCol];
+            return copy;
+          });
+          continue;
+        }
+        break;
+      }
       if (error) {
         console.warn(`[Supabase Backup] Chunk ${i}-${i + chunk.length} upsert note:`, error.message);
       } else {
@@ -1158,6 +1182,13 @@ function healBookRecord(b: any): any {
       healed.storage_location = ddcAutoLoc;
       healed.category = ddcAutoLoc;
     }
+  }
+
+  const raw505 = healed['505 Contents'] ?? healed.note_contents_505 ?? healed.contents_505 ?? healed.contents ?? '';
+  const clean505 = String(raw505).trim() === '-' ? '' : String(raw505).trim();
+  if (clean505) {
+    healed.note_contents_505 = clean505;
+    healed['505 Contents'] = clean505;
   }
 
   return applyCopyMetadataToBook(healed);
@@ -1384,6 +1415,8 @@ function applyCopyMetadataToBook(b: any): any {
     titles_246: Array.isArray(b.titles_246) && b.titles_246.length > 0 ? b.titles_246 : (Array.isArray(meta.titles_246) ? meta.titles_246 : b.titles_246),
     contributors_700: Array.isArray(b.contributors_700) && b.contributors_700.length > 0 ? b.contributors_700 : (Array.isArray(meta.contributors_700) ? meta.contributors_700 : b.contributors_700),
     extra_marc_fields: Array.isArray(b.extra_marc_fields) && b.extra_marc_fields.length > 0 ? b.extra_marc_fields : (Array.isArray(meta.extra_marc_fields) ? meta.extra_marc_fields : b.extra_marc_fields),
+    note_contents_505: b.note_contents_505 && b.note_contents_505 !== '-' ? b.note_contents_505 : (meta.note_contents_505 || b['505 Contents'] || ''),
+    '505 Contents': b['505 Contents'] && b['505 Contents'] !== '-' ? b['505 Contents'] : (meta['505 Contents'] || meta.note_contents_505 || b.note_contents_505 || ''),
     marc_tags: Array.isArray(b.marc_tags) && b.marc_tags.length > 0 ? b.marc_tags : (Array.isArray(meta.marc_tags) ? meta.marc_tags : b.marc_tags)
   };
 }
@@ -1795,16 +1828,55 @@ function getServerAutoResourceTypeForDdc(ddc?: string | null): string | null {
   return null;
 }
 
+function dedupeBooksById<T extends { id?: any; updated_at?: any }>(list: T[]): T[] {
+  const byId = new Map<string, T>();
+  for (const item of list) {
+    if (!item) continue;
+    const key = item.id !== undefined && item.id !== null ? String(item.id) : '';
+    if (!key) continue;
+    const prev = byId.get(key);
+    if (!prev) {
+      byId.set(key, item);
+    } else {
+      const prevTs = prev.updated_at ? new Date(prev.updated_at).getTime() : 0;
+      const nextTs = item.updated_at ? new Date(item.updated_at).getTime() : 0;
+      if (nextTs >= prevTs) {
+        byId.set(key, { ...prev, ...item });
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
+const TABLE_ORDER_COLUMNS: Record<string, string[]> = {
+  books: ['id'],
+  marc21_records: ['id'],
+  authority_control: ['id'],
+  member: ['mbrid'],
+  member_account: ['mbrid', 'transid'],
+  usmarc_block_dm: ['block_nmbr'],
+  usmarc_tag_dm: ['tag'],
+  usmarc_subfield_dm: ['tag', 'subfield_cd'],
+  usmarc_indicator_dm: ['tag', 'indicator_nmbr'],
+};
+
 async function fetchAllSupaTable(tableName: string): Promise<any[]> {
   let allRows: any[] = [];
   let page = 0;
   const PAGE_SIZE = 1000;
+  let orderCols: string[] = TABLE_ORDER_COLUMNS[tableName] || [];
+
   while (true) {
-    const { data, error } = await supabase
-      .from(tableName)
-      .select('*')
-      .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
+    let query = supabase.from(tableName).select('*');
+    for (const col of orderCols) {
+      query = query.order(col, { ascending: true });
+    }
+    const { data, error } = await query.range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
     if (error) {
+      if (orderCols.length > 0 && /column .* does not exist/i.test(String(error.message || ''))) {
+        orderCols = [];
+        continue;
+      }
       console.warn(`[Supabase] Query ${tableName} page ${page} notice:`, error.message);
       break;
     }
@@ -1813,7 +1885,7 @@ async function fetchAllSupaTable(tableName: string): Promise<any[]> {
     if (data.length < PAGE_SIZE) break;
     page++;
   }
-  return allRows;
+  return allRows.length > 0 && allRows[0]?.id !== undefined ? dedupeBooksById(allRows) : allRows;
 }
 
 function isLegacyOrEmptyLoc(locVal?: string | null): boolean {
@@ -1893,7 +1965,8 @@ function mergeBooksWithMarc21(supaBooks: any[], supaMarcs: any[]): any[] {
       call_sub: cleanMarc(m.cutter_082b) || cleanMarc(b.call_sub),
       illustration_300b: cleanMarc(m.illustration_300b) || cleanMarc(b.illustration_300b || b.illustration),
       dimensions_300c: cleanMarc(m.dimensions_300c) || cleanMarc(b.dimensions_300c),
-      note_contents_505: m.note_contents_505 === '-' ? '' : (cleanMarc(m.note_contents_505) || cleanMarc(b.note_contents_505)),
+      note_contents_505: m.note_contents_505 === '-' ? '' : (cleanMarc(m.note_contents_505) || cleanMarc(b.note_contents_505) || cleanMarc(b['505 Contents']) || cleanMarc(b.contents_505)),
+      '505 Contents': m.note_contents_505 === '-' ? '' : (cleanMarc(m.note_contents_505) || cleanMarc(b['505 Contents']) || cleanMarc(b.note_contents_505) || cleanMarc(b.contents_505)),
       added_entry_700: resolved700Merged,
       co_authors: resolved700Merged,
       subject_2: cleanMarc(m.subject_650_2) || cleanMarc(b.subject_2),
@@ -1960,8 +2033,10 @@ function mergeBooksWithMarc21(supaBooks: any[], supaMarcs: any[]): any[] {
       }
       if (m.note_contents_505 === '-') {
         merged.note_contents_505 = '';
+        merged['505 Contents'] = '';
       } else if (cleanMarc(m.note_contents_505)) {
         merged.note_contents_505 = cleanMarc(m.note_contents_505);
+        merged['505 Contents'] = cleanMarc(m.note_contents_505);
       }
       if (cleanMarc(m.subject_650a)) merged.subject = cleanMarc(m.subject_650a);
       if (marc700Val) {
@@ -2020,6 +2095,7 @@ function mergeBooksWithMarc21(supaBooks: any[], supaMarcs: any[]): any[] {
       subject_650_5: m.subject_650_5 || '',
       added_entry_700: m.added_entry_700 && m.added_entry_700 !== '-' ? m.added_entry_700 : '',
       note_contents_505: m.note_contents_505 && m.note_contents_505 !== '-' ? m.note_contents_505 : '',
+      '505 Contents': m.note_contents_505 && m.note_contents_505 !== '-' ? m.note_contents_505 : '',
       ddc,
       call_sub: cutter,
       call_number: `${ddc}${cutter ? ' ' + cutter : ''}`.trim() || '000',
@@ -2038,7 +2114,7 @@ function mergeBooksWithMarc21(supaBooks: any[], supaMarcs: any[]): any[] {
     });
   }
 
-  return mergedBooks;
+  return dedupeBooksById(mergedBooks);
 }
 
 // Helper to extract subject strings cleanly from a book object
@@ -2201,7 +2277,10 @@ async function syncBookToMarc21Supabase(bookObj: any) {
     if (bookObj.edition !== undefined) marcUpdate.edition_250 = bookObj.edition || null;
     if (bookObj.price !== undefined) marcUpdate.price_541 = bookObj.price || null;
     if (bookObj.series !== undefined) marcUpdate.series_490 = bookObj.series || null;
-    if (bookObj.note_contents_505 !== undefined) marcUpdate.note_contents_505 = bookObj.note_contents_505 || null;
+    if (bookObj.note_contents_505 !== undefined || bookObj['505 Contents'] !== undefined) {
+      const val505 = bookObj.note_contents_505 ?? bookObj['505 Contents'];
+      marcUpdate.note_contents_505 = val505 && val505 !== '-' ? val505 : null;
+    }
     if (bookObj.description !== undefined) marcUpdate.summary_520 = bookObj.description || null;
     if (bookObj.subject !== undefined) marcUpdate.subject_650a = bookObj.subject || null;
     if (bookObj.subject_2 !== undefined) marcUpdate.subject_650_2 = bookObj.subject_2 || null;
@@ -2319,20 +2398,26 @@ async function syncAllBooksFromSupabase() {
     ]);
     if (supaBooks.length > 0 || supaMarcs.length > 0) {
       const mergedRows = mergeBooksWithMarc21(supaBooks, supaMarcs);
+      const dedupedExisting = dedupeBooksById(cachedBooks);
       const cacheMap = new Map<string, any>();
-      cachedBooks.forEach(b => cacheMap.set(b.id, b));
+      dedupedExisting.forEach(b => cacheMap.set(String(b.id), b));
 
       let newAdded = 0;
       let updatedCount = 0;
-      const newCache = [...cachedBooks];
+      const newCache = [...dedupedExisting];
+      const hadExistingDups = dedupedExisting.length !== cachedBooks.length;
 
       mergedRows.forEach(sb => {
         const healedSb = healBookRecord(sb);
-        if (!cacheMap.has(healedSb.id)) {
-          newCache.push({ ...healedSb, source: 'ฐานข้อมูล Supabase' });
+        const sbId = String(healedSb.id || '');
+        if (!sbId) return;
+        if (!cacheMap.has(sbId)) {
+          const inserted = { ...healedSb, source: 'ฐานข้อมูล Supabase' };
+          newCache.push(inserted);
+          cacheMap.set(sbId, inserted);
           newAdded++;
         } else {
-          const cb = cacheMap.get(healedSb.id);
+          const cb = cacheMap.get(sbId);
           const sbUpdate = healedSb.updated_at ? new Date(healedSb.updated_at).getTime() : 0;
           const cbUpdate = cb.updated_at ? new Date(cb.updated_at).getTime() : 0;
           const fieldChanged =
@@ -2352,17 +2437,19 @@ async function syncAllBooksFromSupabase() {
             (healedSb.copy_detail || '') !== (cb.copy_detail || '') ||
             (healedSb.max_hold_count ?? 4) !== (cb.max_hold_count ?? 4);
           if (sbUpdate > cbUpdate || fieldChanged) {
-            const idx = newCache.findIndex(item => item.id === healedSb.id);
+            const idx = newCache.findIndex(item => String(item.id) === sbId);
             if (idx !== -1) {
-              newCache[idx] = { ...newCache[idx], ...healedSb, source: 'ฐานข้อมูล Supabase' };
+              const updated = { ...newCache[idx], ...healedSb, source: 'ฐานข้อมูล Supabase' };
+              newCache[idx] = updated;
+              cacheMap.set(sbId, updated);
               updatedCount++;
             }
           }
         }
       });
 
-      if (newAdded > 0 || updatedCount > 0) {
-        cachedBooks = newCache;
+      if (newAdded > 0 || updatedCount > 0 || hadExistingDups) {
+        cachedBooks = dedupeBooksById(newCache);
         console.log(`[Supabase Sync] Synced successfully. Added ${newAdded} new books, updated ${updatedCount} existing books.`);
         saveCacheToDisk();
         broadcastRealtime({ type: 'DATABASE_SYNCED', payload: { added: newAdded, updated: updatedCount } });
@@ -2397,7 +2484,11 @@ async function initializeCache() {
         if (Array.isArray(data.memberFines) && cachedMemberFines.length === 0) {
           cachedMemberFines = data.memberFines;
         }
-        cachedBooks = data.books.map(healBookRecord);
+        cachedBooks = dedupeBooksById(data.books.map(healBookRecord));
+        if (cachedBooks.length !== data.books.length) {
+          console.log(`[Cache] Removed ${data.books.length - cachedBooks.length} duplicate book entries from disk cache.`);
+          saveCacheToDisk();
+        }
         cachedCategories = Array.isArray(data.categories) ? data.categories : [];
         cachedScanHistory = Array.isArray(data.scanHistory) ? data.scanHistory : [];
         cachedSheetSyncInfo = data.sheetSyncInfo || null;
@@ -2960,14 +3051,20 @@ function groupBooksForDisplay(rawBooks: any[]): any[] {
 }
 
 // Get all books with filter, search and pagination
+let isRevalidatingBooksFromSupabase = false;
 app.get('/api/books', async (req, res) => {
   try {
     await ensureCacheLoaded();
-    // Background Stale-While-Revalidate: Sync with Supabase if cache hasn't merged in the last 2 minutes
+    // Background Stale-While-Revalidate: Sync with Supabase at most once every 10 minutes (saves Supabase Egress)
     const now = Date.now();
-    if (now - lastSupabaseMergeTime > 120000) {
+    if (!isRevalidatingBooksFromSupabase && now - lastSupabaseMergeTime > 600000) {
+      isRevalidatingBooksFromSupabase = true;
       lastSupabaseMergeTime = now;
-      syncAllBooksFromSupabase().catch(err => console.error('[Cache] Revalidation error:', err));
+      syncAllBooksFromSupabase()
+        .catch(err => console.error('[Cache] Revalidation error:', err))
+        .finally(() => {
+          isRevalidatingBooksFromSupabase = false;
+        });
     }
 
     const qSearch = req.query.q ? String(req.query.q).toLowerCase() : '';
@@ -4555,6 +4652,7 @@ app.post('/api/books', async (req, res) => {
         edition_250: data.edition || '-',
         price_541: data.price || '-',
         series_490: data.series || '-',
+        note_contents_505: (data.note_contents_505 || data['505 Contents'] || '').trim() || '-',
         added_entry_700: data.added_entry_700 || data.co_authors || '-',
         contributors_700: Array.isArray(data.contributors_700) ? data.contributors_700 : undefined,
         acquisition_source: data.acquisition_source || '',
@@ -4640,13 +4738,20 @@ app.post('/api/books', async (req, res) => {
         'category', 'storage_location', 'resource_type', 'library_branch',
         'subject', 'keywords', 'call_number', 'ddc', 'price', 'series',
         'translator', 'illustration', 'cover_image', 'cover_source', 'description',
-        'status', 'source', 'created_at', 'updated_at'
+        '505 Contents', 'status', 'source', 'created_at', 'updated_at'
       ]);
       const supaData: any = {};
       for (const [k, v] of Object.entries(data)) {
         if (validSupaCols.has(k)) {
           supaData[k] = v;
         }
+      }
+      const rawPost505 = data['505 Contents'] ?? data.note_contents_505;
+      if (rawPost505 !== undefined) {
+        const cleanPost505 = String(rawPost505 || '').trim();
+        supaData['505 Contents'] = cleanPost505 && cleanPost505 !== '-' ? cleanPost505 : null;
+        data.note_contents_505 = cleanPost505 && cleanPost505 !== '-' ? cleanPost505 : '';
+        data['505 Contents'] = data.note_contents_505;
       }
       if (data.subject_2 || data.subject_3 || data.all650Subjects) {
         const subs = [
@@ -4660,7 +4765,16 @@ app.post('/api/books', async (req, res) => {
           supaData.subject = unique.join(' ; ');
         }
       }
-      await supabase.from('books').upsert(supaData, { onConflict: 'id' });
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const { error: upErr } = await supabase.from('books').upsert(supaData, { onConflict: 'id' });
+        if (!upErr) break;
+        const m = upErr.message?.match(/Could not find the '([^']+)' column/);
+        if (upErr.code === 'PGRST204' && m && m[1]) {
+          delete supaData[m[1]];
+          continue;
+        }
+        break;
+      }
 
       // Also write to book_customizations for fast cross-device sync
       await supabase.from('book_customizations').upsert({
@@ -6053,6 +6167,7 @@ app.post('/api/books/batch', async (req, res) => {
             edition_250: edition,
             price_541: price || '-',
             series_490: series || '-',
+            note_contents_505: cleanVal(b.note_contents_505 || b['505 Contents']) || '-',
             added_entry_700: addedEntry700 || '-',
             acquisition_source: acqSource,
             col2: branchVal,
@@ -6064,6 +6179,7 @@ app.post('/api/books/batch', async (req, res) => {
             cover_image: coverImg
           });
 
+      const batchNote505 = cleanVal(b.note_contents_505 || b['505 Contents']);
       const data: any = {
         id: bookId,
         title,
@@ -6104,6 +6220,8 @@ app.post('/api/books/batch', async (req, res) => {
         call_sub: callSub,
         price,
         series,
+        note_contents_505: batchNote505,
+        '505 Contents': batchNote505,
         acquisition_source: acqSource,
         show_in_opac: showInOpac,
         barcode: finalAcc,
@@ -6256,6 +6374,7 @@ app.put('/api/books/:id', async (req, res) => {
         edition_250: updatedBook.edition || '-',
         price_541: updatedBook.price || '-',
         series_490: updatedBook.series || '-',
+        note_contents_505: updatedBook.note_contents_505 || updatedBook['505 Contents'] || '-',
         added_entry_700: updatedBook.added_entry_700 || updatedBook.co_authors || '-',
         contributors_700: Array.isArray(updatedBook.contributors_700) ? updatedBook.contributors_700 : undefined,
         acquisition_source: updatedBook.acquisition_source || '',
@@ -6351,13 +6470,19 @@ app.put('/api/books/:id', async (req, res) => {
       'title', 'subtitle', 'author', 'co_authors', 'publisher', 'publication_place',
       'publication_year', 'edition', 'pages', 'language', 'keywords',
       'call_number', 'ddc', 'price', 'series', 'translator',
-      'illustration', 'cover_image', 'cover_source', 'description'
+      'illustration', 'cover_image', 'cover_source', 'description', '505 Contents'
     ];
     const validSupaBooksCols = new Set([
       ...sharedBibliographicKeys,
       'isbn', 'barcode', 'accession_no', 'category', 'storage_location',
       'resource_type', 'library_branch', 'subject', 'status', 'source', 'updated_at'
     ]);
+    const rawPut505 = bookData['505 Contents'] ?? bookData.note_contents_505 ?? updatedBook['505 Contents'] ?? updatedBook.note_contents_505;
+    if (rawPut505 !== undefined) {
+      const cleanPut505 = String(rawPut505 || '').trim() === '-' ? '' : String(rawPut505 || '').trim();
+      updatedBook.note_contents_505 = cleanPut505;
+      updatedBook['505 Contents'] = cleanPut505;
+    }
 
     let sharedSubject = updatedBook.subject;
     if (updatedBook.subject_2 || updatedBook.subject_3 || updatedBook.all650Subjects) {
@@ -6467,9 +6592,20 @@ app.put('/api/books/:id', async (req, res) => {
           subject: sharedSubject
         };
         for (const k of sharedBibliographicKeys) {
-          if (updatedBook[k] !== undefined) sharedUpdatePayload[k] = updatedBook[k];
+          if (updatedBook[k] !== undefined) sharedUpdatePayload[k] = updatedBook[k] === '' && k === '505 Contents' ? null : updatedBook[k];
         }
-        const { error: sibErr } = await supabase.from('books').update(sharedUpdatePayload).in('id', otherSiblingIds);
+        let sibErr: any = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const resSib = await supabase.from('books').update(sharedUpdatePayload).in('id', otherSiblingIds);
+          sibErr = resSib.error;
+          if (!sibErr) break;
+          const m = sibErr.message?.match(/Could not find the '([^']+)' column/);
+          if (sibErr.code === 'PGRST204' && m && m[1]) {
+            delete sharedUpdatePayload[m[1]];
+            continue;
+          }
+          break;
+        }
         if (sibErr) {
           console.warn('[Supabase Update] Error updating sibling copies:', sibErr.message);
         } else {
@@ -12411,6 +12547,9 @@ if (process.env.NODE_ENV !== 'production') {
   app.use(vite.middlewares);
   
   app.get('*', async (req, res, next) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(404).json({ success: false, error: 'API route not found' });
+    }
     const url = req.originalUrl;
     try {
       const fsModule = await import('fs');
@@ -12427,6 +12566,9 @@ if (process.env.NODE_ENV !== 'production') {
   // Serve build static files
   app.use(express.static(path.resolve(__dirname, 'dist')));
   app.get('*', (req, res) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(404).json({ success: false, error: 'API route not found' });
+    }
     res.sendFile(path.resolve(__dirname, 'dist/index.html'));
   });
 }

@@ -670,41 +670,55 @@ export default async function handler(req: any, res: any) {
       const updated_at = new Date().toISOString();
       const accFmt = formatAcc(bookData.accession_no || bookData.barcode);
 
-      const { error: bookErr } = await supabase
-        .from('books')
-        .update({
-          title: bookData.title,
-          subtitle: bookData.subtitle,
-          author: bookData.author,
-          co_authors: bookData.co_authors,
-          isbn: bookData.isbn,
-          barcode: accFmt || bookData.barcode,
-          accession_no: accFmt || bookData.accession_no,
-          publisher: bookData.publisher,
-          publication_place: bookData.publication_place,
-          publication_year: bookData.publication_year,
-          edition: bookData.edition,
-          pages: bookData.pages,
-          language: bookData.language,
-          category: bookData.category,
-          subject: bookData.subject,
-          keywords: bookData.keywords,
-          call_number: bookData.call_number,
-          ddc: bookData.ddc,
-          price: bookData.price,
-          series: bookData.series,
-          translator: bookData.translator,
-          illustration: bookData.illustration || bookData.cover_image,
-          cover_image: bookData.cover_image,
-          cover_source: bookData.cover_source,
-          description: bookData.description,
-          status: bookData.status,
-          resource_type: bookData.resource_type,
-          storage_location: bookData.storage_location,
-          library_branch: bookData.library_branch,
-          updated_at,
-        })
-        .eq('id', String(id));
+      const raw505 = bookData['505 Contents'] ?? bookData.note_contents_505;
+      const val505 = raw505 !== undefined ? (String(raw505 || '').trim() === '-' ? null : String(raw505 || '').trim() || null) : undefined;
+
+      const supaUpdatePayload: any = {
+        title: bookData.title,
+        subtitle: bookData.subtitle,
+        author: bookData.author,
+        co_authors: bookData.co_authors,
+        isbn: bookData.isbn,
+        barcode: accFmt || bookData.barcode,
+        accession_no: accFmt || bookData.accession_no,
+        publisher: bookData.publisher,
+        publication_place: bookData.publication_place,
+        publication_year: bookData.publication_year,
+        edition: bookData.edition,
+        pages: bookData.pages,
+        language: bookData.language,
+        category: bookData.category,
+        subject: bookData.subject,
+        keywords: bookData.keywords,
+        call_number: bookData.call_number,
+        ddc: bookData.ddc,
+        price: bookData.price,
+        series: bookData.series,
+        translator: bookData.translator,
+        illustration: bookData.illustration || bookData.cover_image,
+        cover_image: bookData.cover_image,
+        cover_source: bookData.cover_source,
+        description: bookData.description,
+        ...(val505 !== undefined ? { '505 Contents': val505 } : {}),
+        status: bookData.status,
+        resource_type: bookData.resource_type,
+        storage_location: bookData.storage_location,
+        library_branch: bookData.library_branch,
+        updated_at,
+      };
+
+      let bookErr: any = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const resUpd = await supabase.from('books').update(supaUpdatePayload).eq('id', String(id));
+        bookErr = resUpd.error;
+        if (!bookErr) break;
+        const m = bookErr.message?.match(/Could not find the '([^']+)' column/);
+        if (bookErr.code === 'PGRST204' && m && m[1]) {
+          delete supaUpdatePayload[m[1]];
+          continue;
+        }
+        break;
+      }
 
       if (bookErr) console.warn('Supabase books update warning:', bookErr.message);
 

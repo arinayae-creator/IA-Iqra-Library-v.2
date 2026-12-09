@@ -1723,6 +1723,7 @@ export async function handleAdminAuthAction(
     supabase,
     signPayload: signRawPayload,
     verifyRawBearer: verifyRawBearerPayload,
+    verifyAdminBearer: verifyAdminBearerToken,
     timingSafeStringEqual,
     revokedTokenIds,
     onBookRenewed: registeredOnBookRenewed,

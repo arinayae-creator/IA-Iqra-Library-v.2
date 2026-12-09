@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bookmark,
   BookMarked,
   BookOpen,
   Calendar,
@@ -8,6 +9,7 @@ import {
   Clock,
   Eye,
   EyeOff,
+  Heart,
   History,
   Lock,
   LogIn,
@@ -16,11 +18,18 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  Trash2,
   User,
   UserCheck,
   XCircle,
 } from 'lucide-react';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
+import {
+  OPAC_MY_LIST_EVENT,
+  OpacMyListEntry,
+  readOpacMyList,
+  removeOpacMyListItem,
+} from '../utils/opacMyList';
 export interface OpacCatalogBook {
   id: string;
   title: string;
@@ -174,6 +183,21 @@ interface MemberLibraryPayload {
   };
 }
 
+interface MemberEbookLoanSummary {
+  id: string;
+  book_id: string;
+  due_date: string;
+  borrowed_at: string;
+  returned_at?: string | null;
+  status: string;
+  read_count: number;
+  renewal_count?: number;
+  ebook?: {
+    file_name?: string;
+    tag_856_label?: string;
+  } | null;
+}
+
 interface OpacMemberMyLibraryProps {
   memberSession: OpacMemberSession | null;
   onLoginSuccess: (session: OpacMemberSession) => void;
@@ -184,6 +208,11 @@ interface OpacMemberMyLibraryProps {
   onOpenBookDetail?: (book: any) => void;
   onRenewSuccess?: () => void;
   onOpenMemberProfile?: (tab?: 'personal' | 'id_card' | 'login_history' | 'edit_history') => void;
+  ebookLoans?: MemberEbookLoanSummary[];
+  onOpenEbookReader?: (item: { bookId: string; title: string; author?: string; dueDate?: string }) => void;
+  onReturnEbook?: (bookId: string) => Promise<void>;
+  activeSubTab?: MyLibraryTab | 'my_list';
+  onChangeSubTab?: (tab: MyLibraryTab | 'my_list') => void;
 }
 
 type MyLibraryTab =
@@ -233,6 +262,11 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   onOpenBookDetail,
   onRenewSuccess,
   onOpenMemberProfile,
+  ebookLoans = [],
+  onOpenEbookReader,
+  onReturnEbook,
+  activeSubTab,
+  onChangeSubTab,
 }) => {
   const isEn = uiLang === 'en';
 
@@ -244,22 +278,49 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   const [loginError, setLoginError] = useState<string | null>(null);
 
   // Logged-in My Library state
-  const [activeTab, setActiveTab] = useState<MyLibraryTab>('active_loans');
+  const [activeTab, setActiveTab] = useState<MyLibraryTab>(
+    activeSubTab && activeSubTab !== 'my_list' ? activeSubTab : 'active_loans'
+  );
   const [libraryData, setLibraryData] = useState<MemberLibraryPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Renewal & cancel-reservation state
+  // Renewal, reservation & My List state
   const [renewingBookId, setRenewingBookId] = useState<string | null>(null);
   const [confirmingHoldId, setConfirmingHoldId] = useState<number | null>(null);
   const [cancelingHoldId, setCancelingHoldId] = useState<number | null>(null);
+  const [showMyListPanel, setShowMyListPanel] = useState<boolean>(activeSubTab === 'my_list');
+
+  useEffect(() => {
+    if (!activeSubTab) return;
+    if (activeSubTab === 'my_list') {
+      setShowMyListPanel(true);
+    } else {
+      setActiveTab(activeSubTab);
+      setShowMyListPanel(false);
+    }
+  }, [activeSubTab]);
+  const [myListEntries, setMyListEntries] = useState<OpacMyListEntry[]>(() => readOpacMyList());
+  const [reservingBookKey, setReservingBookKey] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<{
     type: 'success' | 'error';
     message: string;
   } | null>(null);
 
+  useEffect(() => {
+    const syncList = () => setMyListEntries(readOpacMyList());
+    syncList();
+    window.addEventListener(OPAC_MY_LIST_EVENT, syncList);
+    window.addEventListener('focus', syncList);
+    return () => {
+      window.removeEventListener(OPAC_MY_LIST_EVENT, syncList);
+      window.removeEventListener('focus', syncList);
+    };
+  }, []);
+
   // Table filter states
   const [historySearch, setHistorySearch] = useState('');
+  const [historyTypeFilter, setHistoryTypeFilter] = useState<'all' | 'book' | 'ebook'>('all');
   const [historyStatusFilter, setHistoryStatusFilter] = useState<string>('all');
   const [usageTypeFilter, setUsageTypeFilter] = useState<'all' | 'attendance' | 'computer'>('all');
 
@@ -484,16 +545,186 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
     }
   };
 
+  const handleReserveFromMyList = async (entry: OpacMyListEntry, matchedBook?: OpacCatalogBook) => {
+    if (!memberSession || reservingBookKey) return;
+    const targetBookId = String(matchedBook?.id || entry.bookId || entry.key || '').trim();
+    const targetTitle = String(matchedBook?.title || entry.title || targetBookId).trim();
+    if (!targetBookId) return;
+
+    setReservingBookKey(entry.key);
+    setActionBanner(null);
+    try {
+      const res = await fetch('/api/auth/admin/member-reserve', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${memberSession.token}`,
+        },
+        body: JSON.stringify({
+          bookId: targetBookId,
+          barcode: matchedBook?.barcode || entry.barcode || '',
+          accession_no: matchedBook?.accession_no || entry.accession_no || '',
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        onLogout();
+        return;
+      }
+      if (!res.ok || !json.success) {
+        setActionBanner({
+          type: 'error',
+          message:
+            json.error ||
+            (isEn ? 'Could not reserve this book.' : 'ไม่สามารถจองหนังสือรายการนี้ได้'),
+        });
+        return;
+      }
+
+      setActionBanner({
+        type: 'success',
+        message: isEn
+          ? `Reserved "${targetTitle}" successfully.`
+          : `จองหนังสือ "${targetTitle}" เรียบร้อยแล้ว (ตรวจสอบได้ที่แท็บการจองหนังสือ)`,
+      });
+      await fetchMemberLibrary();
+      onRenewSuccess?.();
+    } catch {
+      setActionBanner({
+        type: 'error',
+        message: isEn
+          ? 'Network error while reserving book.'
+          : 'เกิดข้อผิดพลาดในการเชื่อมต่อขณะทำรายการจองหนังสือ',
+      });
+    } finally {
+      setReservingBookKey(null);
+    }
+  };
+
+  const resolvedMyListItems = useMemo(() => {
+    const reservedIds = new Set(
+      (libraryData?.reservations || []).map((r) => String(r.book_id || '').trim()).filter(Boolean)
+    );
+    const reservedTitles = new Set(
+      (libraryData?.reservations || [])
+        .map((r) => String(r.title || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    return myListEntries.map((entry) => {
+      const matchedBook =
+        bookMapById.get(entry.bookId) ||
+        bookMapById.get(entry.key) ||
+        books.find(
+          (b) =>
+            (entry.accession_no && String(b.accession_no || '') === entry.accession_no) ||
+            (entry.barcode && String(b.barcode || '') === entry.barcode) ||
+            (entry.title &&
+              String(b.title || '').trim().toLowerCase() === entry.title.trim().toLowerCase())
+        );
+
+      const title = String(matchedBook?.title || entry.title || 'หนังสือในลิสต์ของฉัน').trim();
+      const author = String(matchedBook?.author || entry.author || '-').trim();
+      const cover = String(matchedBook?.cover_image || entry.cover_image || '').trim();
+      const callNumber = String(matchedBook?.call_number || entry.call_number || '').trim();
+      const storageLocation = String(
+        matchedBook?.storage_location || matchedBook?.category || entry.storage_location || ''
+      ).trim();
+      const resolvedId = String(matchedBook?.id || entry.bookId || entry.key);
+      const isAlreadyReserved =
+        reservedIds.has(resolvedId) ||
+        (title.length > 0 && reservedTitles.has(title.toLowerCase()));
+
+      return {
+        entry,
+        matchedBook,
+        title,
+        author,
+        cover,
+        callNumber,
+        storageLocation,
+        resolvedId,
+        isAlreadyReserved,
+      };
+    });
+  }, [myListEntries, bookMapById, books, libraryData?.reservations]);
+
   const handleOpenBook = (bookId: string) => {
     if (!bookId || !onOpenBookDetail) return;
     const found = bookMapById.get(bookId);
     if (found) onOpenBookDetail(found);
   };
 
+  type CombinedBorrowingHistoryRow = BorrowingHistoryItem & {
+    item_kind: 'book' | 'ebook';
+    ebook_status?: string;
+  };
+
+  const combinedBorrowingHistory = useMemo<CombinedBorrowingHistoryRow[]>(() => {
+    const physicalRows: CombinedBorrowingHistoryRow[] = (libraryData?.borrowingHistory || []).map((item) => ({
+      ...item,
+      item_kind: 'book',
+    }));
+
+    const ebookBorrowCountByBook = new Map<string, number>();
+    for (const eb of ebookLoans || []) {
+      const bid = String(eb.book_id || '');
+      ebookBorrowCountByBook.set(bid, (ebookBorrowCountByBook.get(bid) || 0) + 1);
+    }
+
+    const ebookRows: CombinedBorrowingHistoryRow[] = (ebookLoans || []).map((eb) => {
+      const matchedBook = bookMapById.get(String(eb.book_id || ''));
+      const statusLower = String(eb.status || '').toLowerCase();
+      const isReturned = statusLower === 'returned' || statusLower === 'expired' || Boolean(eb.returned_at);
+      return {
+        id: `ebook_hist_${eb.id}`,
+        book_id: eb.book_id,
+        bibid: 0,
+        copyid: 0,
+        title:
+          matchedBook?.title ||
+          eb.ebook?.file_name?.replace(/\.pdf$/i, '') ||
+          `E-book (${eb.book_id})`,
+        author: matchedBook?.author || '',
+        call_number: matchedBook?.call_number || '',
+        barcode: String(matchedBook?.accession_no || matchedBook?.barcode || eb.book_id),
+        cover_image: matchedBook?.cover_image || '',
+        status_cd: isReturned ? 'returned' : Number(eb.renewal_count || 0) > 0 ? 'rnw' : 'out',
+        status_label:
+          statusLower === 'expired'
+            ? isEn
+              ? 'Auto-returned'
+              : 'คืนอัตโนมัติ'
+            : isReturned
+              ? isEn
+                ? 'Returned'
+                : 'คืนแล้ว'
+              : isEn
+                ? 'Active'
+                : 'กำลังยืม',
+        borrowed_at: eb.borrowed_at || '',
+        due_date: eb.due_date || '',
+        returned_at: eb.returned_at || (statusLower === 'expired' ? eb.due_date || '' : ''),
+        renewal_count: Number(eb.renewal_count || 0),
+        borrow_times: ebookBorrowCountByBook.get(String(eb.book_id || '')) || 1,
+        item_kind: 'ebook',
+        ebook_status: statusLower,
+      };
+    });
+
+    return [...physicalRows, ...ebookRows].sort((a, b) => {
+      const ta = a.borrowed_at ? new Date(a.borrowed_at.replace(' ', 'T')).getTime() : 0;
+      const tb = b.borrowed_at ? new Date(b.borrowed_at.replace(' ', 'T')).getTime() : 0;
+      return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+    });
+  }, [libraryData?.borrowingHistory, ebookLoans, bookMapById, isEn]);
+
   const filteredBorrowingHistory = useMemo(() => {
-    const list = libraryData?.borrowingHistory || [];
     const q = historySearch.trim().toLowerCase();
-    return list.filter((item) => {
+    return combinedBorrowingHistory.filter((item) => {
+      if (historyTypeFilter !== 'all' && item.item_kind !== historyTypeFilter) {
+        return false;
+      }
       if (historyStatusFilter !== 'all') {
         if (historyStatusFilter === 'returned') {
           if (!item.returned_at && item.status_cd !== 'returned' && item.status_cd !== 'crt' && item.status_cd !== 'in') {
@@ -501,17 +732,20 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
           }
         } else if (historyStatusFilter === 'out') {
           if (item.returned_at || (item.status_cd !== 'out' && item.status_cd !== 'rnw')) return false;
+        } else if (historyStatusFilter === 'rnw') {
+          if (item.status_cd !== 'rnw' && Number(item.renewal_count || 0) <= 0) return false;
         } else if (item.status_cd !== historyStatusFilter) {
           return false;
         }
       }
       if (q) {
-        const hay = `${item.title} ${item.author} ${item.call_number} ${item.barcode}`.toLowerCase();
+        const typeKeyword = item.item_kind === 'ebook' ? 'e-book ebook อีบุ๊ก หนังสืออิเล็กทรอนิกส์' : 'book หนังสือ หนังสือเล่ม';
+        const hay = `${item.title} ${item.author} ${item.call_number} ${item.barcode} ${typeKeyword}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [libraryData?.borrowingHistory, historySearch, historyStatusFilter]);
+  }, [combinedBorrowingHistory, historySearch, historyTypeFilter, historyStatusFilter]);
 
   const filteredUsageHistory = useMemo(() => {
     const list = libraryData?.usageHistory || [];
@@ -688,11 +922,14 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
     fineBalance: 0,
   };
 
+  const activeEbookCount = (ebookLoans || []).filter((l) => l.status === 'active').length;
+  const totalEbookHistoryCount = (ebookLoans || []).length;
+
   const tabItems: Array<{ id: MyLibraryTab; label: string; count: number; icon: React.ReactNode }> = [
     {
       id: 'active_loans',
       label: isEn ? 'Active Loans & Renewals' : 'หนังสือที่กำลังยืม & ยืมต่อ',
-      count: summary.activeLoansCount,
+      count: summary.activeLoansCount + activeEbookCount,
       icon: <BookOpen className="w-4 h-4" />,
     },
     {
@@ -704,7 +941,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
     {
       id: 'borrowing_history',
       label: isEn ? 'Borrowing History' : 'ประวัติการยืม-คืน',
-      count: summary.totalBorrowingsCount,
+      count: summary.totalBorrowingsCount + totalEbookHistoryCount,
       icon: <History className="w-4 h-4" />,
     },
     {
@@ -975,6 +1212,34 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
           )}
           <button
             type="button"
+            onClick={() => {
+              const next = !showMyListPanel;
+              setShowMyListPanel(next);
+              onChangeSubTab?.(next ? 'my_list' : activeTab);
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              showMyListPanel
+                ? 'text-white border-transparent'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+            }`}
+            style={showMyListPanel ? { backgroundColor: resolvedAccent } : undefined}
+          >
+            <Bookmark className={`w-4 h-4 ${showMyListPanel ? 'fill-current' : ''}`} />
+            <span>{isEn ? 'My List' : 'ลิสต์ของฉัน'}</span>
+            {resolvedMyListItems.length > 0 && (
+              <span
+                className={`text-xs font-bold tabular-nums px-1.5 py-0.5 rounded-md ${
+                  showMyListPanel
+                    ? 'bg-white/20 text-white'
+                    : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                {resolvedMyListItems.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={fetchMemberLibrary}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
@@ -1000,16 +1265,20 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
             {isEn ? 'Active Loans' : 'หนังสือที่กำลังยืมอยู่'}
           </div>
           <div className="mt-1.5 text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {summary.activeLoansCount}
+            {summary.activeLoansCount + activeEbookCount}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {summary.reservationsCount > 0
+            {activeEbookCount > 0
               ? isEn
-                ? `${summary.reservationsCount} active hold(s)`
-                : `กำลังจองอยู่ ${summary.reservationsCount} รายการ`
-              : isEn
-                ? 'Current checked-out items'
-                : 'รายการยืมที่ยังไม่ส่งคืน'}
+                ? `${summary.activeLoansCount} book(s) · ${activeEbookCount} E-book(s)`
+                : `หนังสือ ${summary.activeLoansCount} เล่ม · E-book ${activeEbookCount} เล่ม`
+              : summary.reservationsCount > 0
+                ? isEn
+                  ? `${summary.reservationsCount} active hold(s)`
+                  : `กำลังจองอยู่ ${summary.reservationsCount} รายการ`
+                : isEn
+                  ? 'Current checked-out items'
+                  : 'รายการยืมที่ยังไม่ส่งคืน'}
           </div>
         </div>
 
@@ -1040,12 +1309,16 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
             {isEn ? 'Borrowing Records' : 'ประวัติการยืม-คืนทั้งหมด'}
           </div>
           <div className="mt-1.5 text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {summary.totalBorrowingsCount}
+            {summary.totalBorrowingsCount + totalEbookHistoryCount}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {isEn
-              ? `${summary.totalOverdueHistoryCount} overdue log(s)`
-              : `ประวัติค้างส่ง ${summary.totalOverdueHistoryCount} รายการ`}
+            {totalEbookHistoryCount > 0
+              ? isEn
+                ? `${summary.totalBorrowingsCount} book(s) · ${totalEbookHistoryCount} E-book(s)`
+                : `หนังสือ ${summary.totalBorrowingsCount} · E-book ${totalEbookHistoryCount} รายการ`
+              : isEn
+                ? `${summary.totalOverdueHistoryCount} overdue log(s)`
+                : `ประวัติค้างส่ง ${summary.totalOverdueHistoryCount} รายการ`}
           </div>
         </div>
 
@@ -1090,6 +1363,194 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
         </div>
       )}
 
+      {/* MY LIST PANEL (ลิสต์ของฉัน — แสดงรายการจากปุ่ม บันทึก และ ทรัพยากรของฉัน พร้อมปุ่มจองหนังสือ) */}
+      {showMyListPanel && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Bookmark className="w-4 h-4" style={{ color: resolvedAccent }} />
+                <span>
+                  {isEn ? 'My List' : 'ลิสต์ของฉัน'} ({resolvedMyListItems.length})
+                </span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {isEn
+                  ? 'Books saved from Save and My Resources buttons'
+                  : 'รายการหนังสือที่ท่านบันทึกไว้จากปุ่ม บันทึก และ ทรัพยากรของฉัน'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowMyListPanel(false);
+                onChangeSubTab?.(activeTab);
+              }}
+              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap"
+            >
+              {isEn ? 'Close' : 'ปิดหน้าต่าง'}
+            </button>
+          </div>
+
+          {resolvedMyListItems.length === 0 ? (
+            <div className="p-10 text-center space-y-2">
+              <Bookmark className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600" />
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                {isEn ? 'Your list is empty' : 'ยังไม่มีหนังสือในลิสต์ของฉัน'}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {isEn
+                  ? 'Click Save or My List on any book page to bookmark it here.'
+                  : 'กดปุ่ม "บันทึก" หรือ "ทรัพยากรของฉัน" ที่หน้ารายละเอียดหนังสือเพื่อเก็บไว้จองหรืออ่านภายหลัง'}
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              {resolvedMyListItems.map(
+                ({
+                  entry,
+                  matchedBook,
+                  title,
+                  author,
+                  cover,
+                  callNumber,
+                  storageLocation,
+                  isAlreadyReserved,
+                }) => {
+                  const hasValidCover =
+                    Boolean(cover) && cover !== '-' && cover !== 'null' && cover !== 'undefined';
+                  const isReserving = reservingBookKey === entry.key;
+
+                  return (
+                    <div
+                      key={entry.key}
+                      className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <div className="flex items-start gap-4 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (matchedBook && onOpenBookDetail) onOpenBookDetail(matchedBook);
+                          }}
+                          className="w-16 h-24 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+                        >
+                          {hasValidCover ? (
+                            <img
+                              src={cover}
+                              alt={title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full bg-gradient-to-br from-slate-700 to-slate-900 text-white p-1.5 flex flex-col justify-center text-center">
+                              <span className="text-[10px] font-bold leading-tight line-clamp-3">
+                                {title}
+                              </span>
+                            </div>
+                          )}
+                        </button>
+
+                        <div className="min-w-0 space-y-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (matchedBook && onOpenBookDetail) onOpenBookDetail(matchedBook);
+                            }}
+                            className="text-left text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 hover:underline line-clamp-2 cursor-pointer"
+                          >
+                            {title}
+                          </button>
+                          <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
+                            {isEn ? 'Author:' : 'ผู้แต่ง:'} {author}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {callNumber && (
+                              <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                                {callNumber}
+                              </span>
+                            )}
+                            {callNumber && storageLocation && <span aria-hidden="true">·</span>}
+                            {storageLocation && <span>{storageLocation}</span>}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-semibold">
+                            {entry.savedBookmark && (
+                              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
+                                <Bookmark className="w-3 h-3 fill-current" />
+                                <span>{isEn ? 'Saved' : 'บันทึก'}</span>
+                              </span>
+                            )}
+                            {entry.savedFavorite && (
+                              <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                                <Heart className="w-3 h-3 fill-current" />
+                                <span>{isEn ? 'My Resources' : 'ทรัพยากรของฉัน'}</span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0 sm:self-center">
+                        {isAlreadyReserved ? (
+                          <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs sm:text-sm font-semibold whitespace-nowrap">
+                            <CheckCircle2 className="w-4 h-4" />
+                            <span>{isEn ? 'Reserved' : 'จองแล้ว'}</span>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(reservingBookKey)}
+                            onClick={() => handleReserveFromMyList(entry, matchedBook)}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs sm:text-sm font-semibold transition-opacity hover:opacity-95 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            style={{ backgroundColor: resolvedAccent }}
+                          >
+                            <BookMarked className="w-4 h-4" />
+                            <span>
+                              {isReserving
+                                ? isEn
+                                  ? 'Reserving...'
+                                  : 'กำลังจอง...'
+                                : isEn
+                                  ? 'Reserve Book'
+                                  : 'จองหนังสือ'}
+                            </span>
+                          </button>
+                        )}
+
+                        {matchedBook && onOpenBookDetail && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenBookDetail(matchedBook)}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <BookOpen className="w-4 h-4" />
+                            <span>{isEn ? 'Details' : 'ดูรายละเอียด'}</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const updated = removeOpacMyListItem(entry.key);
+                            setMyListEntries(updated);
+                          }}
+                          title={isEn ? 'Remove from My List' : 'ลบออกจากลิสต์'}
+                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          <span className="sr-only sm:not-sr-only">
+                            {isEn ? 'Remove' : 'ลบ'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Tabbed Workspace Surface */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
         {/* Interactive Segmented Tab Header */}
@@ -1100,7 +1561,11 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  setShowMyListPanel(false);
+                  onChangeSubTab?.(tab.id);
+                }}
                 className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
                     ? 'text-slate-900 dark:text-slate-100'
@@ -1140,7 +1605,85 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
             {/* TAB 1: ACTIVE LOANS & ONLINE RENEWAL */}
             {activeTab === 'active_loans' && (
               <div>
-                {(libraryData?.activeLoans || []).length === 0 ? (
+                {/* Active E-Book Loans Section (Shown only when member has active E-book loans) */}
+                {(() => {
+                  const activeEbooks = (ebookLoans || []).filter((l) => l.status === 'active');
+                  if (activeEbooks.length === 0) return null;
+                  return (
+                    <div className="p-4 sm:p-5 bg-teal-50/45 dark:bg-teal-950/25 border-b border-teal-200/80 dark:border-teal-800/70 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-sm font-extrabold text-teal-900 dark:text-teal-200">
+                          <BookOpen className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                          <span>
+                            {isEn
+                              ? `Borrowed E-Books (${activeEbooks.length})`
+                              : `E-book ที่กำลังยืมอ่าน (${activeEbooks.length} รายการ)`}
+                          </span>
+                        </div>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 dark:text-teal-300">
+                          <Lock className="w-3 h-3" />
+                          {isEn ? 'Protected In-App Reader' : 'อ่านผ่านตัวอ่านปลอดภัยในระบบ'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {activeEbooks.map((ebLoan) => {
+                          const matchedBook = bookMapById.get(ebLoan.book_id);
+                          const title = matchedBook?.title || `E-book (${ebLoan.book_id})`;
+                          const author = matchedBook?.author || '';
+                          return (
+                            <div
+                              key={ebLoan.id}
+                              className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-teal-200/80 dark:border-teal-800/70 flex items-center justify-between gap-3 shadow-2xs"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="font-bold text-xs sm:text-sm text-slate-900 dark:text-slate-100 line-clamp-1">
+                                  {title}
+                                </div>
+                                {author && (
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                    {author}
+                                  </div>
+                                )}
+                                <div className="text-[11px] text-teal-700 dark:text-teal-300 font-semibold">
+                                  {isEn ? 'Due:' : 'กำหนดคืน:'} {formatDisplayDate(ebLoan.due_date, isEn)}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {onOpenEbookReader && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenEbookReader({
+                                        bookId: ebLoan.book_id,
+                                        title,
+                                        author,
+                                        dueDate: ebLoan.due_date,
+                                      })
+                                    }
+                                    className="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer transition"
+                                  >
+                                    {isEn ? 'Read' : 'เปิดอ่าน'}
+                                  </button>
+                                )}
+                                {onReturnEbook && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onReturnEbook(ebLoan.book_id)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-xs font-bold cursor-pointer transition"
+                                  >
+                                    {isEn ? 'Return' : 'คืน'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {(libraryData?.activeLoans || []).length === 0 && (ebookLoans || []).filter((l) => l.status === 'active').length === 0 ? (
                   <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2">
                     <BookOpen className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700" />
                     <p className="font-medium text-slate-700 dark:text-slate-300">
@@ -1152,7 +1695,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         : 'ท่านสามารถสืบค้นทรัพยากรสารสนเทศที่สนใจได้จากหน้าสืบค้น OPAC'}
                     </p>
                   </div>
-                ) : (
+                ) : (libraryData?.activeLoans || []).length === 0 ? null : (
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
                     {(libraryData?.activeLoans || []).map((loan) => {
                       const isOverdue = loan.overdue_days > 0;
@@ -1378,10 +1921,10 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
               </div>
             )}
 
-            {/* TAB 2: BORROWING HISTORY LIST (7 Requested Columns) */}
+            {/* TAB 2: BORROWING HISTORY LIST (Books + E-books) */}
             {activeTab === 'borrowing_history' && (
               <div>
-                <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                   <div className="relative flex-1 max-w-sm">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
@@ -1389,36 +1932,63 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                       value={historySearch}
                       onChange={(e) => setHistorySearch(e.target.value)}
                       placeholder={
-                        isEn ? 'Filter by title, author, or call no...' : 'ค้นหาชื่อหนังสือ ผู้แต่ง หรือเลขเรียก...'
+                        isEn
+                          ? 'Filter by title, author, type, or call no...'
+                          : 'ค้นหาชื่อหนังสือ ผู้แต่ง ประเภท (E-book/หนังสือ)...'
                       }
                       className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
-                  <div className="flex items-center gap-1 overflow-x-auto">
-                    {[
-                      { id: 'all', label: isEn ? 'All' : 'ทั้งหมด' },
-                      { id: 'out', label: isEn ? 'Active' : 'กำลังยืม' },
-                      { id: 'rnw', label: isEn ? 'Renewed' : 'ยืมต่อ' },
-                      { id: 'returned', label: isEn ? 'Returned' : 'คืนแล้ว' },
-                    ].map((f) => (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setHistoryStatusFilter(f.id)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                          historyStatusFilter === f.id
-                            ? 'text-white'
-                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                        style={
-                          historyStatusFilter === f.id
-                            ? { backgroundColor: resolvedAccent }
-                            : undefined
-                        }
-                      >
-                        {f.label}
-                      </button>
-                    ))}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl">
+                      {[
+                        { id: 'all' as const, label: isEn ? 'All Types' : 'ทุกประเภท' },
+                        { id: 'book' as const, label: isEn ? 'Books' : 'หนังสือ' },
+                        { id: 'ebook' as const, label: 'E-book' },
+                      ].map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setHistoryTypeFilter(t.id)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                            historyTypeFilter === t.id
+                              ? t.id === 'ebook'
+                                ? 'bg-teal-600 text-white'
+                                : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1 overflow-x-auto">
+                      {[
+                        { id: 'all', label: isEn ? 'All' : 'ทั้งหมด' },
+                        { id: 'out', label: isEn ? 'Active' : 'กำลังยืม' },
+                        { id: 'rnw', label: isEn ? 'Renewed' : 'ยืมต่อ' },
+                        { id: 'returned', label: isEn ? 'Returned' : 'คืนแล้ว' },
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setHistoryStatusFilter(f.id)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                            historyStatusFilter === f.id
+                              ? 'text-white'
+                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                          style={
+                            historyStatusFilter === f.id
+                              ? { backgroundColor: resolvedAccent }
+                              : undefined
+                          }
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
@@ -1433,7 +2003,8 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/60">
                           <th className="py-3 px-3 text-center w-12">{isEn ? '#' : 'ลำดับ'}</th>
                           <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Borrow Date' : 'วันที่ยืม'}</th>
-                          <th className="py-3 px-4">{isEn ? 'Book Title' : 'ชื่อหนังสือ'}</th>
+                          <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Type' : 'ประเภท'}</th>
+                          <th className="py-3 px-4">{isEn ? 'Title' : 'ชื่อหนังสือ / E-book'}</th>
                           <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Due Date' : 'กำหนดส่งคืน'}</th>
                           <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Return Date' : 'วันที่คืน'}</th>
                           <th className="py-3 px-3 text-center whitespace-nowrap">{isEn ? 'Renewals' : 'ยืมต่อ'}</th>
@@ -1443,6 +2014,8 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
                         {filteredBorrowingHistory.map((row, idx) => {
                           const canOpen = Boolean(row.book_id && bookMapById.has(row.book_id));
+                          const isEbook = row.item_kind === 'ebook';
+                          const isActiveEbook = isEbook && row.ebook_status === 'active';
                           return (
                             <tr
                               key={row.id}
@@ -1453,6 +2026,17 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                               </td>
                               <td className="py-3 px-3 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
                                 {row.borrowed_at ? formatDisplayDate(row.borrowed_at, isEn) : '-'}
+                              </td>
+                              <td className="py-3 px-3 whitespace-nowrap">
+                                {isEbook ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
+                                    E-book
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                                    {isEn ? 'Book' : 'หนังสือ'}
+                                  </span>
+                                )}
                               </td>
                               <td className="py-3 px-4 min-w-[230px]">
                                 {canOpen ? (
@@ -1477,13 +2061,38 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                               </td>
                               <td className="py-3 px-3 text-xs whitespace-nowrap tabular-nums">
                                 {row.returned_at ? (
-                                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                                    {formatDisplayDate(row.returned_at, isEn)}
-                                  </span>
+                                  <div className="flex flex-col">
+                                    <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                                      {formatDisplayDate(row.returned_at, isEn)}
+                                    </span>
+                                    {isEbook && row.ebook_status === 'expired' && (
+                                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                        {isEn ? 'Auto-returned' : 'คืนอัตโนมัติ'}
+                                      </span>
+                                    )}
+                                  </div>
                                 ) : (
-                                  <span className="text-amber-700 dark:text-amber-400 font-medium">
-                                    {isEn ? 'Not returned' : 'ยังไม่ส่งคืน'}
-                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-amber-700 dark:text-amber-400 font-medium">
+                                      {isEn ? 'Not returned' : 'ยังไม่ส่งคืน'}
+                                    </span>
+                                    {isActiveEbook && onOpenEbookReader && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onOpenEbookReader({
+                                            bookId: row.book_id,
+                                            title: row.title,
+                                            author: row.author,
+                                            dueDate: row.due_date,
+                                          })
+                                        }
+                                        className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-teal-600 hover:bg-teal-700 text-white cursor-pointer"
+                                      >
+                                        {isEn ? 'Read' : 'เปิดอ่าน'}
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </td>
                               <td className="py-3 px-3 text-xs text-center text-slate-700 dark:text-slate-300 tabular-nums">

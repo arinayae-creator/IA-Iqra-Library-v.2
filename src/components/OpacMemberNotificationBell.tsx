@@ -258,6 +258,17 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
 
   const containerRef = useRef<HTMLDivElement>(null);
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
+  const onOpenMyLibraryRef = useRef(onOpenMyLibrary);
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  const pushEnabledRef = useRef(pushEnabled);
+  const inFlightRef = useRef(false);
+  const lastFetchedAtRef = useRef(0);
+
+  useEffect(() => {
+    onOpenMyLibraryRef.current = onOpenMyLibrary;
+    onUnauthorizedRef.current = onUnauthorized;
+    pushEnabledRef.current = pushEnabled;
+  }, [onOpenMyLibrary, onUnauthorized, pushEnabled]);
 
   const ensureServiceWorker = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
@@ -294,7 +305,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         const n = new Notification(title, { body, tag, icon: '/favicon.ico' });
         n.onclick = () => {
           window.focus();
-          onOpenMyLibrary?.();
+          onOpenMyLibraryRef.current?.();
           n.close();
         };
         return true;
@@ -302,12 +313,18 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         return false;
       }
     },
-    [ensureServiceWorker, onOpenMyLibrary]
+    [ensureServiceWorker]
   );
 
   const fetchNotifications = useCallback(
-    async (allowBrowserAlert = true) => {
+    async (allowBrowserAlert = true, force = false) => {
       if (!memberToken) return;
+      if (inFlightRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastFetchedAtRef.current < 30_000) return;
+
+      inFlightRef.current = true;
+      lastFetchedAtRef.current = now;
       setLoading(true);
       try {
         const res = await fetch('/api/auth/admin/member-notifications', {
@@ -317,7 +334,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
           },
         });
         if (res.status === 401) {
-          onUnauthorized?.();
+          onUnauthorizedRef.current?.();
           return;
         }
         const json = await res.json().catch(() => ({}));
@@ -334,7 +351,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         // Dispatch browser/mobile OS notifications for newly discovered unread items
         if (
           allowBrowserAlert &&
-          pushEnabled &&
+          pushEnabledRef.current &&
           typeof window !== 'undefined' &&
           'Notification' in window &&
           Notification.permission === 'granted'
@@ -352,19 +369,23 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
       } catch {
         // Non-fatal network error
       } finally {
+        inFlightRef.current = false;
         setLoading(false);
       }
     },
-    [memberToken, onUnauthorized, pushEnabled, showBrowserNotification]
+    [memberToken, showBrowserNotification]
   );
 
+  // Fetch once on sign-in or explicit refreshNonce change, then poll gently every 5 minutes only while tab is visible
   useEffect(() => {
-    void fetchNotifications(true);
+    if (!memberToken) return;
+    void fetchNotifications(true, refreshNonce > 0);
     const interval = window.setInterval(() => {
-      void fetchNotifications(true);
-    }, 45000);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void fetchNotifications(true, false);
+    }, 300_000);
     return () => window.clearInterval(interval);
-  }, [fetchNotifications, refreshNonce]);
+  }, [memberToken, fetchNotifications, refreshNonce]);
 
   useEffect(() => {
     if (!open) return;

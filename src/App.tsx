@@ -47,7 +47,10 @@ import {
   LogIn,
   User,
   Sun,
-  Moon
+  Moon,
+  Lock,
+  ShieldCheck,
+  RotateCcw
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { BrowserMultiFormatReader } from '@zxing/browser';
@@ -69,7 +72,10 @@ import {
   DEFAULT_STORAGE_LOCATIONS,
   DEFAULT_RESOURCE_TYPES,
   DEFAULT_BRANCHES,
-  STORAGE_LOCATION_RENAME_MAP
+  STORAGE_LOCATION_RENAME_MAP,
+  EBOOK_RESOURCE_TYPE_NAME,
+  ensureEbookResourceTypeList,
+  isEbookResourceTypeLabel
 } from './components/SystemAdminPanel';
 import {
   DEFAULT_SYSTEM_SCREEN_CONFIG,
@@ -83,7 +89,11 @@ import { HomePortalView } from './components/HomePortalView';
 import { OpacMemberMyLibrary, type OpacMemberProfile, type OpacMemberSession } from './components/OpacMemberMyLibrary';
 import { OpacMemberProfilePanel } from './components/OpacMemberProfilePanel';
 import { OpacMemberNotificationBell } from './components/OpacMemberNotificationBell';
+import { AdminNotificationBell } from './components/AdminNotificationBell';
+import { OpacEbookReaderModal } from './components/OpacEbookReaderModal';
 import { OpacAnalyticsDashboard } from './components/OpacAnalyticsDashboard';
+import { OpacBookDetailPage } from './components/OpacBookDetailPage';
+import { hydrateBookWithSiblingCopies } from './utils/opacCatalogGrouping';
 import { ReportsModulePanel } from './components/ReportsModulePanel';
 import { AdminAuthGate, AdminAuthSession } from './components/AdminAuthGate';
 import { StaffProfilePanel, type StaffProfileTab } from './components/StaffProfilePanel';
@@ -94,6 +104,12 @@ import {
   mapMainTabToMenuKey,
   normalizeMenuPermissions
 } from './utils/menuPermissions';
+import {
+  buildAppPath,
+  parseAppPath,
+  type OpacMyLibraryTabType,
+  type PublicOpacViewType
+} from './utils/appRouter';
 import { applyGlobalPrintFontCssVars } from './utils/libraryDocumentSettings';
 import {
   normalizeStorageLocation,
@@ -198,6 +214,9 @@ function groupBooksClient(rawBooks: Book[]): Book[] {
       barcode: b.barcode || acc,
       call_number: b.call_number || '',
       status: resolveBiblioStatusDescription(b.status),
+      storage_location: b.storage_location || b.category || '',
+      library_branch: b.library_branch || b.col2 || 'สาขาห้องสมุดอิกเราะอฺ',
+      resource_type: b.resource_type || 'หนังสือทั่วไป',
       copy_no: 1,
       created_at: b.created_at
     };
@@ -305,22 +324,30 @@ function resolveLandingTarget(landingTab?: SystemLandingTabOption): {
   }
 }
 
-function resolvePortalRouteMode(pathname: string): 'opac' | 'admin' {
-  const normalized = (pathname || '/').trim().toLowerCase();
-  if (normalized === '/admin' || normalized.startsWith('/admin/')) {
-    return 'admin';
-  }
-  return 'opac';
-}
-
 export default function App() {
-  const [routeMode, setRouteMode] = useState<'opac' | 'admin'>(() =>
-    resolvePortalRouteMode(typeof window !== 'undefined' ? window.location.pathname : '/')
+  const initialParsedRoute = React.useMemo(
+    () =>
+      parseAppPath(
+        typeof window !== 'undefined' ? window.location.pathname : '/',
+        typeof window !== 'undefined' ? window.location.search : ''
+      ),
+    []
   );
-  const [publicOpacView, setPublicOpacView] = useState<
-    'home_opac' | 'home_overview' | 'my_library' | 'opac_analytics' | 'member_profile'
-  >('home_opac');
-  const [opacMemberProfileTab, setOpacMemberProfileTab] = useState<StaffProfileTab>('personal');
+  const [routeMode, setRouteMode] = useState<'opac' | 'admin'>(initialParsedRoute.routeMode);
+  const [publicOpacView, setPublicOpacView] = useState<PublicOpacViewType>(
+    initialParsedRoute.publicOpacView
+  );
+  const [opacMyLibraryTab, setOpacMyLibraryTab] = useState<OpacMyLibraryTabType>(
+    initialParsedRoute.opacMyLibraryTab
+  );
+  const [opacMemberProfileTab, setOpacMemberProfileTab] = useState<StaffProfileTab>(
+    initialParsedRoute.opacMemberProfileTab
+  );
+  const [pendingUrlBookId, setPendingUrlBookId] = useState<string | null>(
+    initialParsedRoute.bookId
+  );
+  const isApplyingPopStateRef = useRef<boolean>(false);
+  const hasInitializedUrlRef = useRef<boolean>(false);
   // Member Bearer token stored strictly in React memory (never localStorage/sessionStorage)
   const [opacMemberSession, setOpacMemberSession] = useState<OpacMemberSession | null>(null);
   const handleOpacMemberLogout = React.useCallback(() => {
@@ -341,6 +368,200 @@ export default function App() {
   const handleOpacMemberProfileUpdated = React.useCallback((updatedMember: OpacMemberProfile) => {
     setOpacMemberSession((prev) => (prev ? { ...prev, member: updatedMember } : prev));
   }, []);
+
+  // E-Book public metadata index (safe metadata only — never contains raw URLs or Drive IDs)
+  type PublicEbookMeta = {
+    book_id: string;
+    has_ebook: boolean;
+    tag_538: string;
+    tag_856_label: string;
+    source_type: string;
+    file_name: string;
+    mime_type: string;
+    file_size: number;
+    loan_days: number;
+    active_borrowers_count?: number;
+    max_concurrent_borrowers?: number;
+    updated_at: string;
+  };
+  type MemberEbookLoanItem = {
+    id: string;
+    book_id: string;
+    due_date: string;
+    borrowed_at: string;
+    returned_at?: string | null;
+    status: string;
+    read_count: number;
+    renewal_count?: number;
+    ebook?: {
+      file_name?: string;
+      tag_856_label?: string;
+    } | null;
+  };
+  const [ebookPublicIndex, setEbookPublicIndex] = useState<Record<string, PublicEbookMeta>>({});
+  const [memberEbookLoans, setMemberEbookLoans] = useState<MemberEbookLoanItem[]>([]);
+  const [ebookActionLoadingBookId, setEbookActionLoadingBookId] = useState<string | null>(null);
+  const [ebookActionFeedback, setEbookActionFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [activeEbookReader, setActiveEbookReader] = useState<{
+    bookId: string;
+    title: string;
+    author?: string;
+    dueDate?: string;
+  } | null>(null);
+
+  const fetchEbookPublicIndex = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/admin/ebook-public-index');
+      const data = await res.json();
+      if (res.ok && data?.success && data?.ebooks && typeof data.ebooks === 'object') {
+        setEbookPublicIndex(data.ebooks);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchEbookPublicIndex();
+    const onUpdated = () => {
+      fetchEbookPublicIndex();
+    };
+    window.addEventListener('iab_ebook_index_updated', onUpdated);
+    return () => window.removeEventListener('iab_ebook_index_updated', onUpdated);
+  }, [fetchEbookPublicIndex]);
+
+  const fetchMemberEbookLoans = React.useCallback(async (token: string | undefined) => {
+    if (!token) {
+      setMemberEbookLoans([]);
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/admin/ebook-member-loans', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && Array.isArray(data.loans)) {
+        setMemberEbookLoans(data.loans);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchMemberEbookLoans(opacMemberSession?.token);
+  }, [opacMemberSession?.token, fetchMemberEbookLoans]);
+
+  const resolveBookEbookSummary = React.useCallback(
+    (book: any): { ebookBookId: string; summary: PublicEbookMeta } | null => {
+      if (!book) return null;
+      const directId = String(book.id || '').trim();
+      if (directId && ebookPublicIndex[directId]?.has_ebook) {
+        return { ebookBookId: directId, summary: ebookPublicIndex[directId] };
+      }
+      if (Array.isArray(book.copies_list)) {
+        for (const copy of book.copies_list) {
+          const cid = String(copy?.id || '').trim();
+          if (cid && ebookPublicIndex[cid]?.has_ebook) {
+            return { ebookBookId: cid, summary: ebookPublicIndex[cid] };
+          }
+        }
+      }
+      return null;
+    },
+    [ebookPublicIndex]
+  );
+
+  const handleBorrowEbook = React.useCallback(
+    async (ebookBookId: string, bookTitle?: string): Promise<boolean> => {
+      if (!opacMemberSession?.token) return false;
+      setEbookActionLoadingBookId(ebookBookId);
+      setEbookActionFeedback(null);
+      try {
+        const res = await fetch('/api/auth/admin/ebook-borrow', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${opacMemberSession.token}`,
+          },
+          body: JSON.stringify({ bookId: ebookBookId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success) {
+          setEbookActionFeedback({
+            type: 'error',
+            message: data?.error || 'ไม่สามารถยืม E-book ได้ในขณะนี้',
+          });
+          return false;
+        }
+        await Promise.all([
+          fetchMemberEbookLoans(opacMemberSession.token),
+          fetchEbookPublicIndex(),
+        ]);
+        setEbookActionFeedback({
+          type: 'success',
+          message:
+            data?.message ||
+            `ยืมอ่าน E-book "${bookTitle || ''}" สำเร็จแล้ว ท่านสามารถกดเปิดอ่านได้ทันที`,
+        });
+        return true;
+      } catch {
+        setEbookActionFeedback({
+          type: 'error',
+          message: 'ไม่สามารถเชื่อมต่อบริการยืม E-book ได้ในขณะนี้',
+        });
+        return false;
+      } finally {
+        setEbookActionLoadingBookId(null);
+      }
+    },
+    [opacMemberSession?.token, fetchMemberEbookLoans, fetchEbookPublicIndex]
+  );
+
+  const handleReturnEbook = React.useCallback(
+    async (ebookBookId: string) => {
+      if (!opacMemberSession?.token) return;
+      setEbookActionLoadingBookId(ebookBookId);
+      setEbookActionFeedback(null);
+      try {
+        const res = await fetch('/api/auth/admin/ebook-return', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${opacMemberSession.token}`,
+          },
+          body: JSON.stringify({ bookId: ebookBookId }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success) {
+          setEbookActionFeedback({
+            type: 'error',
+            message: data?.error || 'ไม่สามารถคืน E-book ได้',
+          });
+          return;
+        }
+        await Promise.all([
+          fetchMemberEbookLoans(opacMemberSession.token),
+          fetchEbookPublicIndex(),
+        ]);
+        setEbookActionFeedback({
+          type: 'success',
+          message: data?.message || 'คืน E-book เรียบร้อยแล้ว',
+        });
+      } catch {
+        setEbookActionFeedback({
+          type: 'error',
+          message: 'เกิดข้อผิดพลาดระหว่างคืน E-book',
+        });
+      } finally {
+        setEbookActionLoadingBookId(null);
+      }
+    },
+    [opacMemberSession?.token, fetchMemberEbookLoans, fetchEbookPublicIndex]
+  );
   const [opacNotifRefreshNonce, setOpacNotifRefreshNonce] = useState<number>(0);
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
@@ -362,8 +583,12 @@ export default function App() {
   useEffect(() => {
     setActiveAdminFetchToken(adminSession?.token || null);
   }, [adminSession?.token]);
-  const [isProfileViewOpen, setIsProfileViewOpen] = useState<boolean>(false);
-  const [profileInitialTab, setProfileInitialTab] = useState<StaffProfileTab>('personal');
+  const [isProfileViewOpen, setIsProfileViewOpen] = useState<boolean>(
+    initialParsedRoute.isProfileViewOpen
+  );
+  const [profileInitialTab, setProfileInitialTab] = useState<StaffProfileTab>(
+    initialParsedRoute.profileInitialTab
+  );
   const isPublicOpacMode = routeMode === 'opac';
   const isAuthenticatedBackOffice = routeMode === 'admin' && Boolean(adminSession);
   const allowedMenuKeys = React.useMemo(
@@ -379,15 +604,23 @@ export default function App() {
     }
   });
   const initialLandingTarget = resolveLandingTarget(sysScreenConfig.defaultLandingTab);
-  const [activeTab, setActiveTab] = useState<MainTabType>(initialLandingTarget.tab);
+  const [activeTab, setActiveTab] = useState<MainTabType>(
+    initialParsedRoute.hasExplicitAdminSubRoute ? initialParsedRoute.activeTab : initialLandingTarget.tab
+  );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
-  const [activeSubItemId, setActiveSubItemId] = useState<string>(initialLandingTarget.subId);
+  const [activeSubItemId, setActiveSubItemId] = useState<string>(
+    initialParsedRoute.hasExplicitAdminSubRoute
+      ? initialParsedRoute.activeSubItemId
+      : initialLandingTarget.subId
+  );
   const [selectedCirculationMember, setSelectedCirculationMember] = useState<MemberRecord | null>(null);
   const [activeSystemAdminSubTab, setActiveSystemAdminSubTab] = useState<SystemAdminSubTab>(
-    initialLandingTarget.adminSubTab || 'library_settings'
+    initialParsedRoute.hasExplicitAdminSubRoute
+      ? initialParsedRoute.activeSystemAdminSubTab
+      : initialLandingTarget.adminSubTab || 'library_settings'
   );
   const [lastCoreSystemAdminSubTab, setLastCoreSystemAdminSubTab] = useState<SystemAdminSubTab>('library_settings');
-  const hasUserNavigatedRef = useRef<boolean>(false);
+  const hasUserNavigatedRef = useRef<boolean>(initialParsedRoute.hasExplicitAdminSubRoute);
   const [sysLibrarySettings, setSysLibrarySettings] = useState(() => {
     try {
       const saved = localStorage.getItem('iab_sys_library_settings');
@@ -464,7 +697,7 @@ export default function App() {
       const saved = localStorage.getItem('iab_sys_resource_types');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) return ensureEbookResourceTypeList(parsed);
       }
     } catch {}
     return DEFAULT_RESOURCE_TYPES;
@@ -552,33 +785,31 @@ export default function App() {
     root.style.setProperty('--iab-text-primary', isDarkTheme ? '#f1f5f9' : (sysScreenConfig.textPrimaryColor || '#1e293b'));
   }, [sysScreenConfig, resolvedSystemAccent, uiTheme]);
 
-  // Sync SPA browser navigation (/, /opac, /opac/index.php, /admin) without full reload
+  // Remove legacy client-side auth storage keys on mount
   useEffect(() => {
     try {
-      // Remove legacy client-side auth storage keys
       localStorage.removeItem('iab_logged_in_user');
       localStorage.removeItem('iab_logged_in_portal_type');
     } catch {}
-    const onPopState = () => {
-      const nextMode = resolvePortalRouteMode(window.location.pathname);
-      setRouteMode(nextMode);
-      if (nextMode === 'opac') {
-        setPublicOpacView('home_opac');
-      }
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   const navigateToPath = (targetPath: string) => {
-    if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath);
-    }
-    const nextMode = resolvePortalRouteMode(targetPath);
-    setRouteMode(nextMode);
-    if (nextMode === 'opac') {
+    const parsed = parseAppPath(targetPath);
+    setSelectedBookDetail(null);
+    setPendingUrlBookId(parsed.bookId);
+    setRouteMode(parsed.routeMode);
+    if (parsed.routeMode === 'opac') {
       stopCamera();
-      setPublicOpacView('home_opac');
+      setPublicOpacView(parsed.publicOpacView);
+      setOpacMyLibraryTab(parsed.opacMyLibraryTab);
+      setOpacMemberProfileTab(parsed.opacMemberProfileTab);
+    } else if (parsed.hasExplicitAdminSubRoute) {
+      hasUserNavigatedRef.current = true;
+      setIsProfileViewOpen(parsed.isProfileViewOpen);
+      setProfileInitialTab(parsed.profileInitialTab);
+      setActiveTab(parsed.activeTab);
+      setActiveSubItemId(parsed.activeSubItemId);
+      setActiveSystemAdminSubTab(parsed.activeSystemAdminSubTab);
     }
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -631,8 +862,9 @@ export default function App() {
         );
       }
       if (master.resourceTypes && master.resourceTypes.length > 0) {
-        setSysResourceTypes(master.resourceTypes);
-        try { localStorage.setItem('iab_sys_resource_types', JSON.stringify(master.resourceTypes)); } catch {}
+        const withEbook = ensureEbookResourceTypeList(master.resourceTypes);
+        setSysResourceTypes(withEbook);
+        try { localStorage.setItem('iab_sys_resource_types', JSON.stringify(withEbook)); } catch {}
       }
       if (isAuthenticatedBackOffice && master.userGroups && master.userGroups.length > 0) {
         try {
@@ -837,37 +1069,54 @@ export default function App() {
   const [isBarcodeProcessing, setIsBarcodeProcessing] = useState<boolean>(false);
   const [confirmedBookId, setConfirmedBookId] = useState<string | null>(null);
   
-  // Detail Modal
+  // Full-Page Book Bibliographic Detail View (replaces old popup modal)
   const [selectedBookDetail, setSelectedBookDetail] = useState<Book | null>(null);
+  const [externalOpacSearch, setExternalOpacSearch] = useState<{
+    query: string;
+    scope?: 'all' | 'title' | 'author' | 'subject';
+    nonce: number;
+  } | null>(null);
+
+  const allLibraryBooksRef = useRef<Book[]>([]);
+  const biblioStatusesRef = useRef<BiblioStatusItem[]>(DEFAULT_BIBLIO_STATUSES);
+
+  const openBookDetailPage = React.useCallback((book: Book | null) => {
+    setPendingUrlBookId(null);
+    if (book) {
+      const hydrated = hydrateBookWithSiblingCopies(
+        book,
+        allLibraryBooksRef.current,
+        biblioStatusesRef.current
+      );
+      setSelectedBookDetail(hydrated);
+    } else {
+      setSelectedBookDetail(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    setEbookActionFeedback(null);
+  }, [selectedBookDetail?.id]);
+
+  // Close book detail view automatically when navigating to another back-office tab/profile
+  useEffect(() => {
+    if (!isApplyingPopStateRef.current && selectedBookDetail) {
+      openBookDetailPage(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, activeSubItemId, isProfileViewOpen]);
+
   const [catalogTargetBook, setCatalogTargetBook] = useState<any | null>(null);
   const navigateToCatalogBibliography = (
     book: any,
     targetSubItem: 'adm_manage_bib' | 'adm_edit_bib' = 'adm_manage_bib'
   ) => {
+    setSelectedBookDetail(null);
     setCatalogTargetBook(book ? { ...book } : null);
     setActiveTab('admin');
     setActiveSubItemId(targetSubItem);
   };
-  const [detailModalTab, setDetailModalTab] = useState<'card' | 'marc'>('card');
-  const [copiedMarc, setCopiedMarc] = useState<boolean>(false);
-  const [copiedCard, setCopiedCard] = useState<boolean>(false);
   const [isSavingCover, setIsSavingCover] = useState<boolean>(false);
-  const [coverImageFailed, setCoverImageFailed] = useState<boolean>(false);
-  const [activeCopyId, setActiveCopyId] = useState<string | null>(null);
-
-  // Reset cover error status and sync active copy whenever opened book changes
-  useEffect(() => {
-    setCoverImageFailed(false);
-    if (selectedBookDetail) {
-      if (selectedBookDetail.copies_list && selectedBookDetail.copies_list.length > 0) {
-        setActiveCopyId(selectedBookDetail.copies_list[0].id);
-      } else {
-        setActiveCopyId(selectedBookDetail.id);
-      }
-    } else {
-      setActiveCopyId(null);
-    }
-  }, [selectedBookDetail?.id]);
 
   // Real-time states
   const [isRealtimeConnected, setIsRealtimeConnected] = useState<boolean>(true);
@@ -938,6 +1187,129 @@ export default function App() {
 
   // All library books state (complete ungrouped copies merged with marc21_records)
   const [allLibraryBooks, setAllLibraryBooks] = useState<Book[]>([]);
+
+  useEffect(() => {
+    allLibraryBooksRef.current = allLibraryBooks.length > 0 ? allLibraryBooks : books;
+  }, [allLibraryBooks, books]);
+
+  useEffect(() => {
+    biblioStatusesRef.current = biblioStatuses;
+  }, [biblioStatuses]);
+
+  // Unified client-side path router: browser Back/Forward (popstate) support
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const parsed = parseAppPath(window.location.pathname, window.location.search);
+      isApplyingPopStateRef.current = true;
+      setRouteMode(parsed.routeMode);
+
+      if (parsed.routeMode === 'opac') {
+        stopCamera();
+        setPublicOpacView(parsed.publicOpacView);
+        setOpacMyLibraryTab(parsed.opacMyLibraryTab);
+        setOpacMemberProfileTab(parsed.opacMemberProfileTab);
+      } else {
+        if (parsed.hasExplicitAdminSubRoute) {
+          hasUserNavigatedRef.current = true;
+        }
+        setIsProfileViewOpen(parsed.isProfileViewOpen);
+        setProfileInitialTab(parsed.profileInitialTab);
+        setActiveTab(parsed.activeTab);
+        setActiveSubItemId(parsed.activeSubItemId);
+        setActiveSystemAdminSubTab(parsed.activeSystemAdminSubTab);
+      }
+
+      if (parsed.bookId) {
+        const pool = allLibraryBooksRef.current;
+        const found = pool.find((b) => String(b.id) === String(parsed.bookId));
+        if (found) {
+          setPendingUrlBookId(null);
+          setSelectedBookDetail(hydrateBookWithSiblingCopies(found, pool, biblioStatusesRef.current));
+        } else {
+          setSelectedBookDetail(null);
+          setPendingUrlBookId(parsed.bookId);
+        }
+      } else {
+        setPendingUrlBookId(null);
+        setSelectedBookDetail(null);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  // Unified client-side path router: sync React navigation state -> Address Bar URL
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const currentNormalized = window.location.pathname.replace(/\/+$/, '') || '/';
+
+    // Preserve clean /admin URL while unauthenticated if user opened /admin directly
+    const isBareAdminGate =
+      routeMode === 'admin' &&
+      !adminSession &&
+      !hasUserNavigatedRef.current &&
+      currentNormalized === '/admin';
+
+    const targetPath = isBareAdminGate
+      ? '/admin'
+      : buildAppPath({
+          routeMode,
+          publicOpacView,
+          opacMyLibraryTab,
+          opacMemberProfileTab,
+          isOpacMemberLoggedIn: Boolean(opacMemberSession),
+          activeTab,
+          activeSubItemId,
+          activeSystemAdminSubTab,
+          isProfileViewOpen,
+          profileInitialTab,
+          selectedBookId: selectedBookDetail?.id ? String(selectedBookDetail.id) : pendingUrlBookId,
+        });
+
+    if (isApplyingPopStateRef.current) {
+      isApplyingPopStateRef.current = false;
+      hasInitializedUrlRef.current = true;
+      return;
+    }
+
+    const hasLegacyBookQuery = window.location.search.includes('book=');
+    if (currentNormalized !== targetPath || hasLegacyBookQuery) {
+      if (!hasInitializedUrlRef.current) {
+        window.history.replaceState({}, '', targetPath);
+      } else {
+        window.history.pushState({}, '', targetPath);
+      }
+    }
+    hasInitializedUrlRef.current = true;
+  }, [
+    routeMode,
+    publicOpacView,
+    opacMyLibraryTab,
+    opacMemberProfileTab,
+    opacMemberSession,
+    adminSession,
+    activeTab,
+    activeSubItemId,
+    activeSystemAdminSubTab,
+    isProfileViewOpen,
+    profileInitialTab,
+    selectedBookDetail?.id,
+    pendingUrlBookId,
+  ]);
+
+  // Deep-link support: resolve /opac/book/:id, /admin/book/:id, or legacy ?book=:id once catalog loads
+  useEffect(() => {
+    if (!pendingUrlBookId) return;
+    const pool = allLibraryBooks.length > 0 ? allLibraryBooks : books;
+    if (pool.length === 0) return;
+    const found = pool.find((b) => String(b.id) === String(pendingUrlBookId));
+    if (found) {
+      setSelectedBookDetail(hydrateBookWithSiblingCopies(found, pool, biblioStatuses));
+      setPendingUrlBookId(null);
+    }
+  }, [pendingUrlBookId, allLibraryBooks, books, biblioStatuses]);
 
   const mergeBooksWithMarc21Client = (supaBooks: any[], supaMarcs: any[]): Book[] => {
     const marcById = new Map<string, any>();
@@ -1011,7 +1383,8 @@ export default function App() {
         call_sub: cleanMarc(m.cutter_082b) || cleanMarc(b.call_sub),
         illustration_300b: cleanMarc(m.illustration_300b) || cleanMarc(b.illustration_300b || b.illustration),
         dimensions_300c: cleanMarc(m.dimensions_300c) || cleanMarc(b.dimensions_300c),
-        note_contents_505: m.note_contents_505 === '-' ? '' : (cleanMarc(m.note_contents_505) || cleanMarc(b.note_contents_505)),
+        note_contents_505: m.note_contents_505 === '-' ? '' : (cleanMarc(m.note_contents_505) || cleanMarc(b.note_contents_505) || cleanMarc(b['505 Contents']) || cleanMarc(b.contents_505)),
+        '505 Contents': m.note_contents_505 === '-' ? '' : (cleanMarc(m.note_contents_505) || cleanMarc(b['505 Contents']) || cleanMarc(b.note_contents_505) || cleanMarc(b.contents_505)),
         added_entry_700: resolved700Merged,
         co_authors: resolved700Merged,
         subject_2: cleanMarc(m.subject_650_2) || cleanMarc(b.subject_2),
@@ -1077,8 +1450,10 @@ export default function App() {
         }
         if (m.note_contents_505 === '-') {
           merged.note_contents_505 = '';
+          merged['505 Contents'] = '';
         } else if (cleanMarc(m.note_contents_505)) {
           merged.note_contents_505 = cleanMarc(m.note_contents_505);
+          merged['505 Contents'] = cleanMarc(m.note_contents_505);
         }
         if (cleanMarc(m.subject_650a)) merged.subject = cleanMarc(m.subject_650a);
         if (marc700Val) {
@@ -1141,6 +1516,7 @@ export default function App() {
           subject_650_5: cleanM(m.subject_650_5),
           added_entry_700: cleanM(m.added_entry_700),
           note_contents_505: cleanM(m.note_contents_505),
+          '505 Contents': cleanM(m.note_contents_505),
           keywords: [m.title_245a, m.author_personal, m.subject_650a, m.publisher].filter(v => v && v !== '-').join(', '),
           ddc,
           call_sub: cutter,
@@ -1161,42 +1537,69 @@ export default function App() {
       );
     }
 
-    return mergedBooks;
+    const seenBookIds = new Map<string, Book>();
+    for (const item of mergedBooks) {
+      if (!item?.id) continue;
+      seenBookIds.set(String(item.id), item);
+    }
+    return Array.from(seenBookIds.values());
   };
 
-  const fetchAllLibraryBooks = async () => {
+  const dedupeBooksByIdClient = (list: Book[]): Book[] => {
+    const map = new Map<string, Book>();
+    for (const b of list) {
+      if (!b || !b.id) continue;
+      map.set(String(b.id), b);
+    }
+    return Array.from(map.values());
+  };
+
+  const allBooksInFlightRef = useRef(false);
+  const lastAllBooksFetchedAtRef = useRef(0);
+
+  const fetchAllLibraryBooks = async (force = false) => {
+    const now = Date.now();
+    if (allBooksInFlightRef.current) return;
+    if (!force && lastAllBooksFetchedAtRef.current > 0 && now - lastAllBooksFetchedAtRef.current < 300_000) {
+      return;
+    }
+    allBooksInFlightRef.current = true;
     try {
       let loaded = false;
       try {
-        const res = await fetch('/api/books?limit=0&group=false');
+        const res = await fetch(`/api/books?limit=0&group=false${force ? '&refresh=true' : ''}`);
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();
           if (data.success && Array.isArray(data.books) && data.books.length > 0) {
-            const healed = data.books.map(healBookRecord);
+            const healed = dedupeBooksByIdClient(data.books.map(healBookRecord));
             setAllLibraryBooks(healed);
             setTotalCopiesCount(healed.length);
+            lastAllBooksFetchedAtRef.current = Date.now();
             loaded = true;
           }
         }
       } catch {}
 
       if (!loaded) {
-        const combined = await loadAllBooksIntoClientCache(true);
+        const combined = await loadAllBooksIntoClientCache(force);
         if (combined.length > 0) {
           setAllLibraryBooks(combined);
           setTotalCopiesCount(combined.length);
+          lastAllBooksFetchedAtRef.current = Date.now();
         }
       }
     } catch (err) {
       console.error('Failed to fetch all library books:', err);
+    } finally {
+      allBooksInFlightRef.current = false;
     }
   };
 
   // Fetch initial catalog data (public OPAC + back-office)
   useEffect(() => {
     fetchBooks(1);
-    fetchAllLibraryBooks();
+    fetchAllLibraryBooks(false);
     fetchCategories();
     fetchPublishers();
   }, []);
@@ -1208,10 +1611,10 @@ export default function App() {
     fetchSheetInfo();
   }, [isAuthenticatedBackOffice]);
 
-  // Re-sync CatalogingModulePanel data whenever switching into Admin / MARC21 / Circulation tabs
+  // Re-sync CatalogingModulePanel data when switching into Admin / MARC21 / Circulation tabs only if cache is stale (>5 min)
   useEffect(() => {
     if (activeTab === 'admin' || activeTab === 'marc21' || activeTab === 'circulation') {
-      fetchAllLibraryBooks();
+      fetchAllLibraryBooks(false);
     }
   }, [activeTab]);
 
@@ -1284,6 +1687,13 @@ export default function App() {
     healed.resource_type = resolveResourceTypeWithDdc(healed.resource_type, normLoc, healed.ddc);
     healed.status = resolveBiblioStatusDescription(healed.status, biblioStatuses);
 
+    const raw505 = healed['505 Contents'] ?? healed.note_contents_505 ?? healed.contents_505 ?? healed.contents ?? '';
+    const clean505 = String(raw505).trim() === '-' ? '' : String(raw505).trim();
+    if (clean505) {
+      healed.note_contents_505 = clean505;
+      healed['505 Contents'] = clean505;
+    }
+
     return healed;
   };
 
@@ -1300,6 +1710,7 @@ export default function App() {
           const { data, error } = await supabase
             .from(tableName)
             .select('*')
+            .order('id', { ascending: true })
             .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
           if (error || !data || data.length === 0) break;
           rows = rows.concat(data);
@@ -1457,9 +1868,8 @@ export default function App() {
         } catch {}
 
         setBooks(prev => prev.map(b => b.id === bookId ? { ...b, cover_image: coverFound!, illustration: coverFound!, cover_source: coverSource } : b));
-        if (selectedBookDetail && selectedBookDetail.id === bookId) {
-          setSelectedBookDetail({ ...selectedBookDetail, cover_image: coverFound!, illustration: coverFound!, cover_source: coverSource });
-        }
+        setAllLibraryBooks(prev => prev.map(b => b.id === bookId ? { ...b, cover_image: coverFound!, illustration: coverFound!, cover_source: coverSource } : b));
+        setSelectedBookDetail(prev => (prev && prev.id === bookId ? { ...prev, cover_image: coverFound!, illustration: coverFound!, cover_source: coverSource } : prev));
       } else {
         alert('ไม่พบภาพหน้าปกที่ตรงกันจากอินเทอร์เน็ต สามารถใช้ปุ่ม "แก้ไขภาพปก" เพื่อใส่ลิงก์รูปภาพโดยตรงได้ครับ');
       }
@@ -1517,12 +1927,10 @@ export default function App() {
 
       if (savedViaApi) {
         setBooks(prev => prev.map(b => b.id === bookId ? { ...b, cover_image: url, illustration: url, cover_source: 'manual' } : b));
-        if (selectedBookDetail && selectedBookDetail.id === bookId) {
-          setSelectedBookDetail({ ...selectedBookDetail, cover_image: url, illustration: url, cover_source: 'manual' });
-        }
-        alert('✨ บันทึกลิงก์ภาพหน้าปกและอัปเดตลงฐานข้อมูล Supabase สำเร็จทันทีเรียบร้อยแล้ว!');
+        setAllLibraryBooks(prev => prev.map(b => b.id === bookId ? { ...b, cover_image: url, illustration: url, cover_source: 'manual' } : b));
+        setSelectedBookDetail(prev => (prev && prev.id === bookId ? { ...prev, cover_image: url, illustration: url, cover_source: 'manual' } : prev));
       } else {
-        alert('ไม่สามารถอัปเดตรูปภาพได้');
+        console.warn('Unable to update cover image');
       }
     } catch (e: any) {
       alert('เกิดข้อผิดพลาดในการบันทึกรูปภาพ: ' + e.message);
@@ -1771,7 +2179,7 @@ export default function App() {
         if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();
           if (data.success && Array.isArray(data.books)) {
-            setBooks(data.books.map(healBookRecord));
+            setBooks(dedupeBooksByIdClient(data.books.map(healBookRecord)));
             if (data.total !== undefined) {
               setTotalBooksCount(data.total);
             }
@@ -1906,22 +2314,32 @@ export default function App() {
     }
   };
 
+  const isFirstFilterMountRef = useRef(true);
   useEffect(() => {
+    // Skip redundant initial mount fetch (already fetched in mount useEffect above)
+    if (isFirstFilterMountRef.current) {
+      isFirstFilterMountRef.current = false;
+      return;
+    }
     // Re-fetch books on query change and reset to page 1
     setCurrentPage(1);
     const delayDebounce = setTimeout(() => {
       fetchBooks(1);
-    }, 300);
+    }, 350);
     return () => clearTimeout(delayDebounce);
   }, [searchQuery, selectedCategory, selectedPublisher, sortBy]);
 
-  // Real-time synchronization effect (WebSocket + Supabase Realtime)
+  // Real-time synchronization effect (WebSocket + Staff-only Supabase Realtime)
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimeout: any = null;
     let isMounted = true;
+    let wsEverOpened = false;
+    let wsFailedAttempts = 0;
 
     const connectWs = () => {
+      // Stop infinite reconnect loops on Serverless hosts (e.g. Vercel) where /ws is not supported
+      if (!wsEverOpened && wsFailedAttempts >= 2) return;
       try {
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${protocol}//${window.location.host}/ws`;
@@ -1929,6 +2347,8 @@ export default function App() {
 
         ws.onopen = () => {
           if (!isMounted) return;
+          wsEverOpened = true;
+          wsFailedAttempts = 0;
           setIsRealtimeConnected(true);
           console.log('[WebSocket] Real-time connected!');
         };
@@ -1963,7 +2383,7 @@ export default function App() {
             } else if (data.type === 'DATABASE_SYNCED' || data.type === 'BATCH_BOOKS_ADDED') {
               setRealtimeNotice(`🔄 ฐานข้อมูลซิงค์ข้อมูลล่าสุดเรียบร้อยแล้ว`);
               fetchBooks(currentPage);
-              fetchAllLibraryBooks();
+              fetchAllLibraryBooks(true);
             }
           } catch (err) {
             console.error('[WebSocket] parse error:', err);
@@ -1973,7 +2393,10 @@ export default function App() {
         ws.onclose = () => {
           if (!isMounted) return;
           setIsRealtimeConnected(false);
-          reconnectTimeout = setTimeout(connectWs, 3000);
+          wsFailedAttempts += 1;
+          if (wsEverOpened || wsFailedAttempts < 2) {
+            reconnectTimeout = setTimeout(connectWs, wsEverOpened ? 8000 : 4000);
+          }
         };
 
         ws.onerror = () => {
@@ -1981,11 +2404,16 @@ export default function App() {
           setIsRealtimeConnected(false);
         };
       } catch (err) {
-        reconnectTimeout = setTimeout(connectWs, 3000);
+        wsFailedAttempts += 1;
+        if (wsEverOpened || wsFailedAttempts < 2) {
+          reconnectTimeout = setTimeout(connectWs, 5000);
+        }
       }
     };
 
-    connectWs();
+    if (isAuthenticatedBackOffice) {
+      connectWs();
+    }
 
     // Listen for instant in-app edits from Marc21Generator so CatalogingModulePanel stays 100% synced
     const handleSyncFromMarc21 = (evt: Event) => {
@@ -2023,9 +2451,9 @@ export default function App() {
     };
     window.addEventListener('iab_catalog_sync_from_marc21', handleSyncFromMarc21);
 
-    // Subscribe to Supabase Postgres Changes directly on BOTH books and marc21_records
+    // Subscribe to Supabase Postgres Changes ONLY for authenticated back-office staff (saves Supabase Egress/Realtime quota)
     let supabaseChannel: any = null;
-    try {
+    if (isAuthenticatedBackOffice) try {
       supabaseChannel = supabase
         .channel('client-realtime-books')
         .on('postgres_changes', { event: '*', schema: 'public', table: 'books' }, (payload: any) => {
@@ -2112,7 +2540,7 @@ export default function App() {
       if (ws) ws.close();
       if (supabaseChannel) supabase.removeChannel(supabaseChannel);
     };
-  }, []);
+  }, [isAuthenticatedBackOffice]);
 
   // Auto-dismiss real-time toast
   useEffect(() => {
@@ -2762,7 +3190,10 @@ export default function App() {
       if (bookObj.edition !== undefined) marcUpdate.edition_250 = bookObj.edition || null;
       if (bookObj.price !== undefined) marcUpdate.price_541 = bookObj.price || null;
       if (bookObj.series !== undefined) marcUpdate.series_490 = bookObj.series || null;
-      if (bookObj.note_contents_505 !== undefined) marcUpdate.note_contents_505 = bookObj.note_contents_505 || null;
+      if (bookObj.note_contents_505 !== undefined || bookObj['505 Contents'] !== undefined) {
+        const val505 = bookObj.note_contents_505 ?? bookObj['505 Contents'];
+        marcUpdate.note_contents_505 = val505 && val505 !== '-' ? val505 : null;
+      }
       if (bookObj.description !== undefined) marcUpdate.summary_520 = bookObj.description || null;
       if (bookObj.subject !== undefined) marcUpdate.subject_650a = bookObj.subject || null;
       if (bookObj.subject_2 !== undefined) marcUpdate.subject_650_2 = bookObj.subject_2 || null;
@@ -2940,17 +3371,33 @@ export default function App() {
         'category', 'storage_location', 'resource_type', 'library_branch',
         'subject', 'keywords', 'call_number', 'ddc', 'price', 'series',
         'translator', 'illustration', 'cover_image', 'cover_source', 'description',
-        'status', 'source', 'updated_at'
+        '505 Contents', 'status', 'source', 'updated_at'
       ]);
       const supaUpdate: any = {};
       for (const [k, v] of Object.entries(updatedPayload)) {
         if (validSupaCols.has(k)) supaUpdate[k] = v;
       }
+      const rawPut505 = updatedPayload['505 Contents'] ?? updatedPayload.note_contents_505;
+      if (rawPut505 !== undefined) {
+        const cleanPut505 = String(rawPut505 || '').trim();
+        supaUpdate['505 Contents'] = cleanPut505 && cleanPut505 !== '-' ? cleanPut505 : null;
+      }
       const allSubs = [updatedPayload.subject, updatedPayload.subject_2, updatedPayload.subject_3].filter(Boolean);
       const comb = Array.from(new Set(allSubs.flatMap((s: any) => String(s).split(/[,;\n]+/)).map((s: string) => s.trim()))).filter((s: string) => s && s !== '-' && s !== 'ทั่วไป').join(' ; ');
       if (comb) supaUpdate.subject = comb;
 
-      const { error: sbErr } = await supabase.from('books').update(supaUpdate).eq('id', updatedPayload.id);
+      let sbErr: any = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const resUpd = await supabase.from('books').update(supaUpdate).eq('id', updatedPayload.id);
+        sbErr = resUpd.error;
+        if (!sbErr) break;
+        const m = sbErr.message?.match(/Could not find the '([^']+)' column/);
+        if (sbErr.code === 'PGRST204' && m && m[1]) {
+          delete supaUpdate[m[1]];
+          continue;
+        }
+        break;
+      }
       if (!sbErr) {
         await supabase.from('book_customizations').upsert({
           id: updatedPayload.id,
@@ -3001,7 +3448,7 @@ export default function App() {
 
     clientAllBooksRef.current = [];
     fetchBooks(currentPage);
-    fetchAllLibraryBooks();
+    fetchAllLibraryBooks(true);
     return healedBook;
   };
 
@@ -3068,7 +3515,7 @@ export default function App() {
           window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
           clientAllBooksRef.current = [];
           fetchBooks(currentPage);
-          fetchAllLibraryBooks();
+          fetchAllLibraryBooks(true);
           return {
             success: true,
             book: healed,
@@ -3166,7 +3613,7 @@ export default function App() {
           }
           clientAllBooksRef.current = [];
           fetchBooks(currentPage);
-          fetchAllLibraryBooks();
+          fetchAllLibraryBooks(true);
           setRealtimeNotice(`เปลี่ยนสถานะหนังสือ ${data.shelvedCount || 0} เล่ม เป็น "${data.newStatus || inStatus}" เรียบร้อยแล้ว`);
           return data;
         }
@@ -3208,7 +3655,7 @@ export default function App() {
     window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
     clientAllBooksRef.current = [];
     fetchBooks(currentPage);
-    fetchAllLibraryBooks();
+    fetchAllLibraryBooks(true);
     setRealtimeNotice(`บันทึกการยืมหนังสือ "${healed.title}" โดย ${payload.borrowerName} เรียบร้อยแล้ว`);
     return { success: true, book: healed };
   };
@@ -3264,17 +3711,33 @@ export default function App() {
           'category', 'storage_location', 'resource_type', 'library_branch',
           'subject', 'keywords', 'call_number', 'ddc', 'price', 'series',
           'translator', 'illustration', 'cover_image', 'cover_source', 'description',
-          'status', 'source', 'created_at', 'updated_at'
+          '505 Contents', 'status', 'source', 'created_at', 'updated_at'
         ]);
         const supaSave: any = {};
         for (const [k, v] of Object.entries(bookToSave)) {
           if (validSupaCols.has(k)) supaSave[k] = v;
         }
+        const rawAdd505 = (bookToSave as any)['505 Contents'] ?? (bookToSave as any).note_contents_505;
+        if (rawAdd505 !== undefined) {
+          const cleanAdd505 = String(rawAdd505 || '').trim();
+          supaSave['505 Contents'] = cleanAdd505 && cleanAdd505 !== '-' ? cleanAdd505 : null;
+        }
         const allSubs = [newBookForm.subject, newBookForm.subject_2, newBookForm.subject_3].filter(Boolean);
         const comb = Array.from(new Set(allSubs.flatMap((s: any) => String(s).split(/[,;\n]+/)).map((s: string) => s.trim()))).filter((s: string) => s && s !== '-' && s !== 'ทั่วไป').join(' ; ');
         if (comb) supaSave.subject = comb;
 
-        const { error: sbErr } = await supabase.from('books').upsert(supaSave);
+        let sbErr: any = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const resUpsert = await supabase.from('books').upsert(supaSave);
+          sbErr = resUpsert.error;
+          if (!sbErr) break;
+          const m = sbErr.message?.match(/Could not find the '([^']+)' column/);
+          if (sbErr.code === 'PGRST204' && m && m[1]) {
+            delete supaSave[m[1]];
+            continue;
+          }
+          break;
+        }
         if (sbErr) {
           console.error('[Supabase Direct] Insert error:', sbErr.message);
         } else {
@@ -3286,7 +3749,7 @@ export default function App() {
         await syncBookFieldsToMarc21(bookToSave);
         clientAllBooksRef.current = [];
         fetchBooks();
-        fetchAllLibraryBooks();
+        fetchAllLibraryBooks(true);
         setIsAddingBook(false);
         setNewBookForm({
           title: '', subtitle: '', author: '', writer: '', co_authors: '', isbn: '', publisher: '',
@@ -3717,7 +4180,7 @@ export default function App() {
         }
         clientAllBooksRef.current = [];
         await fetchBooks(currentPage);
-        void fetchAllLibraryBooks();
+        void fetchAllLibraryBooks(true);
       }
       return data;
     } catch (e: any) {
@@ -4412,11 +4875,20 @@ export default function App() {
     }
 
     // Tag 505: Formatted Contents Note (Only if contents exist)
-    const contentsVal = (b.contents_505 || b.contents || '').trim();
+    const raw505FromTags = Array.isArray(b.marc_tags)
+      ? b.marc_tags
+          .filter((t: any) => String(t?.tagID || t?.tag || '').padStart(3, '0') === '505')
+          .map((t: any) => String(t?.data || '').replace(/^\s*[\u001f\$][a-z0-9]\s*/i, '').replace(/\s*[\u001f\$][a-z0-9]\s*/gi, ' ').trim())
+          .filter((v: string) => v && v !== '-')
+          .join(' -- ')
+      : '';
+    const contentsVal = String(
+      b.note_contents_505 || b['505 Contents'] || b.contents_505 || b.contents || raw505FromTags || ''
+    ).trim();
     if (contentsVal && contentsVal !== '-') {
       tags.push({
         tag: '505',
-        ind: '##',
+        ind: '0#',
         content: `\\a${contentsVal}`
       });
     }
@@ -4477,6 +4949,17 @@ export default function App() {
       });
     }
 
+    // Tag 538 & 856 (Masked E-book metadata — NEVER expose raw E-book URL or Google Drive ID to OPAC)
+    const matchedEbook = resolveBookEbookSummary(b);
+    const tag538Text = matchedEbook?.summary?.tag_538 || String((b as any)?.system_details_538 || '').trim();
+    if (tag538Text && tag538Text !== '-') {
+      tags.push({
+        tag: '538',
+        ind: '##',
+        content: `\\a${tag538Text}`
+      });
+    }
+
     // Tag 856: Electronic Location (Cover image - Only if valid URL)
     const cImg = typeof b?.cover_image === 'string' ? b.cover_image : '';
     const e856 = typeof b?.electronic_856 === 'string' ? b.electronic_856 : '';
@@ -4488,6 +4971,13 @@ export default function App() {
         tag: '856',
         ind: '##',
         content: `\\u${coverUrl}`
+      });
+    }
+    if (matchedEbook?.summary?.has_ebook) {
+      tags.push({
+        tag: '856',
+        ind: '40',
+        content: `\\y${matchedEbook.summary.tag_856_label || 'เข้าถึง E-book ผ่านระบบยืมอ่านห้องสมุด'} (สงวนสิทธิ์สำหรับสมาชิกที่เข้าสู่ระบบและยืมอ่าน — ไม่แสดงลิงก์ต้นฉบับ)`
       });
     }
 
@@ -4611,6 +5101,7 @@ export default function App() {
       return;
     }
     setIsProfileViewOpen(false);
+    openBookDetailPage(null);
     if (!(item.mainTab === 'admin' && item.payload === 'COVER_SCANNER')) {
       stopCamera();
     }
@@ -4723,12 +5214,11 @@ export default function App() {
           installAdminFetchBridge();
           setActiveAdminFetchToken(session.token);
           setAdminSession(session);
-          setIsProfileViewOpen(false);
           setLoggedInUser(session.username);
           setRole(session.role);
           const sessionAllowed = getAllowedMenuKeys(session.permissions);
           const currentKey = mapMainTabToMenuKey(activeTab, activeSubItemId);
-          if (currentKey && !sessionAllowed.has(currentKey)) {
+          if (!isProfileViewOpen && currentKey && !sessionAllowed.has(currentKey)) {
             const order: MenuPermissionKey[] = [
               'home',
               'circulation',
@@ -4754,7 +5244,7 @@ export default function App() {
             });
           });
         }}
-        onNavigateBackToOpac={() => navigateToPath('/opac')}
+        onNavigateBackToOpac={() => navigateToPath('/opac/home')}
       />
     );
   }
@@ -4870,17 +5360,57 @@ export default function App() {
             />
           ) : null
         }
+        adminNotificationBell={
+          !isPublicOpacMode && adminSession?.token ? (
+            <AdminNotificationBell
+              adminToken={adminSession.token}
+              uiLang={uiLang}
+              onOpenMemberCirculation={async (mbrid, barcode) => {
+                hasUserNavigatedRef.current = true;
+                openBookDetailPage(null);
+                setIsProfileViewOpen(false);
+                stopCamera();
+                setActiveTab('circulation');
+                setActiveSubItemId('mbr_search');
+                try {
+                  const res = await fetch('/api/members');
+                  const data = await res.json();
+                  if (data?.success && Array.isArray(data.members)) {
+                    const matched = data.members.find(
+                      (m: MemberRecord) =>
+                        Number(m.mbrid) === Number(mbrid) ||
+                        (barcode && String(m.barcode_nmbr || '').trim() === String(barcode).trim())
+                    );
+                    if (matched) {
+                      setSelectedCirculationMember(matched);
+                      setActiveSubItemId('mbr_info');
+                    }
+                  }
+                } catch {}
+              }}
+              onOpenReservationsTab={() => {
+                hasUserNavigatedRef.current = true;
+                openBookDetailPage(null);
+                setIsProfileViewOpen(false);
+                stopCamera();
+                setSelectedCirculationMember(null);
+                setActiveTab('circulation');
+                setActiveSubItemId('mbr_search');
+              }}
+            />
+          ) : null
+        }
         onNavigateToAdmin={() => navigateToPath('/admin')}
-        onNavigateToPublicOpac={() => navigateToPath('/opac')}
+        onNavigateToPublicOpac={() => navigateToPath('/opac/home')}
         onNavigateCatalog={() => {
           if (isPublicOpacMode) {
-            setPublicOpacView('home_opac');
+            setPublicOpacView('home_overview');
           } else if (allowedMenuKeys.has('home')) {
             hasUserNavigatedRef.current = true;
             setIsProfileViewOpen(false);
             stopCamera();
             setActiveTab('home');
-            setActiveSubItemId('home_opac');
+            setActiveSubItemId('home_overview');
           }
         }}
       />
@@ -4896,14 +5426,38 @@ export default function App() {
               <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
                 <button
                   type="button"
-                  onClick={() => setPublicOpacView('home_opac')}
+                  onClick={() => {
+                    openBookDetailPage(null);
+                    setPublicOpacView('home_overview');
+                  }}
                   className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                    publicOpacView === 'home_opac'
+                    !selectedBookDetail && publicOpacView === 'home_overview'
                       ? 'font-bold'
                       : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                   style={
-                    publicOpacView === 'home_opac'
+                    !selectedBookDetail && publicOpacView === 'home_overview'
+                      ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
+                      : undefined
+                  }
+                >
+                  <Home className="h-4 w-4" />
+                  <span>{isEn ? 'Home' : 'หน้าหลัก'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    openBookDetailPage(null);
+                    setPublicOpacView('home_opac');
+                  }}
+                  className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                    !selectedBookDetail && publicOpacView === 'home_opac'
+                      ? 'font-bold'
+                      : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  style={
+                    !selectedBookDetail && publicOpacView === 'home_opac'
                       ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
                       : undefined
                   }
@@ -4914,32 +5468,17 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setPublicOpacView('home_overview')}
+                  onClick={() => {
+                    openBookDetailPage(null);
+                    setPublicOpacView('opac_analytics');
+                  }}
                   className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                    publicOpacView === 'home_overview'
+                    !selectedBookDetail && publicOpacView === 'opac_analytics'
                       ? 'font-bold'
                       : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                   style={
-                    publicOpacView === 'home_overview'
-                      ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
-                      : undefined
-                  }
-                >
-                  <Home className="h-4 w-4" />
-                  <span>{isEn ? 'Library News & Highlights' : 'ข่าวสารและหนังสือแนะนำ'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setPublicOpacView('opac_analytics')}
-                  className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                    publicOpacView === 'opac_analytics'
-                      ? 'font-bold'
-                      : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                  style={
-                    publicOpacView === 'opac_analytics'
+                    !selectedBookDetail && publicOpacView === 'opac_analytics'
                       ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
                       : undefined
                   }
@@ -4952,14 +5491,17 @@ export default function App() {
               <div className="flex items-center shrink-0 ml-auto">
                 <button
                   type="button"
-                  onClick={() => setPublicOpacView('my_library')}
+                  onClick={() => {
+                    openBookDetailPage(null);
+                    setPublicOpacView('my_library');
+                  }}
                   className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                    publicOpacView === 'my_library'
+                    !selectedBookDetail && publicOpacView === 'my_library'
                       ? 'font-bold'
                       : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                   style={
-                    publicOpacView === 'my_library'
+                    !selectedBookDetail && publicOpacView === 'my_library'
                       ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
                       : undefined
                   }
@@ -4981,8 +5523,68 @@ export default function App() {
           </header>
 
           {/* PUBLIC OPAC MAIN CONTAINER */}
-          <main className="flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0">
-            {publicOpacView === 'member_profile' && opacMemberSession ? (
+          <main
+            className={
+              selectedBookDetail || publicOpacView === 'home_overview'
+                ? 'flex-1 min-w-0 w-full print:max-w-none print:p-0 print:m-0'
+                : 'flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0'
+            }
+          >
+            {selectedBookDetail ? (
+              <ErrorBoundary
+                fallbackTitle="เกิดข้อผิดพลาดในการโหลดรายละเอียดหนังสือ"
+                onReset={() => openBookDetailPage(null)}
+              >
+                <OpacBookDetailPage
+                  book={selectedBookDetail}
+                  allBooks={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+                  biblioStatuses={biblioStatuses}
+                  storageLocations={sysStorageLocations}
+                  branches={sysBranches}
+                  libraryNameTh={sysLibrarySettings.libraryNameTh || 'ห้องสมุด IAB IQRA'}
+                  resolvedAccent={resolvedSystemAccent}
+                  uiLang={uiLang}
+                  canManageCover={false}
+                  enrichingBookId={enrichingBookId}
+                  isSavingCover={isSavingCover}
+                  onEnrichCover={handleEnrichCover}
+                  onUpdateCoverManually={handleUpdateCoverManually}
+                  onBack={() => openBookDetailPage(null)}
+                  onOpenRelatedBook={(b) => openBookDetailPage(b)}
+                  onSearchSubject={(subj) => {
+                    openBookDetailPage(null);
+                    setPublicOpacView('home_opac');
+                    setExternalOpacSearch({ query: subj, scope: 'subject', nonce: Date.now() });
+                  }}
+                  onSearchAuthor={(author) => {
+                    openBookDetailPage(null);
+                    setPublicOpacView('home_opac');
+                    setExternalOpacSearch({ query: author, scope: 'author', nonce: Date.now() });
+                  }}
+                  getBookSubjects={getBookSubjects}
+                  getBookMarcTags={getBookMarcTags}
+                  formatMarcText={formatMarcText}
+                  ebookMatch={resolveBookEbookSummary(selectedBookDetail)}
+                  opacMemberSession={opacMemberSession}
+                  adminStaffName={adminSession?.fullName || adminSession?.username || null}
+                  memberEbookLoans={memberEbookLoans}
+                  ebookActionLoadingBookId={ebookActionLoadingBookId}
+                  ebookActionFeedback={ebookActionFeedback}
+                  onRequireMemberLoginForEbook={() => {
+                    openBookDetailPage(null);
+                    setRouteMode('opac');
+                    setPublicOpacView('my_library');
+                  }}
+                  onBorrowEbook={handleBorrowEbook}
+                  onReturnEbook={handleReturnEbook}
+                  onOpenEbookReader={(item) => setActiveEbookReader(item)}
+                  onReserveSuccess={() => {
+                    fetchBooks();
+                    setOpacNotifRefreshNonce((n) => n + 1);
+                  }}
+                />
+              </ErrorBoundary>
+            ) : publicOpacView === 'member_profile' && opacMemberSession ? (
               <OpacMemberProfilePanel
                 session={opacMemberSession}
                 initialTab={opacMemberProfileTab}
@@ -4992,8 +5594,9 @@ export default function App() {
                 onProfileUpdated={handleOpacMemberProfileUpdated}
                 onClose={() => setPublicOpacView('my_library')}
                 onUnauthorized={handleOpacMemberLogout}
+                onTabChange={setOpacMemberProfileTab}
               />
-            ) : publicOpacView === 'my_library' ? (
+            ) : publicOpacView === 'my_library' || publicOpacView === 'member_profile' ? (
               <OpacMemberMyLibrary
                 memberSession={opacMemberSession}
                 onLoginSuccess={(session) => setOpacMemberSession(session)}
@@ -5001,12 +5604,17 @@ export default function App() {
                 books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
                 resolvedAccent={resolvedSystemAccent}
                 uiLang={uiLang}
-                onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+                onOpenBookDetail={(b) => openBookDetailPage(b)}
                 onOpenMemberProfile={handleOpenOpacMemberProfile}
                 onRenewSuccess={() => {
                   fetchBooks();
                   setOpacNotifRefreshNonce((n) => n + 1);
                 }}
+                ebookLoans={memberEbookLoans}
+                onOpenEbookReader={(item) => setActiveEbookReader(item)}
+                onReturnEbook={handleReturnEbook}
+                activeSubTab={opacMyLibraryTab}
+                onChangeSubTab={setOpacMyLibraryTab}
               />
             ) : publicOpacView === 'opac_analytics' ? (
               <OpacAnalyticsDashboard
@@ -5014,7 +5622,7 @@ export default function App() {
                 resolvedAccent={resolvedSystemAccent}
                 uiLang={uiLang}
                 isDark={isDark}
-                onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+                onOpenBookDetail={(b) => openBookDetailPage(b)}
               />
             ) : (
               <HomePortalView
@@ -5030,7 +5638,24 @@ export default function App() {
                 bannerLogoUrl={sysScreenConfig.bannerImageUrl}
                 resolvedAccent={resolvedSystemAccent}
                 uiLang={uiLang}
-                onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+                onOpenBookDetail={(b) => openBookDetailPage(b)}
+                resourceTypes={sysResourceTypes}
+                ebookPublicIndex={ebookPublicIndex}
+                memberEbookLoans={memberEbookLoans}
+                ebookActionLoadingBookId={ebookActionLoadingBookId}
+                onBorrowEbook={handleBorrowEbook}
+                onOpenEbookReader={(item) => setActiveEbookReader(item)}
+                externalOpacSearch={externalOpacSearch}
+                opacMemberSession={opacMemberSession}
+                onRequireMemberLogin={() => {
+                  openBookDetailPage(null);
+                  setRouteMode('opac');
+                  setPublicOpacView('my_library');
+                }}
+                onReserveSuccess={() => {
+                  fetchBooks();
+                  setOpacNotifRefreshNonce((n) => n + 1);
+                }}
               />
             )}
           </main>
@@ -5450,6 +6075,7 @@ export default function App() {
               if (reqKey && !allowedMenuKeys.has(reqKey)) return;
               hasUserNavigatedRef.current = true;
               setIsProfileViewOpen(false);
+              openBookDetailPage(null);
               if (!(tab === 'admin' && activeSubItemId === 'adm_cover_scanner')) stopCamera();
               setActiveTab(tab);
             }}
@@ -5461,7 +6087,67 @@ export default function App() {
         </div>
 
         {/* MAIN CONTAINER */}
-        <main className="flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0">
+        <main className={selectedBookDetail ? 'flex-1 min-w-0 w-full print:max-w-none print:p-0 print:m-0' : 'flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0'}>
+        {selectedBookDetail ? (
+          <ErrorBoundary
+            fallbackTitle="เกิดข้อผิดพลาดในการโหลดรายละเอียดหนังสือ"
+            onReset={() => openBookDetailPage(null)}
+          >
+            <OpacBookDetailPage
+              book={selectedBookDetail}
+              allBooks={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+              biblioStatuses={biblioStatuses}
+              storageLocations={sysStorageLocations}
+              branches={sysBranches}
+              libraryNameTh={sysLibrarySettings.libraryNameTh || 'ห้องสมุด IAB IQRA'}
+              resolvedAccent={resolvedSystemAccent}
+              uiLang={uiLang}
+              canManageCover={isAuthenticatedBackOffice}
+              enrichingBookId={enrichingBookId}
+              isSavingCover={isSavingCover}
+              onEnrichCover={handleEnrichCover}
+              onUpdateCoverManually={handleUpdateCoverManually}
+              onBack={() => openBookDetailPage(null)}
+              onOpenRelatedBook={(b) => openBookDetailPage(b)}
+              onSearchSubject={(subj) => {
+                openBookDetailPage(null);
+                setSearchQuery(subj);
+                setActiveTab('home');
+                setActiveSubItemId('home_opac');
+                setExternalOpacSearch({ query: subj, scope: 'subject', nonce: Date.now() });
+              }}
+              onSearchAuthor={(author) => {
+                openBookDetailPage(null);
+                setSearchQuery(author);
+                setActiveTab('home');
+                setActiveSubItemId('home_opac');
+                setExternalOpacSearch({ query: author, scope: 'author', nonce: Date.now() });
+              }}
+              getBookSubjects={getBookSubjects}
+              getBookMarcTags={getBookMarcTags}
+              formatMarcText={formatMarcText}
+              ebookMatch={resolveBookEbookSummary(selectedBookDetail)}
+              opacMemberSession={opacMemberSession}
+              adminStaffName={adminSession?.fullName || adminSession?.username || null}
+              memberEbookLoans={memberEbookLoans}
+              ebookActionLoadingBookId={ebookActionLoadingBookId}
+              ebookActionFeedback={ebookActionFeedback}
+              onRequireMemberLoginForEbook={() => {
+                openBookDetailPage(null);
+                setRouteMode('opac');
+                setPublicOpacView('my_library');
+              }}
+              onBorrowEbook={handleBorrowEbook}
+              onReturnEbook={handleReturnEbook}
+              onOpenEbookReader={(item) => setActiveEbookReader(item)}
+              onReserveSuccess={() => {
+                fetchBooks();
+                setOpacNotifRefreshNonce((n) => n + 1);
+              }}
+            />
+          </ErrorBoundary>
+        ) : (
+        <>
 
         {/* STAFF PROFILE VIEW */}
         {isProfileViewOpen && adminSession && (
@@ -5477,6 +6163,7 @@ export default function App() {
               setLoggedInUser(updatedSession.username);
             }}
             onClose={() => setIsProfileViewOpen(false)}
+            onTabChange={setProfileInitialTab}
           />
         )}
 
@@ -5514,7 +6201,24 @@ export default function App() {
             bannerLogoUrl={sysScreenConfig.bannerImageUrl}
             resolvedAccent={resolvedSystemAccent}
             uiLang={uiLang}
-            onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+            onOpenBookDetail={(b) => openBookDetailPage(b)}
+            resourceTypes={sysResourceTypes}
+            ebookPublicIndex={ebookPublicIndex}
+            memberEbookLoans={memberEbookLoans}
+            ebookActionLoadingBookId={ebookActionLoadingBookId}
+            onBorrowEbook={handleBorrowEbook}
+            onOpenEbookReader={(item) => setActiveEbookReader(item)}
+            externalOpacSearch={externalOpacSearch}
+            opacMemberSession={opacMemberSession}
+            onRequireMemberLogin={() => {
+              openBookDetailPage(null);
+              setRouteMode('opac');
+              setPublicOpacView('my_library');
+            }}
+            onReserveSuccess={() => {
+              fetchBooks();
+              setOpacNotifRefreshNonce((n) => n + 1);
+            }}
           />
         )}
 
@@ -5757,7 +6461,7 @@ export default function App() {
                               <Sparkles className={`h-3.5 w-3.5 ${enrichingBookId === b.id ? 'animate-spin' : ''}`} />
                             </button>
                             <button 
-                              onClick={() => setSelectedBookDetail(b)}
+                              onClick={() => openBookDetailPage(b)}
                               className="font-bold text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40 px-2 py-1 rounded transition cursor-pointer"
                             >
                               ดูละเอียด
@@ -5863,11 +6567,11 @@ export default function App() {
             onReturnBook={handleScanReturnBook}
             onShelveReturnBooks={handleShelveReturnBooks}
             onQuickCheckoutBook={handleQuickCheckoutBook}
-            onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+            onOpenBookDetail={(b) => openBookDetailPage(b)}
             onBookDataChanged={() => {
               clientAllBooksRef.current = [];
               fetchBooks(currentPage);
-              fetchAllLibraryBooks();
+              fetchAllLibraryBooks(true);
             }}
           />
         )}
@@ -6358,7 +7062,7 @@ export default function App() {
                             type="button"
                             onClick={() => {
                               const found = books.find(b => b.id === confirmedBookId);
-                              if (found) setSelectedBookDetail(found);
+                              if (found) openBookDetailPage(found);
                             }}
                             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg transition shrink-0"
                           >
@@ -6527,7 +7231,7 @@ export default function App() {
                                     )}
                                     <button
                                       type="button"
-                                      onClick={() => setSelectedBookDetail(topBook)}
+                                      onClick={() => openBookDetailPage(topBook)}
                                       className="flex-1 py-2 px-3 bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs rounded-xl transition flex items-center justify-center gap-1.5 shadow-sm"
                                     >
                                       <BookOpen className="h-3.5 w-3.5" /> ดูข้อมูลบรรณานุกรมฉบับเต็ม
@@ -6672,7 +7376,7 @@ export default function App() {
             onBookAddedToLibrary={() => {
               clientAllBooksRef.current = [];
               fetchBooks(currentPage);
-              fetchAllLibraryBooks();
+              fetchAllLibraryBooks(true);
             }}
             openBarcodeScanner={() => {
               setActiveTab('admin');
@@ -6691,7 +7395,7 @@ export default function App() {
               onBookAddedToLibrary={() => {
                 clientAllBooksRef.current = [];
                 fetchBooks(currentPage);
-                fetchAllLibraryBooks();
+                fetchAllLibraryBooks(true);
               }}
               openBarcodeScanner={() => {
                 setActiveTab('admin');
@@ -6745,7 +7449,7 @@ export default function App() {
                 }
                 clientAllBooksRef.current = [];
                 fetchBooks(currentPage);
-                fetchAllLibraryBooks();
+                fetchAllLibraryBooks(true);
               }}
               onUpdateBookStatus={async (bookId, newStatus) => {
                 const target = (allLibraryBooks.length > 0 ? allLibraryBooks : books).find(b => b.id === bookId);
@@ -6819,8 +7523,8 @@ export default function App() {
                   created_at: nowIso,
                   updated_at: nowIso
                 } as Book);
-                setBooks(prev => [newBook, ...prev]);
-                setAllLibraryBooks(prev => [newBook, ...prev]);
+                setBooks(prev => [newBook, ...prev.filter(b => b.id !== newBook.id)]);
+                setAllLibraryBooks(prev => [newBook, ...prev.filter(b => b.id !== newBook.id)]);
                 try {
                   await fetch('/api/books', {
                     method: 'POST',
@@ -6882,9 +7586,9 @@ export default function App() {
                   category: 'catalog_add'
                 });
                 fetchBooks(currentPage);
-                fetchAllLibraryBooks();
+                fetchAllLibraryBooks(true);
               }}
-              onOpenDetail={(b) => setSelectedBookDetail(b)}
+              onOpenDetail={(b) => openBookDetailPage(b)}
               onSwitchToMarc21AI={() => {
                 setActiveTab('admin');
                 setActiveSubItemId('adm_marc21_ai');
@@ -7709,10 +8413,11 @@ export default function App() {
             onSelectSubItemId={setActiveSubItemId}
             totalBooksCount={totalBooksCount > 0 ? totalBooksCount : (sheetSyncInfo?.totalBooks || books.length)}
             categoriesCount={categories.length}
-            libraryBooks={clientAllBooksRef.current.length > 0 ? clientAllBooksRef.current : books}
+            libraryBooks={allLibraryBooks.length > 0 ? allLibraryBooks : books}
             onSettingsChange={(updated) => setSysLibrarySettings(updated)}
             onNavigateToCatalogBib={navigateToCatalogBibliography}
             adminAuthToken={adminSession?.token}
+            ebookPublicIndex={ebookPublicIndex}
           />
         )}
 
@@ -7736,7 +8441,7 @@ export default function App() {
               branchesList={sysBranches}
               librarySettings={sysLibrarySettings}
               resolvedAccent={resolvedSystemAccent}
-              onOpenBookDetail={(b) => setSelectedBookDetail(b)}
+              onOpenBookDetail={(b) => openBookDetailPage(b)}
               onNavigateToCatalogBib={(b, mode) =>
                 navigateToCatalogBibliography(b, mode === 'edit' ? 'adm_edit_bib' : 'adm_manage_bib')
               }
@@ -7755,6 +8460,8 @@ export default function App() {
             />
           )
         )}
+        </>
+        )}
         </main>
       </div>
       </>
@@ -7770,743 +8477,23 @@ export default function App() {
         </footer>
       )}
 
-      {/* MODAL: DETAIL WINDOW */}
-      {selectedBookDetail && (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <ErrorBoundary 
-            fallbackTitle="เกิดข้อผิดพลาดในการโหลดรายละเอียดหนังสือ" 
-            onReset={() => setSelectedBookDetail(null)}
-          >
-            <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-4xl w-full max-h-[92vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-700/80 flex flex-col">
-            {/* MODAL HEADER WITH TABS */}
-            <div className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 sticky top-0 z-10">
-              <div className="p-4 sm:p-5 flex justify-between items-center">
-                <div className="flex items-center gap-2.5">
-                  <Book className="h-6 w-6 text-amber-600 dark:text-amber-400 shrink-0" />
-                  <div>
-                    <h3 className="font-bold text-slate-900 dark:text-slate-100 text-lg sm:text-xl leading-tight">
-                      ข้อมูลทางบรรณานุกรมฉบับสมบูรณ์
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      สืบค้นและแสดงรายการบรรณานุกรมมาตรฐานห้องสมุดสากล
-                    </p>
-                  </div>
-                </div>
-                <button 
-                  onClick={() => setSelectedBookDetail(null)}
-                  className="p-1.5 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 text-slate-700 dark:text-slate-200 rounded-full transition cursor-pointer"
-                  title="ปิดหน้าต่าง"
-                >
-                  ✕
-                </button>
-              </div>
+      {/* Full-Page Book Detail View is now rendered directly inside <main> via OpacBookDetailPage */}
 
-              {/* TAB SELECTOR (แบบเดิม บัตรรายการ / แบบ MARC ตามตัวอย่างภาพ 2-3) */}
-              <div className="flex border-t border-slate-200 dark:border-slate-700/80 bg-slate-100/90 dark:bg-slate-800/80 px-4 sm:px-6 pt-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setDetailModalTab('card')}
-                  className={`px-4 py-2.5 font-bold text-xs sm:text-sm rounded-t-xl transition flex items-center gap-2 cursor-pointer ${
-                    detailModalTab === 'card'
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm border-t border-x border-slate-200 dark:border-slate-700/80 -mb-px'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                  }`}
-                >
-                  <FileText className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                  <span>ข้อมูลหนังสือแบบเดิม (บัตรรายการ)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDetailModalTab('marc')}
-                  className={`px-4 py-2.5 font-bold text-xs sm:text-sm rounded-t-xl transition flex items-center gap-2 cursor-pointer ${
-                    detailModalTab === 'marc'
-                      ? 'bg-[#db4d6d] text-white shadow-sm border-t border-x border-[#db4d6d] -mb-px'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-[#db4d6d] hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                  }`}
-                >
-                  <Database className="h-4 w-4" />
-                  <span>แบบ MARC (หน้า MARC)</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="p-4 sm:p-6 space-y-6">
-              {/* TAB 1: ข้อมูลหนังสือแบบเดิม (บัตรรายการ) */}
-              {detailModalTab === 'card' && (
-                <div className="space-y-6 animate-fade-in">
-                  {/* Top visual section (Cover & Quick Info) */}
-                  <div className="flex flex-col sm:flex-row gap-6">
-                    <div className="w-full sm:w-48 shrink-0 flex flex-col items-center">
-                      <div className="w-full bg-slate-100 dark:bg-slate-800 p-3 rounded-xl border border-slate-200 dark:border-slate-700/80 flex items-center justify-center aspect-[4/5] overflow-hidden shadow-inner">
-                        {(!selectedBookDetail.cover_image || coverImageFailed || !selectedBookDetail.cover_image.trim() || selectedBookDetail.cover_image === '-' || selectedBookDetail.cover_image === 'null' || selectedBookDetail.cover_image === 'undefined') ? (
-                          <div className="w-full h-full min-h-[180px] flex flex-col items-center justify-center p-3 bg-gradient-to-br from-amber-50 dark:from-amber-950/40 to-orange-50 dark:to-orange-950/40 rounded-lg text-center border border-amber-200/60 dark:border-amber-800/70 select-none">
-                            <div className="p-2.5 bg-white/90 dark:bg-slate-900/90 rounded-2xl shadow-2xs mb-2 text-amber-600 dark:text-amber-400">
-                              <BookOpen className="h-8 w-8" />
-                            </div>
-                            <p className="text-xs font-bold text-slate-800 dark:text-slate-100 line-clamp-2 px-1 leading-snug">
-                              {selectedBookDetail.title || 'ไม่มีชื่อเรื่อง'}
-                            </p>
-                            <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-1">
-                              {selectedBookDetail.author || 'ไม่ระบุผู้แต่ง'}
-                            </p>
-                            <span className="mt-2 text-[9px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-100/90 dark:bg-amber-900/45 px-2 py-0.5 rounded-full border border-amber-200/60 dark:border-amber-800/70">
-                              ภาพหน้าปกไม่สมบูรณ์
-                            </span>
-                          </div>
-                        ) : (
-                          <img 
-                            src={selectedBookDetail.cover_image} 
-                            alt={selectedBookDetail.title || 'หน้าปกหนังสือ'} 
-                            onError={() => setCoverImageFailed(true)}
-                            className="max-h-full object-contain shadow-md rounded transition duration-200" 
-                          />
-                        )}
-                      </div>
-                      {isAuthenticatedBackOffice && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleEnrichCover(selectedBookDetail.id)}
-                            disabled={enrichingBookId === selectedBookDetail.id}
-                            className="w-full mt-2 py-1.5 px-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer disabled:opacity-50"
-                          >
-                            <Sparkles className={`h-3.5 w-3.5 ${enrichingBookId === selectedBookDetail.id ? 'animate-spin text-amber-300' : ''}`} />
-                            <span>{enrichingBookId === selectedBookDetail.id ? 'กำลังค้นหาปก...' : '🌐 AI ดึงปกจริงจากเน็ต'}</span>
-                          </button>
-
-                          <div className="w-full mt-3 space-y-1 bg-slate-50 dark:bg-slate-800/60 p-2 rounded-xl border border-slate-200 dark:border-slate-700/80">
-                            <span className="text-[10px] text-slate-500 dark:text-slate-400 font-bold block text-left">วางลิงก์ภาพหน้าปกเอง:</span>
-                            <div className="flex gap-1">
-                              <input
-                                type="url"
-                                id="manual-cover-url-input"
-                                placeholder="https://..."
-                                defaultValue={
-                                  (typeof selectedBookDetail.cover_image === 'string' && (
-                                    selectedBookDetail.cover_image.includes('images.unsplash.com') || 
-                                    selectedBookDetail.cover_image.includes('covers.openlibrary.org')
-                                  )) 
-                                    ? '' 
-                                    : (typeof selectedBookDetail.cover_image === 'string' ? selectedBookDetail.cover_image : '')
-                                }
-                                className="flex-1 text-[10px] px-1.5 py-1 border border-slate-300 dark:border-slate-600 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500 font-mono bg-white dark:bg-slate-900"
-                              />
-                              <button
-                                type="button"
-                                disabled={isSavingCover}
-                                onClick={async () => {
-                                  const input = document.getElementById('manual-cover-url-input') as HTMLInputElement;
-                                  const url = input?.value.trim();
-                                  if (!url) {
-                                    alert('โปรดระบุ URL รูปภาพหน้าปกที่ถูกต้อง');
-                                    return;
-                                  }
-                                  await handleUpdateCoverManually(selectedBookDetail.id, url);
-                                  setCoverImageFailed(false);
-                                }}
-                                className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-[10px] font-bold transition cursor-pointer shrink-0 flex items-center justify-center gap-1 min-w-[52px]"
-                              >
-                                {isSavingCover ? 'บันทึก...' : 'บันทึก'}
-                              </button>
-                            </div>
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    <div className="flex-1 space-y-3">
-                      <div>
-                        <h4 className="text-xl font-bold text-slate-900 dark:text-slate-100 leading-tight">{selectedBookDetail.title}</h4>
-                        {selectedBookDetail.subtitle && (
-                          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{selectedBookDetail.subtitle}</p>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-3 text-xs">
-                        <div className="col-span-2 sm:col-span-1 bg-amber-50/80 dark:bg-amber-950/40 p-2.5 rounded-lg border border-amber-200/70 dark:border-amber-800/70">
-                          <span className="text-amber-800 dark:text-amber-300 font-bold block text-[11px]">เลขทะเบียนหนังสือ (Accession No.)</span>
-                          <span className="text-slate-900 dark:text-slate-100 font-mono font-black text-sm">{formatAccessionNo(selectedBookDetail.accession_no) || selectedBookDetail.barcode || '-'}</span>
-                        </div>
-                        <div className="col-span-2 sm:col-span-1 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-lg border border-slate-200/70 dark:border-slate-700/80">
-                          <span className="text-slate-500 dark:text-slate-400 font-bold block text-[11px]">เลขเรียกหนังสือ (Call Number)</span>
-                          <span className="text-slate-900 dark:text-slate-100 font-mono font-bold text-sm">{formatFullCallNumber(selectedBookDetail) || selectedBookDetail.call_number || '-'}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 font-semibold block">ผู้แต่งหลัก</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.author}</span>
-                        </div>
-                        {selectedBookDetail.co_authors && (
-                          <div>
-                            <span className="text-slate-400 font-semibold block">ผู้ร่วมเขียน/แปล</span>
-                            <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.co_authors}</span>
-                          </div>
-                        )}
-                        <div>
-                          <span className="text-slate-400 font-semibold block">สำนักพิมพ์</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.publisher}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 font-semibold block">ปีพิมพ์ / แหล่งพิมพ์</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.publication_place}, {selectedBookDetail.publication_year}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 font-semibold block">ISBN</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.isbn}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 font-semibold block">DDC (082 $a)</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-mono font-bold">{selectedBookDetail.ddc || '-'}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 font-semibold block">เลขคัตเตอร์ (082 $b)</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-mono font-bold">
-                            {extractBookCutter(selectedBookDetail) || '-'}
-                          </span>
-                        </div>
-                        {selectedBookDetail.writer && selectedBookDetail.writer !== selectedBookDetail.author && (
-                          <div>
-                            <span className="text-slate-400 font-semibold block">ผู้เขียน</span>
-                            <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.writer}</span>
-                          </div>
-                        )}
-                        {selectedBookDetail.translator && (
-                          <div>
-                            <span className="text-slate-400 font-semibold block">ผู้แปล</span>
-                            <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.translator}</span>
-                          </div>
-                        )}
-                        {selectedBookDetail.composition_year && (
-                          <div>
-                            <span className="text-slate-400 font-semibold block">ปีแต่ง</span>
-                            <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.composition_year}</span>
-                          </div>
-                        )}
-                        {selectedBookDetail.price && (
-                          <div>
-                            <span className="text-slate-400 font-semibold block">ราคา</span>
-                            <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.price} บาท</span>
-                          </div>
-                        )}
-                        {selectedBookDetail.copies && (
-                          <div>
-                            <span className="text-slate-400 font-semibold block">จำนวนเล่ม</span>
-                            <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.copies} เล่ม</span>
-                          </div>
-                        )}
-                        {selectedBookDetail.date_added && (
-                          <div>
-                            <span className="text-slate-400 font-semibold block">วันที่ลงทะเบียน</span>
-                            <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.date_added}</span>
-                          </div>
-                        )}
-                        <div>
-                          <span className="text-slate-400 font-semibold block">บาร์โค้ด</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-mono font-bold">{selectedBookDetail.barcode || '-'}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 font-semibold block">หน้าหนังสือ</span>
-                          <span className="text-slate-800 dark:text-slate-100 font-bold">{selectedBookDetail.pages} หน้า</span>
-                        </div>
-                        {selectedBookDetail.illustration && (
-                          <div className="col-span-2">
-                            <span className="text-slate-400 font-semibold block">คอลัมน์ภาพประกอบ (MARC 300 $b)</span>
-                            <span className="text-slate-700 dark:text-slate-200 font-mono text-[11px] truncate block bg-slate-100 dark:bg-slate-800 px-2 py-1 rounded">
-                              {selectedBookDetail.illustration}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* กรอบสำหรับแสดงข้อมูลทะเบียนหนังสือ (ก่อนบัตรรายการข้อมูลบรรณานุกรม) */}
-                  {(() => {
-                    const copies = (selectedBookDetail.copies_list && selectedBookDetail.copies_list.length > 0)
-                      ? selectedBookDetail.copies_list
-                      : [{
-                          id: selectedBookDetail.id,
-                          accession_no: selectedBookDetail.accession_no || selectedBookDetail.barcode || selectedBookDetail.id,
-                          barcode: selectedBookDetail.barcode || selectedBookDetail.accession_no || selectedBookDetail.id,
-                          call_number: selectedBookDetail.call_number || '',
-                          status: resolveBiblioStatusDescription(selectedBookDetail.status, biblioStatuses),
-                          copy_no: 1
-                        }];
-
-                    const activeCopy = copies.find(c => c.id === activeCopyId) || copies[0];
-                    const activeIndex = copies.findIndex(c => c.id === activeCopy.id);
-                    const copyNumber = activeIndex >= 0 ? activeIndex + 1 : 1;
-                    const totalCopies = copies.length;
-
-                    const rawAcc = activeCopy.accession_no || selectedBookDetail.accession_no || selectedBookDetail.barcode || selectedBookDetail.id;
-                    const displayAccNo = formatAccessionNo(rawAcc);
-                    const callNumber =
-                      formatFullCallNumber(
-                        { ...selectedBookDetail, call_number: activeCopy.call_number || selectedBookDetail.call_number },
-                        copyNumber
-                      ) ||
-                      activeCopy.call_number ||
-                      selectedBookDetail.call_number ||
-                      '-';
-                    const displayYear = selectedBookDetail.publication_year || '-';
-                    const detectedVol = extractVolumeFromTitle(
-                      selectedBookDetail.title,
-                      selectedBookDetail.subtitle,
-                      selectedBookDetail.edition
-                    );
-                    const displayVolume = detectedVol !== '-' ? detectedVol : '1';
-
-                    return (
-                      <div className="space-y-4">
-                        <div className="bg-gradient-to-r from-amber-50/80 dark:from-amber-950/40 via-white dark:via-slate-900 to-amber-50/40 dark:to-amber-950/40 border-2 border-amber-300/80 dark:border-amber-700/80 rounded-2xl p-4 sm:p-5 shadow-xs space-y-3">
-                          <div className="flex items-center justify-between border-b border-amber-200/80 dark:border-amber-800/70 pb-2.5">
-                            <div className="flex items-center gap-2">
-                              <div className="w-8 h-8 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300 flex items-center justify-center font-bold">
-                                <Barcode className="w-4 h-4" />
-                              </div>
-                              <div>
-                                <h4 className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                                  <span>ข้อมูลทะเบียนหนังสือ</span>
-                                  <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-100 dark:bg-amber-900/45 px-2 py-0.5 rounded-full border border-amber-300 dark:border-amber-700/80">
-                                    Book Accession & Copy Info
-                                  </span>
-                                </h4>
-                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  ข้อมูลการลงทะเบียนและลำดับฉบับของหนังสือในระบบห้องสมุด {totalCopies > 1 ? `(ทั้งหมด ${totalCopies} เล่ม)` : ''}
-                                </p>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-mono font-bold bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700/80 px-3 py-1 rounded-lg shadow-2xs">
-                                {displayAccNo}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1">
-                            {/* 1. เลขทะเบียน */}
-                            <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-amber-200/70 dark:border-amber-800/70 shadow-2xs flex flex-col justify-between">
-                              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">เลขทะเบียน :</span>
-                              <span className="font-mono truncate" style={{ fontWeight: 'normal', color: '#0047ff', fontSize: '13px' }} title={displayAccNo}>
-                                {displayAccNo}
-                              </span>
-                            </div>
-
-                            {/* 2. เลขเรียกหนังสือ */}
-                            <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-amber-200/70 dark:border-amber-800/70 shadow-2xs flex flex-col justify-between">
-                              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">เลขเรียกหนังสือ :</span>
-                              <span className="text-xs sm:text-sm font-mono text-indigo-700 dark:text-indigo-300 truncate" style={{ fontWeight: 'normal' }} title={callNumber}>
-                                {callNumber}
-                              </span>
-                            </div>
-
-                            {/* 3. ปีที่พิมพ์ */}
-                            <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-amber-200/70 dark:border-amber-800/70 shadow-2xs flex flex-col justify-between">
-                              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">ปีที่พิมพ์ :</span>
-                              <span className="text-xs sm:text-sm font-mono text-slate-800 dark:text-slate-100" style={{ fontWeight: 'normal' }}>
-                                {displayYear}
-                              </span>
-                            </div>
-
-                            {/* 4. เล่ม */}
-                            <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-amber-200/70 dark:border-amber-800/70 shadow-2xs flex flex-col justify-between">
-                              <div className="flex items-center justify-between mb-1">
-                                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">เล่ม :</span>
-                                {detectedVol !== '-' && (
-                                  <span className="text-[9px] bg-emerald-100 dark:bg-emerald-900/45 text-emerald-800 dark:text-emerald-300 px-1 py-0.2 rounded font-bold">จากชื่อเรื่อง</span>
-                                )}
-                              </div>
-                              <span className="text-xs sm:text-sm text-slate-900 dark:text-slate-100" style={{ fontWeight: 'normal' }}>
-                                {displayVolume}
-                              </span>
-                            </div>
-
-                            {/* 5. ฉบับ */}
-                            <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-amber-200/70 dark:border-amber-800/70 shadow-2xs flex flex-col justify-between col-span-2 sm:col-span-1">
-                              <div className="flex items-center justify-between mb-1">
-                                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">ฉบับ :</span>
-                                {totalCopies > 1 && (
-                                  <span className="text-[9px] bg-blue-100 dark:bg-blue-900/45 text-blue-800 dark:text-blue-300 px-1 py-0.2 rounded font-bold">
-                                    {copyNumber}/{totalCopies}
-                                  </span>
-                                )}
-                              </div>
-                              <span className="text-xs sm:text-sm text-blue-700 dark:text-blue-300" style={{ fontWeight: 'normal' }}>
-                                {copyNumber}
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* สลับดูตัวเล่มเมื่อมีหลายเล่ม */}
-                          {totalCopies > 1 && (
-                            <div className="pt-2 border-t border-amber-200/70 dark:border-amber-800/70 flex flex-wrap items-center gap-1.5">
-                              <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mr-1">
-                                📚 เลือกดูข้อมูลตัวเล่ม ({totalCopies} เล่ม):
-                              </span>
-                              {copies.map((c, i) => (
-                                <button
-                                  key={c.id || i}
-                                  type="button"
-                                  onClick={() => setActiveCopyId(c.id)}
-                                  className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition cursor-pointer border ${
-                                    activeCopy.id === c.id
-                                      ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-amber-300 dark:border-amber-700/80 hover:bg-amber-100/60 dark:hover:bg-amber-900/45'
-                                  }`}
-                                >
-                                  ฉบับที่ {i + 1} ({formatAccessionNo(c.accession_no)})
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        {/* ตารางแสดงรายการตัวเล่มทั้งหมดในระบบห้องสมุด (Holdings / Copies List) */}
-                        <div className="bg-slate-50/90 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-2xl p-4 sm:p-5 shadow-xs space-y-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-700/80 pb-2.5">
-                            <div className="flex items-center gap-2">
-                              <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 flex items-center justify-center font-bold">
-                                <BookOpen className="w-4.5 h-4.5" />
-                              </div>
-                              <div>
-                                <h4 className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                                  <span>รายการตัวเล่มในระบบห้องสมุด</span>
-                                  <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-100 dark:bg-indigo-900/45 px-2 py-0.5 rounded-full border border-indigo-300 dark:border-indigo-700/80">
-                                    มีทั้งหมด {totalCopies} เล่ม
-                                  </span>
-                                </h4>
-                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  บันทึกในฐานข้อมูลทุกเล่ม เลขทะเบียนไม่ซ้ำกัน ตรวจสอบสถานะและเลขทะเบียนของแต่ละเล่มได้
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900">
-                            <table className="w-full text-xs text-left">
-                              <thead className="bg-slate-100/80 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 font-bold border-b border-slate-200 dark:border-slate-700/80">
-                                <tr>
-                                  <th className="py-2.5 px-3">ฉบับที่</th>
-                                  <th className="py-2.5 px-3">เลขทะเบียน (Accession No.)</th>
-                                  <th className="py-2.5 px-3">บาร์โค้ด</th>
-                                  <th className="py-2.5 px-3">เลขเรียกหนังสือ</th>
-                                  <th className="py-2.5 px-3">สถานะตัวเล่ม</th>
-                                  <th className="py-2.5 px-3 text-right">การเลือกดู</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-600 dark:text-slate-300">
-                                {copies.map((copy, idx) => (
-                                  <tr 
-                                    key={copy.id || idx} 
-                                    className={`hover:bg-amber-50/50 dark:hover:bg-amber-950/40 transition ${activeCopy.id === copy.id ? 'bg-amber-50/70 dark:bg-amber-950/40 font-semibold' : ''}`}
-                                  >
-                                    <td className="py-2.5 px-3 font-bold text-slate-800 dark:text-slate-100">
-                                      ฉบับที่ {idx + 1}
-                                    </td>
-                                    <td className="py-2.5 px-3 font-mono font-bold text-amber-900 dark:text-amber-200">
-                                      <span className="bg-amber-100/70 dark:bg-amber-900/45 border border-amber-300/80 dark:border-amber-700/80 px-2 py-0.5 rounded">
-                                        {formatAccessionNo(copy.accession_no)}
-                                      </span>
-                                    </td>
-                                    <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
-                                      {copy.barcode || copy.accession_no || '-'}
-                                    </td>
-                                    <td className="py-2.5 px-3 font-mono text-indigo-700 dark:text-indigo-300">
-                                      {copy.call_number || selectedBookDetail.call_number || '-'}
-                                    </td>
-                                    <td className="py-2.5 px-3">
-                                      {(() => {
-                                        const copyStatusText = resolveBiblioStatusDescription(copy.status, biblioStatuses);
-                                        const isCopyAvail = isAvailableBiblioStatus(copyStatusText, biblioStatuses);
-                                        return (
-                                          <span className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full ${isCopyAvail ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70' : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'}`}>
-                                            <span className={`w-1.5 h-1.5 rounded-full ${isCopyAvail ? 'bg-emerald-500' : 'bg-rose-500'}`} />
-                                            {copyStatusText}
-                                          </span>
-                                        );
-                                      })()}
-                                    </td>
-                                    <td className="py-2.5 px-3 text-right">
-                                      <button
-                                        type="button"
-                                        onClick={() => setActiveCopyId(copy.id)}
-                                        className={`px-2.5 py-1 text-[10px] font-bold rounded-lg transition cursor-pointer ${
-                                          activeCopy.id === copy.id
-                                            ? 'bg-amber-600 text-white shadow-2xs'
-                                            : 'text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/45 bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70'
-                                        }`}
-                                      >
-                                        {activeCopy.id === copy.id ? '✓ กำลังแสดงฉบับนี้' : 'เลือกดูฉบับนี้'}
-                                      </button>
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  {/* OPAC Bibliographic Card View matching Image 2 */}
-                  <div className="space-y-2 pt-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                        <FileText className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                        <span>บัตรรายการข้อมูลบรรณานุกรม (Bibliographic Record)</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const subjects = getBookSubjects(selectedBookDetail);
-                          const subjLine = subjects.length > 0 ? `\nหัวเรื่อง: ${subjects.join(', ')}` : '';
-                          const cardText = `ISBN: ${selectedBookDetail.isbn || '-'}\nเลขเรียกหนังสือ: ${selectedBookDetail.call_number || '-'}\nผู้แต่ง: ${selectedBookDetail.author || '-'}\nชื่อเรื่อง: ${selectedBookDetail.title || '-'}\nพิมพลักษณ์: ${selectedBookDetail.publication_place || 'กรุงเทพฯ'} : ${selectedBookDetail.publisher || '-'}, ${selectedBookDetail.publication_year || '-'}\nจำนวนหน้า: ${selectedBookDetail.pages || '256'} หน้า : ${selectedBookDetail.illustration || 'ภาพประกอบ'} ; ${selectedBookDetail.book_size || selectedBookDetail.dimensions_300c || '24 ซม.'}${subjLine}\nสาระสังเขป: ${selectedBookDetail.description || '-'}\nสถานที่จัดเก็บ: ${selectedBookDetail.storage_location || 'NCILibrary'}`;
-                          navigator.clipboard.writeText(cardText);
-                          setCopiedCard(true);
-                          setTimeout(() => setCopiedCard(false), 2000);
-                        }}
-                        className="text-xs text-amber-600 dark:text-amber-400 hover:text-amber-800 dark:hover:text-amber-300 font-bold flex items-center gap-1 transition"
-                      >
-                        {copiedCard ? <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                        <span>{copiedCard ? 'คัดลอกตารางแล้ว!' : 'คัดลอกตาราง'}</span>
-                      </button>
-                    </div>
-
-                    <div className="border border-slate-200 dark:border-slate-700/80 rounded-xl overflow-hidden bg-white dark:bg-slate-900 shadow-sm">
-                      <table className="w-full text-xs sm:text-sm border-collapse">
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                          <tr>
-                            <td className="w-36 sm:w-44 py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">ISBN</td>
-                            <td className="py-2.5 px-4 text-slate-800 dark:text-slate-100 font-mono">{selectedBookDetail.isbn}</td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">เลขเรียกหนังสือ</td>
-                            <td className="py-2.5 px-4 text-slate-900 dark:text-slate-100 font-mono font-medium">{selectedBookDetail.call_number}</td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">ผู้แต่ง</td>
-                            <td className="py-2.5 px-4 text-slate-800 dark:text-slate-100">{selectedBookDetail.author}</td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">ชื่อเรื่อง</td>
-                            <td className="py-2.5 px-4 text-slate-900 dark:text-slate-100 font-medium">{selectedBookDetail.title}{selectedBookDetail.subtitle ? ` : ${selectedBookDetail.subtitle}` : ''}</td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">พิมพลักษณ์</td>
-                            <td className="py-2.5 px-4 text-slate-800 dark:text-slate-100">{selectedBookDetail.publication_place || 'กรุงเทพฯ'} : {selectedBookDetail.publisher || '-'}, {selectedBookDetail.publication_year || '-'}</td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">จำนวนหน้า</td>
-                            <td className="py-2.5 px-4 text-slate-800 dark:text-slate-100">
-                              {selectedBookDetail.pages ? `${selectedBookDetail.pages} หน้า` : '256 หน้า'}
-                              {selectedBookDetail.illustration ? ` : ${selectedBookDetail.illustration}` : ' : ภาพประกอบ'}
-                              {` ; ${selectedBookDetail.book_size || selectedBookDetail.dimensions_300c || '24 ซม.'}`}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">สาระสังเขป</td>
-                            <td className="py-2.5 px-4 text-slate-700 dark:text-slate-200 leading-relaxed text-xs sm:text-sm">
-                              {selectedBookDetail.description || 'หนังสือเล่มนี้เป็นส่วนหนึ่งที่จุดประกายความคิดและพัฒนาทักษะการเรียนรู้'}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">หัวเรื่อง</td>
-                            <td className="py-2.5 px-4 space-y-1.5">
-                              {(() => {
-                                const subjects = getBookSubjects(selectedBookDetail);
-                                if (subjects.length === 0) {
-                                  return <span className="text-slate-400">-</span>;
-                                }
-                                return subjects.map((subj, sIdx) => (
-                                  <div 
-                                    key={`detail_subj_${sIdx}`}
-                                    className="text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 hover:underline cursor-pointer flex items-center gap-1.5 font-medium"
-                                    onClick={() => {
-                                      setSelectedBookDetail(null);
-                                      setSearchQuery(subj);
-                                      setActiveTab('catalog');
-                                    }}
-                                    title={`คลิกเพื่อสืบค้นหนังสือหัวเรื่อง "${subj}"`}
-                                  >
-                                    <span className="text-slate-400 font-mono text-[11px] font-bold">{sIdx + 1}.</span>
-                                    <span>{subj}</span>
-                                  </div>
-                                ));
-                              })()}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">รายการเพิ่มผู้แต่ง</td>
-                            <td className="py-2.5 px-4 text-slate-800 dark:text-slate-100">
-                              {selectedBookDetail.co_authors || selectedBookDetail.writer || selectedBookDetail.translator
-                                ? `${selectedBookDetail.co_authors || selectedBookDetail.writer || selectedBookDetail.translator}, ${selectedBookDetail.author_role || (selectedBookDetail.translator ? 'ผู้แปล' : 'บรรณาธิการ')}`
-                                : '-'}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td className="py-2.5 px-4 font-bold text-slate-900 dark:text-slate-100 bg-slate-50/70 dark:bg-slate-800/60 align-top">สถานที่จัดเก็บ</td>
-                            <td className="py-2.5 px-4 text-slate-800 dark:text-slate-100 flex items-center gap-1.5 font-medium">
-                              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 inline-block shadow-sm"></span>
-                              <span>{selectedBookDetail.storage_location || 'NCILibrary'}</span>
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* TAB 2: แบบ MARC (หน้า MARC ตามตัวอย่างภาพ 3) */}
-              {detailModalTab === 'marc' && (
-                <div className="space-y-4 animate-fade-in">
-                  {/* Pink Header Banner matching Image 3 */}
-                  <div className="bg-[#db4d6d] text-white px-4 py-3 rounded-xl flex flex-wrap justify-between items-center gap-2 shadow-sm">
-                    <div className="font-bold text-base flex items-center gap-2">
-                      <Database className="h-5 w-5" />
-                      <span style={{ fontSize: '14px', fontWeight: 'bold', fontFamily: 'var(--iab-font-family)', lineHeight: '23px' }}>หน้า MARC</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const text = formatMarcText(selectedBookDetail);
-                          navigator.clipboard.writeText(text);
-                          setCopiedMarc(true);
-                          setTimeout(() => setCopiedMarc(false), 2000);
-                        }}
-                        className="px-3 py-1.5 bg-white/20 hover:bg-white/30 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-sm"
-                      >
-                        {copiedMarc ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
-                        <span>{copiedMarc ? 'คัดลอก MARC แล้ว!' : 'คัดลอกข้อมูล MARC'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const text = formatMarcText(selectedBookDetail);
-                          const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement('a');
-                          a.href = url;
-                          a.download = `marc_${selectedBookDetail.accession_no || selectedBookDetail.barcode || 'record'}.txt`;
-                          a.click();
-                          URL.revokeObjectURL(url);
-                        }}
-                        className="px-3 py-1.5 bg-white/20 hover:bg-white/30 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-sm"
-                      >
-                        <FileDown className="h-3.5 w-3.5" />
-                        <span>ดาวน์โหลด (.txt)</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Leader & Fixed-Length Control Fields Grid matching Image 3 */}
-                  <div className="border border-[#db4d6d]/30 rounded-xl overflow-hidden shadow-sm bg-white dark:bg-slate-900">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-xs font-sans border-collapse min-w-[620px]">
-                        <tbody>
-                          <tr className="border-b border-[#db4d6d]/20">
-                            <td className="w-24 bg-[#db4d6d] text-white font-bold p-2 text-left">Rec.Status</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">n</td>
-                            <td className="w-24 bg-[#db4d6d] text-white font-bold p-2 text-left">Bib.Stage</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">Normal</td>
-                            <td className="w-24 bg-[#db4d6d] text-white font-bold p-2 text-left">Create</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">bat</td>
-                            <td className="w-24 bg-[#db4d6d] text-white font-bold p-2 text-left">Modify</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2">arporn</td>
-                          </tr>
-                          <tr className="border-b border-[#db4d6d]/20">
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Rec.Type</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">a</td>
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Language</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">
-                              {(selectedBookDetail.language || '').toLowerCase().includes('eng') 
-                                ? 'eng' 
-                                : ((selectedBookDetail.language || '').toLowerCase().includes('ไทย') || (selectedBookDetail.language || '').toLowerCase().includes('tha') 
-                                  ? 'tha' 
-                                  : (selectedBookDetail.language || '-'))}
-                            </td>
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Entry d.</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">
-                              {selectedBookDetail.date_added || (selectedBookDetail.created_at ? selectedBookDetail.created_at.slice(0, 10).replace(/-/g, '/') : '-')}
-                            </td>
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Update d.</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2">
-                              {selectedBookDetail.updated_at ? selectedBookDetail.updated_at.slice(0, 10).replace(/-/g, '/') : new Date().toISOString().slice(0, 10).replace(/-/g, '/')}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Bib.Level</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">s</td>
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Pub Ctry.</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">
-                              {selectedBookDetail.publication_place?.toLowerCase().includes('กรุงเทพ') || selectedBookDetail.publication_place?.toLowerCase().includes('ไทย') 
-                                ? 'tha' 
-                                : (selectedBookDetail.publication_place || '-')}
-                            </td>
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Date1</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2 border-r border-[#db4d6d]/20">
-                              {selectedBookDetail.publication_year || '-'}
-                            </td>
-                            <td className="bg-[#db4d6d] text-white font-bold p-2 text-left">Date2</td>
-                            <td className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-mono p-2">
-                              {selectedBookDetail.publication_year || '-'}
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-
-                  {/* MARC 21 Variable Tag Table matching Image 3 */}
-                  <div className="border border-[#db4d6d]/30 rounded-xl overflow-hidden shadow-sm bg-white dark:bg-slate-900">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-xs font-mono border-collapse min-w-[550px]">
-                        <thead>
-                          <tr className="bg-[#db4d6d] text-white font-bold">
-                            <th className="py-2.5 px-3.5 text-left w-16 border-r border-white/20">Tag</th>
-                            <th className="py-2.5 px-2.5 text-center w-14 border-r border-white/20">Ind</th>
-                            <th className="py-2.5 px-4 text-left">Content</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#db4d6d]/15 bg-white dark:bg-slate-900">
-                          {getBookMarcTags(selectedBookDetail).map((item, idx) => (
-                            <tr key={idx} className="hover:bg-rose-50/40 dark:hover:bg-rose-950/40 transition">
-                              <td className="py-2 px-3.5 font-bold text-slate-800 dark:text-slate-100 border-r border-[#db4d6d]/10 align-top">{item.tag}</td>
-                              <td className="py-2 px-2.5 text-center text-slate-600 dark:text-slate-300 border-r border-[#db4d6d]/10 align-top">{item.ind}</td>
-                              <td className="py-2 px-4 text-slate-900 dark:text-slate-100 leading-relaxed break-words align-top">{item.content}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* FOOTER ACTIONS */}
-              <div className="flex justify-between items-center pt-4 border-t border-slate-100 dark:border-slate-800">
-                {(() => {
-                  const detailStatusText = resolveBiblioStatusDescription(selectedBookDetail.status, biblioStatuses);
-                  const isDetailAvail = isAvailableBiblioStatus(detailStatusText, biblioStatuses);
-                  return (
-                    <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold ${isDetailAvail ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-100 dark:border-emerald-900/60' : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-100 dark:border-amber-900/60'}`}>
-                      <span className={`h-2 w-2 rounded-full ${isDetailAvail ? 'bg-emerald-500' : 'bg-amber-500'}`} /> {detailStatusText}
-                    </span>
-                  );
-                })()}
-                <button 
-                  onClick={() => setSelectedBookDetail(null)}
-                  className="px-5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold rounded-xl text-sm transition cursor-pointer"
-                >
-                  ปิดหน้าต่าง
-                </button>
-              </div>
-            </div>
-          </div>
-        </ErrorBoundary>
-      </div>
-    )}
+      {/* PROTECTED E-BOOK READER MODAL (Members with active E-book loan only) */}
+      {activeEbookReader && opacMemberSession && (
+        <OpacEbookReaderModal
+          isOpen={true}
+          onClose={() => setActiveEbookReader(null)}
+          bookId={activeEbookReader.bookId}
+          bookTitle={activeEbookReader.title}
+          bookAuthor={activeEbookReader.author}
+          memberToken={opacMemberSession.token}
+          memberName={opacMemberSession.member.fullName}
+          memberBarcode={opacMemberSession.member.barcode_nmbr}
+          dueDate={activeEbookReader.dueDate}
+          onReturnEbook={handleReturnEbook}
+        />
+      )}
 
       {/* EDIT MODAL FOR ADMIN */}
       {isAuthenticatedBackOffice && editingBook && (

@@ -77,7 +77,11 @@ export interface Marc21Record {
   added_corp_710?: string;
   added_title_740?: string;
   series_uniform_830?: string;
+  system_details_538?: string;
   electronic_856?: string;
+  ebook_url_856?: string;
+  ebook_label_856?: string;
+  ebook_file_name?: string;
   local_907?: string;
 
   cover_image?: string;
@@ -1023,8 +1027,22 @@ export function generateMarcTagsFromRecord(r: Marc21Record): MarcTagItem[] {
   if (r.series_uniform_830 && r.series_uniform_830 !== '-') {
     tags.push({ tagID: '830', indc1: '', indc2: '0', data: `$a${r.series_uniform_830}` });
   }
+  if (r.system_details_538 && r.system_details_538 !== '-') {
+    tags.push({ tagID: '538', indc1: '', indc2: '', data: `$a${r.system_details_538}` });
+  }
   if ((r.electronic_856 && r.electronic_856 !== '-') || (r.cover_image && r.cover_image !== '-')) {
     tags.push({ tagID: '856', indc1: '', indc2: '4', data: `$u${(r.electronic_856 && r.electronic_856 !== '-') ? r.electronic_856 : r.cover_image}` });
+  }
+  if ((r.ebook_url_856 && r.ebook_url_856 !== '-') || (r.ebook_file_name && r.ebook_file_name !== '-')) {
+    const ebookParts: string[] = [];
+    if (r.ebook_url_856 && r.ebook_url_856 !== '-') {
+      ebookParts.push(`$u${r.ebook_url_856}`);
+    }
+    const labelText = (r.ebook_label_856 && r.ebook_label_856 !== '-')
+      ? r.ebook_label_856
+      : (r.ebook_file_name ? `อ่าน E-book (${r.ebook_file_name})` : 'เข้าถึง E-book ผ่านระบบยืมอ่านห้องสมุด');
+    ebookParts.push(`$y${labelText}`);
+    tags.push({ tagID: '856', indc1: '4', indc2: '0', data: ebookParts.join(' ') });
   }
   if (r.local_907 && r.local_907 !== '-') {
     tags.push({ tagID: '907', indc1: '', indc2: '', data: `$a${r.local_907}` });

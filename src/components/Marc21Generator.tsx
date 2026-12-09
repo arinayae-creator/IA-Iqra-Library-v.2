@@ -1370,6 +1370,7 @@ export const MARC21_COLUMNS = [
   { key: 'storage_location', label: 'สถานที่จัดเก็บ', tag: 'LOC', width: 'w-36' },
   { key: 'status', label: 'สถานะ', tag: 'STAT', width: 'w-28' },
   { key: 'col3', label: 'คอลัมน์3 (ประเภททรัพยากร)', tag: 'EXTRA2', width: 'w-44' },
+  { key: 'note_contents_505', label: '505 สารบัญเนื้อหาในเล่ม', tag: '505', width: 'w-64' },
   
   // Extended MARC 21 Tags (All remaining MARC21 fields after Column 3)
   { key: 'leader_000', label: 'Leader ข้อมูลส่วนหัวระเบียน', tag: '000 LDR', width: 'w-56' },
@@ -1383,7 +1384,6 @@ export const MARC21_COLUMNS = [
   { key: 'dimensions_300c', label: '300 $c ขนาดเล่ม', tag: '300 $c', width: 'w-28' },
   { key: 'note_general_500', label: '500 หมายเหตุทั่วไป', tag: '500', width: 'w-56' },
   { key: 'note_bib_504', label: '504 หมายเหตุบรรณานุกรม', tag: '504', width: 'w-48' },
-  { key: 'note_contents_505', label: '505 สารบัญเนื้อหาในเล่ม', tag: '505', width: 'w-64' },
   { key: 'subject_person_600', label: '600 หัวเรื่อง - ชื่อบุคคล', tag: '600', width: 'w-48' },
   { key: 'subject_corp_610', label: '610 หัวเรื่อง - นิติบุคคล', tag: '610', width: 'w-48' },
   { key: 'subject_uniform_630', label: '630 หัวเรื่อง - ชื่อแบบฉบับ/กลุ่มผู้อ่าน', tag: '630', width: 'w-48' },
@@ -4699,13 +4699,15 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
       edition: r.edition_250,
       price: r.price_541,
       series: r.series_490,
+      note_contents_505: r.note_contents_505 && r.note_contents_505 !== '-' ? r.note_contents_505 : '',
+      '505 Contents': r.note_contents_505 && r.note_contents_505 !== '-' ? r.note_contents_505 : '',
       translator: r.added_entry_700 !== '-' ? r.added_entry_700 : '',
       illustration: r.illustration_300b,
       updated_at: new Date().toISOString()
     };
 
     // Clean payload strictly matching Supabase table columns so upsert NEVER fails
-    const supabasePayload = {
+    const supabasePayload: any = {
       id: targetBookId,
       title: cleanTitle,
       subtitle: r.title_245b || null,
@@ -4726,6 +4728,7 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
       subject: combinedSubject,
       keywords: [cleanTitle, cleanAuthor, ...all650s, r.publisher].filter(Boolean).join(', '),
       description: r.summary_520 || null,
+      '505 Contents': (r.note_contents_505 && r.note_contents_505 !== '-') ? r.note_contents_505 : null,
       status: r.status || 'พร้อมให้บริการ',
       edition: r.edition_250 || null,
       price: r.price_541 || null,
@@ -4738,7 +4741,19 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
 
     // 2. Upsert clean payload into Supabase (each accession_no is a distinct copy)
     try {
-      const { error: sbErr } = await supabase.from('books').upsert(supabasePayload, { onConflict: 'id' });
+      const supaClean = { ...supabasePayload };
+      let sbErr: any = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const resUp = await supabase.from('books').upsert(supaClean, { onConflict: 'id' });
+        sbErr = resUp.error;
+        if (!sbErr) break;
+        const m = sbErr.message?.match(/Could not find the '([^']+)' column/);
+        if (sbErr.code === 'PGRST204' && m && m[1]) {
+          delete supaClean[m[1]];
+          continue;
+        }
+        break;
+      }
       if (sbErr) {
         console.warn('[Supabase Sync] Note:', sbErr.message);
       }
@@ -6299,6 +6314,7 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
                           );
                         })()}
                       </td>
+                      <td className="p-2.5 text-slate-600 dark:text-slate-300 max-w-xs truncate" title={r.note_contents_505}>{r.note_contents_505 || '-'}</td>
 
                       {/* Extended MARC21 Columns (All remaining tags after EXTRA2) */}
                       <td className="p-2.5 font-mono text-slate-700 dark:text-slate-200 text-xs">{r.leader_000 || '-'}</td>
@@ -6312,7 +6328,6 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
                       <td className="p-2.5 text-slate-600 dark:text-slate-300 text-center">{r.dimensions_300c || '-'}</td>
                       <td className="p-2.5 text-slate-600 dark:text-slate-300 max-w-xs truncate" title={r.note_general_500}>{r.note_general_500 || '-'}</td>
                       <td className="p-2.5 text-slate-600 dark:text-slate-300 max-w-xs truncate" title={r.note_bib_504}>{r.note_bib_504 || '-'}</td>
-                      <td className="p-2.5 text-slate-600 dark:text-slate-300 max-w-xs truncate" title={r.note_contents_505}>{r.note_contents_505 || '-'}</td>
                       <td className="p-2.5 text-slate-700 dark:text-slate-200">{r.subject_person_600 || '-'}</td>
                       <td className="p-2.5 text-slate-700 dark:text-slate-200">{r.subject_corp_610 || '-'}</td>
                       <td className="p-2.5 text-slate-700 dark:text-slate-200">{r.subject_uniform_630 || '-'}</td>
@@ -7748,6 +7763,8 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
                     const tagObj = { tagID: '505', indc1: '0', indc2: '', data: `$a${editingRecord.note_contents_505}` };
                     if (idx505 >= 0) updatedTags[idx505] = tagObj;
                     else updatedTags.push(tagObj);
+                  } else {
+                    updatedTags = updatedTags.filter(t => t.tagID !== '505' && (t as any).tag !== '505');
                   }
                   // Update all 650 subject tags cleanly (supports all subjects without limit of 3)
                   updatedTags = updatedTags.filter(t => t.tagID !== '650' && (t as any).tag !== '650');

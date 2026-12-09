@@ -453,7 +453,13 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   const [isReservingBook, setIsReservingBook] = useState(false);
 
   // History sub-tab (mbr_history): separate borrow-return history vs reservation history
-  const [historySubTab, setHistorySubTab] = useState<'loans' | 'reservations'>('loans');
+  const [historySubTab, setHistorySubTab] = useState<'loans' | 'ebooks' | 'reservations'>('loans');
+  // E-Book active loans & circulation history for selected member (10 concurrent borrowers max, no fines, auto-return)
+  const [memberEbookLoans, setMemberEbookLoans] = useState<any[]>([]);
+  const [availableEbookCatalog, setAvailableEbookCatalog] = useState<any[]>([]);
+  const [ebookCheckoutBookId, setEbookCheckoutBookId] = useState<string>('');
+  const [isLoadingMemberEbooks, setIsLoadingMemberEbooks] = useState<boolean>(false);
+  const [isMutatingEbookLoan, setIsMutatingEbookLoan] = useState<boolean>(false);
 
   useEffect(() => {
     const handleAfterPrint = () => setPrintSheetType('none');
@@ -890,9 +896,30 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     nfc: member.nfc && member.nfc !== '0' ? member.nfc : ''
   }), []);
 
+  const loadMemberEbookLoans = useCallback(async (mbrid: number) => {
+    if (!mbrid) {
+      setMemberEbookLoans([]);
+      return;
+    }
+    setIsLoadingMemberEbooks(true);
+    try {
+      const res = await fetch(`/api/auth/admin/ebook-admin-loans?mbrid=${encodeURIComponent(String(mbrid))}`);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setMemberEbookLoans(Array.isArray(data.loans) ? data.loans : []);
+        setAvailableEbookCatalog(Array.isArray(data.availableEbooks) ? data.availableEbooks : []);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setIsLoadingMemberEbooks(false);
+    }
+  }, []);
+
   const loadMemberDetail = useCallback(async (mbrid: number) => {
     loadedMemberIdRef.current = mbrid;
     setMemberDetailLoading(true);
+    void loadMemberEbookLoans(mbrid);
     try {
       const res = await fetch(`/api/members/${mbrid}`);
       const data = await res.json();
@@ -924,7 +951,99 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     } finally {
       setMemberDetailLoading(false);
     }
-  }, [onSelectMember, showNotice, toEditFormState]);
+  }, [onSelectMember, showNotice, toEditFormState, loadMemberEbookLoans]);
+
+  const handleStaffBorrowEbook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedMember?.mbrid || !ebookCheckoutBookId) return;
+    setIsMutatingEbookLoan(true);
+    try {
+      const fullName = `${selectedMember.pre_name || ''}${selectedMember.first_name || ''} ${selectedMember.last_name || ''}`.trim();
+      const res = await fetch('/api/auth/admin/ebook-admin-borrow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mbrid: selectedMember.mbrid,
+          memberBarcode: selectedMember.barcode_nmbr || '',
+          memberName: fullName,
+          bookId: ebookCheckoutBookId,
+          operatorName: currentOperatorDisplayName || currentOperatorUsername || 'เจ้าหน้าที่ห้องสมุด',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        showNotice(data?.error || 'ไม่สามารถยืม E-book ให้สมาชิกได้', 'error');
+        return;
+      }
+      setEbookCheckoutBookId('');
+      await loadMemberEbookLoans(selectedMember.mbrid);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('iab_ebook_index_updated'));
+      }
+      showNotice('บันทึกการยืม E-book ให้สมาชิกเรียบร้อยแล้ว (ระบบจะคืนอัตโนมัติเมื่อครบกำหนด ไม่มีค่าปรับ)', 'success');
+    } catch {
+      showNotice('ไม่สามารถเชื่อมต่อบริการยืม E-book ได้', 'error');
+    } finally {
+      setIsMutatingEbookLoan(false);
+    }
+  };
+
+  const handleStaffReturnEbook = async (loan: any) => {
+    if (!selectedMember?.mbrid) return;
+    setIsMutatingEbookLoan(true);
+    try {
+      const res = await fetch('/api/auth/admin/ebook-admin-return', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mbrid: selectedMember.mbrid,
+          bookId: loan.book_id,
+          loanId: loan.id,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        showNotice(data?.error || 'ไม่สามารถคืน E-book ได้', 'error');
+        return;
+      }
+      await loadMemberEbookLoans(selectedMember.mbrid);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('iab_ebook_index_updated'));
+      }
+      showNotice('บันทึกการคืน E-book เรียบร้อยแล้ว (สิทธิ์การยืมเปิดว่างให้สมาชิกท่านอื่นทันที)', 'success');
+    } catch {
+      showNotice('เกิดข้อผิดพลาดระหว่างคืน E-book', 'error');
+    } finally {
+      setIsMutatingEbookLoan(false);
+    }
+  };
+
+  const handleStaffRenewEbook = async (loan: any) => {
+    if (!selectedMember?.mbrid) return;
+    setIsMutatingEbookLoan(true);
+    try {
+      const res = await fetch('/api/auth/admin/ebook-admin-renew', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mbrid: selectedMember.mbrid,
+          bookId: loan.book_id,
+          loanId: loan.id,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        showNotice(data?.error || 'ไม่สามารถยืมต่อ E-book ได้', 'error');
+        return;
+      }
+      await loadMemberEbookLoans(selectedMember.mbrid);
+      showNotice('ต่ออายุการยืม E-book เรียบร้อยแล้ว', 'success');
+    } catch {
+      showNotice('เกิดข้อผิดพลาดระหว่างยืมต่อ E-book', 'error');
+    } finally {
+      setIsMutatingEbookLoan(false);
+    }
+  };
 
   // Whenever user clicks a member in search or list -> load full detail & open mbr_info (revealing the 6 hidden tabs)
   const handleOpenMemberProfile = useCallback(
@@ -945,13 +1064,15 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       setShowEditPassword(false);
     }
     if (
-      activeSubItemId === 'mbr_info' &&
+      (activeSubItemId === 'mbr_info' || activeSubItemId === 'mbr_history') &&
       selectedMember?.mbrid &&
       loadedMemberIdRef.current !== selectedMember.mbrid
     ) {
       loadMemberDetail(selectedMember.mbrid);
+    } else if (activeSubItemId === 'mbr_history' && selectedMember?.mbrid) {
+      void loadMemberEbookLoans(selectedMember.mbrid);
     }
-  }, [selectedMember, editForm, activeSubItemId, loadMemberDetail, toEditFormState]);
+  }, [selectedMember, editForm, activeSubItemId, loadMemberDetail, loadMemberEbookLoans, toEditFormState]);
 
   // Keep primary focus on the barcode / accession number input in mbr_info for rapid scanning
   useEffect(() => {
@@ -3024,6 +3145,189 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
             )}
           </div>
 
+          {/* Currently Checked Out E-Books Table + Staff E-Book Checkout (1 file = max 10 borrowers, auto-return on due date, NO fines) */}
+          {(() => {
+            const activeEbookLoans = memberEbookLoans.filter((l: any) => l.status === 'active');
+            const bookByIdMap = new Map<string, any>();
+            for (const b of books || []) {
+              if (b?.id) bookByIdMap.set(String(b.id), b);
+            }
+            return (
+              <div className="bg-white dark:bg-slate-900 rounded-xl border border-teal-200/90 dark:border-teal-800/70 overflow-hidden shadow-2xs">
+                <div className="px-4 py-3 border-b border-teal-200/80 dark:border-teal-800/70 bg-teal-50/45 dark:bg-teal-950/25 flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      รายการ E-Book ที่กำลังยืมอยู่ ({activeEbookLoans.length} เล่ม)
+                    </h3>
+                    <span className="px-2 py-0.5 rounded-md bg-teal-100 dark:bg-teal-900/50 text-teal-800 dark:text-teal-200 border border-teal-200 dark:border-teal-700/80 text-[11px] font-bold">
+                      คืนอัตโนมัติเมื่อครบกำหนด · ไม่มีค่าปรับ · สูงสุด 10 คน/ไฟล์
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {isLoadingMemberEbooks && (
+                      <span className="text-xs text-slate-500 dark:text-slate-400">กำลังโหลด...</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => selectedMember?.mbrid && loadMemberEbookLoans(selectedMember.mbrid)}
+                      className="px-2.5 py-1.5 bg-white dark:bg-slate-800 hover:bg-teal-50 dark:hover:bg-teal-950/40 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>รีเฟรช</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Staff E-Book Checkout Bar */}
+                <form
+                  onSubmit={handleStaffBorrowEbook}
+                  className="px-4 py-3 bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center gap-2.5 text-xs"
+                >
+                  <label className="font-bold text-teal-900 dark:text-teal-200 shrink-0">
+                    ทำรายการยืม E-Book ให้สมาชิก:
+                  </label>
+                  <select
+                    value={ebookCheckoutBookId}
+                    onChange={(e) => setEbookCheckoutBookId(e.target.value)}
+                    disabled={isMutatingEbookLoan || selectedMember.is_active === 'N'}
+                    className="flex-1 min-w-[240px] px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-xs"
+                  >
+                    <option value="">
+                      {availableEbookCatalog.length === 0
+                        ? '-- ยังไม่มีหนังสือที่แนบไฟล์หรือลิงก์ E-book ในระบบ --'
+                        : `-- เลือกรายการ E-Book ที่ต้องการยืม (${availableEbookCatalog.length} เล่ม) --`}
+                    </option>
+                    {availableEbookCatalog.map((eb: any) => {
+                      const matched = bookByIdMap.get(String(eb.book_id));
+                      const activeCnt = Number(eb.active_borrowers_count || 0);
+                      const maxCnt = Number(eb.max_concurrent_borrowers || 10);
+                      const isFull = activeCnt >= maxCnt;
+                      const acc = matched?.accession_no || matched?.barcode || eb.book_id;
+                      const title = matched?.title || eb.file_name || eb.book_id;
+                      return (
+                        <option key={eb.book_id} value={eb.book_id} disabled={isFull}>
+                          [{acc}] {title} — กำลังยืม {activeCnt}/{maxCnt} คน{isFull ? ' (เต็มแล้ว)' : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={!ebookCheckoutBookId || isMutatingEbookLoan || selectedMember.is_active === 'N'}
+                    className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold rounded-lg cursor-pointer shrink-0 transition"
+                  >
+                    {isMutatingEbookLoan ? 'กำลังบันทึก...' : 'บันทึกยืม E-Book'}
+                  </button>
+                </form>
+
+                {activeEbookLoans.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    สมาชิกยังไม่มีรายการ E-Book ที่กำลังยืมอยู่ในขณะนี้
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300">
+                        <tr>
+                          <th className="py-2.5 px-3">เลขทะเบียน / บาร์โค้ด</th>
+                          <th className="py-2.5 px-3">ชื่อเรื่อง / ประเภททรัพยากร</th>
+                          <th className="py-2.5 px-3">สถานที่จัดเก็บ / ไฟล์ E-book</th>
+                          <th className="py-2.5 px-3">วันที่ยืม</th>
+                          <th className="py-2.5 px-3">กำหนดส่งคืน</th>
+                          <th className="py-2.5 px-3 text-center">กำลังยืม</th>
+                          <th className="py-2.5 px-3">ผู้ให้บริการ</th>
+                          <th className="py-2.5 px-3 text-center">ยืมต่อ</th>
+                          <th className="py-2.5 px-3 text-right">จัดการ</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                        {activeEbookLoans.map((loan: any) => {
+                          const matchedBook = bookByIdMap.get(String(loan.book_id));
+                          const acc = matchedBook?.accession_no || matchedBook?.barcode || loan.book_id;
+                          const title = matchedBook?.title || loan.ebook?.file_name || `E-Book (${loan.book_id})`;
+                          const primaryType = matchedBook?.resource_type || '';
+                          const storageLoc = matchedBook?.storage_location || matchedBook?.category || 'หนังสืออิเล็กทรอนิกส์ (E-book)';
+                          const renewCount = Number(loan.renewal_count || 0);
+                          const renewExhausted = renewCount >= 3;
+                          const activeCnt = Number(loan.ebook?.active_borrowers_count || 1);
+                          const maxCnt = Number(loan.ebook?.max_concurrent_borrowers || 10);
+
+                          return (
+                            <tr key={loan.id} className="hover:bg-teal-50/35 dark:hover:bg-teal-950/25">
+                              <td className="py-2.5 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                                {acc}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="font-bold text-slate-900 dark:text-slate-100">{title}</div>
+                                <div className="text-[11px] text-teal-700 dark:text-teal-300 font-semibold flex flex-wrap items-center gap-1.5">
+                                  <span>หนังสืออิเล็กทรอนิกส์ (E-book)</span>
+                                  {primaryType && primaryType !== 'หนังสืออิเล็กทรอนิกส์ (E-book)' && (
+                                    <span className="text-slate-500 dark:text-slate-400 font-normal">· {primaryType}</span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">
+                                <div>{storageLoc}</div>
+                                {loan.ebook?.file_name && (
+                                  <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                                    {loan.ebook.file_name}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                                {formatThaiDate(loan.borrowed_at)}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap font-semibold">
+                                {formatThaiDate(loan.due_date)}
+                              </td>
+                              <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                                <span
+                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-md font-mono font-bold text-xs ${
+                                    activeCnt >= maxCnt
+                                      ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                      : 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800'
+                                  }`}
+                                >
+                                  {activeCnt}/{maxCnt} คน
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">
+                                {loan.operator_name || 'ยืมผ่าน OPAC (ตนเอง)'}
+                              </td>
+                              <td className="py-2.5 px-3 text-center font-mono">
+                                <span className={renewExhausted ? 'text-rose-600 dark:text-rose-400 font-bold' : 'text-slate-800 dark:text-slate-100'}>
+                                  {renewCount} / 3
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                                <button
+                                  type="button"
+                                  disabled={renewExhausted || isMutatingEbookLoan}
+                                  onClick={() => handleStaffRenewEbook(loan)}
+                                  className="px-2.5 py-1 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/45 disabled:opacity-40 disabled:cursor-not-allowed text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/80 rounded font-bold cursor-pointer"
+                                >
+                                  ยืมต่อ
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isMutatingEbookLoan}
+                                  onClick={() => handleStaffReturnEbook(loan)}
+                                  className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white rounded font-bold cursor-pointer"
+                                >
+                                  คืน E-Book
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Book Reservations / Holds Section (enforces max_reservations from checkout_privs) */}
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
             <div className="bg-amber-50/70 dark:bg-amber-950/40 px-4 py-2.5 border-b border-amber-200 dark:border-amber-800/70 flex flex-wrap items-center justify-between gap-2">
@@ -4148,11 +4452,15 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                 <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
                   {historySubTab === 'loans'
                     ? `ประวัติการยืม-คืนทรัพยากรสารสนเทศ (${loanHistoryRows.length} รายการ)`
+                    : historySubTab === 'ebooks'
+                    ? `ประวัติการยืม-คืน E-book (${memberEbookLoans.length} รายการ)`
                     : `ประวัติการจองทรัพยากรสารสนเทศ (${reservationHistoryRows.length} รายการ)`}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {historySubTab === 'loans'
                     ? 'ดึงข้อมูลรายการยืม ยืมต่อ และส่งคืนจากตาราง biblio_status_hist ในฐานข้อมูล'
+                    : historySubTab === 'ebooks'
+                    ? 'ประวัติการยืม ยืมต่อ และคืน E-book (รวมการคืนอัตโนมัติเมื่อครบกำหนด — ไม่มีค่าปรับ · สูงสุด 10 คน/ไฟล์)'
                     : 'ดึงข้อมูลรายการจองปัจจุบันจากตาราง biblio_hold และประวัติการจองจากฐานข้อมูล'}
                 </p>
               </div>
@@ -4166,12 +4474,12 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
               </button>
             </div>
 
-            {/* Sub-tabs separating Borrow-Return History and Reservation History */}
-            <div className="px-5 pt-2.5 bg-slate-50/80 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 flex items-center gap-2">
+            {/* Sub-tabs separating Borrow-Return History, E-book History, and Reservation History */}
+            <div className="px-5 pt-2.5 bg-slate-50/80 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 flex items-center gap-2 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setHistorySubTab('loans')}
-                className={`px-4 py-2 text-xs font-bold rounded-t-lg border border-b-0 transition-colors flex items-center gap-2 cursor-pointer ${
+                className={`px-4 py-2 text-xs font-bold rounded-t-lg border border-b-0 transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                   historySubTab === 'loans'
                     ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 border-slate-200 dark:border-slate-700/80 -mb-px pb-2.5 shadow-2xs'
                     : 'bg-transparent text-slate-600 dark:text-slate-300 border-transparent hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-slate-800/80'
@@ -4189,8 +4497,27 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setHistorySubTab('ebooks')}
+                className={`px-4 py-2 text-xs font-bold rounded-t-lg border border-b-0 transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+                  historySubTab === 'ebooks'
+                    ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 border-slate-200 dark:border-slate-700/80 -mb-px pb-2.5 shadow-2xs'
+                    : 'bg-transparent text-slate-600 dark:text-slate-300 border-transparent hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-slate-800/80'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>E-book</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+                    historySubTab === 'ebooks' ? 'bg-teal-100 dark:bg-teal-900/45 text-teal-700 dark:text-teal-300' : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {memberEbookLoans.length}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setHistorySubTab('reservations')}
-                className={`px-4 py-2 text-xs font-bold rounded-t-lg border border-b-0 transition-colors flex items-center gap-2 cursor-pointer ${
+                className={`px-4 py-2 text-xs font-bold rounded-t-lg border border-b-0 transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                   historySubTab === 'reservations'
                     ? 'bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 border-slate-200 dark:border-slate-700/80 -mb-px pb-2.5 shadow-2xs'
                     : 'bg-transparent text-slate-600 dark:text-slate-300 border-transparent hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100/70 dark:hover:bg-slate-800/80'
@@ -4266,6 +4593,76 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             </td>
                             <td className="py-2.5 px-3 text-center font-mono">{h.renewal_count || 0}</td>
                             <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{h.operator_name || '-'}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : historySubTab === 'ebooks' ? (
+              memberEbookLoans.length === 0 ? (
+                <div className="p-10 text-center space-y-2 text-xs text-slate-500 dark:text-slate-400">
+                  <BookOpen className="w-10 h-10 text-teal-300 mx-auto" />
+                  <div className="font-bold text-slate-700 dark:text-slate-200">ยังไม่มีประวัติการยืม-คืน E-book ในฐานข้อมูล</div>
+                  <p>เมื่อสมาชิกยืมอ่าน E-book ด้วยตนเองผ่าน OPAC หรือเจ้าหน้าที่ทำรายการยืม-คืน E-book ระบบจะจัดเก็บประวัติไว้ในแท็บนี้โดยอัตโนมัติ</p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="bg-teal-50/70 dark:bg-teal-950/35 border-b border-teal-200 dark:border-teal-800/70 text-slate-700 dark:text-slate-200">
+                      <tr>
+                        <th className="py-2.5 px-3">วัน/เวลาที่ยืม</th>
+                        <th className="py-2.5 px-3">สถานะ</th>
+                        <th className="py-2.5 px-3">เลขทะเบียน / บาร์โค้ด</th>
+                        <th className="py-2.5 px-3">ชื่อเรื่อง / ไฟล์ E-book</th>
+                        <th className="py-2.5 px-3">กำหนดส่งคืน</th>
+                        <th className="py-2.5 px-3">วันที่คืน / คืนอัตโนมัติ</th>
+                        <th className="py-2.5 px-3 text-center">ครั้งที่เปิดอ่าน</th>
+                        <th className="py-2.5 px-3">ผู้ให้บริการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800 tabular-nums">
+                      {memberEbookLoans.map((ebLoan: any) => {
+                        const matchedBook = (books || []).find((b: any) => String(b.id) === String(ebLoan.book_id));
+                        const acc = matchedBook?.accession_no || matchedBook?.barcode || ebLoan.book_id;
+                        const title = matchedBook?.title || ebLoan.ebook?.file_name || `E-Book (${ebLoan.book_id})`;
+                        const statusBadge =
+                          ebLoan.status === 'active'
+                            ? { label: 'กำลังยืมอ่าน', cls: 'bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800' }
+                            : ebLoan.status === 'expired'
+                            ? { label: 'คืนอัตโนมัติ (ครบกำหนด)', cls: 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800' }
+                            : { label: 'คืนแล้ว', cls: 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800' };
+
+                        return (
+                          <tr key={ebLoan.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                              {formatThaiDateTime(ebLoan.borrowed_at)}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${statusBadge.cls}`}>
+                                {statusBadge.label}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">{acc}</td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-bold text-slate-900 dark:text-slate-100">{title}</div>
+                              {ebLoan.ebook?.file_name && (
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  ไฟล์: {ebLoan.ebook.file_name}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                              {formatThaiDate(ebLoan.due_date)}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                              {ebLoan.returned_at ? formatThaiDateTime(ebLoan.returned_at) : '-'}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono">{ebLoan.read_count || 0}</td>
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">
+                              {ebLoan.operator_name || 'ยืมผ่าน OPAC (ตนเอง)'}
+                            </td>
                           </tr>
                         );
                       })}

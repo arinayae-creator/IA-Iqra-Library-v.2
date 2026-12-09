@@ -263,6 +263,7 @@ export interface SystemAdminPanelProps {
   onSettingsChange?: (settings: typeof DEFAULT_LIBRARY_SETTINGS) => void;
   onNavigateToCatalogBib?: (book: any) => void;
   adminAuthToken?: string;
+  ebookPublicIndex?: Record<string, { has_ebook?: boolean }>;
 }
 
 export const DEFAULT_LIBRARY_SETTINGS = {
@@ -501,6 +502,41 @@ const DEFAULT_HOLIDAYS = [
   { id: 'hol_8', date: '2569-12-05', name: 'วันคล้ายวันพระบรมราชสมภพ ร.9 / วันพ่อแห่งชาติ', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา' }
 ];
 
+export const EBOOK_RESOURCE_TYPE_NAME = 'หนังสืออิเล็กทรอนิกส์ (E-book)';
+
+export const EBOOK_RESOURCE_TYPE_DEFAULT = {
+  id: 'rt_ebook',
+  name: EBOOK_RESOURCE_TYPE_NAME,
+  imageFile: 'ebook.png',
+  iconType: 'color',
+  iconColor: '#0d9488',
+  itemCount: 0,
+  marcFields: ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '520', '538', '650', '700', '856']
+};
+
+export function isEbookResourceTypeLabel(label?: string | null, id?: string | null): boolean {
+  const cleanId = String(id || '').trim().toLowerCase();
+  if (cleanId === 'rt_ebook') return true;
+  const norm = String(label || '').trim().toLowerCase();
+  if (!norm) return false;
+  return (
+    norm.includes('e-book') ||
+    norm.includes('ebook') ||
+    norm.includes('อิเล็กทรอนิกส์') ||
+    norm.includes('อีบุ๊ก') ||
+    norm.includes('อีบุ๊ค')
+  );
+}
+
+export function ensureEbookResourceTypeList(list: any[]): any[] {
+  const arr = Array.isArray(list) ? list : [];
+  const hasEbook = arr.some((item: any) =>
+    isEbookResourceTypeLabel(item?.description || item?.name, item?.id)
+  );
+  if (hasEbook) return arr;
+  return [...arr, { ...EBOOK_RESOURCE_TYPE_DEFAULT }];
+}
+
 export const DEFAULT_RESOURCE_TYPES = [
   { id: 'rt_1', name: 'วารสาร', imageFile: 'shim.gif', iconType: 'none', itemCount: 3, marcFields: ['008', '022', '040', '245', '260', '300', '310', '362', '500', '650', '856'] },
   { id: 'rt_2', name: 'หนังสือต่างประเทศ', imageFile: 'book.gif', iconType: 'book', itemCount: 0, marcFields: ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '650', '700'] },
@@ -509,7 +545,8 @@ export const DEFAULT_RESOURCE_TYPES = [
   { id: 'rt_5', name: 'หนังสือสำหรับเด็ก', imageFile: '16.png', iconType: 'color', iconColor: '#ff9800', itemCount: 693, marcFields: ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '520', '650'] },
   { id: 'rt_6', name: 'หนังสืออ้างอิง', imageFile: '15.png', iconType: 'color', iconColor: '#b71c1c', itemCount: 11, marcFields: ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '504', '650', '700'] },
   { id: 'rt_7', name: 'หนังสือเยาวชน', imageFile: '14.png', iconType: 'color', iconColor: '#1b5e20', itemCount: 923, marcFields: ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '520', '650', '700'] },
-  { id: 'rt_8', name: 'แบบเรียน คู่มือติวสอบ', imageFile: '17.png', iconType: 'color', iconColor: '#1565c0', itemCount: 18, marcFields: ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '650', '700'] }
+  { id: 'rt_8', name: 'แบบเรียน คู่มือติวสอบ', imageFile: '17.png', iconType: 'color', iconColor: '#1565c0', itemCount: 18, marcFields: ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '650', '700'] },
+  { ...EBOOK_RESOURCE_TYPE_DEFAULT }
 ];
 
 export const STORAGE_LOCATION_RENAME_MAP: Record<string, string> = {
@@ -618,7 +655,8 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   libraryBooks,
   onSettingsChange,
   onNavigateToCatalogBib,
-  adminAuthToken
+  adminAuthToken,
+  ebookPublicIndex = {}
 }) => {
   const [drilldownBooksModal, setDrilldownBooksModal] = useState<{
     title: string;
@@ -768,7 +806,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0 && parsed[0].imageFile !== undefined) {
-          return parsed;
+          return ensureEbookResourceTypeList(parsed);
         }
       }
       return DEFAULT_RESOURCE_TYPES;
@@ -903,14 +941,17 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   // Dynamic books catalog loaded from props or /api/books?limit=3000
   const [systemBooks, setSystemBooks] = useState<any[]>(() => (Array.isArray(libraryBooks) && libraryBooks.length > 0 ? libraryBooks : []));
 
-  // Sync with libraryBooks or fetch all system books
+  // Sync with libraryBooks or fetch all system books (do not stop early on a partial page)
   useEffect(() => {
-    if (Array.isArray(libraryBooks) && libraryBooks.length > 50) {
+    const minFullCatalogCount = totalBooksCount > 0 ? Math.floor(totalBooksCount * 0.85) : 100;
+    if (Array.isArray(libraryBooks) && libraryBooks.length > 0) {
       setSystemBooks(libraryBooks);
-      return;
+      if (libraryBooks.length >= minFullCatalogCount) {
+        return;
+      }
     }
     let isMounted = true;
-    fetch('/api/books?limit=3000')
+    fetch('/api/books?limit=5000')
       .then(res => res.json())
       .then(data => {
         if (isMounted && data && Array.isArray(data.books) && data.books.length > 0) {
@@ -921,7 +962,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         console.warn('SystemAdminPanel fetch books note:', err);
       });
     return () => { isMounted = false; };
-  }, [libraryBooks]);
+  }, [libraryBooks, totalBooksCount]);
 
   // Read any MARC 21 records from localStorage to include in dynamic count
   const [marcRecords] = useState<any[]>(() => {
@@ -933,11 +974,29 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     }
   });
 
+  const bookHasAttachedEbook = (b: any): boolean => {
+    if (!b) return false;
+    if (b.has_ebook === true) return true;
+    if (String(b.ebook_file_name || '').trim() !== '') return true;
+    const directId = String(b.id || '').trim();
+    if (directId && ebookPublicIndex[directId]?.has_ebook) return true;
+    if (Array.isArray(b.copies_list)) {
+      for (const copy of b.copies_list) {
+        const cid = String(copy?.id || '').trim();
+        if (cid && ebookPublicIndex[cid]?.has_ebook) return true;
+        if (copy?.has_ebook === true || String(copy?.ebook_file_name || '').trim() !== '') return true;
+      }
+    }
+    return false;
+  };
+
   // Return matching live books for a resource type
+  // Note: Books with an attached E-book belong to BOTH their primary resource type AND "หนังสืออิเล็กทรอนิกส์ (E-book)" simultaneously.
   const getMatchingBooksForResourceType = (rt: any): any[] => {
     if (!systemBooks || systemBooks.length === 0) return [];
     const rtName = String(rt.description || rt.name || '').trim();
     const rtId = String(rt.id || '');
+    const isTargetEbookType = isEbookResourceTypeLabel(rtName, rtId);
     const matched: any[] = [];
 
     for (const b of systemBooks) {
@@ -947,6 +1006,14 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       const rawResType = String(b.resource_type || '').trim();
       const resType = rawResType ? normalizeResourceType(rawResType) : '';
       const lang = String(b.language || '').toLowerCase();
+
+      // 0. Dual E-book classification: every book with an attached E-book automatically appears in "หนังสืออิเล็กทรอนิกส์ (E-book)"
+      if (isTargetEbookType) {
+        if (bookHasAttachedEbook(b) || isEbookResourceTypeLabel(resType) || isEbookResourceTypeLabel(rawResType)) {
+          matched.push(b);
+        }
+        continue;
+      }
 
       // 1. Direct match on normalized resource_type
       if (resType) {
@@ -1215,8 +1282,9 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
           try { localStorage.setItem('iab_sys_storage_locations', JSON.stringify(dmTables.storageLocations)); } catch {}
         }
         if (dmTables.resourceTypes && dmTables.resourceTypes.length > 0) {
-          setResourceTypes(dmTables.resourceTypes);
-          try { localStorage.setItem('iab_sys_resource_types', JSON.stringify(dmTables.resourceTypes)); } catch {}
+          const withEbook = ensureEbookResourceTypeList(dmTables.resourceTypes);
+          setResourceTypes(withEbook);
+          try { localStorage.setItem('iab_sys_resource_types', JSON.stringify(withEbook)); } catch {}
         }
         if (dmTables.userGroups && dmTables.userGroups.length > 0) {
           setUserGroups(dmTables.userGroups);
@@ -1755,8 +1823,9 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         try { localStorage.setItem('iab_sys_branches', JSON.stringify(dmTables.branches)); } catch {}
       }
       if (dmTables.resourceTypes && dmTables.resourceTypes.length > 0) {
-        setResourceTypes(dmTables.resourceTypes);
-        try { localStorage.setItem('iab_sys_resource_types', JSON.stringify(dmTables.resourceTypes)); } catch {}
+        const withEbook = ensureEbookResourceTypeList(dmTables.resourceTypes);
+        setResourceTypes(withEbook);
+        try { localStorage.setItem('iab_sys_resource_types', JSON.stringify(withEbook)); } catch {}
       }
       const res = await reconcileBooksWithMasterTables({
         storageLocations: dmTables.storageLocations || storageLocations,
@@ -4176,9 +4245,14 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                             getMatchingBooksForResourceType(rt)
                           )
                         }
-                        className="text-left font-bold text-slate-900 dark:text-slate-100 hover:text-amber-700 dark:hover:text-amber-300 hover:underline cursor-pointer transition"
+                        className="text-left font-bold text-slate-900 dark:text-slate-100 hover:text-amber-700 dark:hover:text-amber-300 hover:underline cursor-pointer transition inline-flex flex-wrap items-center gap-1.5"
                       >
-                        {rt.name}
+                        <span>{rt.name}</span>
+                        {isEbookResourceTypeLabel(rt.name, rt.id) && (
+                          <span className="px-1.5 py-0.5 rounded bg-teal-100 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 text-[10px] font-bold no-underline">
+                            จัดประเภทอัตโนมัติร่วมกับประเภทหลักเมื่อแนบ E-book
+                          </span>
+                        )}
                       </button>
                     </td>
                     <td className="py-3 px-4 text-center border-r border-slate-200 dark:border-slate-700/80">

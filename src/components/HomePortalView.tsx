@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bookmark,
   BookOpen,
   Calendar,
   CheckCircle2,
@@ -8,6 +9,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  MapPin,
   Monitor,
   Newspaper,
   Paperclip,
@@ -33,15 +35,28 @@ import {
 } from '../types/systemAdminPortal';
 import {
   BiblioStatusItem,
-  isAvailableBiblioStatus,
-  resolveBiblioStatusDescription
 } from '../utils/systemAdminSqlGenerator';
 import {
   THAILAND_TIMEZONE,
   formatThailandClock,
   useThailandClock
 } from '../utils/thailandTime';
-import { formatFullCallNumber } from '../utils/callNumber';
+import { OpacHomeShowcase } from './OpacHomeShowcase';
+import { OpacSearchPortalView } from './OpacSearchPortalView';
+import {
+  AdvancedSearchCondition,
+} from './OpacSearchModals';
+import {
+  DEFAULT_RESOURCE_TYPES,
+  EBOOK_RESOURCE_TYPE_NAME,
+  ensureEbookResourceTypeList,
+  isEbookResourceTypeLabel,
+} from './SystemAdminPanel';
+import { groupOpacBooksByTitleAndIsbn } from '../utils/opacCatalogGrouping';
+import {
+  OPAC_MY_LIST_EVENT,
+  readOpacMyList,
+} from '../utils/opacMyList';
 
 export interface AttendanceLogEntry {
   id: string;
@@ -90,6 +105,52 @@ interface HomePortalViewProps {
   uiLang: 'th' | 'en';
   onOpenBookDetail: (book: any) => void;
   publicOpacMode?: boolean;
+  resourceTypes?: any[];
+  ebookPublicIndex?: Record<
+    string,
+    {
+      has_ebook?: boolean;
+      loan_days?: number;
+      active_borrowers_count?: number;
+      max_concurrent_borrowers?: number;
+      file_name?: string;
+      mime_type?: string;
+      file_size?: number;
+    }
+  >;
+  memberEbookLoans?: Array<{
+    id: string;
+    book_id: string;
+    due_date: string;
+    borrowed_at: string;
+    returned_at?: string | null;
+    status: string;
+    read_count: number;
+    renewal_count?: number;
+  }>;
+  ebookActionLoadingBookId?: string | null;
+  onBorrowEbook?: (ebookBookId: string, bookTitle: string) => Promise<boolean> | Promise<void> | void;
+  onOpenEbookReader?: (item: {
+    bookId: string;
+    title: string;
+    author?: string;
+    dueDate?: string;
+  }) => void;
+  externalOpacSearch?: {
+    query: string;
+    scope?: 'all' | 'title' | 'author' | 'subject';
+    nonce: number;
+  } | null;
+  opacMemberSession?: {
+    token: string;
+    member: {
+      mbrid: number;
+      fullName: string;
+      barcode_nmbr?: string;
+    };
+  } | null;
+  onRequireMemberLogin?: () => void;
+  onReserveSuccess?: () => void;
 }
 
 const ATTENDANCE_LOCAL_KEY = 'iab_library_attendance_logs';
@@ -118,7 +179,17 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   resolvedAccent,
   uiLang,
   onOpenBookDetail,
-  publicOpacMode = false
+  publicOpacMode = false,
+  resourceTypes,
+  ebookPublicIndex = {},
+  memberEbookLoans = [],
+  ebookActionLoadingBookId = null,
+  onBorrowEbook,
+  onOpenEbookReader,
+  externalOpacSearch = null,
+  opacMemberSession = null,
+  onRequireMemberLogin,
+  onReserveSuccess
 }) => {
   const effectiveSubItemId =
     publicOpacMode && activeSubItemId !== 'home_overview' ? 'home_opac' : activeSubItemId;
@@ -569,8 +640,91 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     opacConfig.defaultSearchScope || 'all'
   );
   const [opacCategoryFilter, setOpacCategoryFilter] = useState('');
-  const [opacSegment, setOpacSegment] = useState<'all' | 'available' | 'recommended' | 'new'>('all');
-  const [opacPage, setOpacPage] = useState(1);
+  const [opacResourceTypeFilter, setOpacResourceTypeFilter] = useState('');
+  const [opacSegment, setOpacSegment] = useState<'all' | 'available' | 'ebook' | 'recommended' | 'new'>('all');
+  const [opacAlphaFilter, setOpacAlphaFilter] = useState('');
+  const [opacSortAlpha, setOpacSortAlpha] = useState(false);
+  const [opacAdvancedConditions, setOpacAdvancedConditions] = useState<AdvancedSearchCondition[]>([]);
+  const [opacShowAlphaModal, setOpacShowAlphaModal] = useState(false);
+  const [opacShowAdvancedModal, setOpacShowAdvancedModal] = useState(false);
+
+  useEffect(() => {
+    if (!externalOpacSearch || !externalOpacSearch.query) return;
+    setOpacQuery(externalOpacSearch.query);
+    if (externalOpacSearch.scope) {
+      setOpacScope(externalOpacSearch.scope);
+    }
+    setOpacCategoryFilter('');
+    setOpacResourceTypeFilter('');
+    setOpacSegment('all');
+    setOpacAlphaFilter('');
+    setOpacAdvancedConditions([]);
+  }, [externalOpacSearch?.nonce]);
+
+  const effectiveResourceTypes = useMemo(() => {
+    const base = Array.isArray(resourceTypes) && resourceTypes.length > 0 ? resourceTypes : DEFAULT_RESOURCE_TYPES;
+    return ensureEbookResourceTypeList(base);
+  }, [resourceTypes]);
+
+  const checkBookHasEbook = React.useCallback(
+    (b: any): boolean => {
+      if (!b) return false;
+      if (b.has_ebook === true) return true;
+      const directId = String(b.id || '').trim();
+      if (directId && ebookPublicIndex[directId]?.has_ebook) return true;
+      if (Array.isArray(b.copies_list)) {
+        for (const copy of b.copies_list) {
+          const cid = String(copy?.id || '').trim();
+          if (cid && ebookPublicIndex[cid]?.has_ebook) return true;
+        }
+      }
+      return false;
+    },
+    [ebookPublicIndex]
+  );
+
+  // Enrich every book with dual resource type metadata so books with attached E-books
+  // belong to BOTH their primary resource type AND "หนังสืออิเล็กทรอนิกส์ (E-book)" simultaneously.
+  const enrichedBooks = useMemo(() => {
+    return books.map((b) => {
+      const hasEbook = checkBookHasEbook(b);
+      const primaryRt = String(b.resource_type || '').trim();
+      const rtList: string[] = [];
+      if (primaryRt) rtList.push(primaryRt);
+      if (hasEbook && !rtList.some((x) => isEbookResourceTypeLabel(x))) {
+        rtList.push(EBOOK_RESOURCE_TYPE_NAME);
+      }
+      return {
+        ...b,
+        has_ebook: hasEbook,
+        resource_types: rtList,
+      };
+    });
+  }, [books, checkBookHasEbook]);
+
+  // Group identical Title + ISBN/ISSN copies into 1 catalog entry with copies_list populated
+  const groupedCatalogBooks = useMemo(
+    () => groupOpacBooksByTitleAndIsbn(enrichedBooks, biblioStatuses),
+    [enrichedBooks, biblioStatuses]
+  );
+
+  const [savedMyListKeys, setSavedMyListKeys] = useState<Set<string>>(
+    () => new Set(readOpacMyList().map((e) => e.key))
+  );
+
+  useEffect(() => {
+    const syncList = () => setSavedMyListKeys(new Set(readOpacMyList().map((e) => e.key)));
+    window.addEventListener(OPAC_MY_LIST_EVENT, syncList);
+    return () => window.removeEventListener(OPAC_MY_LIST_EVENT, syncList);
+  }, []);
+
+  const ebookTotalCount = useMemo(
+    () =>
+      groupedCatalogBooks.filter(
+        (b) => b.has_ebook || isEbookResourceTypeLabel(b.resource_type)
+      ).length,
+    [groupedCatalogBooks]
+  );
 
   useEffect(() => {
     setOpacScope(opacConfig.defaultSearchScope || 'all');
@@ -611,77 +765,15 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
 
   const recommendedBooks = useMemo(() => {
     const recSet = new Set(recommendedIds);
-    const flagged = books.filter(b => b.is_recommended || recSet.has(String(b.id)));
-    return (flagged.length > 0 ? flagged : books.slice(0, 8)).slice(0, 10);
-  }, [books, recommendedIds]);
+    const flagged = groupedCatalogBooks.filter(b => b.is_recommended || recSet.has(String(b.id)));
+    return (flagged.length > 0 ? flagged : groupedCatalogBooks.slice(0, 8)).slice(0, 10);
+  }, [groupedCatalogBooks, recommendedIds]);
 
   const newArrivalBooks = useMemo(() => {
-    return [...books]
+    return [...groupedCatalogBooks]
       .sort((a, b) => String(b.created_at || b.date_added || '').localeCompare(String(a.created_at || a.date_added || '')))
       .slice(0, 10);
-  }, [books]);
-
-  const filteredOpacBooks = useMemo(() => {
-    const q = opacQuery.trim().toLowerCase();
-    let list = books;
-
-    if (opacSegment === 'available') {
-      list = list.filter(b => isAvailableBiblioStatus(resolveBiblioStatusDescription(b.status, biblioStatuses), biblioStatuses));
-    } else if (opacSegment === 'recommended') {
-      const recSet = new Set(recommendedIds);
-      const flagged = list.filter(b => b.is_recommended || recSet.has(String(b.id)));
-      list = flagged.length > 0 ? flagged : list;
-    } else if (opacSegment === 'new') {
-      list = [...list].sort((a, b) =>
-        String(b.created_at || b.date_added || '').localeCompare(String(a.created_at || a.date_added || ''))
-      );
-    }
-
-    if (opacCategoryFilter) {
-      list = list.filter(b =>
-        String(b.storage_location || b.category || '').toLowerCase().includes(opacCategoryFilter.toLowerCase())
-      );
-    }
-
-    if (q) {
-      list = list.filter(b => {
-        if (opacScope === 'title') return String(b.title || '').toLowerCase().includes(q) || String(b.subtitle || '').toLowerCase().includes(q);
-        if (opacScope === 'author') return String(b.author || '').toLowerCase().includes(q) || String(b.co_authors || '').toLowerCase().includes(q);
-        if (opacScope === 'subject') return String(b.subject || '').toLowerCase().includes(q);
-        if (opacScope === 'isbn') return String(b.isbn || '').toLowerCase().includes(q);
-        if (opacScope === 'call_number') {
-          const fullCall = formatFullCallNumber(b).toLowerCase();
-          return (
-            String(b.call_number || '').toLowerCase().includes(q) ||
-            fullCall.includes(q) ||
-            String(b.ddc || '').toLowerCase().includes(q)
-          );
-        }
-        return (
-          String(b.title || '').toLowerCase().includes(q) ||
-          String(b.author || '').toLowerCase().includes(q) ||
-          String(b.subject || '').toLowerCase().includes(q) ||
-          String(b.isbn || '').toLowerCase().includes(q) ||
-          String(b.call_number || '').toLowerCase().includes(q) ||
-          formatFullCallNumber(b).toLowerCase().includes(q) ||
-          String(b.accession_no || '').toLowerCase().includes(q) ||
-          String(b.barcode || '').toLowerCase().includes(q)
-        );
-      });
-    }
-    return list;
-  }, [books, opacQuery, opacScope, opacCategoryFilter, opacSegment, biblioStatuses, recommendedIds]);
-
-  const opacPageSize = opacConfig.resultsPerPage || 20;
-  const opacTotalPages = Math.max(1, Math.ceil(filteredOpacBooks.length / opacPageSize));
-  const opacPaginated = useMemo(() => {
-    const start = (opacPage - 1) * opacPageSize;
-    return filteredOpacBooks.slice(start, start + opacPageSize);
-  }, [filteredOpacBooks, opacPage, opacPageSize]);
-
-  useEffect(() => {
-    setOpacPage(1);
-  }, [opacQuery, opacScope, opacCategoryFilter, opacSegment]);
+  }, [groupedCatalogBooks]);
 
   const resolvedLogo =
     bannerLogoUrl?.trim() ||
@@ -1232,529 +1324,93 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   // -------------------------------------------------------------------------
   if (effectiveSubItemId === 'home_opac') {
     return (
-      <div className="space-y-6">
-        {/* OPAC Search Hero Card */}
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-6 space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100">
-                {opacConfig.opacTitle || 'ระบบสืบค้นทรัพยากรสารสนเทศออนไลน์ (OPAC)'}
-              </h2>
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                {opacConfig.opacSubtitle}
-              </p>
-            </div>
-            {!publicOpacMode && opacConfig.opacUrl && (
-              <a
-                href={opacConfig.opacUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 shrink-0"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>เปิดลิงก์ OPAC ภายนอก</span>
-              </a>
-            )}
-          </div>
-
-          {/* Interactive Search Form */}
-          <form
-            onSubmit={e => {
-              e.preventDefault();
-              recordSearchKeyword(opacQuery);
-            }}
-            className="grid grid-cols-1 md:grid-cols-12 gap-3"
-          >
-            <div className="md:col-span-3">
-              <select
-                value={opacScope}
-                onChange={e => setOpacScope(e.target.value as any)}
-                className="w-full px-3.5 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-sm font-semibold text-slate-700 dark:text-slate-200"
-              >
-                <option value="all">ทุกเขตข้อมูล (All Fields)</option>
-                <option value="title">ชื่อเรื่อง (Title)</option>
-                <option value="author">ผู้แต่ง (Author)</option>
-                <option value="subject">หัวเรื่อง (Subject)</option>
-                <option value="isbn">รหัส ISBN</option>
-                <option value="call_number">เลขเรียกหนังสือ (Call No.)</option>
-              </select>
-            </div>
-
-            <div className="md:col-span-5 relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={opacQuery}
-                onChange={e => setOpacQuery(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') recordSearchKeyword(opacQuery);
-                }}
-                placeholder="พิมพ์คำค้นหา ชื่อหนังสือ ผู้แต่ง หัวเรื่อง ISBN หรือเลขทะเบียน..."
-                className="w-full pl-10 pr-4 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white dark:focus:bg-slate-900"
-              />
-            </div>
-
-            <div className="md:col-span-2">
-              <select
-                value={opacCategoryFilter}
-                onChange={e => setOpacCategoryFilter(e.target.value)}
-                className="w-full px-3 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-sm text-slate-700 dark:text-slate-200 truncate"
-              >
-                <option value="">ทุกหมวดหมู่ ({categories.length})</option>
-                {categories.map(c => (
-                  <option key={c.id} value={c.name}>{c.name}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="md:col-span-2">
-              <button
-                type="submit"
-                className="w-full h-full py-3 px-4 text-white font-bold text-sm rounded-xl transition cursor-pointer flex items-center justify-center gap-2"
-                style={{ backgroundColor: resolvedAccent }}
-              >
-                <Search className="w-4 h-4" />
-                <span>สืบค้น</span>
-              </button>
-            </div>
-          </form>
-
-          {/* Segmented Filters */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
-              <button
-                type="button"
-                onClick={() => setOpacSegment('all')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
-                  opacSegment === 'all' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
-              >
-                ทรัพยากรทั้งหมด
-              </button>
-              <button
-                type="button"
-                onClick={() => setOpacSegment('available')}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
-                  opacSegment === 'available' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
-              >
-                พร้อมให้บริการบนชั้น
-              </button>
-              {opacConfig.showRecommendedBooks && (
-                <button
-                  type="button"
-                  onClick={() => setOpacSegment('recommended')}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
-                    opacSegment === 'recommended' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  หนังสือแนะนำ
-                </button>
-              )}
-              {opacConfig.showNewArrivals && (
-                <button
-                  type="button"
-                  onClick={() => setOpacSegment('new')}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
-                    opacSegment === 'new' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                  }`}
-                >
-                  ทรัพยากรมาใหม่
-                </button>
-              )}
-            </div>
-
-            <div className="text-xs text-slate-600 dark:text-slate-300 font-medium tabular-nums">
-              พบทรัพยากร <span className="font-bold text-slate-900 dark:text-slate-100">{filteredOpacBooks.length.toLocaleString()}</span> รายการ
-            </div>
-          </div>
-        </div>
-
-        {/* OPAC Results Grid */}
-        {opacPaginated.length === 0 ? (
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-12 text-center space-y-3">
-            <Search className="w-10 h-10 text-slate-300 mx-auto" />
-            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">ไม่พบทรัพยากรที่ตรงกับคำค้นหา</h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">ลองเปลี่ยนขอบเขตการค้นหาหรือล้างตัวกรองเพื่อดูรายการทั้งหมด</p>
-            <button
-              type="button"
-              onClick={() => {
-                setOpacQuery('');
-                setOpacCategoryFilter('');
-                setOpacSegment('all');
-              }}
-              className="px-4 py-2 text-xs font-bold text-white rounded-xl cursor-pointer"
-              style={{ backgroundColor: resolvedAccent }}
-            >
-              แสดงรายการทั้งหมด
-            </button>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {opacPaginated.map(book => {
-              const statusDesc = resolveBiblioStatusDescription(book.status, biblioStatuses);
-              const isAvail = isAvailableBiblioStatus(statusDesc, biblioStatuses);
-              const hasCover = book.cover_image && String(book.cover_image).trim() !== '' && book.cover_image !== '-';
-
-              return (
-                <div
-                  key={book.id}
-                  onClick={() => handleInspectBook(book)}
-                  className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-4 flex gap-4 hover:border-amber-400 hover:shadow-md transition cursor-pointer"
-                >
-                  {opacConfig.showBookCovers && (
-                    <div className="w-24 h-32 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700/80 shrink-0 flex items-center justify-center">
-                      {hasCover ? (
-                        <img
-                          src={book.cover_image}
-                          alt={book.title}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full bg-gradient-to-br from-slate-700 to-slate-900 text-white p-2 flex flex-col justify-between">
-                          <span className="text-[10px] font-mono text-amber-300">{formatFullCallNumber(book) || book.call_number || '000'}</span>
-                          <span className="text-[11px] font-bold line-clamp-3 leading-tight">{book.title}</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div className="flex-1 min-w-0 flex flex-col justify-between space-y-2">
-                    <div className="space-y-1">
-                      <h4 className="font-bold text-slate-900 dark:text-slate-100 text-sm sm:text-base line-clamp-2 leading-snug">
-                        {book.title}
-                      </h4>
-                      <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
-                        ผู้แต่ง: {book.author || '-'}
-                      </p>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
-                        <span>เลขเรียก: {formatFullCallNumber(book) || book.call_number || '-'}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>ทะเบียน: {book.accession_no || book.barcode || '-'}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{book.storage_location || book.category || '-'}</span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-                      {opacConfig.showAvailabilityBadge ? (
-                        <span className={`font-semibold ${isAvail ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-400'}`}>
-                          {statusDesc}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">คลิกดูรายละเอียด</span>
-                      )}
-                      <span className="font-bold" style={{ color: resolvedAccent }}>
-                        รายละเอียด & จอง →
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* OPAC Pagination */}
-        {opacTotalPages > 1 && (
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-4 flex items-center justify-between text-xs">
-            <span className="text-slate-500 dark:text-slate-400 tabular-nums">
-              หน้า {opacPage} / {opacTotalPages} ({filteredOpacBooks.length.toLocaleString()} รายการ)
-            </span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={opacPage <= 1}
-                onClick={() => setOpacPage(p => Math.max(1, p - 1))}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/70 font-semibold disabled:opacity-40 cursor-pointer"
-              >
-                ก่อนหน้า
-              </button>
-              <button
-                type="button"
-                disabled={opacPage >= opacTotalPages}
-                onClick={() => setOpacPage(p => Math.min(opacTotalPages, p + 1))}
-                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/70 font-semibold disabled:opacity-40 cursor-pointer"
-              >
-                ถัดไป
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      <OpacSearchPortalView
+        groupedCatalogBooks={groupedCatalogBooks}
+        categories={categories}
+        biblioStatuses={biblioStatuses}
+        opacConfig={opacConfig}
+        effectiveResourceTypes={effectiveResourceTypes}
+        ebookTotalCount={ebookTotalCount}
+        recommendedIds={recommendedIds}
+        resolvedAccent={resolvedAccent}
+        uiLang={uiLang}
+        publicOpacMode={publicOpacMode}
+        savedMyListKeys={savedMyListKeys}
+        opacQuery={opacQuery}
+        setOpacQuery={setOpacQuery}
+        opacScope={opacScope}
+        setOpacScope={setOpacScope}
+        opacCategoryFilter={opacCategoryFilter}
+        setOpacCategoryFilter={setOpacCategoryFilter}
+        opacResourceTypeFilter={opacResourceTypeFilter}
+        setOpacResourceTypeFilter={setOpacResourceTypeFilter}
+        opacSegment={opacSegment}
+        setOpacSegment={setOpacSegment}
+        opacAlphaFilter={opacAlphaFilter}
+        setOpacAlphaFilter={setOpacAlphaFilter}
+        opacSortAlpha={opacSortAlpha}
+        setOpacSortAlpha={setOpacSortAlpha}
+        opacAdvancedConditions={opacAdvancedConditions}
+        setOpacAdvancedConditions={setOpacAdvancedConditions}
+        opacShowAlphaModal={opacShowAlphaModal}
+        setOpacShowAlphaModal={setOpacShowAlphaModal}
+        opacShowAdvancedModal={opacShowAdvancedModal}
+        setOpacShowAdvancedModal={setOpacShowAdvancedModal}
+        recordSearchKeyword={recordSearchKeyword}
+        onInspectBook={handleInspectBook}
+        opacMemberSession={opacMemberSession}
+        onRequireMemberLogin={onRequireMemberLogin}
+        onReserveSuccess={onReserveSuccess}
+        ebookPublicIndex={ebookPublicIndex}
+        memberEbookLoans={memberEbookLoans}
+        ebookActionLoadingBookId={ebookActionLoadingBookId}
+        onBorrowEbook={onBorrowEbook}
+        onOpenEbookReader={onOpenEbookReader}
+      />
     );
   }
 
   // -------------------------------------------------------------------------
-  // VIEW 1: หน้าแรก (home_overview)
+  // VIEW 1: หน้าหลัก (home_overview)
   // -------------------------------------------------------------------------
-  const availableBooksCount = books.filter(b =>
-    isAvailableBiblioStatus(resolveBiblioStatusDescription(b.status, biblioStatuses), biblioStatuses)
-  ).length;
-  const activePcCount = activePcSessionsMap.size;
-
   return (
-    <div className="space-y-6">
-      {/* Welcome & Quick OPAC Search Hero */}
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-6 sm:p-8 space-y-5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="space-y-2 max-w-2xl">
-            <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-100 leading-tight">
-              {isEn
-                ? `Welcome to ${librarySettings.libraryNameTh || 'IAB IQRA Library'}`
-                : `ยินดีต้อนรับสู่${librarySettings.libraryNameTh || 'ห้องสมุด IAB IQRA LIBRARY'}`}
-            </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              {opacConfig.opacWelcomeBanner ||
-                'สืบค้นหนังสือออนไลน์ ตรวจสอบสถานะบนชั้น ติดตามข่าวสารกิจกรรม และลงชื่อเข้าใช้บริการห้องสมุดได้ในหน้าเดียว'}
-            </p>
-          </div>
-
-          {/* Quick Service Shortcuts */}
-          <div className={`grid grid-cols-1 ${publicOpacMode ? '' : 'sm:grid-cols-3'} gap-2.5 shrink-0`}>
-            <button
-              type="button"
-              onClick={() => onSelectSubItemId('home_opac')}
-              className="px-4 py-3 rounded-xl text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow-xs hover:opacity-90"
-              style={{ backgroundColor: resolvedAccent }}
-            >
-              <Search className="w-4 h-4 shrink-0" />
-              <span>สืบค้นทรัพยากร (OPAC)</span>
-            </button>
-            {!publicOpacMode && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onSelectSubItemId('home_attendance')}
-                  className="px-4 py-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow-xs"
-                >
-                  <UserCheck className="w-4 h-4 shrink-0" />
-                  <span>บันทึกเข้าใช้ห้องสมุด</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectSubItemId('home_computer')}
-                  className="px-4 py-3 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow-xs"
-                >
-                  <Monitor className="w-4 h-4 shrink-0" />
-                  <span>ลงชื่อใช้คอมพิวเตอร์</span>
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Quick Search Bar linking to OPAC */}
-        <form
-          onSubmit={e => {
-            e.preventDefault();
-            recordSearchKeyword(opacQuery);
-            onSelectSubItemId('home_opac');
-          }}
-          className="flex flex-col sm:flex-row gap-2.5 pt-2"
-        >
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={opacQuery}
-              onChange={e => setOpacQuery(e.target.value)}
-              placeholder="ค้นหาหนังสือด่วนในระบบ OPAC (ชื่อเรื่อง, ผู้แต่ง, ISBN, เลขเรียกหนังสือ)..."
-              className="w-full pl-10 pr-4 py-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white dark:focus:bg-slate-900"
-            />
-          </div>
-          <button
-            type="submit"
-            className="px-6 py-3 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white font-bold text-sm transition cursor-pointer shrink-0"
-          >
-            ค้นหาใน OPAC
-          </button>
-        </form>
-      </div>
-
-      {/* 4 Key Live Library Stats */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">ทรัพยากรสารสนเทศทั้งหมด</div>
-          <div className="text-2xl font-extrabold text-slate-900 dark:text-slate-100 tabular-nums mt-1">
-            {books.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">รายการ</span>
-          </div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">พร้อมให้บริการบนชั้น</div>
-          <div className="text-2xl font-extrabold text-emerald-700 dark:text-emerald-300 tabular-nums mt-1">
-            {availableBooksCount.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">รายการ</span>
-          </div>
-        </div>
-        {publicOpacMode ? (
-          <>
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">หมวดหมู่ทรัพยากร</div>
-              <div className="text-2xl font-extrabold text-teal-700 dark:text-teal-300 tabular-nums mt-1">
-                {categories.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">หมวดหมู่</span>
-              </div>
-            </div>
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">ข่าวสารประชาสัมพันธ์</div>
-              <div className="text-2xl font-extrabold text-indigo-700 dark:text-indigo-300 tabular-nums mt-1">
-                {publishedArticles.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">เรื่อง</span>
-              </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">ผู้เข้าใช้ห้องสมุดวันนี้</div>
-              <div className="text-2xl font-extrabold text-teal-700 dark:text-teal-300 tabular-nums mt-1">
-                {todayAttendanceLogs.length.toLocaleString()} <span className="text-xs font-medium text-slate-500 dark:text-slate-400">ครั้ง</span>
-              </div>
-            </div>
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5">
-              <div className="text-xs font-medium text-slate-500 dark:text-slate-400">เครื่องคอมพิวเตอร์ว่าง</div>
-              <div className="text-2xl font-extrabold text-indigo-700 dark:text-indigo-300 tabular-nums mt-1">
-                {(PC_STATIONS.length - activePcCount).toLocaleString()}{' '}
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">/ {PC_STATIONS.length} เครื่อง</span>
-              </div>
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* News & Announcements + Library Hours */}
-      {opacConfig.showNewsSection && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className="lg:col-span-8 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
-                <Newspaper className="w-5 h-5" style={{ color: resolvedAccent }} />
-                <span>ข่าวสาร บทความ และประชาสัมพันธ์ห้องสมุด</span>
-              </div>
-              <span className="text-xs text-slate-500 dark:text-slate-400">{publishedArticles.length} เรื่องที่เผยแพร่</span>
-            </div>
-
-            {publishedArticles.length === 0 ? (
-              <div className="py-8 text-center text-sm text-slate-400">
-                ยังไม่มีข่าวสารหรือประกาศที่เผยแพร่ในขณะนี้
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {publishedArticles.slice(0, 6).map(art => (
-                  <article
-                    key={art.id}
-                    onClick={() => handleOpenArticle(art)}
-                    className="py-3.5 first:pt-1 last:pb-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/70 rounded-xl px-2 -mx-2 transition cursor-pointer"
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                        {art.isPinned && <Pin className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />}
-                        <span className="font-semibold text-slate-700 dark:text-slate-200">{art.category}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">{art.publishedAt}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">อ่าน {(art.views || 0).toLocaleString()} ครั้ง</span>
-                      </div>
-                      <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
-                        {art.title}
-                      </h3>
-                      <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">{art.summary}</p>
-                    </div>
-                    <span className="text-xs font-bold shrink-0" style={{ color: resolvedAccent }}>
-                      อ่านต่อ →
-                    </span>
-                  </article>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Right Info Card: Operating Hours & Contact */}
-          <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5 space-y-4">
-            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
-              <Clock className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-              <span>เวลาทำการและข้อมูลติดต่อ</span>
-            </h3>
-            <div className="space-y-3 text-xs sm:text-sm text-slate-600 dark:text-slate-300">
-              <div>
-                <div className="text-xs font-semibold text-slate-400">วันจันทร์ – ศุกร์</div>
-                <div className="font-semibold text-slate-900 dark:text-slate-100">
-                  {librarySettings.openTimeWeekday || '08:00 - 17:00 น.'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs font-semibold text-slate-400">วันเสาร์ / สุดสัปดาห์</div>
-                <div className="font-semibold text-slate-900 dark:text-slate-100">
-                  {librarySettings.openTimeWeekend || 'เสาร์ 09:00 - 15:00 น.'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs font-semibold text-slate-400">ติดต่องานบริการ</div>
-                <div className="font-medium text-slate-800 dark:text-slate-100">
-                  {librarySettings.phone || '02-529-1919'} · {librarySettings.email || 'library@iabs.ac.th'}
-                </div>
-              </div>
-              {opacConfig.opacFooterNote && (
-                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                  {opacConfig.opacFooterNote}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Recommended & New Arrival Books Showcase */}
-      {opacConfig.showRecommendedBooks && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
-              <Sparkles className="w-4 h-4" style={{ color: resolvedAccent }} />
-              <span>หนังสือแนะนำและทรัพยากรมาใหม่</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => onSelectSubItemId('home_opac')}
-              className="text-xs font-bold hover:underline cursor-pointer"
-              style={{ color: resolvedAccent }}
-            >
-              ดูทั้งหมดใน OPAC →
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-4">
-            {(recommendedBooks.length > 0 ? recommendedBooks : newArrivalBooks).slice(0, 5).map(book => {
-              const hasCover = book.cover_image && String(book.cover_image).trim() !== '' && book.cover_image !== '-';
-              return (
-                <div
-                  key={book.id}
-                  onClick={() => handleInspectBook(book)}
-                  className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 overflow-hidden hover:border-amber-400 hover:shadow-md transition cursor-pointer flex flex-col"
-                >
-                  <div className="aspect-[3/4] bg-slate-100 dark:bg-slate-800 flex items-center justify-center overflow-hidden">
-                    {hasCover ? (
-                      <img
-                        src={book.cover_image}
-                        alt={book.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-gradient-to-br from-slate-800 to-slate-950 text-white p-3 flex flex-col justify-between">
-                        <span className="text-[10px] font-mono text-amber-300">{formatFullCallNumber(book) || book.call_number || '000'}</span>
-                        <span className="text-xs font-bold line-clamp-3">{book.title}</span>
-                      </div>
-                    )}
-                  </div>
-                  <div className="p-2.5 space-y-1">
-                    <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 line-clamp-1">{book.title}</h4>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">{book.author || '-'}</p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+    <div className="w-full">
+      <OpacHomeShowcase
+        books={enrichedBooks}
+        categories={categories}
+        recommendedIds={recommendedIds}
+        publishedArticles={publishedArticles}
+        opacConfig={opacConfig}
+        librarySettings={librarySettings}
+        resolvedAccent={resolvedAccent}
+        uiLang={uiLang}
+        publicOpacMode={publicOpacMode}
+        onInspectBook={handleInspectBook}
+        onOpenArticle={handleOpenArticle}
+        onSelectSubItemId={onSelectSubItemId}
+        onNavigateOpacSearch={(opts) => {
+          if (opts.query !== undefined) {
+            setOpacQuery(opts.query);
+            if (opts.query.trim()) recordSearchKeyword(opts.query);
+          } else {
+            setOpacQuery('');
+          }
+          setOpacScope(opts.scope || opacConfig.defaultSearchScope || 'all');
+          setOpacCategoryFilter(opts.category || '');
+          setOpacSegment(opts.segment || 'all');
+          setOpacAlphaFilter(opts.alphaChar || '');
+          setOpacSortAlpha(Boolean(opts.sortAlpha));
+          setOpacAdvancedConditions(opts.advancedConditions || []);
+          if (opts.advancedConditions) {
+            const firstTerm = opts.advancedConditions.find((c) => c.value.trim())?.value.trim();
+            if (firstTerm) recordSearchKeyword(firstTerm);
+          }
+          onSelectSubItemId('home_opac');
+          if (typeof window !== 'undefined') {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        }}
+      />
 
       {/* Article Reader Modal */}
       {readingArticle && (

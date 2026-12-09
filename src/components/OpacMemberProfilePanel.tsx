@@ -56,6 +56,7 @@ interface OpacMemberProfilePanelProps {
   onProfileUpdated: (updatedMember: OpacMemberProfile) => void;
   onClose: () => void;
   onUnauthorized?: () => void;
+  onTabChange?: (tab: StaffProfileTab) => void;
 }
 
 const PRE_NAME_OPTIONS = ['ไม่ระบุ', 'เด็กชาย', 'เด็กหญิง', 'นาย', 'นาง', 'นางสาว', 'อ.', 'ดร.'];
@@ -141,6 +142,7 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
   onProfileUpdated,
   onClose,
   onUnauthorized,
+  onTabChange,
 }) => {
   const isEn = uiLang === 'en';
   const [activeSubTab, setActiveSubTab] = useState<StaffProfileTab>(initialTab);
@@ -431,7 +433,10 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveSubTab(tab.id)}
+                onClick={() => {
+                  setActiveSubTab(tab.id);
+                  onTabChange?.(tab.id);
+                }}
                 className={`px-3 sm:px-4 py-3.5 text-xs sm:text-sm font-semibold border-b-2 transition whitespace-nowrap cursor-pointer shrink-0 ${
                   active
                     ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white'
