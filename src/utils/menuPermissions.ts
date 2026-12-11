@@ -240,7 +240,7 @@ export function getDefaultNavigationForMenuKey(menuKey: MenuPermissionKey): {
     case 'members':
       return { tab: 'circulation', subItemId: 'mbr_list' };
     case 'cataloging':
-      return { tab: 'admin', subItemId: 'adm_list' };
+      return { tab: 'admin', subItemId: 'adm_search' };
     case 'acquisition':
       return { tab: 'acquisition', subItemId: 'fin_budgets' };
     case 'system_admin':

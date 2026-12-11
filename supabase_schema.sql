@@ -1217,6 +1217,94 @@ CREATE TABLE IF NOT EXISTS recommended_books (
 );
 ALTER TABLE recommended_books DISABLE ROW LEVEL SECURITY;
 
+-- E6. ประวัติการแจ้งเตือนสมาชิก OPAC (รองรับข้อมูลระดับหลายหมื่น–แสนรายการ, mbrid = 0 คือประกาศถึงทุกคน)
+CREATE TABLE IF NOT EXISTS member_notifications (
+  id VARCHAR(120) PRIMARY KEY,
+  mbrid INTEGER NOT NULL DEFAULT 0,
+  type VARCHAR(48) NOT NULL DEFAULT 'info',
+  severity VARCHAR(24) NOT NULL DEFAULT 'info',
+  title VARCHAR(500) NOT NULL,
+  message TEXT NOT NULL,
+  book_id VARCHAR(80),
+  book_title VARCHAR(500),
+  is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  is_dismissed BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE member_notifications DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_member_notifications_mbrid_created ON member_notifications(mbrid, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_member_notifications_mbrid_active ON member_notifications(mbrid, is_dismissed, is_read, created_at DESC);
+
+-- E7. สถานะกระดิ่งแจ้งเตือนและการสมัคร Web Push รายสมาชิก
+CREATE TABLE IF NOT EXISTS member_notification_states (
+  mbrid INTEGER PRIMARY KEY,
+  cleared_before_iso TIMESTAMP WITH TIME ZONE,
+  read_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  dismissed_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  push_subscriptions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE member_notification_states DISABLE ROW LEVEL SECURITY;
+
+-- E8. ประวัติการแจ้งเตือนเจ้าหน้าที่หลังบ้าน
+CREATE TABLE IF NOT EXISTS admin_notifications (
+  id VARCHAR(120) PRIMARY KEY,
+  type VARCHAR(48) NOT NULL DEFAULT 'self_reserve',
+  holdid INTEGER,
+  bibid INTEGER,
+  copyid INTEGER,
+  mbrid INTEGER,
+  member_name VARCHAR(255),
+  member_barcode VARCHAR(64),
+  member_class VARCHAR(120),
+  book_id VARCHAR(80),
+  book_title VARCHAR(500),
+  book_barcode VARCHAR(64),
+  call_number VARCHAR(120),
+  storage_location VARCHAR(255),
+  library_branch VARCHAR(160),
+  book_status VARCHAR(64),
+  is_on_shelf BOOLEAN NOT NULL DEFAULT FALSE,
+  reserved_at VARCHAR(64),
+  expires_at VARCHAR(64),
+  is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  is_acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+  acknowledged_by VARCHAR(120),
+  acknowledged_at TIMESTAMP WITH TIME ZONE,
+  is_dismissed BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE admin_notifications DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_created ON admin_notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_holdid ON admin_notifications(holdid);
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_active ON admin_notifications(is_dismissed, is_acknowledged, created_at DESC);
+
+-- E9. สถานะการอ่านและล้างแจ้งเตือนแบบเรียลไทม์ของเจ้าหน้าที่
+CREATE TABLE IF NOT EXISTS admin_notification_states (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  read_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  acknowledged_hold_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  dismissed_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  dismissed_hold_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE admin_notification_states DISABLE ROW LEVEL SECURITY;
+
+-- E10. บันทึกประวัติการใช้งานและตรวจสอบย้อนหลังงานดูแลระบบ (System Admin Audit Logs)
+CREATE TABLE IF NOT EXISTS system_admin_audit_logs (
+  id VARCHAR(80) PRIMARY KEY,
+  time_label VARCHAR(64) NOT NULL,
+  actor VARCHAR(120) NOT NULL,
+  action TEXT NOT NULL,
+  module VARCHAR(120) NOT NULL DEFAULT 'งานดูแลระบบ',
+  status VARCHAR(48) NOT NULL DEFAULT 'สำเร็จ',
+  logged_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE system_admin_audit_logs DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_sys_audit_logs_logged_at ON system_admin_audit_logs(logged_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sys_audit_logs_module ON system_admin_audit_logs(module);
+CREATE INDEX IF NOT EXISTS idx_sys_audit_logs_actor ON system_admin_audit_logs(actor);
+
 -- =========================================================================
 -- 13. Private Storage Bucket และตารางเก็บหลักฐานใบเสร็จ/สลิป (Signed URL 60 วินาที)
 -- =========================================================================

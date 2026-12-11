@@ -15,8 +15,10 @@ import {
   Sliders
 } from 'lucide-react';
 import {
+  DEFAULT_NOTIFICATION_DISPLAY_DURATIONS,
   DEFAULT_NOTIFICATION_SETTINGS,
   DEFAULT_NOTIFICATION_TEMPLATES,
+  NOTIFICATION_DISPLAY_DURATION_ITEMS,
   NOTIFICATION_VARIABLES,
   NotificationChannelType,
   NotificationSettingsConfig,
@@ -50,6 +52,20 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
         return {
           ...DEFAULT_NOTIFICATION_SETTINGS,
           ...parsed,
+          defaultDisplayDurationDays:
+            Number.isFinite(Number(parsed.defaultDisplayDurationDays)) && Number(parsed.defaultDisplayDurationDays) >= 1
+              ? Math.min(365, Math.floor(Number(parsed.defaultDisplayDurationDays)))
+              : 14,
+          databaseRetentionDays:
+            Number.isFinite(Number(parsed.databaseRetentionDays)) && Number(parsed.databaseRetentionDays) >= 14
+              ? Math.min(365, Math.floor(Number(parsed.databaseRetentionDays)))
+              : 90,
+          displayDurationDaysByType: {
+            ...DEFAULT_NOTIFICATION_DISPLAY_DURATIONS,
+            ...(parsed.displayDurationDaysByType && typeof parsed.displayDurationDaysByType === 'object'
+              ? parsed.displayDurationDaysByType
+              : {})
+          },
           templates:
             Array.isArray(parsed.templates) && parsed.templates.length > 0
               ? parsed.templates
@@ -94,6 +110,18 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
         const merged: NotificationSettingsConfig = {
           ...DEFAULT_NOTIFICATION_SETTINGS,
           ...loaded,
+          defaultDisplayDurationDays:
+            typeof loaded.defaultDisplayDurationDays === 'number' && loaded.defaultDisplayDurationDays > 0
+              ? loaded.defaultDisplayDurationDays
+              : DEFAULT_NOTIFICATION_SETTINGS.defaultDisplayDurationDays,
+          databaseRetentionDays:
+            typeof loaded.databaseRetentionDays === 'number' && loaded.databaseRetentionDays >= 14
+              ? Math.min(365, Math.floor(loaded.databaseRetentionDays))
+              : 90,
+          displayDurationDaysByType: {
+            ...DEFAULT_NOTIFICATION_DISPLAY_DURATIONS,
+            ...(loaded.displayDurationDaysByType || {})
+          },
           templates:
             Array.isArray(loaded.templates) && loaded.templates.length > 0
               ? loaded.templates
@@ -241,21 +269,27 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
     );
     onNotify(
       ok
-        ? 'บันทึกการตั้งค่าช่องทางและต้นแบบข้อความแจ้งเตือนลงฐานข้อมูลเรียบร้อยแล้ว'
-        : 'บันทึกการตั้งค่าแจ้งเตือนเรียบร้อยแล้ว'
+        ? 'บันทึกการตั้งค่าช่องทางและต้นแบบข้อความแจ้งเตือนลงฐานข้อมูล Supabase เรียบร้อยแล้ว'
+        : 'บันทึกในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+      !ok
     );
   };
 
   const handleResetAll = async () => {
     setConfig(DEFAULT_NOTIFICATION_SETTINGS);
     setSelectedTemplateId(DEFAULT_NOTIFICATION_TEMPLATES[0].id);
-    await savePortalConfigToDb(
+    const ok = await savePortalConfigToDb(
       'notification_settings',
       'iab_sys_notification_settings',
       DEFAULT_NOTIFICATION_SETTINGS,
       'iab_notification_settings_updated'
     );
-    onNotify('คืนค่าการตั้งค่าและต้นแบบการแจ้งเตือนทั้งหมดเป็นค่าเริ่มต้นแล้ว');
+    onNotify(
+      ok
+        ? 'คืนค่าการตั้งค่าและต้นแบบการแจ้งเตือนทั้งหมดลงฐานข้อมูล Supabase เรียบร้อยแล้ว'
+        : 'คืนค่าเริ่มต้นในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+      !ok
+    );
   };
 
   const handleTestSend = async (channel: 'line' | 'email') => {
@@ -454,9 +488,55 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
 
   const activeTemplatesCount = config.templates.filter(t => t.enabled).length;
   const effectiveSection =
-    activeSubItemId === 'notif_channels' || activeSubItemId === 'notif_preview_test'
+    activeSubItemId === 'notif_duration' ||
+    activeSubItemId === 'notif_channels' ||
+    activeSubItemId === 'notif_chat' ||
+    activeSubItemId === 'notif_preview_test'
       ? activeSubItemId
       : 'notif_templates';
+
+  const getDurationForType = (typeKey: string): number => {
+    const raw = Number(
+      config.displayDurationDaysByType?.[typeKey] ?? config.defaultDisplayDurationDays ?? 14
+    );
+    if (!Number.isFinite(raw) || raw < 1) return 14;
+    return Math.min(365, Math.floor(raw));
+  };
+
+  const setDurationForType = (typeKey: string, rawVal: string) => {
+    const parsed = parseInt(rawVal, 10);
+    const clamped = Number.isFinite(parsed) ? Math.max(1, Math.min(365, parsed)) : 1;
+    setConfig(prev => ({
+      ...prev,
+      displayDurationDaysByType: {
+        ...DEFAULT_NOTIFICATION_DISPLAY_DURATIONS,
+        ...(prev.displayDurationDaysByType || {}),
+        [typeKey]: clamped
+      }
+    }));
+  };
+
+  const applyPresetDurationToAll = (days: number) => {
+    const clamped = Math.max(1, Math.min(365, Math.floor(days)));
+    const nextMap: Record<string, number> = {};
+    for (const item of NOTIFICATION_DISPLAY_DURATION_ITEMS) {
+      nextMap[item.typeKey] = clamped;
+    }
+    setConfig(prev => ({
+      ...prev,
+      defaultDisplayDurationDays: clamped,
+      displayDurationDaysByType: nextMap
+    }));
+    onNotify(`กำหนดระยะเวลาแสดงทุกประเภทเป็น ${clamped} วันแล้ว (กดบันทึกเพื่อยืนยันลงฐานข้อมูล)`);
+  };
+
+  const formatDurationHint = (days: number): string => {
+    if (days === 14) return '2 สัปดาห์ (ค่าเริ่มต้น)';
+    if (days === 7) return '1 สัปดาห์';
+    if (days === 30) return 'ประมาณ 1 เดือน';
+    if (days % 7 === 0) return `${days / 7} สัปดาห์`;
+    return `${days} วัน`;
+  };
 
   return (
     <div className="space-y-6">
@@ -464,20 +544,28 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-            {effectiveSection === 'notif_channels'
-              ? 'ตั้งค่าช่องทางส่งข้อความ LINE และอีเมล (Channels & SMTP)'
-              : effectiveSection === 'notif_preview_test'
-                ? 'ตัวอย่างข้อความแจ้งเตือนและทดสอบการส่ง (Live Preview & Test)'
-                : 'ต้นแบบข้อความแจ้งเตือนอัตโนมัติ (LINE & Email Templates)'}
+            {effectiveSection === 'notif_duration'
+              ? 'กำหนดระยะเวลาแสดงการแจ้งเตือน (Auto-Expire Duration)'
+              : effectiveSection === 'notif_channels'
+                ? 'ตั้งค่าช่องทางส่งข้อความ LINE และอีเมล (Channels & SMTP)'
+                : effectiveSection === 'notif_chat'
+                  ? 'ตั้งค่าระบบแชตส่วนตัวและการแจ้งเตือนข้อความ (Private Chat)'
+                  : effectiveSection === 'notif_preview_test'
+                    ? 'ตัวอย่างข้อความแจ้งเตือนและทดสอบการส่ง (Live Preview & Test)'
+                    : 'ต้นแบบข้อความแจ้งเตือนอัตโนมัติ (LINE & Email Templates)'}
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-            เปิดใช้งาน {activeTemplatesCount} จาก {config.templates.length} ต้นแบบ · ช่องทาง LINE:{' '}
+            เปิดใช้งาน {activeTemplatesCount} จาก {config.templates.length} ต้นแบบ · LINE:{' '}
             <strong className={config.lineEnabled ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}>
               {config.lineEnabled ? 'เปิดใช้งาน' : 'ปิด'}
             </strong>{' '}
-            · ช่องทางอีเมล:{' '}
+            · อีเมล:{' '}
             <strong className={config.emailEnabled ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}>
               {config.emailEnabled ? 'เปิดใช้งาน' : 'ปิด'}
+            </strong>{' '}
+            · แชตส่วนตัว:{' '}
+            <strong className={config.chatEnabled !== false ? 'text-blue-700 dark:text-blue-300' : 'text-slate-500 dark:text-slate-400'}>
+              {config.chatEnabled !== false ? 'เปิดใช้งาน' : 'ปิด'}
             </strong>
           </p>
         </div>
@@ -511,6 +599,146 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
           </button>
         </div>
       </div>
+
+      {/* Section 1B: Private Chat Settings (notif_chat) */}
+      {effectiveSection === 'notif_chat' && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 overflow-hidden shadow-xs">
+          <div className="p-5 bg-slate-50/70 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                <MessageSquare className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+                  ตั้งค่าแชตส่วนตัวระหว่างแอดมินและสมาชิก (Private Chat)
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  ควบคุมการเปิดใช้งานห้องแชต ข้อความต้อนรับ ข้อความตอบกลับอัตโนมัติ และการแจ้งเตือนเมื่อมีข้อความใหม่
+                </p>
+              </div>
+            </div>
+            <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-bold">
+              <input
+                type="checkbox"
+                checked={config.chatEnabled !== false}
+                onChange={e => setConfig({ ...config, chatEnabled: e.target.checked })}
+                className="w-4 h-4 accent-blue-600 cursor-pointer"
+              />
+              <span className={config.chatEnabled !== false ? 'text-blue-700 dark:text-blue-300' : 'text-slate-500'}>
+                {config.chatEnabled !== false ? 'เปิดใช้งานระบบแชต' : 'ปิดระบบแชตชั่วคราว'}
+              </span>
+            </label>
+          </div>
+
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs sm:text-sm">
+            <div className="p-5 grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+              <div>
+                <div className="font-semibold text-slate-800 dark:text-slate-100">ข้อความต้อนรับเมื่อสมาชิกเปิดห้องแชต</div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  แสดงด้านบนสุดของห้องแชตสมาชิกเมื่อเริ่มสนทนากับบรรณารักษ์
+                </p>
+              </div>
+              <div className="md:col-span-2">
+                <textarea
+                  rows={3}
+                  value={config.chatWelcomeMessage ?? DEFAULT_NOTIFICATION_SETTINGS.chatWelcomeMessage ?? ''}
+                  onChange={e => setConfig({ ...config, chatWelcomeMessage: e.target.value })}
+                  placeholder="พิมพ์ข้อความต้อนรับ..."
+                  className="w-full px-3.5 py-2.5 border border-slate-300 dark:border-slate-600 rounded-xl text-xs sm:text-sm text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            <div className="p-5 grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+              <div>
+                <div className="font-semibold text-slate-800 dark:text-slate-100">ข้อความตอบกลับอัตโนมัติ (Auto-Reply / นอกเวลาทำการ)</div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  เมื่อเปิดใช้งาน ระบบจะส่งข้อความตอบกลับอัตโนมัติทันทีเมื่อสมาชิกส่งข้อความใหม่
+                </p>
+              </div>
+              <div className="md:col-span-2 space-y-3">
+                <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(config.chatAutoReplyEnabled)}
+                    onChange={e => setConfig({ ...config, chatAutoReplyEnabled: e.target.checked })}
+                    className="w-4 h-4 accent-blue-600 cursor-pointer"
+                  />
+                  <span>เปิดใช้การส่งข้อความตอบกลับอัตโนมัติ</span>
+                </label>
+                <textarea
+                  rows={3}
+                  value={config.chatAwayMessage ?? DEFAULT_NOTIFICATION_SETTINGS.chatAwayMessage ?? ''}
+                  onChange={e => setConfig({ ...config, chatAwayMessage: e.target.value })}
+                  placeholder="เช่น ขณะนี้เจ้าหน้าที่ได้รับข้อความของท่านแล้ว..."
+                  className="w-full px-3.5 py-2.5 border border-slate-300 dark:border-slate-600 rounded-xl text-xs sm:text-sm text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            </div>
+
+            <div className="p-5 grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+              <div>
+                <div className="font-semibold text-slate-800 dark:text-slate-100">การแจ้งเตือนข้อความใหม่แบบเรียลไทม์</div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  เชื่อมต่อกระดิ่งแจ้งเตือนแอดมินและกระดิ่งแจ้งเตือนสมาชิกบนหน้า OPAC โดยตรง
+                </p>
+              </div>
+              <div className="md:col-span-2 space-y-3">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.chatNotifyAdminOnMessage !== false}
+                    onChange={e => setConfig({ ...config, chatNotifyAdminOnMessage: e.target.checked })}
+                    className="w-4 h-4 mt-0.5 accent-blue-600 cursor-pointer"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      แจ้งเตือนแอดมินทันทีเมื่อสมาชิกส่งข้อความแชตใหม่
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      แสดงตัวเลขข้อความยังไม่อ่านที่ปุ่มแชตและในกระดิ่งศูนย์แจ้งเตือนเจ้าหน้าที่
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.chatNotifyMemberOnReply !== false}
+                    onChange={e => setConfig({ ...config, chatNotifyMemberOnReply: e.target.checked })}
+                    className="w-4 h-4 mt-0.5 accent-blue-600 cursor-pointer"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      แจ้งเตือนสมาชิกทันทีเมื่อแอดมินตอบกลับข้อความแชต
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ส่งรายการแจ้งเตือนไปยังกระดิ่ง OPAC ของสมาชิกพร้อมลิงก์เปิดห้องแชต
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={config.chatSoundEnabled !== false}
+                    onChange={e => setConfig({ ...config, chatSoundEnabled: e.target.checked })}
+                    className="w-4 h-4 mt-0.5 accent-blue-600 cursor-pointer"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      เปิดเสียงแจ้งเตือนเบาๆ เมื่อมีข้อความเข้าใหม่
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ส่งเสียงแจ้งเตือนสั้นๆ เมื่อเปิดหน้าห้องแชตค้างไว้
+                    </div>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Section 1: LINE & Email Channel Setup */}
       {effectiveSection === 'notif_channels' && (
@@ -1129,6 +1357,214 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
                 </div>
               )}
             </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          SECTION 5: กำหนดระยะเวลาแสดงการแจ้งเตือน (notif_duration)
+         ===================================================================== */}
+      {effectiveSection === 'notif_duration' && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-5 shadow-xs space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    ระยะเวลาแสดงข้อความแจ้งเตือนแต่ละประเภท
+                  </h4>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  ข้อความแจ้งเตือนแต่ละรายการจะแสดงไม่เกินจำนวนวันที่กำหนด (ค่าเริ่มต้น 14 วัน หรือ 2 สัปดาห์) เมื่อเกินกำหนดข้อความจะหายไปจากกระดิ่งแจ้งเตือนโดยอัตโนมัติ
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => applyPresetDurationToAll(7)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  ตั้งทั้งหมด 7 วัน (1 สัปดาห์)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyPresetDurationToAll(14)}
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-xs font-bold text-amber-800 dark:text-amber-200 cursor-pointer"
+                >
+                  ตั้งทั้งหมด 14 วัน (2 สัปดาห์)
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 text-xs">
+              <div>
+                <div className="font-bold text-slate-800 dark:text-slate-100">
+                  ค่าเริ่มต้นทั่วไป (Default Display Duration)
+                </div>
+                <div className="text-slate-500 dark:text-slate-400">
+                  ใช้สำหรับประเภทแจ้งเตือนที่ไม่ได้ระบุจำนวนวันแยกไว้ (แนะนำไม่เกิน 14 วัน)
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={config.defaultDisplayDurationDays ?? 14}
+                  onChange={e => {
+                    const parsed = parseInt(e.target.value, 10);
+                    setConfig(prev => ({
+                      ...prev,
+                      defaultDisplayDurationDays: Number.isFinite(parsed)
+                        ? Math.max(1, Math.min(365, parsed))
+                        : 14
+                    }));
+                  }}
+                  className="w-20 px-2.5 py-1.5 text-center font-mono font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 tabular-nums"
+                />
+                <span className="font-semibold text-slate-600 dark:text-slate-300">วัน</span>
+              </div>
+            </div>
+
+            {/* Member OPAC Notification Types */}
+            <div className="space-y-2.5">
+              <h5 className="text-xs font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wide flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5" />
+                <span>การแจ้งเตือนฝั่งสมาชิก (หน้าบ้าน OPAC)</span>
+              </h5>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                {NOTIFICATION_DISPLAY_DURATION_ITEMS.filter(item => item.group === 'member').map(item => {
+                  const days = getDurationForType(item.typeKey);
+                  return (
+                    <div
+                      key={item.typeKey}
+                      className="px-4 py-3 bg-white dark:bg-slate-900 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100">{item.label}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{item.description}</div>
+                      </div>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums hidden md:inline">
+                          ({formatDurationHint(days)})
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={days}
+                          onChange={e => setDurationForType(item.typeKey, e.target.value)}
+                          aria-label={item.label}
+                          className="w-20 px-2.5 py-1.5 text-center font-mono font-bold bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-600 rounded-lg text-xs text-slate-900 dark:text-slate-100 tabular-nums"
+                        />
+                        <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 w-6">วัน</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Staff Back-Office Notification Types */}
+            <div className="space-y-2.5 pt-2">
+              <h5 className="text-xs font-bold text-amber-700 dark:text-amber-300 uppercase tracking-wide flex items-center gap-1.5">
+                <Sliders className="w-3.5 h-3.5" />
+                <span>การแจ้งเตือนฝั่งเจ้าหน้าที่ / หลังบ้าน (Admin Bell)</span>
+              </h5>
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+                {NOTIFICATION_DISPLAY_DURATION_ITEMS.filter(item => item.group === 'admin').map(item => {
+                  const days = getDurationForType(item.typeKey);
+                  return (
+                    <div
+                      key={item.typeKey}
+                      className="px-4 py-3 bg-white dark:bg-slate-900 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100">{item.label}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{item.description}</div>
+                      </div>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums hidden md:inline">
+                          ({formatDurationHint(days)})
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={days}
+                          onChange={e => setDurationForType(item.typeKey, e.target.value)}
+                          aria-label={item.label}
+                          className="w-20 px-2.5 py-1.5 text-center font-mono font-bold bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-600 rounded-lg text-xs text-slate-900 dark:text-slate-100 tabular-nums"
+                        />
+                        <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 w-6">วัน</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Automatic Database Purge (90-day Retention) */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-5 shadow-xs space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Trash2 className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    ลบข้อมูลแจ้งเตือนย้อนหลังออกจากฐานข้อมูลอัตโนมัติ (Database Auto-Purge)
+                  </h4>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  ป้องกันการสะสมข้อมูลจำนวนมากเกินไปในฐานข้อมูล Supabase ระบบจะลบประวัติข้อความแจ้งเตือนที่เก็บไว้นานเกินจำนวนวันที่กำหนด (ค่าเริ่มต้น 90 วัน) ออกจากฐานข้อมูลโดยอัตโนมัติ
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {[30, 60, 90, 180].map(preset => {
+                  const active = (config.databaseRetentionDays ?? 90) === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setConfig(prev => ({
+                          ...prev,
+                          databaseRetentionDays: preset
+                        }))
+                      }
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition ${
+                        active
+                          ? 'border-rose-400 dark:border-rose-600 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-200 font-bold'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {preset} วัน
+                    </button>
+                  );
+                })}
+                <div className="flex items-center gap-1.5 ml-1">
+                  <input
+                    type="number"
+                    min={14}
+                    max={365}
+                    value={config.databaseRetentionDays ?? 90}
+                    onChange={e => {
+                      const parsed = parseInt(e.target.value, 10);
+                      setConfig(prev => ({
+                        ...prev,
+                        databaseRetentionDays: Number.isFinite(parsed)
+                          ? Math.max(14, Math.min(365, parsed))
+                          : 90
+                      }));
+                    }}
+                    aria-label="จำนวนวันเก็บข้อมูลแจ้งเตือนย้อนหลังในฐานข้อมูล"
+                    className="w-20 px-2.5 py-1.5 text-center font-mono font-bold bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-600 rounded-lg text-xs text-slate-900 dark:text-slate-100 tabular-nums"
+                  />
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">วัน</span>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -910,14 +910,21 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     }
   });
 
-  const [barcodeConfig, setBarcodeConfig] = useState({
-    accessionDigits: 10,
-    prefix: '',
-    nextAccessionNumber: '0000003200',
-    barcodeSymbology: 'Code 128 (ISO/IEC 15417)',
-    spineLabelFormat: 'DDC (082 $a) + เลขผู้แต่งไทย (082 $b) + ปีพิมพ์/เล่ม + ฉบับที่',
-    printLibraryHeader: true,
-    printCallNumberOnBarcode: true
+  const [barcodeConfig, setBarcodeConfig] = useState(() => {
+    const defaults = {
+      accessionDigits: 10,
+      prefix: '',
+      nextAccessionNumber: '0000003200',
+      barcodeSymbology: 'Code 128 (ISO/IEC 15417)',
+      spineLabelFormat: 'DDC (082 $a) + เลขผู้แต่งไทย (082 $b) + ปีพิมพ์/เล่ม + ฉบับที่',
+      printLibraryHeader: true,
+      printCallNumberOnBarcode: true
+    };
+    try {
+      const saved = localStorage.getItem('iab_sys_barcode_config');
+      if (saved) return { ...defaults, ...JSON.parse(saved) };
+    } catch {}
+    return defaults;
   });
 
   const [auditLogs, setAuditLogs] = useState([
@@ -1321,6 +1328,50 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             window.dispatchEvent(new CustomEvent('iab_privileges_updated', { detail: dmTables.privileges }));
           } catch {}
         }
+        if (dmTables.librarySettings && typeof dmTables.librarySettings === 'object') {
+          const mergedSettings = {
+            ...DEFAULT_LIBRARY_SETTINGS,
+            ...dmTables.librarySettings,
+            workingDays: {
+              ...DEFAULT_LIBRARY_SETTINGS.workingDays,
+              ...(dmTables.librarySettings.workingDays || {})
+            }
+          };
+          setLibrarySettings(mergedSettings);
+          onSettingsChange?.(mergedSettings);
+          try {
+            localStorage.setItem('iab_sys_library_settings', JSON.stringify(mergedSettings));
+            applyGlobalPrintFontCssVars(mergedSettings);
+            window.dispatchEvent(new CustomEvent('iab_library_settings_updated', { detail: mergedSettings }));
+          } catch {}
+        }
+        if (Array.isArray(dmTables.holidays)) {
+          setHolidays(dmTables.holidays);
+          try {
+            localStorage.setItem('iab_sys_holidays', JSON.stringify(dmTables.holidays));
+            window.dispatchEvent(new CustomEvent('iab_holidays_updated', { detail: dmTables.holidays }));
+          } catch {}
+        }
+        if (Array.isArray(dmTables.holidayTypes) && dmTables.holidayTypes.length > 0) {
+          setHolidayTypes(dmTables.holidayTypes);
+          try {
+            localStorage.setItem('iab_sys_holiday_types', JSON.stringify(dmTables.holidayTypes));
+            window.dispatchEvent(new CustomEvent('iab_holiday_types_updated', { detail: dmTables.holidayTypes }));
+          } catch {}
+        }
+        if (dmTables.barcodeConfig && typeof dmTables.barcodeConfig === 'object') {
+          setBarcodeConfig((prev: any) => {
+            const merged = { ...prev, ...dmTables.barcodeConfig };
+            try {
+              localStorage.setItem('iab_sys_barcode_config', JSON.stringify(merged));
+              window.dispatchEvent(new CustomEvent('iab_barcode_config_updated', { detail: merged }));
+            } catch {}
+            return merged;
+          });
+        }
+        if (Array.isArray(dmTables.auditLogs) && dmTables.auditLogs.length > 0) {
+          setAuditLogs(dmTables.auditLogs);
+        }
         hasLoadedCloudRef.current = true;
 
         // Reconcile any drifted values in `books` (e.g., if `collection_dm` was edited directly in Supabase Table Editor)
@@ -1412,6 +1463,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       window.dispatchEvent(new CustomEvent('iab_privileges_updated', { detail: privileges }));
     } catch {}
   }, [privileges]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('iab_sys_barcode_config', JSON.stringify(barcodeConfig));
+      window.dispatchEvent(new CustomEvent('iab_barcode_config_updated', { detail: barcodeConfig }));
+    } catch {}
+  }, [barcodeConfig]);
 
   // Immediate Supabase sync helper for critical master tables (branch_dm, collection_dm, material_type_dm)
   const syncNowToSupabase = async (
@@ -1587,10 +1644,10 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     );
   };
 
-  const handleDeleteResourceType = (rt: any) => {
+  const handleDeleteResourceType = async (rt: any) => {
     const liveCount = getComputedResourceTypeCount(rt);
     if (liveCount > 0) {
-      triggerToast(`ไม่สามารถลบ "${rt.name}" ได้: ยังมีทรัพยากรคงเหลือ ${liveCount} รายการ (ต้องไม่มีรายการทรัพยากรอยู่สำหรับประเภทที่ต้องการลบ)`);
+      triggerToast(`ไม่สามารถลบ "${rt.name}" ได้: ยังมีทรัพยากรคงเหลือ ${liveCount} รายการ (ต้องไม่มีรายการทรัพยากรอยู่สำหรับประเภทที่ต้องการลบ)`, true);
       return;
     }
     const updatedList = resourceTypes.filter((item: any) => item.id !== rt.id);
@@ -1601,11 +1658,15 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     } catch {}
     setResourceTypes(updatedList);
     setPrivileges(updatedPrivs);
-    syncNowToSupabase({ resourceTypes: updatedList, privileges: updatedPrivs });
+    const syncRes = await syncNowToSupabase({ resourceTypes: updatedList, privileges: updatedPrivs });
+    if (!syncRes?.ok) {
+      triggerToast(`ลบประเภททรัพยากร "${rt.name}" ในเครื่องแล้ว แต่บันทึกฐานข้อมูล Supabase ไม่สำเร็จ`, true);
+      return;
+    }
     triggerToast(`ลบประเภททรัพยากร "${rt.name}" และอัปเดตฐานข้อมูล material_type_dm / checkout_privs เรียบร้อยแล้ว`);
   };
 
-  const handleDeleteLocation = (loc: any) => {
+  const handleDeleteLocation = async (loc: any) => {
     const liveCount = getComputedStorageLocationCount(loc);
     if (liveCount > 0) {
       triggerToast(`แจ้งเตือน: สถานที่จัดเก็บ "${loc.description || loc.name}" มีทรัพยากรจัดเก็บอยู่ ${liveCount} เล่ม`);
@@ -1616,7 +1677,11 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       localStorage.setItem('iab_sys_storage_locations', JSON.stringify(updatedList));
     } catch {}
     setStorageLocations(updatedList);
-    syncNowToSupabase({ storageLocations: updatedList });
+    const syncRes = await syncNowToSupabase({ storageLocations: updatedList });
+    if (!syncRes?.ok) {
+      triggerToast(`ลบสถานที่จัดเก็บ "${loc.description || loc.name}" ในเครื่องแล้ว แต่บันทึกฐานข้อมูล Supabase ไม่สำเร็จ`, true);
+      return;
+    }
     triggerToast(`ลบสถานที่จัดเก็บ "${loc.description || loc.name}" และอัปเดตฐานข้อมูล collection_dm เรียบร้อยแล้ว`);
   };
 
@@ -1770,36 +1835,54 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     setShowAddModal(true);
   };
 
-  const handleAddHolidayType = () => {
+  const handleAddHolidayType = async () => {
     const trimmed = newHolidayTypeInput.trim();
     if (!trimmed) return;
     if (holidayTypes.includes(trimmed)) {
-      triggerToast(`มีประเภทวันหยุด "${trimmed}" อยู่ในระบบแล้ว`);
+      triggerToast(`มีประเภทวันหยุด "${trimmed}" อยู่ในระบบแล้ว`, true);
       return;
     }
-    setHolidayTypes([...holidayTypes, trimmed]);
+    const nextTypes = [...holidayTypes, trimmed];
+    setHolidayTypes(nextTypes);
     setNewHolidayTypeInput('');
-    triggerToast(`เพิ่มประเภทวันหยุด "${trimmed}" เรียบร้อยแล้ว`);
+    const syncRes = await syncNowToSupabase({ holidayTypes: nextTypes });
+    if (!syncRes?.ok) {
+      triggerToast(`เพิ่มประเภทวันหยุด "${trimmed}" แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+      return;
+    }
+    triggerToast(`เพิ่มประเภทวันหยุด "${trimmed}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`);
   };
 
-  const handleSaveEditHolidayType = (index: number) => {
+  const handleSaveEditHolidayType = async (index: number) => {
     const trimmed = editingHolidayTypeValue.trim();
     if (!trimmed) return;
     const oldType = holidayTypes[index];
     const updatedTypes = holidayTypes.map((t, i) => (i === index ? trimmed : t));
+    const updatedHolidays =
+      oldType && oldType !== trimmed
+        ? holidays.map((h: any) => (h.type === oldType ? { ...h, type: trimmed } : h))
+        : holidays;
     setHolidayTypes(updatedTypes);
     if (oldType && oldType !== trimmed) {
-      setHolidays(holidays.map((h: any) => (h.type === oldType ? { ...h, type: trimmed } : h)));
+      setHolidays(updatedHolidays);
     }
     setEditingHolidayTypeIndex(null);
     setEditingHolidayTypeValue('');
-    triggerToast(`แก้ไขประเภทวันหยุด "${oldType}" เป็น "${trimmed}" เรียบร้อยแล้ว`);
+    const syncRes = await syncNowToSupabase({
+      holidayTypes: updatedTypes,
+      holidays: updatedHolidays
+    });
+    if (!syncRes?.ok) {
+      triggerToast(`แก้ไขประเภทวันหยุด "${oldType}" เป็น "${trimmed}" แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+      return;
+    }
+    triggerToast(`แก้ไขประเภทวันหยุด "${oldType}" เป็น "${trimmed}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`);
   };
 
-  const handleDeleteHolidayType = (index: number) => {
+  const handleDeleteHolidayType = async (index: number) => {
     const targetType = holidayTypes[index];
     if (holidayTypes.length <= 1) {
-      triggerToast('ต้องมีประเภทวันหยุดอย่างน้อย 1 ประเภทในระบบ');
+      triggerToast('ต้องมีประเภทวันหยุดอย่างน้อย 1 ประเภทในระบบ', true);
       return;
     }
     const updated = holidayTypes.filter((_, i) => i !== index);
@@ -1807,7 +1890,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     if (editingHolidayTypeIndex === index) {
       setEditingHolidayTypeIndex(null);
     }
-    triggerToast(`ลบประเภทวันหยุด "${targetType}" เรียบร้อยแล้ว`);
+    const syncRes = await syncNowToSupabase({ holidayTypes: updated });
+    if (!syncRes?.ok) {
+      triggerToast(`ลบประเภทวันหยุด "${targetType}" แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+      return;
+    }
+    triggerToast(`ลบประเภทวันหยุด "${targetType}" ออกจากฐานข้อมูล Supabase เรียบร้อยแล้ว`);
   };
 
   const handleReconcileMasterToBooks = async (mode: 'storage_location' | 'branch' | 'resource_type' = 'storage_location') => {
@@ -2164,8 +2252,10 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         typeof formState.skipFine === 'boolean'
           ? formState.skipFine
           : formState.skipFine !== 'false';
+      let nextHolidays: any[];
+      let msg: string;
       if (editingItemId) {
-        const updatedList = holidays.map((h: any) =>
+        nextHolidays = holidays.map((h: any) =>
           h.id === editingItemId
             ? {
                 ...h,
@@ -2177,8 +2267,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
               }
             : h
         );
-        setHolidays(updatedList);
-        triggerToast(`แก้ไขข้อมูลวันหยุด "${formState.name}" เรียบร้อยแล้ว`);
+        msg = `แก้ไขข้อมูลวันหยุด "${formState.name}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`;
       } else {
         const newItem = {
           id: `hol_${Date.now()}`,
@@ -2188,9 +2277,19 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
           skipFine: skipFineBool,
           branch: formState.branch || 'ทุกสาขา'
         };
-        setHolidays([...holidays, newItem]);
-        triggerToast(`เพิ่มวันหยุด "${newItem.name}" เรียบร้อยแล้ว`);
+        nextHolidays = [...holidays, newItem];
+        msg = `เพิ่มวันหยุด "${newItem.name}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`;
       }
+      setHolidays(nextHolidays);
+      setEditingItemId(null);
+      setShowAddModal(false);
+      const syncRes = await syncNowToSupabase({ holidays: nextHolidays });
+      if (!syncRes?.ok) {
+        triggerToast('บันทึกปฏิทินวันหยุดในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ', true);
+        return;
+      }
+      triggerToast(msg);
+      return;
     } else if (activeSubTab === 'resource_types') {
       const resName = (formState.name || formState.description || 'ประเภททรัพยากรใหม่').trim();
       try { localStorage.setItem('iab_sys_restypes_user_edited', 'true'); } catch {}
@@ -2725,24 +2824,37 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             <div className="flex items-center gap-2 self-start sm:self-auto">
               <button
                 type="button"
-                onClick={() => {
+                disabled={isSyncingCloudConfig}
+                onClick={async () => {
                   setLibrarySettings(DEFAULT_LIBRARY_SETTINGS);
-                  triggerToast('คืนค่าการตั้งค่าห้องสมุดเป็นค่าเริ่มต้นเรียบร้อยแล้ว');
+                  onSettingsChange?.(DEFAULT_LIBRARY_SETTINGS);
+                  const syncRes = await syncNowToSupabase({ librarySettings: DEFAULT_LIBRARY_SETTINGS });
+                  if (!syncRes?.ok) {
+                    triggerToast('คืนค่าเริ่มต้นในเครื่องแล้ว แต่บันทึกลงฐานข้อมูล Supabase ไม่สำเร็จ', true);
+                    return;
+                  }
+                  triggerToast('คืนค่าการตั้งค่าห้องสมุดเป็นค่าเริ่มต้นและบันทึกลงฐานข้อมูล Supabase เรียบร้อยแล้ว');
                 }}
-                className="px-3.5 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs font-semibold transition cursor-pointer"
+                className="px-3.5 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-60"
               >
                 คืนค่าเริ่มต้น
               </button>
               <button
                 type="button"
-                onClick={() => {
+                disabled={isSyncingCloudConfig}
+                onClick={async () => {
                   onSettingsChange?.(librarySettings);
-                  triggerToast('บันทึกการตั้งค่าห้องสมุดและอัปเดตส่วนหัวของระบบเรียบร้อยแล้ว');
+                  const syncRes = await syncNowToSupabase({ librarySettings });
+                  if (!syncRes?.ok) {
+                    triggerToast('บันทึกการตั้งค่าห้องสมุดในเครื่องแล้ว แต่ซิงค์ฐานข้อมูล Supabase ไม่สำเร็จ', true);
+                    return;
+                  }
+                  triggerToast('บันทึกการตั้งค่าห้องสมุดลงฐานข้อมูล Supabase และอัปเดตส่วนหัวของระบบเรียบร้อยแล้ว');
                 }}
-                className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+                className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shadow-xs disabled:opacity-60"
               >
                 <Save className="w-4 h-4" />
-                <span>บันทึกการตั้งค่า</span>
+                <span>{isSyncingCloudConfig ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่า'}</span>
               </button>
             </div>
           </div>
@@ -3600,8 +3712,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                           onClick={async () => {
                             const updated = userGroups.filter((item: any) => item.id !== g.id);
                             setUserGroups(updated);
-                            await syncNowToSupabase({ userGroups: updated });
-                            triggerToast(`ลบกลุ่มผู้ใช้ "${g.name}" ออกจากตาราง staff_group แล้ว`);
+                            const syncRes = await syncNowToSupabase({ userGroups: updated });
+                            if (!syncRes?.ok) {
+                              triggerToast(`ลบกลุ่มผู้ใช้ "${g.name}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+                              return;
+                            }
+                            triggerToast(`ลบกลุ่มผู้ใช้ "${g.name}" ออกจากตาราง staff_group บน Supabase แล้ว`);
                           }}
                           className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition cursor-pointer"
                           title="ลบรายการ"
@@ -3704,8 +3820,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                             const nextStatus = u.status === 'ใช้งานปกติ' ? 'ระงับชั่วคราว' : 'ใช้งานปกติ';
                             const updated = systemUsers.map((item: any) => item.id === u.id ? { ...item, status: nextStatus } : item);
                             setSystemUsers(updated);
-                            await syncNowToSupabase({ systemUsers: updated });
-                            triggerToast(`เปลี่ยนสถานะของ "${u.fullName}" เป็น ${nextStatus} และบันทึกลงตาราง staff แล้ว`);
+                            const syncRes = await syncNowToSupabase({ systemUsers: updated });
+                            if (!syncRes?.ok) {
+                              triggerToast(`เปลี่ยนสถานะของ "${u.fullName}" แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+                              return;
+                            }
+                            triggerToast(`เปลี่ยนสถานะของ "${u.fullName}" เป็น ${nextStatus} และบันทึกลงตาราง staff บน Supabase แล้ว`);
                           }}
                           className={`text-xs font-semibold cursor-pointer ${u.status === 'ใช้งานปกติ' ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-400'}`}
                         >
@@ -3739,8 +3859,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                             onClick={async () => {
                               const updated = systemUsers.filter((item: any) => item.id !== u.id);
                               setSystemUsers(updated);
-                              await syncNowToSupabase({ systemUsers: updated });
-                              triggerToast(`ลบผู้ใช้งาน "${u.fullName}" ออกจากตาราง staff แล้ว`);
+                              const syncRes = await syncNowToSupabase({ systemUsers: updated });
+                              if (!syncRes?.ok) {
+                                triggerToast(`ลบผู้ใช้งาน "${u.fullName}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+                                return;
+                              }
+                              triggerToast(`ลบผู้ใช้งาน "${u.fullName}" ออกจากตาราง staff บน Supabase แล้ว`);
                             }}
                             className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition cursor-pointer"
                             title="ลบผู้ใช้งาน"
@@ -3893,9 +4017,13 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                           type="button"
                           onClick={async () => {
                             const updated = gradesPositions.filter((item: any) => item.id !== gp.id);
+                            const syncRes = await syncNowToSupabase({ gradesPositions: updated });
+                            if (syncRes?.errors?.mbr_degree_dm || !syncRes?.ok) {
+                              triggerToast(`ลบระดับชั้น/ตำแหน่ง "${gp.name}" ไม่สำเร็จ: ${syncRes?.errors?.mbr_degree_dm || 'เชื่อมต่อ Supabase ไม่สำเร็จ'}`, true);
+                              return;
+                            }
                             setGradesPositions(updated);
-                            await syncNowToSupabase({ gradesPositions: updated });
-                            triggerToast(`ลบระดับชั้น/ตำแหน่ง "${gp.name}" ออกจากตาราง mbr_degree_dm แล้ว`);
+                            triggerToast(`ลบระดับชั้น/ตำแหน่ง "${gp.name}" ออกจากตาราง mbr_degree_dm บน Supabase แล้ว`);
                           }}
                           className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition cursor-pointer"
                           title="ลบระดับชั้น/ตำแหน่ง"
@@ -3982,9 +4110,15 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            setHolidays(holidays.filter((item: any) => item.id !== h.id));
-                            triggerToast(`ลบวันหยุด "${h.name}" แล้ว`);
+                          onClick={async () => {
+                            const updated = holidays.filter((item: any) => item.id !== h.id);
+                            setHolidays(updated);
+                            const syncRes = await syncNowToSupabase({ holidays: updated });
+                            if (!syncRes?.ok) {
+                              triggerToast(`ลบวันหยุด "${h.name}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+                              return;
+                            }
+                            triggerToast(`ลบวันหยุด "${h.name}" ออกจากฐานข้อมูล Supabase แล้ว`);
                           }}
                           className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition cursor-pointer"
                           title="ลบวันหยุด"
@@ -4561,15 +4695,19 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={async () => {
                             const updatedBranches = branches.filter((item: any) => item.id !== br.id);
                             try {
                               localStorage.setItem('iab_sys_branches_user_edited', 'true');
                               localStorage.setItem('iab_sys_branches', JSON.stringify(updatedBranches));
                             } catch {}
                             setBranches(updatedBranches);
-                            syncNowToSupabase({ branches: updatedBranches });
-                            triggerToast(`ลบสาขา "${br.name}" และอัปเดตฐานข้อมูล branch_dm แล้ว`);
+                            const syncRes = await syncNowToSupabase({ branches: updatedBranches });
+                            if (!syncRes?.ok) {
+                              triggerToast(`ลบสาขา "${br.name}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+                              return;
+                            }
+                            triggerToast(`ลบสาขา "${br.name}" และอัปเดตฐานข้อมูล branch_dm บน Supabase แล้ว`);
                           }}
                           className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition cursor-pointer"
                           title="ลบสาขาห้องสมุด"
@@ -4710,11 +4848,22 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => triggerToast('บันทึกรูปแบบเลขทะเบียนและบาร์โค้ดเรียบร้อยแล้ว')}
-              className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+              disabled={isSyncingCloudConfig}
+              onClick={async () => {
+                try {
+                  localStorage.setItem('iab_sys_barcode_config', JSON.stringify(barcodeConfig));
+                } catch {}
+                const syncRes = await syncNowToSupabase({ barcodeConfig });
+                if (!syncRes?.ok) {
+                  triggerToast('บันทึกรูปแบบเลขทะเบียนและบาร์โค้ดในเครื่องแล้ว แต่ซิงค์ฐานข้อมูล Supabase ไม่สำเร็จ', true);
+                  return;
+                }
+                triggerToast('บันทึกรูปแบบเลขทะเบียนและบาร์โค้ดลงฐานข้อมูล Supabase เรียบร้อยแล้ว');
+              }}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
             >
               <Save className="w-4 h-4" />
-              <span>บันทึกการตั้งค่า</span>
+              <span>{isSyncingCloudConfig ? 'กำลังบันทึก...' : 'บันทึกการตั้งค่า'}</span>
             </button>
           </div>
 
@@ -6149,7 +6298,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             <div className="p-4 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-700/80 flex justify-center gap-3">
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const updatedFields = Array.isArray(selectedMarcResourceType.marcFields)
                     ? selectedMarcResourceType.marcFields
                     : ['008', '020', '040', '082', '100', '245', '250', '260', '300', '500', '650', '700'];
@@ -6163,8 +6312,13 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                     localStorage.setItem('iab_sys_resource_types', JSON.stringify(updatedList));
                   } catch {}
                   setResourceTypes(updatedList);
-                  syncNowToSupabase({ resourceTypes: updatedList });
-                  triggerToast(`บันทึกการตั้งค่าฟิลด์ MARC 21 สำหรับ "${selectedMarcResourceType.name}" ลงตาราง material_type_dm เรียบร้อยแล้ว`);
+                  const syncRes = await syncNowToSupabase({ resourceTypes: updatedList });
+                  if (!syncRes?.ok) {
+                    triggerToast(`บันทึกฟิลด์ MARC 21 สำหรับ "${selectedMarcResourceType.name}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+                    setSelectedMarcResourceType(null);
+                    return;
+                  }
+                  triggerToast(`บันทึกการตั้งค่าฟิลด์ MARC 21 สำหรับ "${selectedMarcResourceType.name}" ลงตาราง material_type_dm บน Supabase เรียบร้อยแล้ว`);
                   setSelectedMarcResourceType(null);
                 }}
                 className="px-8 py-2 bg-[#d32f2f] hover:bg-[#b71c1c] text-white font-bold rounded-full text-xs shadow-sm transition cursor-pointer"

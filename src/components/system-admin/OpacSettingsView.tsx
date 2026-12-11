@@ -1,11 +1,43 @@
 import React, { useEffect, useState } from 'react';
-import { Globe, Save, RotateCcw, Search, BookOpen, ExternalLink } from 'lucide-react';
+import { Globe, Save, RotateCcw, Search, BookOpen, ExternalLink, Image as ImageIcon, Upload, Trash2 } from 'lucide-react';
 import {
   DEFAULT_OPAC_SETTINGS,
   OpacSettingsConfig,
   loadPortalConfigFromDb,
   savePortalConfigToDb
 } from '../../types/systemAdminPortal';
+
+function compressBannerFileToDataUrl(file: File, maxWidth = 1600, quality = 0.82): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('อ่านไฟล์รูปภาพไม่สำเร็จ'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('ไม่สามารถประมวลผลรูปภาพนี้ได้'));
+      img.onload = () => {
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result || ''));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        try {
+          resolve(canvas.toDataURL('image/webp', quality));
+        } catch {
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        }
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 interface OpacSettingsViewProps {
   activeSubItemId?: string;
@@ -50,14 +82,72 @@ export const OpacSettingsView: React.FC<OpacSettingsViewProps> = ({
     if (config.opacUrl) {
       onSyncOpacUrl?.(config.opacUrl);
     }
-    onNotify(ok ? 'บันทึกการตั้งค่าหน้า OPAC ลงฐานข้อมูลเรียบร้อยแล้ว' : 'บันทึกการตั้งค่าหน้า OPAC เรียบร้อยแล้ว');
+    onNotify(
+      ok
+        ? 'บันทึกการตั้งค่าหน้า OPAC ลงฐานข้อมูล Supabase เรียบร้อยแล้ว'
+        : 'บันทึกในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+      !ok
+    );
   };
 
   const handleReset = async () => {
     setConfig(DEFAULT_OPAC_SETTINGS);
-    await savePortalConfigToDb('opac_settings', 'iab_sys_opac_settings', DEFAULT_OPAC_SETTINGS, 'iab_opac_settings_updated');
-    onNotify('คืนค่าการตั้งค่าหน้า OPAC เป็นค่าเริ่มต้นแล้ว');
+    const ok = await savePortalConfigToDb('opac_settings', 'iab_sys_opac_settings', DEFAULT_OPAC_SETTINGS, 'iab_opac_settings_updated');
+    onNotify(
+      ok
+        ? 'คืนค่าการตั้งค่าหน้า OPAC เป็นค่าเริ่มต้นและบันทึกลงฐานข้อมูล Supabase แล้ว'
+        : 'คืนค่าเริ่มต้นในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+      !ok
+    );
   };
+
+  const handleUploadBannerImage = async (
+    field: 'homeSearchBannerBgUrl' | 'opacSearchBannerBgUrl' | 'catalogingSearchBannerBgUrl',
+    file?: File | null
+  ) => {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      onNotify('กรุณาเลือกไฟล์รูปภาพ (JPG, PNG, WebP) เท่านั้น', true);
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      onNotify('ขนาดไฟล์รูปภาพต้องไม่เกิน 10 MB', true);
+      return;
+    }
+    try {
+      const dataUrl = await compressBannerFileToDataUrl(file);
+      setConfig(prev => ({ ...prev, [field]: dataUrl }));
+      onNotify('อัปโหลดภาพพื้นหลังเรียบร้อย กดปุ่ม "บันทึกตั้งค่า OPAC" เพื่อบันทึกลงฐานข้อมูล');
+    } catch {
+      onNotify('ไม่สามารถอ่านไฟล์รูปภาพที่เลือกได้', true);
+    }
+  };
+
+  const bannerImageFields: Array<{
+    key: 'homeSearchBannerBgUrl' | 'opacSearchBannerBgUrl' | 'catalogingSearchBannerBgUrl';
+    label: string;
+    description: string;
+    routeHint: string;
+  }> = [
+    {
+      key: 'homeSearchBannerBgUrl',
+      label: 'รูปพื้นหลังสืบค้นหนังสือ (หน้าหลัก):',
+      description: 'แสดงเป็นภาพพื้นหลังส่วนหัวหน้าแรกของพอร์ทัล OPAC',
+      routeHint: '/opac/home'
+    },
+    {
+      key: 'opacSearchBannerBgUrl',
+      label: 'รูปพื้นหลังระบบสืบค้นทรัพยากรสารสนเทศออนไลน์ (OPAC):',
+      description: 'แสดงเป็นภาพพื้นหลังแถบสืบค้นในหน้าระบบสืบค้น OPAC',
+      routeHint: '/opac/search'
+    },
+    {
+      key: 'catalogingSearchBannerBgUrl',
+      label: 'รูปพื้นหลังงานลงรายการบรรณานุกรม (หน้าค้นหาใหม่):',
+      description: 'แสดงเป็นภาพพื้นหลังส่วนค้นหาบรรณานุกรมของแท็บค้นหาใหม่ในหลังบ้าน',
+      routeHint: '/admin/cataloging/search'
+    }
+  ];
 
   const toggleRows: Array<{
     key: keyof OpacSettingsConfig;
@@ -268,6 +358,84 @@ export const OpacSettingsView: React.FC<OpacSettingsViewProps> = ({
                       />
                     </td>
                   </tr>
+
+                  {bannerImageFields.map(item => {
+                    const currentUrl = String(config[item.key] || '');
+                    return (
+                      <tr key={item.key}>
+                        <td className="py-4 px-5 font-medium text-slate-800 dark:text-slate-100 bg-slate-50/40 dark:bg-slate-800/60 border-r border-slate-200 dark:border-slate-700/80 align-top">
+                          <div className="flex items-start gap-2">
+                            <ImageIcon className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                            <div>
+                              <div>{item.label}</div>
+                              <div className="text-[11px] font-normal text-slate-500 dark:text-slate-400 mt-0.5">
+                                {item.description} · <span className="font-mono">{item.routeHint}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-4 px-5 align-middle space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2 max-w-xl">
+                            <input
+                              type="text"
+                              value={currentUrl.startsWith('data:image/') ? '' : currentUrl}
+                              onChange={e => setConfig(prev => ({ ...prev, [item.key]: e.target.value }))}
+                              placeholder={
+                                currentUrl.startsWith('data:image/')
+                                  ? 'ใช้รูปภาพที่อัปโหลดแล้ว (วาง URL ใหม่เพื่อแทนที่)'
+                                  : 'วางลิงก์รูปภาพ (https://...) หรืออัปโหลดไฟล์ด้านขวา'
+                              }
+                              className="flex-1 min-w-[220px] px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg text-xs text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900 focus:outline-none focus:border-amber-500"
+                            />
+                            <label className="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition">
+                              <Upload className="w-3.5 h-3.5" />
+                              <span>อัปโหลดรูป</span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={e => {
+                                  const f = e.target.files?.[0];
+                                  handleUploadBannerImage(item.key, f);
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                            {currentUrl && (
+                              <button
+                                type="button"
+                                onClick={() => setConfig(prev => ({ ...prev, [item.key]: '' }))}
+                                className="px-2.5 py-2 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>ใช้ภาพเริ่มต้น</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {currentUrl ? (
+                            <div className="relative w-full max-w-xl h-28 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-900">
+                              <img
+                                src={currentUrl}
+                                alt={item.label}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                              <div className="absolute inset-0 bg-gradient-to-r from-slate-950/60 via-slate-950/25 to-transparent flex items-end p-3">
+                                <span className="text-[11px] font-medium text-white/95">
+                                  ตัวอย่างภาพพื้นหลัง · แนะนำสัดส่วนแนวนอน (16:5 หรือ 1600×500 px)
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                              กำลังใช้ภาพพื้นหลังเริ่มต้นของระบบ (อัปโหลดรูปภาพหรือวาง URL เพื่อเปลี่ยนภาพพื้นหลัง)
+                            </p>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </>
               )}
 

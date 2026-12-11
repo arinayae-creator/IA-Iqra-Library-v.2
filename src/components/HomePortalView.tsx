@@ -151,6 +151,7 @@ interface HomePortalViewProps {
   } | null;
   onRequireMemberLogin?: () => void;
   onReserveSuccess?: () => void;
+  onOpenArticlePage?: (article: ArticleNewsItem) => void;
 }
 
 const ATTENDANCE_LOCAL_KEY = 'iab_library_attendance_logs';
@@ -189,7 +190,8 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   externalOpacSearch = null,
   opacMemberSession = null,
   onRequireMemberLogin,
-  onReserveSuccess
+  onReserveSuccess,
+  onOpenArticlePage
 }) => {
   const effectiveSubItemId =
     publicOpacMode && activeSubItemId !== 'home_overview' ? 'home_opac' : activeSubItemId;
@@ -218,35 +220,71 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
 
   useEffect(() => {
     let active = true;
-    loadPortalConfigFromDb<ArticleNewsItem[]>(
-      'articles_news',
-      'iab_sys_articles_news',
-      DEFAULT_ARTICLES_NEWS
-    ).then(data => {
-      if (active && Array.isArray(data) && data.length > 0) setArticles(data);
-    });
-    loadPortalConfigFromDb<OpacSettingsConfig>(
-      'opac_settings',
-      'iab_sys_opac_settings',
-      DEFAULT_OPAC_SETTINGS
-    ).then(data => {
-      if (active && data) setOpacConfig({ ...DEFAULT_OPAC_SETTINGS, ...data });
-    });
+    const reloadArticles = (forceRefresh = false) => {
+      loadPortalConfigFromDb<ArticleNewsItem[]>(
+        'articles_news',
+        'iab_sys_articles_news',
+        DEFAULT_ARTICLES_NEWS,
+        { forceRefresh }
+      ).then(data => {
+        if (active && Array.isArray(data)) {
+          setArticles(data.length > 0 ? data : DEFAULT_ARTICLES_NEWS);
+        }
+      });
+    };
+    const reloadOpacConfig = (forceRefresh = false) => {
+      loadPortalConfigFromDb<OpacSettingsConfig>(
+        'opac_settings',
+        'iab_sys_opac_settings',
+        DEFAULT_OPAC_SETTINGS,
+        { forceRefresh }
+      ).then(data => {
+        if (active && data) setOpacConfig({ ...DEFAULT_OPAC_SETTINGS, ...data });
+      });
+    };
+
+    reloadArticles(true);
+    reloadOpacConfig(true);
 
     const onArtUpdate = (e: Event) => {
-      const custom = e as CustomEvent<ArticleNewsItem[]>;
-      if (Array.isArray(custom.detail)) setArticles(custom.detail);
+      const custom = e as CustomEvent<ArticleNewsItem[] | undefined>;
+      if (Array.isArray(custom.detail)) {
+        setArticles(custom.detail);
+      } else {
+        reloadArticles(true);
+      }
     };
     const onOpacUpdate = (e: Event) => {
-      const custom = e as CustomEvent<OpacSettingsConfig>;
-      if (custom.detail) setOpacConfig({ ...DEFAULT_OPAC_SETTINGS, ...custom.detail });
+      const custom = e as CustomEvent<OpacSettingsConfig | undefined>;
+      if (custom.detail && typeof custom.detail === 'object') {
+        setOpacConfig({ ...DEFAULT_OPAC_SETTINGS, ...custom.detail });
+      } else {
+        reloadOpacConfig(true);
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'iab_sys_articles_news' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (Array.isArray(parsed)) setArticles(parsed);
+        } catch {}
+      } else if (e.key === 'iab_sys_opac_settings' && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue);
+          if (parsed && typeof parsed === 'object') {
+            setOpacConfig({ ...DEFAULT_OPAC_SETTINGS, ...parsed });
+          }
+        } catch {}
+      }
     };
     window.addEventListener('iab_articles_news_updated', onArtUpdate);
     window.addEventListener('iab_opac_settings_updated', onOpacUpdate);
+    window.addEventListener('storage', onStorage);
     return () => {
       active = false;
       window.removeEventListener('iab_articles_news_updated', onArtUpdate);
       window.removeEventListener('iab_opac_settings_updated', onOpacUpdate);
+      window.removeEventListener('storage', onStorage);
     };
   }, []);
 
@@ -383,19 +421,19 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   }, [activePcSessionsMap, selectedStation]);
 
   // -------------------------------------------------------------------------
-  // Article Reader Modal (increments click views)
+  // Article Reader Navigation (opens dedicated full page instead of popup)
   // -------------------------------------------------------------------------
-  const [readingArticle, setReadingArticle] = useState<ArticleNewsItem | null>(null);
-
   const handleOpenArticle = async (article: ArticleNewsItem) => {
+    if (onOpenArticlePage) {
+      onOpenArticlePage(article);
+      return;
+    }
     const updatedList = articles.map(a =>
       a.id === article.id
         ? { ...a, views: (a.views || 0) + 1, lastViewedAt: new Date().toISOString() }
         : a
     );
-    const updatedTarget = updatedList.find(a => a.id === article.id) || article;
     setArticles(updatedList);
-    setReadingArticle(updatedTarget);
     await savePortalConfigToDb('articles_news', 'iab_sys_articles_news', updatedList, 'iab_articles_news_updated');
   };
 
@@ -1411,101 +1449,6 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
           }
         }}
       />
-
-      {/* Article Reader Modal */}
-      {readingArticle && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-2xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-2xl max-w-3xl w-full max-h-[88vh] flex flex-col overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between gap-4">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                  <span className="font-semibold text-slate-700 dark:text-slate-200">{readingArticle.category}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{readingArticle.publishedAt}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>โดย {readingArticle.author}</span>
-                </div>
-                <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100 truncate mt-0.5">{readingArticle.title}</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReadingArticle(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-pointer shrink-0"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-6 overflow-y-auto space-y-5">
-              {readingArticle.coverImageUrl && (
-                <img
-                  src={readingArticle.coverImageUrl}
-                  alt={readingArticle.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full max-h-64 object-cover rounded-xl border border-slate-200 dark:border-slate-700/80"
-                />
-              )}
-              <div className="prose prose-sm max-w-none text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
-                {readingArticle.content
-                  .replace(/<br\s*\/?>/gi, '\n')
-                  .replace(/<\/p>/gi, '\n\n')
-                  .replace(/<[^>]+>/g, '')
-                  .trim()}
-              </div>
-
-              {readingArticle.attachments && readingArticle.attachments.length > 0 && (
-                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                  <h4 className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <Paperclip className="w-3.5 h-3.5" /> เอกสารแนบดาวน์โหลด
-                  </h4>
-                  <div className="flex flex-wrap gap-2">
-                    {readingArticle.attachments.map(att => (
-                      <a
-                        key={att.id}
-                        href={att.dataUrl}
-                        download={att.name}
-                        className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100"
-                      >
-                        <Download className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-                        <span>{att.name}</span>
-                      </a>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {readingArticle.linkedBooks && readingArticle.linkedBooks.length > 0 && (
-                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                  <h4 className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <BookOpen className="w-3.5 h-3.5" /> หนังสือที่เกี่ยวข้อง
-                  </h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {readingArticle.linkedBooks.map(lb => (
-                      <button
-                        key={lb.id}
-                        type="button"
-                        onClick={() => {
-                          const found = books.find(b => b.id === lb.id);
-                          if (found) {
-                            setReadingArticle(null);
-                            handleInspectBook(found);
-                          }
-                        }}
-                        className="text-left p-3 rounded-xl border border-slate-200 dark:border-slate-700/80 hover:border-amber-400 bg-slate-50 dark:bg-slate-800/60 transition cursor-pointer"
-                      >
-                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">{lb.title}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {lb.author || '-'} · เลขเรียก {lb.call_number || '-'}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

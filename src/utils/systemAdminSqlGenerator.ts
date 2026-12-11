@@ -1569,6 +1569,89 @@ CREATE TABLE IF NOT EXISTS recommended_books (
 );
 ALTER TABLE recommended_books DISABLE ROW LEVEL SECURITY;
 
+CREATE TABLE IF NOT EXISTS member_notifications (
+  id VARCHAR(120) PRIMARY KEY,
+  mbrid INTEGER NOT NULL DEFAULT 0,
+  type VARCHAR(48) NOT NULL DEFAULT 'info',
+  severity VARCHAR(24) NOT NULL DEFAULT 'info',
+  title VARCHAR(500) NOT NULL,
+  message TEXT NOT NULL,
+  book_id VARCHAR(80),
+  book_title VARCHAR(500),
+  is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  is_dismissed BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE member_notifications DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_member_notifications_mbrid_created ON member_notifications(mbrid, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_member_notifications_mbrid_active ON member_notifications(mbrid, is_dismissed, is_read, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS member_notification_states (
+  mbrid INTEGER PRIMARY KEY,
+  cleared_before_iso TIMESTAMP WITH TIME ZONE,
+  read_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  dismissed_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  push_subscriptions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE member_notification_states DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS admin_notifications (
+  id VARCHAR(120) PRIMARY KEY,
+  type VARCHAR(48) NOT NULL DEFAULT 'self_reserve',
+  holdid INTEGER,
+  bibid INTEGER,
+  copyid INTEGER,
+  mbrid INTEGER,
+  member_name VARCHAR(255),
+  member_barcode VARCHAR(64),
+  member_class VARCHAR(120),
+  book_id VARCHAR(80),
+  book_title VARCHAR(500),
+  book_barcode VARCHAR(64),
+  call_number VARCHAR(120),
+  storage_location VARCHAR(255),
+  library_branch VARCHAR(160),
+  book_status VARCHAR(64),
+  is_on_shelf BOOLEAN NOT NULL DEFAULT FALSE,
+  reserved_at VARCHAR(64),
+  expires_at VARCHAR(64),
+  is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  is_acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+  acknowledged_by VARCHAR(120),
+  acknowledged_at TIMESTAMP WITH TIME ZONE,
+  is_dismissed BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE admin_notifications DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_created ON admin_notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_holdid ON admin_notifications(holdid);
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_active ON admin_notifications(is_dismissed, is_acknowledged, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_notification_states (
+  id SMALLINT PRIMARY KEY DEFAULT 1,
+  read_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  acknowledged_hold_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  dismissed_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  dismissed_hold_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE admin_notification_states DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS system_admin_audit_logs (
+  id VARCHAR(80) PRIMARY KEY,
+  time_label VARCHAR(64) NOT NULL,
+  actor VARCHAR(120) NOT NULL,
+  action TEXT NOT NULL,
+  module VARCHAR(120) NOT NULL DEFAULT 'งานดูแลระบบ',
+  status VARCHAR(48) NOT NULL DEFAULT 'สำเร็จ',
+  logged_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE system_admin_audit_logs DISABLE ROW LEVEL SECURITY;
+CREATE INDEX IF NOT EXISTS idx_sys_audit_logs_logged_at ON system_admin_audit_logs(logged_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sys_audit_logs_module ON system_admin_audit_logs(module);
+CREATE INDEX IF NOT EXISTS idx_sys_audit_logs_actor ON system_admin_audit_logs(actor);
+
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'acquisition-proofs',
@@ -1592,6 +1675,36 @@ CREATE TABLE IF NOT EXISTS acq_proof_files (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 ALTER TABLE acq_proof_files DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS chat_conversations (
+  id VARCHAR(64) PRIMARY KEY,
+  mbrid INTEGER NOT NULL UNIQUE,
+  member_barcode VARCHAR(64) NOT NULL DEFAULT '',
+  member_name VARCHAR(255) NOT NULL DEFAULT '',
+  member_avatar TEXT,
+  is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  unread_for_admin INTEGER NOT NULL DEFAULT 0,
+  unread_for_member INTEGER NOT NULL DEFAULT 0,
+  last_message_text TEXT,
+  last_message_sender VARCHAR(16),
+  last_message_at TIMESTAMP WITH TIME ZONE,
+  updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE chat_conversations DISABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id VARCHAR(64) PRIMARY KEY,
+  conversation_id VARCHAR(64) NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+  mbrid INTEGER NOT NULL,
+  sender_role VARCHAR(16) NOT NULL,
+  sender_name VARCHAR(255) NOT NULL,
+  sender_avatar TEXT,
+  content TEXT NOT NULL,
+  is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_conv_time ON chat_messages (conversation_id, created_at);
+ALTER TABLE chat_messages DISABLE ROW LEVEL SECURITY;
 `;
 }
 
@@ -2613,6 +2726,85 @@ CREATE TABLE IF NOT EXISTS \`recommended_books\` (
   PRIMARY KEY (\`book_id\`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS \`member_notifications\` (
+  \`id\` VARCHAR(120) NOT NULL,
+  \`mbrid\` INT NOT NULL DEFAULT 0,
+  \`type\` VARCHAR(48) NOT NULL DEFAULT 'info',
+  \`severity\` VARCHAR(24) NOT NULL DEFAULT 'info',
+  \`title\` VARCHAR(500) NOT NULL,
+  \`message\` TEXT NOT NULL,
+  \`book_id\` VARCHAR(80) DEFAULT NULL,
+  \`book_title\` VARCHAR(500) DEFAULT NULL,
+  \`is_read\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`is_dismissed\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_member_notifications_mbrid_created\` (\`mbrid\`, \`created_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`member_notification_states\` (
+  \`mbrid\` INT NOT NULL,
+  \`cleared_before_iso\` DATETIME DEFAULT NULL,
+  \`read_ids_json\` LONGTEXT DEFAULT NULL,
+  \`dismissed_ids_json\` LONGTEXT DEFAULT NULL,
+  \`push_subscriptions_json\` LONGTEXT DEFAULT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`mbrid\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`admin_notifications\` (
+  \`id\` VARCHAR(120) NOT NULL,
+  \`type\` VARCHAR(48) NOT NULL DEFAULT 'self_reserve',
+  \`holdid\` INT DEFAULT NULL,
+  \`bibid\` INT DEFAULT NULL,
+  \`copyid\` INT DEFAULT NULL,
+  \`mbrid\` INT DEFAULT NULL,
+  \`member_name\` VARCHAR(255) DEFAULT NULL,
+  \`member_barcode\` VARCHAR(64) DEFAULT NULL,
+  \`member_class\` VARCHAR(120) DEFAULT NULL,
+  \`book_id\` VARCHAR(80) DEFAULT NULL,
+  \`book_title\` VARCHAR(500) DEFAULT NULL,
+  \`book_barcode\` VARCHAR(64) DEFAULT NULL,
+  \`call_number\` VARCHAR(120) DEFAULT NULL,
+  \`storage_location\` VARCHAR(255) DEFAULT NULL,
+  \`library_branch\` VARCHAR(160) DEFAULT NULL,
+  \`book_status\` VARCHAR(64) DEFAULT NULL,
+  \`is_on_shelf\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`reserved_at\` VARCHAR(64) DEFAULT NULL,
+  \`expires_at\` VARCHAR(64) DEFAULT NULL,
+  \`is_read\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`is_acknowledged\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`acknowledged_by\` VARCHAR(120) DEFAULT NULL,
+  \`acknowledged_at\` DATETIME DEFAULT NULL,
+  \`is_dismissed\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_admin_notifications_created\` (\`created_at\`),
+  KEY \`idx_admin_notifications_holdid\` (\`holdid\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`admin_notification_states\` (
+  \`id\` TINYINT NOT NULL DEFAULT 1,
+  \`read_ids_json\` LONGTEXT DEFAULT NULL,
+  \`acknowledged_hold_ids_json\` LONGTEXT DEFAULT NULL,
+  \`dismissed_ids_json\` LONGTEXT DEFAULT NULL,
+  \`dismissed_hold_ids_json\` LONGTEXT DEFAULT NULL,
+  \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS \`system_admin_audit_logs\` (
+  \`id\` VARCHAR(80) NOT NULL,
+  \`time_label\` VARCHAR(64) NOT NULL,
+  \`actor\` VARCHAR(120) NOT NULL,
+  \`action\` TEXT NOT NULL,
+  \`module\` VARCHAR(120) NOT NULL DEFAULT 'งานดูแลระบบ',
+  \`status\` VARCHAR(48) NOT NULL DEFAULT 'สำเร็จ',
+  \`logged_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_sys_audit_logs_logged_at\` (\`logged_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS \`system_admin_configs\` (
   \`config_key\` VARCHAR(64) NOT NULL,
   \`config_value\` LONGTEXT NOT NULL,
@@ -2703,6 +2895,42 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
     ];
     const { error: cfgErr } = await supabase.from('system_admin_configs').upsert(configEntries, { onConflict: 'config_key' });
     if (!cfgErr) syncedTables.push('system_admin_configs');
+    else {
+      console.warn('[Supabase system_admin_configs Sync Warning]:', cfgErr.message || cfgErr);
+      tableErrors.system_admin_configs = cfgErr.message || 'ไม่สามารถบันทึกลง system_admin_configs ได้';
+    }
+
+    // 1a. Sync system_admin_audit_logs into dedicated indexed table (additive upsert; falls back to JSON key if table not yet created)
+    if (Array.isArray(data.auditLogs) && data.auditLogs.length > 0) {
+      try {
+        const auditRows = data.auditLogs
+          .filter((l: any) => l && (l.id || l.action))
+          .map((l: any, idx: number) => ({
+            id: String(l.id || `log_${Date.now()}_${idx}`).slice(0, 80),
+            time_label: String(l.time || l.time_label || '').slice(0, 64),
+            actor: String(l.actor || 'system').slice(0, 120),
+            action: String(l.action || ''),
+            module: String(l.module || 'งานดูแลระบบ').slice(0, 120),
+            status: String(l.status || 'สำเร็จ').slice(0, 48),
+            logged_at: l.loggedAt || l.logged_at || nowIso
+          }));
+        const { error: auditErr } = await supabase
+          .from('system_admin_audit_logs')
+          .upsert(auditRows.slice(0, 500), { onConflict: 'id' });
+        if (!auditErr) {
+          syncedTables.push('system_admin_audit_logs');
+        } else {
+          await supabase
+            .from('system_admin_configs')
+            .upsert(
+              [{ config_key: 'system_admin_audit_logs', config_value: data.auditLogs.slice(0, 500), updated_at: nowIso }],
+              { onConflict: 'config_key' }
+            );
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
 
     // 1b. Sync settings & calendar tables when librarySettings / holidays are present
     if (data.librarySettings) {
@@ -2710,6 +2938,7 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
         const s = data.librarySettings;
         const w = s.workingDays || {};
         const basePayload: Record<string, any> = {
+          id: 1,
           library_name: s.libraryNameTh || 'IAB IQRA LIBRARY',
           library_name_en: s.libraryNameEn ?? '',
           institution_name: s.institutionName || 'สถาบันการศึกษาอิบนุอับบาส',
@@ -2734,17 +2963,23 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
         };
         const { error: extErr } = await supabase
           .from('settings')
-          .update({
-            ...basePayload,
-            tax_id: s.taxId ?? '',
-            line_id: s.lineId ?? ''
-          })
-          .eq('id', 1);
+          .upsert(
+            [{ ...basePayload, tax_id: s.taxId ?? '', line_id: s.lineId ?? '' }],
+            { onConflict: 'id' }
+          );
         if (extErr) {
-          await supabase.from('settings').update(basePayload).eq('id', 1);
+          const { error: baseErr } = await supabase.from('settings').upsert([basePayload], { onConflict: 'id' });
+          if (baseErr) {
+            tableErrors.settings = baseErr.message || 'ไม่สามารถบันทึกลงตาราง settings ได้';
+          } else {
+            syncedTables.push('settings');
+          }
+        } else {
+          syncedTables.push('settings');
         }
-        syncedTables.push('settings');
-      } catch {}
+      } catch (err: any) {
+        tableErrors.settings = err?.message || 'ไม่สามารถบันทึกลงตาราง settings ได้';
+      }
     }
 
     if (Array.isArray(data.holidays)) {
@@ -3326,15 +3561,25 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
     }
 
     // 11. Best-effort sync calendar_dm (holiday types)
-    if (Array.isArray(data.holidayTypes) && data.holidayTypes.length > 0) {
+    if (Array.isArray(data.holidayTypes)) {
       try {
-        const calDmRows = data.holidayTypes.map((ht: any, idx: number) => ({
-          code: idx + 1,
-          description: String(ht.name || `ประเภทวันหยุด ${idx + 1}`).trim(),
-          default_flg: idx === 0 ? 'Y' : 'N',
-        }));
-        const { error: calDmErr } = await supabase.from('calendar_dm').upsert(calDmRows, { onConflict: 'code' });
-        if (!calDmErr) syncedTables.push('calendar_dm');
+        const calDmRows = data.holidayTypes
+          .map((ht: any, idx: number) => {
+            const label = typeof ht === 'string' ? ht : String(ht?.name || ht?.description || '');
+            return {
+              code: idx + 1,
+              description: label.trim() || `ประเภทวันหยุด ${idx + 1}`,
+              default_flg: idx === 0 ? 'Y' : 'N',
+            };
+          })
+          .filter((r) => Boolean(r.description));
+        await supabase.from('calendar_dm').delete().gt('code', calDmRows.length);
+        if (calDmRows.length > 0) {
+          const { error: calDmErr } = await supabase.from('calendar_dm').upsert(calDmRows, { onConflict: 'code' });
+          if (!calDmErr) syncedTables.push('calendar_dm');
+        } else {
+          syncedTables.push('calendar_dm');
+        }
       } catch {}
     }
 
@@ -3483,6 +3728,11 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
   memberTypes?: any[];
   gradesPositions?: any[];
   privileges?: any[];
+  librarySettings?: any;
+  holidays?: any[];
+  holidayTypes?: string[];
+  barcodeConfig?: any;
+  auditLogs?: any[];
 }> {
   if (!supabase) return {};
   const result: {
@@ -3495,6 +3745,11 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
     memberTypes?: any[];
     gradesPositions?: any[];
     privileges?: any[];
+    librarySettings?: any;
+    holidays?: any[];
+    holidayTypes?: string[];
+    barcodeConfig?: any;
+    auditLogs?: any[];
   } = {};
 
   try {
@@ -3837,6 +4092,129 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
       } else {
         result.privileges = rawExistingPrivs;
       }
+    }
+
+    // 6. Hydrate JSON System Admin configs + normalized fallbacks (library_settings, holidays, holiday_types, barcode_config, audit_logs)
+    const [sysCfgRes, settingsRowRes, calRes, calDmRes, sbsRes, auditTableRes] = await Promise.all([
+      supabase
+        .from('system_admin_configs')
+        .select('config_key, config_value')
+        .in('config_key', ['library_settings', 'holidays', 'holiday_types', 'barcode_config', 'system_admin_audit_logs']),
+      supabase.from('settings').select('*').eq('id', 1).maybeSingle(),
+      supabase.from('calendar').select('*').order('cldrid', { ascending: true }),
+      supabase.from('calendar_dm').select('*').order('code', { ascending: true }),
+      supabase.from('settings_sbs').select('fld_id, fld_value'),
+      supabase
+        .from('system_admin_audit_logs')
+        .select('id, time_label, actor, action, module, status, logged_at')
+        .order('logged_at', { ascending: false })
+        .limit(500)
+    ]);
+
+    const cfgMap = new Map<string, any>();
+    if (!sysCfgRes.error && Array.isArray(sysCfgRes.data)) {
+      for (const row of sysCfgRes.data) {
+        if (row?.config_key && row.config_value !== undefined && row.config_value !== null) {
+          cfgMap.set(String(row.config_key), row.config_value);
+        }
+      }
+    }
+
+    if (cfgMap.has('library_settings') && typeof cfgMap.get('library_settings') === 'object') {
+      result.librarySettings = cfgMap.get('library_settings');
+    } else if (!settingsRowRes.error && settingsRowRes.data) {
+      const s = settingsRowRes.data as any;
+      result.librarySettings = {
+        libraryNameTh: s.library_name || 'IAB IQRA LIBRARY',
+        libraryNameEn: s.library_name_en || '',
+        institutionName: s.institution_name || 'สถาบันการศึกษาอิบนุอับบาส',
+        address: s.library_address || '',
+        headerLogoUrl: s.library_image_url || '',
+        phone: s.library_phone || '',
+        email: s.email_settings || '',
+        taxId: s.tax_id || '',
+        lineId: s.line_id || '',
+        pdfFontFamily: s.font_normal || 'Prompt',
+        pdfFontSize: Number(s.font_size ?? 16),
+        blockLoanWhenFined: s.block_checkouts_when_fines_due !== 'N',
+        maxReservationDays: Number(s.hold_max_days ?? 7),
+        useHolidayForFine: s.is_holiday !== 'N',
+        useHolidayForReturnDate: Number(s.borrow_use_holiday ?? 1) !== 0,
+        workingDays: {
+          monday: s.openmonday !== 'N',
+          tuesday: s.opentuesday !== 'N',
+          wednesday: s.openwednesday !== 'N',
+          thursday: s.openthursday !== 'N',
+          friday: s.openfriday !== 'N',
+          saturday: s.opensaturday === 'Y',
+          sunday: s.opensunday === 'Y',
+        }
+      };
+    }
+
+    if (Array.isArray(cfgMap.get('holidays'))) {
+      result.holidays = cfgMap.get('holidays');
+    } else if (!calRes.error && Array.isArray(calRes.data) && calRes.data.length > 0) {
+      result.holidays = calRes.data.map((row: any, idx: number) => {
+        const dt = String(row.create_dt || '').trim();
+        const m = dt.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        const beDate = m
+          ? `${parseInt(m[1], 10) < 2400 ? parseInt(m[1], 10) + 543 : parseInt(m[1], 10)}-${m[2]}-${m[3]}`
+          : dt;
+        const typeCd = Number(row.calendar_cd ?? 1);
+        return {
+          id: `hol_db_${row.cldrid ?? idx + 1}`,
+          date: beDate,
+          name: String(row.description || '').trim(),
+          type: typeCd === 2 ? 'วันหยุดพิเศษ' : typeCd === 3 ? 'วันปิดทำการประจำสัปดาห์' : 'วันหยุดราชการ',
+          skipFine: row.skip_fine !== false,
+          branch: String(row.branch || 'ทุกสาขา').trim() || 'ทุกสาขา',
+        };
+      });
+    }
+
+    if (Array.isArray(cfgMap.get('holiday_types')) && cfgMap.get('holiday_types').length > 0) {
+      result.holidayTypes = cfgMap.get('holiday_types')
+        .map((ht: any) => (typeof ht === 'string' ? ht.trim() : String(ht?.name || ht?.description || '').trim()))
+        .filter(Boolean);
+    } else if (!calDmRes.error && Array.isArray(calDmRes.data) && calDmRes.data.length > 0) {
+      const dmTypes = calDmRes.data
+        .map((row: any) => String(row.description || '').trim())
+        .filter((d: string) => Boolean(d) && !/^ประเภทวันหยุด \d+$/.test(d));
+      if (dmTypes.length > 0) {
+        result.holidayTypes = dmTypes;
+      }
+    }
+
+    if (cfgMap.has('barcode_config') && typeof cfgMap.get('barcode_config') === 'object') {
+      result.barcodeConfig = cfgMap.get('barcode_config');
+    } else if (!sbsRes.error && Array.isArray(sbsRes.data) && sbsRes.data.length > 0) {
+      const sbsMap = new Map<string, string>(
+        sbsRes.data.map((r: any) => [String(r.fld_id || ''), String(r.fld_value || '')])
+      );
+      result.barcodeConfig = {
+        accessionDigits: Number(sbsMap.get('accession_digits') || 10),
+        prefix: sbsMap.get('accession_prefix') || '',
+        nextAccessionNumber: sbsMap.get('next_accession_number') || '0000003200',
+        barcodeSymbology: sbsMap.get('barcode_symbology') || 'Code 128 (ISO/IEC 15417)',
+        spineLabelFormat: sbsMap.get('spine_label_format') || 'DDC (082 $a) + เลขผู้แต่งไทย (082 $b) + ปีพิมพ์/เล่ม + ฉบับที่',
+        printLibraryHeader: true,
+        printCallNumberOnBarcode: true,
+      };
+    }
+
+    if (!auditTableRes.error && Array.isArray(auditTableRes.data) && auditTableRes.data.length > 0) {
+      result.auditLogs = auditTableRes.data.map((r: any) => ({
+        id: String(r.id),
+        time: String(r.time_label || ''),
+        actor: String(r.actor || 'system'),
+        action: String(r.action || ''),
+        module: String(r.module || 'งานดูแลระบบ'),
+        status: String(r.status || 'สำเร็จ'),
+        loggedAt: r.logged_at ? String(r.logged_at) : undefined,
+      }));
+    } else if (Array.isArray(cfgMap.get('system_admin_audit_logs'))) {
+      result.auditLogs = cfgMap.get('system_admin_audit_logs');
     }
   } catch (err) {
     console.warn('fetchMasterTablesFromDatabase note:', err);

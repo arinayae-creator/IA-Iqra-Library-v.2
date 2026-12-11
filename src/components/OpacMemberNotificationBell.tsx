@@ -21,6 +21,7 @@ import {
   Megaphone,
   CreditCard,
   Wallet,
+  MessageSquare,
 } from 'lucide-react';
 
 export type MemberNotificationType =
@@ -36,7 +37,8 @@ export type MemberNotificationType =
   | 'pickup_ready'
   | 'membership_expiry'
   | 'fine_notice'
-  | 'admin_broadcast';
+  | 'admin_broadcast'
+  | 'chat_reply';
 
 export interface MemberNotificationItem {
   id: string;
@@ -56,6 +58,7 @@ interface OpacMemberNotificationBellProps {
   resolvedAccent?: string;
   refreshNonce?: number;
   onOpenMyLibrary?: () => void;
+  onOpenMemberChat?: () => void;
   onUnauthorized?: () => void;
 }
 
@@ -207,6 +210,13 @@ function getNotificationMeta(type: MemberNotificationType): {
         iconColor: 'text-rose-600 dark:text-rose-400',
         category: 'due',
       };
+    case 'chat_reply':
+      return {
+        Icon: MessageSquare,
+        iconBg: 'bg-blue-100 dark:bg-blue-950/60',
+        iconColor: 'text-blue-600 dark:text-blue-400',
+        category: 'loan',
+      };
     case 'admin_broadcast':
     default:
       return {
@@ -224,6 +234,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   resolvedAccent = '#2563eb',
   refreshNonce = 0,
   onOpenMyLibrary,
+  onOpenMemberChat,
   onUnauthorized,
 }) => {
   const isEn = uiLang === 'en';
@@ -492,6 +503,10 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
       void markIdsRead([item.id]);
     }
     setOpen(false);
+    if (item.type === 'chat_reply' && onOpenMemberChat) {
+      onOpenMemberChat();
+      return;
+    }
     onOpenMyLibrary?.();
   };
 
@@ -657,7 +672,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         onClick={() => {
           const next = !open;
           setOpen(next);
-          if (next) void fetchNotifications(false);
+          if (next) void fetchNotifications(false, true);
         }}
         aria-label={isEn ? 'Notifications' : 'การแจ้งเตือน'}
         aria-expanded={open}
@@ -717,7 +732,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
               )}
               <button
                 type="button"
-                onClick={() => void fetchNotifications(false)}
+                onClick={() => void fetchNotifications(false, true)}
                 disabled={loading}
                 aria-label={isEn ? 'Refresh' : 'รีเฟรช'}
                 className="p-1.5 rounded-lg text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"

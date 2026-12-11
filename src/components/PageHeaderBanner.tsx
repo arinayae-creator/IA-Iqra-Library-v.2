@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Award,
+  Bookmark,
   BookOpen,
   ChevronDown,
   Clock,
   CreditCard,
   Database,
   ExternalLink,
+  Library,
   LogIn,
   LogOut,
   Mail,
@@ -16,7 +18,8 @@ import {
   User,
   UserCheck,
   Globe,
-  Lock
+  Lock,
+  MessageSquare
 } from 'lucide-react';
 import defaultHeaderBannerImg from '../assets/images/library_header_banner_1795332126353.jpg';
 import { SystemScreenConfig } from '../types/systemAdminPortal';
@@ -76,9 +79,16 @@ interface PageHeaderBannerProps {
     image_url?: string;
   } | null;
   onOpenMemberProfile?: (tab?: StaffProfileTab) => void;
+  onOpenMemberBookshelf?: () => void;
+  onOpenMemberMyList?: () => void;
   onMemberLogout?: () => void;
   memberNotificationBell?: React.ReactNode;
   adminNotificationBell?: React.ReactNode;
+  adminChatUnreadCount?: number;
+  onOpenAdminChat?: () => void;
+  memberChatUnreadCount?: number;
+  onOpenMemberChat?: () => void;
+  showMemberChatButton?: boolean;
 }
 
 const UkFlagIcon: React.FC<{ className?: string }> = ({ className = 'w-6 h-4' }) => (
@@ -138,9 +148,16 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
   onNavigateToPublicOpac,
   memberProfile = null,
   onOpenMemberProfile,
+  onOpenMemberBookshelf,
+  onOpenMemberMyList,
   onMemberLogout,
   memberNotificationBell,
-  adminNotificationBell
+  adminNotificationBell,
+  adminChatUnreadCount = 0,
+  onOpenAdminChat,
+  memberChatUnreadCount = 0,
+  onOpenMemberChat,
+  showMemberChatButton = false
 }) => {
   const [openMenu, setOpenMenu] = useState<'preview' | 'profile' | null>(null);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
@@ -368,9 +385,29 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
               </button>
             </div>
 
-            {/* 4. Top-Right Staff Notification Bell (beside Language Switcher) */}
-            {!publicOpacMode && adminNotificationBell && (
-              <div className="flex items-center pl-2 border-l border-white/25">
+            {/* 4. Top-Right Staff Private Chat & Notification Bell (beside Language Switcher) */}
+            {!publicOpacMode && (onOpenAdminChat || adminNotificationBell) && (
+              <div className="flex items-center gap-1.5 pl-2 border-l border-white/25">
+                {onOpenAdminChat && (
+                  <button
+                    type="button"
+                    onClick={onOpenAdminChat}
+                    aria-label={
+                      isEn
+                        ? `Private chat (${adminChatUnreadCount} unread)`
+                        : `แชตส่วนตัวกับสมาชิก (${adminChatUnreadCount} ข้อความใหม่)`
+                    }
+                    title={isEn ? 'Private Chat with Members' : 'แชตส่วนตัวกับสมาชิก'}
+                    className="relative inline-flex items-center justify-center w-8 h-8 rounded-lg text-white/95 hover:bg-white/15 hover:text-white transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    {adminChatUnreadCount > 0 && (
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-indigo-500 text-white text-[10px] font-bold flex items-center justify-center leading-none tabular-nums shadow-sm ring-1 ring-white/80">
+                        {adminChatUnreadCount > 99 ? '99+' : adminChatUnreadCount}
+                      </span>
+                    )}
+                  </button>
+                )}
                 {adminNotificationBell}
               </div>
             )}
@@ -569,9 +606,29 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
               </div>
             )}
 
-            {/* 5.5 Top-Right OPAC Member Notification Bell */}
-            {publicOpacMode && memberNotificationBell && (
-              <div className="flex items-center pl-2 border-l border-white/25">
+            {/* 5.5 Top-Right OPAC Member Chat & Notification Bell */}
+            {publicOpacMode && ((showMemberChatButton && onOpenMemberChat) || memberNotificationBell) && (
+              <div className="flex items-center gap-1.5 pl-2 border-l border-white/25">
+                {showMemberChatButton && onOpenMemberChat && (
+                  <button
+                    type="button"
+                    onClick={onOpenMemberChat}
+                    aria-label={
+                      isEn
+                        ? `Chat with Librarian (${memberChatUnreadCount} unread)`
+                        : `แชตสอบถามบรรณารักษ์ (${memberChatUnreadCount} ข้อความใหม่)`
+                    }
+                    title={isEn ? 'Chat with Librarian' : 'แชตสอบถามบรรณารักษ์'}
+                    className="relative flex items-center justify-center w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 text-white transition-all cursor-pointer"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    {memberChatUnreadCount > 0 && (
+                      <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-emerald-500 text-white text-[10px] font-bold leading-none flex items-center justify-center border border-white shadow-sm tabular-nums">
+                        {memberChatUnreadCount > 99 ? '99+' : memberChatUnreadCount}
+                      </span>
+                    )}
+                  </button>
+                )}
                 {memberNotificationBell}
               </div>
             )}
@@ -726,7 +783,86 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                         </div>
                       </button>
 
-                      {/* 3. Illustrated Day/Night Theme Switch Row */}
+                      {/* 3. ชั้นหนังสือ */}
+                      {onOpenMemberBookshelf && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenMemberBookshelf();
+                          }}
+                          className="w-full text-left flex items-center gap-3.5 p-2 -mx-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/80 transition cursor-pointer group"
+                        >
+                          <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 group-hover:bg-slate-300/70 dark:group-hover:bg-slate-700 transition">
+                            <Library className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight">
+                              {isEn ? 'Bookshelf' : 'ชั้นหนังสือ'}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                              {isEn ? 'Active loans, holds & history' : 'หนังสือที่กำลังยืม จอง และประวัติ'}
+                            </div>
+                          </div>
+                        </button>
+                      )}
+
+                      {/* 4. ลิสต์ของฉัน */}
+                      {onOpenMemberMyList && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenMemberMyList();
+                          }}
+                          className="w-full text-left flex items-center gap-3.5 p-2 -mx-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/80 transition cursor-pointer group"
+                        >
+                          <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 group-hover:bg-slate-300/70 dark:group-hover:bg-slate-700 transition">
+                            <Bookmark className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight">
+                              {isEn ? 'My List' : 'ลิสต์ของฉัน'}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                              {isEn ? 'Saved & bookmarked titles' : 'รายการหนังสือที่บันทึกไว้'}
+                            </div>
+                          </div>
+                        </button>
+                      )}
+
+                      {/* 5. แชท */}
+                      {showMemberChatButton && onOpenMemberChat && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenMemberChat();
+                          }}
+                          className="w-full text-left flex items-center gap-3.5 p-2 -mx-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800/80 transition cursor-pointer group"
+                        >
+                          <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0 group-hover:bg-slate-300/70 dark:group-hover:bg-slate-700 transition">
+                            <MessageSquare className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0 flex-1 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold text-slate-900 dark:text-white leading-tight">
+                                {isEn ? 'Chat' : 'แชท'}
+                              </div>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                {isEn ? 'Message box with librarian' : 'กล่องข้อความสอบถามบรรณารักษ์'}
+                              </div>
+                            </div>
+                            {memberChatUnreadCount > 0 && (
+                              <span className="min-w-[22px] h-5 px-1.5 rounded-full bg-rose-600 text-white text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums">
+                                {memberChatUnreadCount > 99 ? '99+' : memberChatUnreadCount}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      )}
+
+                      {/* 6. Illustrated Day/Night Theme Switch Row */}
                       <div className="flex items-center gap-3.5 pt-1">
                         <div className="w-11 h-11 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
                           {isDark ? <Moon className="w-5 h-5" /> : <Sun className="w-5 h-5" />}

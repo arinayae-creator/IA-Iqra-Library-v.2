@@ -18,7 +18,15 @@ export type BookRenewedHook = (payload: {
   updatedAt: string;
 }) => void;
 
+export type ChatUpdatedHook = (payload: {
+  conversationId: string;
+  mbrid: number;
+  senderRole: 'member' | 'admin';
+  updatedAt: string;
+}) => void;
+
 let registeredOnBookRenewed: BookRenewedHook | undefined;
+let registeredOnChatUpdated: ChatUpdatedHook | undefined;
 
 export type StaffRole = 'admin' | 'librarian';
 
@@ -1727,6 +1735,7 @@ export async function handleAdminAuthAction(
     timingSafeStringEqual,
     revokedTokenIds,
     onBookRenewed: registeredOnBookRenewed,
+    onChatUpdated: registeredOnChatUpdated,
   });
   if (handledByOpacPortal) {
     return;
@@ -1737,10 +1746,13 @@ export async function handleAdminAuthAction(
 
 export function registerAdminAuthRoutes(
   app: Express,
-  options?: { onBookRenewed?: BookRenewedHook }
+  options?: { onBookRenewed?: BookRenewedHook; onChatUpdated?: ChatUpdatedHook }
 ): void {
   if (options?.onBookRenewed) {
     registeredOnBookRenewed = options.onBookRenewed;
+  }
+  if (options?.onChatUpdated) {
+    registeredOnChatUpdated = options.onChatUpdated;
   }
   ensureSessionSigningSecret().catch(() => {});
   app.all('/api/auth/admin/:action', (req: Request, res: Response) => {

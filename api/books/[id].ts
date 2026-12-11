@@ -542,8 +542,42 @@ export default async function handler(req: any, res: any) {
       const { copyMeta, cfgMap } = await loadCopyMetaAndConfigs(['member_damage_lost']);
       const accFmt = formatAcc(bk.accession_no || bk.barcode);
       const prevMeta = copyMeta[bk.id] || (accFmt ? copyMeta[`acc_${accFmt}`] : {}) || {};
+      const resolvedMbrid = mbrid ? Number(mbrid) : /^\d+$/.test(String(prevMeta.borrower_id || '')) ? Number(prevMeta.borrower_id) : null;
+
+      let resolvedReporterName = String(prevMeta.borrower_name || '').trim();
+      if (!resolvedReporterName && resolvedMbrid) {
+        try {
+          const { data: mInfo } = await supabase
+            .from('member')
+            .select('first_name, last_name')
+            .eq('mbrid', resolvedMbrid)
+            .maybeSingle();
+          if (mInfo) {
+            resolvedReporterName = `${String((mInfo as any).first_name || '').trim()} ${String((mInfo as any).last_name || '').trim()}`.trim();
+          }
+        } catch {}
+      }
+      if (!resolvedReporterName) {
+        resolvedReporterName = String(operatorName || '').trim();
+      }
+      const cleanReporterName = resolvedReporterName
+        .replace(/^(เด็กชาย|เด็กหญิง|นาย|นางสาว|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const prevDetailRaw = String(prevMeta.copy_detail || bk.copy_detail || '').trim();
+      const prevDetailClean = prevDetailRaw === '-' ? '' : prevDetailRaw;
+      const lostDetailTag = isLost && cleanReporterName ? `แจ้งหายโดย ${cleanReporterName}` : '';
+      const nextCopyDetail = lostDetailTag
+        ? !prevDetailClean || /^แจ้งหายโดย\b/.test(prevDetailClean)
+          ? lostDetailTag
+          : prevDetailClean.includes(lostDetailTag)
+            ? prevDetailClean
+            : `${prevDetailClean} · ${lostDetailTag}`
+        : prevDetailClean;
+
       const clearedMeta = {
         ...prevMeta,
+        copy_detail: nextCopyDetail,
         borrower_name: '',
         borrower_grade: '',
         borrower_id: '',
@@ -555,7 +589,6 @@ export default async function handler(req: any, res: any) {
       copyMeta[bk.id] = clearedMeta;
       if (accFmt) copyMeta[`acc_${accFmt}`] = clearedMeta;
 
-      const resolvedMbrid = mbrid ? Number(mbrid) : /^\d+$/.test(String(prevMeta.borrower_id || '')) ? Number(prevMeta.borrower_id) : null;
       const dmgList = Array.isArray(cfgMap.member_damage_lost) ? [...cfgMap.member_damage_lost] : [];
       const dmgRecord = {
         id: `dmg_${Date.now()}`,
@@ -565,7 +598,7 @@ export default async function handler(req: any, res: any) {
         type: isLost ? 'lost' : 'damaged',
         status: newStatus,
         mbrid: resolvedMbrid,
-        borrower_name: prevMeta.borrower_name || '',
+        borrower_name: prevMeta.borrower_name || resolvedReporterName || '',
         fine_amount: Number(fineAmount || 0),
         note: String(note || '').trim(),
         operator_name: String(operatorName || 'เจ้าหน้าที่ห้องสมุด').trim(),
@@ -612,7 +645,7 @@ export default async function handler(req: any, res: any) {
         });
       }
 
-      return res.status(200).json({ success: true, book: { ...bk, status: newStatus, updated_at: nowIso }, record: dmgRecord });
+      return res.status(200).json({ success: true, book: { ...bk, status: newStatus, copy_detail: nextCopyDetail, updated_at: nowIso }, record: dmgRecord });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถบันทึกแจ้งชำรุด/สูญหายได้' });
     }

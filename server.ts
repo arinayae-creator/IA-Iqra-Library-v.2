@@ -103,6 +103,14 @@ registerAdminAuthRoutes(app, {
       // Non-fatal cache sync
     }
   },
+  onChatUpdated: (payload) => {
+    try {
+      // Broadcast non-sensitive metadata signal only (authenticated clients pull messages via Bearer API)
+      broadcastRealtime({ type: 'CHAT_UPDATED', payload });
+    } catch {
+      // Non-fatal
+    }
+  },
 });
 
 const ADMIN_SENSITIVE_CONFIG_KEYS = new Set([
@@ -4533,6 +4541,35 @@ app.get('/api/books/:bookId/history', async (req, res) => {
       };
     });
 
+    // Best-effort auto-backfill copy_detail for previously lost copies that still have empty copy_detail
+    const backfilledCopyIds = new Set<string>();
+    for (const h of history) {
+      if (h.status_cd !== 'lst' || !h.member_name) continue;
+      const targetKey = String(h.book_id || '').trim();
+      if (!targetKey || backfilledCopyIds.has(targetKey)) continue;
+      const bookIdx = cachedBooks.findIndex(b => String(b.id) === targetKey);
+      if (bookIdx === -1) continue;
+      const hydrated = applyCopyMetadataToBook(cachedBooks[bookIdx]);
+      const stLower = String(hydrated.status || '').trim().toLowerCase();
+      const curDetail = String(hydrated.copy_detail || '').trim();
+      if ((stLower.includes('หาย') || stLower.includes('lost') || stLower === 'lst') && (!curDetail || curDetail === '-')) {
+        const cleanName = String(h.member_name)
+          .replace(/^(เด็กชาย|เด็กหญิง|นาย|นางสาว|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (cleanName) {
+          const detailText = `แจ้งหายโดย ${cleanName}`;
+          backfilledCopyIds.add(targetKey);
+          cachedBooks[bookIdx] = { ...hydrated, copy_detail: detailText };
+          void upsertCopyMetadataEntry(
+            hydrated.id,
+            hydrated.accession_no || hydrated.barcode,
+            { copy_detail: detailText }
+          ).catch(() => {});
+        }
+      }
+    }
+
     res.json({ success: true, history });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -5434,6 +5471,7 @@ app.post('/api/books/report-lost', async (req, res) => {
         const newRec = {
           id: `lost_${existingBook.id}_${Date.now()}`,
           mbrid: resolvedMbrid,
+          borrower_name: borrowerName || '',
           book_id: existingBook.id,
           barcode: accDisplay,
           title: existingBook.title || '-',
@@ -5473,11 +5511,44 @@ app.post('/api/books/report-lost', async (req, res) => {
         .eq('mbrid', resolvedMbrid);
     }
 
-    // Update book: return loan (clear checkout metadata) & set status = lostStatusDesc & save price
+    // Build automatic copy_detail attribution: "แจ้งหายโดย <ชื่อผู้แจ้งหาย>"
+    let resolvedReporterName = borrowerName;
+    if (!resolvedReporterName && resolvedMbrid) {
+      try {
+        const { data: mInfo } = await supabase
+          .from('member')
+          .select('first_name, last_name')
+          .eq('mbrid', resolvedMbrid)
+          .maybeSingle();
+        if (mInfo) {
+          resolvedReporterName = `${String((mInfo as any).first_name || '').trim()} ${String((mInfo as any).last_name || '').trim()}`.trim();
+        }
+      } catch {}
+    }
+    if (!resolvedReporterName) {
+      resolvedReporterName = String(staffInfo.fullName || '').trim();
+    }
+    const cleanReporterName = resolvedReporterName
+      .replace(/^(เด็กชาย|เด็กหญิง|นาย|นางสาว|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const prevDetailRaw = String(existingBook.copy_detail || '').trim();
+    const prevDetailClean = prevDetailRaw === '-' ? '' : prevDetailRaw;
+    const lostDetailTag = cleanReporterName ? `แจ้งหายโดย ${cleanReporterName}` : '';
+    const nextCopyDetail = lostDetailTag
+      ? !prevDetailClean || /^แจ้งหายโดย\b/.test(prevDetailClean)
+        ? lostDetailTag
+        : prevDetailClean.includes(lostDetailTag)
+          ? prevDetailClean
+          : `${prevDetailClean} · ${lostDetailTag}`
+      : prevDetailClean;
+
+    // Update book: return loan (clear checkout metadata) & set status = lostStatusDesc & save price + copy_detail
     const updatedBook = {
       ...existingBook,
       status: lostStatusDesc,
       price: finalPriceStr,
+      copy_detail: nextCopyDetail,
       due_date: '',
       checkout_date: '',
       borrower_name: '',
@@ -5491,6 +5562,7 @@ app.post('/api/books/report-lost', async (req, res) => {
     cachedBooks[idx] = updatedBook;
 
     await upsertCopyMetadataEntry(updatedBook.id, updatedBook.accession_no || updatedBook.barcode, {
+      copy_detail: nextCopyDetail,
       due_date: '',
       checkout_date: '',
       borrower_name: '',
@@ -12264,6 +12336,18 @@ app.put('/api/mysql/config/:configKey', async (req, res) => {
     ]);
     const supabaseSynced = supaRes.status === 'fulfilled' && supaRes.value;
     const mysqlSynced = mysqlRes.status === 'fulfilled' && mysqlRes.value;
+    const PUBLIC_REALTIME_CONFIG_KEYS = new Set([
+      'opac_settings',
+      'articles_news',
+      'articles_news_taxonomy',
+      'system_screen_settings',
+    ]);
+    if ((supabaseSynced || mysqlSynced) && PUBLIC_REALTIME_CONFIG_KEYS.has(configKey)) {
+      broadcastRealtime({
+        type: 'CONFIG_UPDATED',
+        payload: { key: configKey, updatedAt: new Date().toISOString() },
+      });
+    }
     res.json({
       success: supabaseSynced || mysqlSynced,
       configured: isMySqlConfigured(),

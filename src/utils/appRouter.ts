@@ -9,7 +9,9 @@ export type PublicOpacViewType =
   | 'home_opac'
   | 'opac_analytics'
   | 'my_library'
-  | 'member_profile';
+  | 'member_profile'
+  | 'article_detail'
+  | 'member_chat';
 
 export type OpacMyLibraryTabType =
   | 'active_loans'
@@ -29,7 +31,9 @@ export interface ParsedAppRoute {
   activeSystemAdminSubTab: SystemAdminSubTab;
   isProfileViewOpen: boolean;
   profileInitialTab: StaffProfileTab;
+  isAdminChatOpen: boolean;
   bookId: string | null;
+  articleId: string | null;
   hasExplicitAdminSubRoute: boolean;
   shouldCanonicalize: boolean;
 }
@@ -45,7 +49,9 @@ export interface BuildAppPathState {
   activeSystemAdminSubTab: SystemAdminSubTab;
   isProfileViewOpen: boolean;
   profileInitialTab: StaffProfileTab;
+  isAdminChatOpen?: boolean;
   selectedBookId: string | null;
+  selectedArticleId?: string | null;
 }
 
 const PROFILE_TAB_TO_SLUG: Record<StaffProfileTab, string> = {
@@ -263,7 +269,9 @@ const SYSTEM_ROUTE_ENTRIES: SystemRouteEntry[] = [
   { slug: 'screen/theme', subTab: 'system_screen', subItemId: 'scr_theme' },
   { slug: 'screen/widgets', subTab: 'system_screen', subItemId: 'scr_widgets' },
   { slug: 'notifications/templates', subTab: 'notifications', subItemId: 'notif_templates' },
+  { slug: 'notifications/duration', subTab: 'notifications', subItemId: 'notif_duration' },
   { slug: 'notifications/channels', subTab: 'notifications', subItemId: 'notif_channels' },
+  { slug: 'notifications/chat', subTab: 'notifications', subItemId: 'notif_chat' },
   { slug: 'notifications/preview', subTab: 'notifications', subItemId: 'notif_preview_test' },
   { slug: 'report-settings/cashflow', subTab: 'manage_reports', subItemId: 'rpt_set_cashflow' },
   { slug: 'report-settings/billing', subTab: 'manage_reports', subItemId: 'rpt_set_billing' },
@@ -366,7 +374,9 @@ export function parseAppPath(
     activeSystemAdminSubTab: 'library_settings',
     isProfileViewOpen: false,
     profileInitialTab: 'personal',
+    isAdminChatOpen: false,
     bookId: legacyBookId,
+    articleId: null,
     hasExplicitAdminSubRoute: false,
     shouldCanonicalize: false,
   };
@@ -439,6 +449,22 @@ export function parseAppPath(
       };
     }
 
+    if (section === 'articles' || section === 'article') {
+      return {
+        ...base,
+        routeMode: 'opac',
+        publicOpacView: 'article_detail',
+        articleId: segments[2] ? safeDecodeSegment(segments[2]) : null,
+      };
+    }
+    if (section === 'chat') {
+      return {
+        ...base,
+        routeMode: 'opac',
+        publicOpacView: 'member_chat',
+      };
+    }
+
     return {
       ...base,
       routeMode: 'opac',
@@ -472,6 +498,26 @@ export function parseAppPath(
         activeTab: 'home',
         activeSubItemId: 'home_opac',
         bookId: safeDecodeSegment(segments[2]),
+        hasExplicitAdminSubRoute: true,
+      };
+    }
+
+    if (section === 'articles' || section === 'article') {
+      return {
+        ...base,
+        routeMode: 'admin',
+        activeTab: 'home',
+        activeSubItemId: 'home_overview',
+        articleId: segments[2] ? safeDecodeSegment(segments[2]) : null,
+        hasExplicitAdminSubRoute: true,
+      };
+    }
+
+    if (section === 'chat') {
+      return {
+        ...base,
+        routeMode: 'admin',
+        isAdminChatOpen: true,
         hasExplicitAdminSubRoute: true,
       };
     }
@@ -599,10 +645,17 @@ export function parseAppPath(
 
 export function buildAppPath(state: BuildAppPathState): string {
   const cleanBookId = state.selectedBookId ? encodeURIComponent(String(state.selectedBookId).trim()) : '';
+  const cleanArticleId = state.selectedArticleId ? encodeURIComponent(String(state.selectedArticleId).trim()) : '';
 
   if (state.routeMode === 'opac') {
     if (cleanBookId) {
       return `/opac/book/${cleanBookId}`;
+    }
+    if (state.publicOpacView === 'article_detail' || cleanArticleId) {
+      return cleanArticleId ? `/opac/articles/${cleanArticleId}` : '/opac/articles';
+    }
+    if (state.publicOpacView === 'member_chat') {
+      return '/opac/chat';
     }
     if (state.publicOpacView === 'home_overview') {
       return '/opac/home';
@@ -633,6 +686,12 @@ export function buildAppPath(state: BuildAppPathState): string {
   // Admin portal paths
   if (cleanBookId) {
     return `/admin/book/${cleanBookId}`;
+  }
+  if (cleanArticleId) {
+    return `/admin/articles/${cleanArticleId}`;
+  }
+  if (state.isAdminChatOpen) {
+    return '/admin/chat';
   }
   if (state.isProfileViewOpen) {
     const slug = PROFILE_TAB_TO_SLUG[state.profileInitialTab] || 'personal';

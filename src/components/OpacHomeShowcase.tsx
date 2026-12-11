@@ -777,7 +777,14 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
 
   // Hero Search State & Modals
   const [heroQuery, setHeroQuery] = useState('');
-  const [heroScope, setHeroScope] = useState<OpacSettingsConfig['defaultSearchScope']>('all');
+  const [heroScope, setHeroScope] = useState<OpacSettingsConfig['defaultSearchScope']>(
+    opacConfig.defaultSearchScope || 'all'
+  );
+  useEffect(() => {
+    if (opacConfig.defaultSearchScope) {
+      setHeroScope(opacConfig.defaultSearchScope);
+    }
+  }, [opacConfig.defaultSearchScope]);
   const [showAlphaModal, setShowAlphaModal] = useState(false);
   const [showAdvancedModal, setShowAdvancedModal] = useState(false);
   const [galleryModalState, setGalleryModalState] = useState<{
@@ -861,15 +868,24 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
     return { byId, byTitle };
   }, [books]);
 
-  // 1. หนังสือใหม่ (New Arrivals — full sorted list for gallery + carousel subset)
+  // 1. หนังสือใหม่ (New Arrivals — respects opacConfig.newArrivalsDays window when enough dated titles exist)
   const allNewArrivalBooks = useMemo(() => {
-    return [...books].sort((a, b) => {
+    const sorted = [...books].sort((a, b) => {
       const dA = String(a.created_at || a.date_added || '');
       const dB = String(b.created_at || b.date_added || '');
       if (dA !== dB) return dB.localeCompare(dA);
       return String(b.accession_no || b.id || '').localeCompare(String(a.accession_no || a.id || ''));
     });
-  }, [books]);
+    const daysWindow = Math.max(1, Number(opacConfig.newArrivalsDays || 30));
+    const cutoffMs = Date.now() - daysWindow * 24 * 60 * 60 * 1000;
+    const withinWindow = sorted.filter((b) => {
+      const rawDate = b.created_at || b.date_added;
+      if (!rawDate) return false;
+      const ms = Date.parse(String(rawDate));
+      return Number.isFinite(ms) && ms >= cutoffMs;
+    });
+    return withinWindow.length >= 4 ? withinWindow : sorted;
+  }, [books, opacConfig.newArrivalsDays]);
 
   const newArrivalBooks = useMemo(() => allNewArrivalBooks.slice(0, 24), [allNewArrivalBooks]);
 
@@ -1101,7 +1117,7 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
       <section className="relative w-full overflow-hidden min-h-[380px] sm:min-h-[440px] lg:min-h-[480px] flex items-center justify-center px-4 sm:px-6 lg:px-8 py-14 border-b border-slate-200/70 dark:border-slate-800">
         {/* Background illustration */}
         <img
-          src={heroCloudsBg}
+          src={opacConfig.homeSearchBannerBgUrl || heroCloudsBg}
           alt={librarySettings.libraryNameTh || 'IAB IQRA Library'}
           referrerPolicy="no-referrer"
           className="absolute inset-0 w-full h-full object-cover object-center select-none pointer-events-none"
@@ -1145,84 +1161,95 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
           </div>
 
           {/* Pill Search Bar */}
-          <form
-            onSubmit={handleHeroSubmit}
-            className="w-full flex items-center gap-2 bg-white dark:bg-slate-950 rounded-full p-1.5 sm:p-2 shadow-[0_10px_28px_rgba(15,23,42,0.14)] border border-white/80 dark:border-slate-800"
-          >
-            <div className="relative shrink-0">
-              <select
-                value={heroScope}
-                onChange={(e) => setHeroScope(e.target.value as OpacSettingsConfig['defaultSearchScope'])}
-                aria-label={isEn ? 'Search field' : 'ขอบเขตการสืบค้น'}
-                className="appearance-none bg-slate-100/95 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs sm:text-sm rounded-full pl-4 pr-8 py-2.5 focus:outline-none focus:ring-2 focus:ring-[#143269] transition cursor-pointer"
+          {opacConfig.showSearchBar !== false && (
+            <>
+              <form
+                onSubmit={handleHeroSubmit}
+                className="w-full flex items-center gap-2 bg-white dark:bg-slate-950 rounded-full p-1.5 sm:p-2 shadow-[0_10px_28px_rgba(15,23,42,0.14)] border border-white/80 dark:border-slate-800"
               >
-                {scopeOptions.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            </div>
+                <div className="relative shrink-0">
+                  <select
+                    value={heroScope}
+                    onChange={(e) => setHeroScope(e.target.value as OpacSettingsConfig['defaultSearchScope'])}
+                    aria-label={isEn ? 'Search field' : 'ขอบเขตการสืบค้น'}
+                    className="appearance-none bg-slate-100/95 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs sm:text-sm rounded-full pl-4 pr-8 py-2.5 focus:outline-none focus:ring-2 focus:ring-[#143269] transition cursor-pointer"
+                  >
+                    {scopeOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
 
-            <input
-              type="text"
-              value={heroQuery}
-              onChange={(e) => setHeroQuery(e.target.value)}
-              placeholder={isEn ? 'Search books, authors, ISBN, call number...' : 'สืบค้น...'}
-              className="flex-1 min-w-0 bg-transparent px-2 sm:px-3 py-2 text-sm sm:text-base text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
-            />
+                <input
+                  type="text"
+                  value={heroQuery}
+                  onChange={(e) => setHeroQuery(e.target.value)}
+                  placeholder={isEn ? 'Search books, authors, ISBN, call number...' : 'สืบค้น...'}
+                  className="flex-1 min-w-0 bg-transparent px-2 sm:px-3 py-2 text-sm sm:text-base text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                />
 
-            <button
-              type="submit"
-              aria-label={isEn ? 'Search' : 'ค้นหา'}
-              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#13326b] hover:bg-[#0c234d] text-white flex items-center justify-center shrink-0 shadow-md transition-transform duration-150 active:scale-95 cursor-pointer"
-            >
-              <Search className="w-4 h-4 sm:w-5 sm:h-5" />
-            </button>
-          </form>
+                <button
+                  type="submit"
+                  aria-label={isEn ? 'Search' : 'ค้นหา'}
+                  className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#13326b] hover:bg-[#0c234d] text-white flex items-center justify-center shrink-0 shadow-md transition-transform duration-150 active:scale-95 cursor-pointer"
+                >
+                  <Search className="w-4 h-4 sm:w-5 sm:h-5" />
+                </button>
+              </form>
 
-          {/* Secondary Inline Action Links -> Open Alphabetic & Advanced Modals */}
-          <div className="flex flex-wrap items-center justify-center gap-x-8 gap-y-2 text-xs sm:text-sm font-semibold text-white">
-            <button
-              type="button"
-              onClick={() => setShowAlphaModal(true)}
-              className="inline-flex items-center gap-2 hover:text-sky-100 transition-colors cursor-pointer drop-shadow-[0_1px_4px_rgba(15,23,42,0.3)]"
-            >
-              <span className="font-serif text-base leading-none font-bold">T</span>
-              <span>{isEn ? 'Alphabetic Search' : 'การสืบค้นตามลำดับตัวอักษร'}</span>
-            </button>
+              {/* Secondary Inline Action Links -> Open Alphabetic & Advanced Modals */}
+              <div className="flex flex-wrap items-center justify-center gap-x-8 gap-y-2 text-xs sm:text-sm font-semibold text-white">
+                <button
+                  type="button"
+                  onClick={() => setShowAlphaModal(true)}
+                  className="inline-flex items-center gap-2 hover:text-sky-100 transition-colors cursor-pointer drop-shadow-[0_1px_4px_rgba(15,23,42,0.3)]"
+                >
+                  <span className="font-serif text-base leading-none font-bold">T</span>
+                  <span>{isEn ? 'Alphabetic Search' : 'การสืบค้นตามลำดับตัวอักษร'}</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={() => setShowAdvancedModal(true)}
-              className="inline-flex items-center gap-2 hover:text-sky-100 transition-colors cursor-pointer drop-shadow-[0_1px_4px_rgba(15,23,42,0.3)]"
-            >
-              <SlidersHorizontal className="w-4 h-4" />
-              <span>{isEn ? 'Advanced Search' : 'การสืบค้นขั้นสูง'}</span>
-            </button>
-          </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedModal(true)}
+                  className="inline-flex items-center gap-2 hover:text-sky-100 transition-colors cursor-pointer drop-shadow-[0_1px_4px_rgba(15,23,42,0.3)]"
+                >
+                  <SlidersHorizontal className="w-4 h-4" />
+                  <span>{isEn ? 'Advanced Search' : 'การสืบค้นขั้นสูง'}</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </section>
 
       {/* =====================================================================
           2. หนังสือใหม่ (Horizontal Book Cover Carousel — Smooth Auto-slide 1 book / 3s)
       ===================================================================== */}
-      <BookCarouselRow
-        title={isEn ? 'New Arrivals' : 'หนังสือใหม่'}
-        subtitle={isEn ? 'Freshly cataloged titles waiting to be explored.' : 'หนังสือออกใหม่ ลองอ่านกันหรือยัง?'}
-        books={newArrivalBooks}
-        viewAllLabel={isEn ? 'View All' : 'ดูทั้งหมด'}
-        onViewAll={() => openBookGallery(isEn ? 'New Arrivals' : 'หนังสือใหม่', allNewArrivalBooks)}
-        onInspectBook={onInspectBook}
-        emptyText={isEn ? 'No new arrivals available yet.' : 'ยังไม่มีรายการหนังสือใหม่ในขณะนี้'}
-        autoSlideIntervalMs={3000}
-        pauseAutoSlide={galleryModalState.open || showAlphaModal || showAdvancedModal}
-      />
+      {opacConfig.showNewArrivals !== false && (
+        <BookCarouselRow
+          title={isEn ? 'New Arrivals' : 'หนังสือใหม่'}
+          subtitle={
+            isEn
+              ? `Freshly cataloged titles (last ${opacConfig.newArrivalsDays || 30} days).`
+              : `หนังสือออกใหม่ย้อนหลัง ${opacConfig.newArrivalsDays || 30} วัน ลองอ่านกันหรือยัง?`
+          }
+          books={newArrivalBooks}
+          viewAllLabel={isEn ? 'View All' : 'ดูทั้งหมด'}
+          onViewAll={() => openBookGallery(isEn ? 'New Arrivals' : 'หนังสือใหม่', allNewArrivalBooks)}
+          onInspectBook={onInspectBook}
+          emptyText={isEn ? 'No new arrivals available yet.' : 'ยังไม่มีรายการหนังสือใหม่ในขณะนี้'}
+          autoSlideIntervalMs={3000}
+          pauseAutoSlide={galleryModalState.open || showAlphaModal || showAdvancedModal}
+        />
+      )}
 
       {/* =====================================================================
           3. หนังสือยอดนิยม — Full-Width Ranked Bookshelf Carousel (Top 20)
       ===================================================================== */}
+      {opacConfig.showPopularBooks !== false && (
       <section className="w-full bg-[#efedf8] dark:bg-slate-900/90 border-y border-indigo-100/90 dark:border-slate-800 py-9 sm:py-11">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1350,6 +1377,7 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
           </div>
         </div>
       </section>
+      )}
 
       {/* =====================================================================
           4. หนังสือแนะนำให้อ่าน (Horizontal Book Cover Carousel — With Prominent Arrows)

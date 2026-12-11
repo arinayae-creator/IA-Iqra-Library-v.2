@@ -202,20 +202,26 @@ export const SystemScreenSettingsView: React.FC<SystemScreenSettingsViewProps> =
     );
     onNotify(
       ok
-        ? 'บันทึกการตั้งค่าหน้าจอระบบลงฐานข้อมูลและปรับใช้กับหน้าเว็บแล้ว'
-        : 'บันทึกการตั้งค่าหน้าจอระบบและปรับใช้กับหน้าเว็บเรียบร้อยแล้ว'
+        ? 'บันทึกการตั้งค่าหน้าจอระบบลงฐานข้อมูล Supabase และปรับใช้กับหน้าเว็บแล้ว'
+        : 'บันทึกในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+      !ok
     );
   };
 
   const handleReset = async () => {
     setConfig(DEFAULT_SYSTEM_SCREEN_CONFIG);
-    await savePortalConfigToDb(
+    const ok = await savePortalConfigToDb(
       'system_screen_settings',
       'iab_sys_screen_settings',
       DEFAULT_SYSTEM_SCREEN_CONFIG,
       'iab_system_screen_updated'
     );
-    onNotify('คืนค่าการตั้งค่าหน้าจอระบบเป็นค่าเริ่มต้นเรียบร้อยแล้ว');
+    onNotify(
+      ok
+        ? 'คืนค่าการตั้งค่าหน้าจอระบบเป็นค่าเริ่มต้นและบันทึกลงฐานข้อมูล Supabase เรียบร้อยแล้ว'
+        : 'คืนค่าเริ่มต้นในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+      !ok
+    );
   };
 
   const handleImageUpload = (

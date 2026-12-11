@@ -1079,14 +1079,14 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
          ===================================================================== */}
       <section className="relative overflow-hidden rounded-2xl bg-slate-950 text-white shadow-sm border border-slate-800/80">
         <img
-          src={defaultHeroBackdropImg}
+          src={opacConfig.opacSearchBannerBgUrl || defaultHeroBackdropImg}
           alt={isEn ? 'Library catalog shelves' : 'ชั้นหนังสือห้องสมุด'}
           referrerPolicy="no-referrer"
-          className="absolute inset-0 w-full h-full object-cover object-center opacity-30"
+          className="absolute inset-0 w-full h-full object-cover object-center opacity-35"
         />
         <div
           aria-hidden="true"
-          className="absolute inset-0 bg-gradient-to-b from-slate-950/85 via-slate-900/80 to-slate-950/90"
+          className="absolute inset-0 bg-gradient-to-b from-slate-950/80 via-slate-900/75 to-slate-950/88"
         />
 
         <div className="relative z-10 px-4 sm:px-8 py-8 sm:py-10 max-w-4xl mx-auto space-y-4">

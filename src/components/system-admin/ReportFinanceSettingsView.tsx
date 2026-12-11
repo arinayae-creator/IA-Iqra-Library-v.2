@@ -95,9 +95,9 @@ export const ReportFinanceSettingsView: React.FC<ReportFinanceSettingsViewProps>
       const ok = await saveFinanceReportSettings(settings);
       onNotify?.(
         ok
-          ? 'บันทึกการตั้งค่ากระแสเงินสดและเอกสารการเงินเรียบร้อยแล้ว'
-          : 'บันทึกการตั้งค่าในเครื่องแล้ว (รอซิงค์ฐานข้อมูล)',
-        false
+          ? 'บันทึกการตั้งค่ากระแสเงินสดและเอกสารการเงินลงฐานข้อมูล Supabase เรียบร้อยแล้ว'
+          : 'บันทึกการตั้งค่าในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+        !ok
       );
     } catch {
       onNotify?.('เกิดข้อผิดพลาดในการบันทึกการตั้งค่า', true);
@@ -108,14 +108,22 @@ export const ReportFinanceSettingsView: React.FC<ReportFinanceSettingsViewProps>
 
   const handleResetDefaults = async () => {
     setSettings(DEFAULT_FINANCE_REPORT_SETTINGS);
-    await saveFinanceReportSettings(DEFAULT_FINANCE_REPORT_SETTINGS);
-    onNotify?.('คืนค่ามาตรฐานการตั้งค่ากระแสเงินสดและเอกสารการเงินเรียบร้อยแล้ว');
+    const ok = await saveFinanceReportSettings(DEFAULT_FINANCE_REPORT_SETTINGS);
+    onNotify?.(
+      ok
+        ? 'คืนค่ามาตรฐานการตั้งค่ากระแสเงินสดและเอกสารการเงินลงฐานข้อมูล Supabase เรียบร้อยแล้ว'
+        : 'คืนค่าเริ่มต้นในเครื่องแล้ว แต่ไม่สามารถบันทึกลงฐานข้อมูล Supabase ได้',
+      !ok
+    );
   };
 
   const persistMaster = async (next: ProcurementMasterSettings, msg: string) => {
     setMasterSettings(next);
-    await saveProcurementMasterSettings(next);
-    onNotify?.(msg);
+    const ok = await saveProcurementMasterSettings(next);
+    onNotify?.(
+      ok ? `${msg} (บันทึกลงฐานข้อมูล Supabase แล้ว)` : `${msg} (บันทึกในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ)`,
+      !ok
+    );
   };
 
   const handleAddStringCategory = async (

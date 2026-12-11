@@ -441,6 +441,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   const [checkoutDueDate, setCheckoutDueDate] = useState(() => addDaysYmd(7));
   const [checkoutDueDateManual, setCheckoutDueDateManual] = useState(false);
   const [isCheckingOut, setIsCheckingOut] = useState(false);
+  const [lostCheckoutConfirm, setLostCheckoutConfirm] = useState<{ code: string; book: any } | null>(null);
   const [bookSearchPick, setBookSearchPick] = useState('');
   const [operatorRefreshTick, setOperatorRefreshTick] = useState(0);
   const checkoutBarcodeInputRef = useRef<HTMLInputElement>(null);
@@ -1356,29 +1357,20 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       .slice(0, 8);
   }, [books, reserveBookSearchPick]);
 
-  // Checkout book to selected member
-  const handleCheckoutToMember = async (e: React.FormEvent, explicitCode?: string) => {
-    e.preventDefault();
-    if (!selectedMember) return;
-    if (fineBalance > 0) {
-      showNotice(
-        `สมาชิกมียอดค่าปรับค้างชำระ ฿${fineBalance.toFixed(2)} ไม่สามารถยืมหนังสือได้จนกว่าจะชำระค่าปรับ`,
-        'error'
+  const isLostBookStatus = useCallback(
+    (statusText: any): boolean => {
+      const s = String(statusText || '').trim().toLowerCase();
+      if (!s) return false;
+      if (s.includes('หาย') || s.includes('lost') || s === 'lst') return true;
+      return biblioStatuses.some(
+        st => String(st.code || '').trim().toLowerCase() === 'lst' && String(st.description || '').trim().toLowerCase() === s
       );
-      return;
-    }
-    const code = (explicitCode ?? checkoutBookCode).trim();
-    if (!code) {
-      showNotice('กรุณาสแกนหรือระบุรหัสบาร์โค้ด / เลขทะเบียนหนังสือ', 'error');
-      checkoutBarcodeInputRef.current?.focus();
-      return;
-    }
-    const targetBook = findBookByCodeInput(code);
-    if (targetBook && isCheckedOutStatus(targetBook.status, biblioStatuses)) {
-      showNotice(`ไม่สามารถยืมได้ เนื่องจากหนังสือ "${targetBook.title}" มีสถานะถูกยืมออกอยู่`, 'error');
-      checkoutBarcodeInputRef.current?.focus();
-      return;
-    }
+    },
+    [biblioStatuses]
+  );
+
+  const executeCheckoutToMember = async (code: string) => {
+    if (!selectedMember) return;
     setIsCheckingOut(true);
     try {
       const res = await fetch(`/api/members/${selectedMember.mbrid}/checkout`, {
@@ -1408,6 +1400,36 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     } finally {
       setIsCheckingOut(false);
     }
+  };
+
+  // Checkout book to selected member
+  const handleCheckoutToMember = async (e: React.FormEvent, explicitCode?: string) => {
+    e.preventDefault();
+    if (!selectedMember) return;
+    if (fineBalance > 0) {
+      showNotice(
+        `สมาชิกมียอดค่าปรับค้างชำระ ฿${fineBalance.toFixed(2)} ไม่สามารถยืมหนังสือได้จนกว่าจะชำระค่าปรับ`,
+        'error'
+      );
+      return;
+    }
+    const code = (explicitCode ?? checkoutBookCode).trim();
+    if (!code) {
+      showNotice('กรุณาสแกนหรือระบุรหัสบาร์โค้ด / เลขทะเบียนหนังสือ', 'error');
+      checkoutBarcodeInputRef.current?.focus();
+      return;
+    }
+    const targetBook = findBookByCodeInput(code);
+    if (targetBook && isCheckedOutStatus(targetBook.status, biblioStatuses)) {
+      showNotice(`ไม่สามารถยืมได้ เนื่องจากหนังสือ "${targetBook.title}" มีสถานะถูกยืมออกอยู่`, 'error');
+      checkoutBarcodeInputRef.current?.focus();
+      return;
+    }
+    if (targetBook && isLostBookStatus(targetBook.status)) {
+      setLostCheckoutConfirm({ code, book: targetBook });
+      return;
+    }
+    await executeCheckoutToMember(code);
   };
 
   // Reserve book for selected member
@@ -2907,6 +2929,14 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                           สมาชิกยืมทรัพยากรประเภท "{matchedCheckoutRule.resourceType}" ครบโควตาแล้ว ({sameTypeActiveLoansCount}/{matchedCheckoutRule.checkoutLimit} เล่ม)
                         </div>
                       )}
+                    {isLostBookStatus(matchedCheckoutBook.status) && (
+                      <div className="font-bold text-rose-700 dark:text-rose-300 mt-0.5 flex items-center gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          สถานะปัจจุบัน: "{matchedCheckoutBook.status || 'สูญหาย'}" — ระบบจะแสดงหน้าต่างยืนยันก่อนบันทึกการยืม
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <span className="font-mono font-bold tabular-nums">
                     ยืมต่อ {matchedCheckoutRule.renewalLimit} ครั้ง · จอง {matchedCheckoutRule.maxReservations} เล่ม
@@ -6228,6 +6258,97 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           </div>
         )}
         </>
+      )}
+
+      {/* Lost Book Checkout Confirmation Modal */}
+      {lostCheckoutConfirm && (
+        <div className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/70 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-800/70 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-900/60 text-rose-600 dark:text-rose-300 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-rose-900 dark:text-rose-100">
+                  ยืนยันการยืมหนังสือสถานะ "สูญหาย"
+                </h3>
+                <p className="text-xs text-rose-700 dark:text-rose-300">
+                  กรุณาตรวจสอบบาร์โค้ดและชื่อหนังสืออีกครั้งก่อนดำเนินการ
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4 text-sm">
+              <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
+                หนังสือเล่มนี้มีสถานะ <strong className="text-rose-600 dark:text-rose-400">"{lostCheckoutConfirm.book?.status || 'สูญหาย'}"</strong>{' '}
+                กรุณาตรวจสอบอีกครั้งว่าบาร์โค้ดและชื่อหนังสือตรงกับเล่มจริงที่ต้องการให้ยืมหรือไม่
+              </p>
+
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">ชื่อหนังสือ:</span>
+                  <span className="font-bold text-slate-900 dark:text-white text-right">
+                    {lostCheckoutConfirm.book?.title || '-'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">รหัสบาร์โค้ด / เลขทะเบียน:</span>
+                  <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                    {lostCheckoutConfirm.book?.accession_no || lostCheckoutConfirm.book?.barcode || lostCheckoutConfirm.code}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">สถานะปัจจุบัน:</span>
+                  <span className="font-bold text-rose-600 dark:text-rose-400">
+                    {lostCheckoutConfirm.book?.status || 'สูญหาย'}
+                  </span>
+                </div>
+                {lostCheckoutConfirm.book?.copy_detail && (
+                  <div className="flex justify-between gap-2 pt-1 border-t border-slate-200 dark:border-slate-700">
+                    <span className="text-slate-500 dark:text-slate-400 shrink-0">รายละเอียด:</span>
+                    <span className="text-slate-700 dark:text-slate-200 text-right">
+                      {lostCheckoutConfirm.book.copy_detail}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                หากกดยืนยัน ระบบจะเปลี่ยนสถานะหนังสือเล่มนี้เป็น <strong className="text-slate-700 dark:text-slate-200">"ถูกยืมออก"</strong> ให้สมาชิกทันที
+              </p>
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isCheckingOut}
+                onClick={() => {
+                  setLostCheckoutConfirm(null);
+                  setTimeout(() => checkoutBarcodeInputRef.current?.focus(), 60);
+                }}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={isCheckingOut}
+                onClick={async () => {
+                  const targetCode = lostCheckoutConfirm.code;
+                  setLostCheckoutConfirm(null);
+                  await executeCheckoutToMember(targetCode);
+                }}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {isCheckingOut ? 'กำลังบันทึก...' : 'ยืนยันการยืมหนังสือ'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Shared Datalists for class & degree suggestions */}

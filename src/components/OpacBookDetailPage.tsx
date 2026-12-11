@@ -961,7 +961,7 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
   const hasEbook = Boolean(ebookMatch?.summary?.has_ebook);
 
   return (
-    <div className="min-h-[75vh] w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="min-h-[75vh] w-full overflow-x-clip bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Subtle Top Breadcrumb & Back Bar */}
       <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1008,13 +1008,13 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
         </div>
       )}
 
-      {/* Main 2-Column Editorial Catalog Layout (Inspired by Images 1, 2, 3) */}
-      <div className="max-w-7xl xl:max-w-[1400px] xl:w-[1400px] xl:ml-[52px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 lg:py-10">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-start xl:w-[1240px] xl:-ml-[13px]">
+      {/* Main 2-Column Editorial Catalog Layout */}
+      <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
           {/* =================================================================
               LEFT / PRIMARY COLUMN (8 cols)
              ================================================================= */}
-          <div className="lg:col-span-8 space-y-8 min-w-0 xl:w-[786px]">
+          <div className="lg:col-span-8 space-y-8 min-w-0">
             {/* TOP HERO: Book Cover + Core Bibliographic Definition List */}
             <div className="flex flex-col sm:flex-row gap-6 sm:gap-8 items-start">
               {/* Cover Column (Full-bleed cover with zero white border) */}
@@ -2139,7 +2139,7 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
               Matching Images 1 & 2 (Card Spine View + Table View Switcher)
              ================================================================= */}
           <aside className="lg:col-span-4 lg:sticky lg:top-20 space-y-4 min-w-0">
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden xl:w-[474px] xl:pt-0 xl:-ml-[32px] xl:h-[385px] xl:overflow-y-auto">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden w-full">
               {/* Header + Card/Table Toggle (Matching Image 2) */}
               <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -2270,7 +2270,7 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
               </div>
 
               {/* Items List Body */}
-              <div className="p-4 space-y-4 max-h-[560px] overflow-y-auto">
+              <div className="p-4 space-y-4 max-h-[460px] overflow-y-auto">
                 {itemsViewMode === 'card' ? (
                   groupedCopiesByBranch.map((group) => (
                     <div key={group.branchName} className="space-y-2.5">

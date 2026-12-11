@@ -1,4 +1,5 @@
 import { supabase } from '../supabaseClient';
+import { fetchSystemAdminAuditLogs, upsertSystemAdminAuditLogs } from './highVolumeLogsStore';
 
 const VALID_CONFIG_KEY_RE = /^[a-z0-9_]{1,64}$/;
 
@@ -828,6 +829,12 @@ export async function supabaseGetConfigWithMeta<T = unknown>(
 ): Promise<{ value: T; updatedAt: string | null } | null> {
   if (!supabase || !isValidKey(configKey)) return null;
   try {
+    if (configKey === 'system_admin_audit_logs') {
+      const logs = await fetchSystemAdminAuditLogs(supabase, 500);
+      if (logs.length > 0) {
+        return { value: logs as unknown as T, updatedAt: logs[0]?.loggedAt || new Date().toISOString() };
+      }
+    }
     const { data, error } = await supabase
       .from('system_admin_configs')
       .select('config_value, updated_at')
@@ -992,6 +999,49 @@ export async function supabaseSaveConfigAndSync(configKey: string, value: unknow
       case 'branch_accession_configs':
         await syncBranchAccessionConfigsToSupabase(value);
         break;
+      case 'system_admin_audit_logs':
+        if (supabase && Array.isArray(value)) {
+          await upsertSystemAdminAuditLogs(supabase, value);
+        }
+        break;
+      case 'system_admin_full': {
+        if (value && typeof value === 'object') {
+          const d = value as Record<string, any>;
+          const entries: Array<{ config_key: string; config_value: unknown; updated_at: string }> = [];
+          const pushIfDefined = (key: string, val: unknown) => {
+            if (val !== undefined) {
+              entries.push({ config_key: key, config_value: val, updated_at: nowIso });
+            }
+          };
+          pushIfDefined('library_settings', d.librarySettings);
+          pushIfDefined('user_groups', d.userGroups);
+          if (Array.isArray(d.systemUsers)) {
+            pushIfDefined(
+              'system_users',
+              d.systemUsers.map((u: any) => {
+                const { password: _p, pwd: _raw, ...safeUser } = u || {};
+                return safeUser;
+              })
+            );
+          }
+          pushIfDefined('grades_positions', d.gradesPositions);
+          pushIfDefined('holidays', d.holidays);
+          pushIfDefined('holiday_types', d.holidayTypes);
+          pushIfDefined('resource_types', d.resourceTypes);
+          pushIfDefined('storage_locations', d.storageLocations);
+          pushIfDefined('branches', d.branches);
+          pushIfDefined('member_types', d.memberTypes);
+          pushIfDefined('privileges', d.privileges);
+          pushIfDefined('barcode_config', d.barcodeConfig);
+          if (entries.length > 0 && supabase) {
+            await supabase.from('system_admin_configs').upsert(entries, { onConflict: 'config_key' });
+          }
+          if (Array.isArray(d.auditLogs) && supabase) {
+            await upsertSystemAdminAuditLogs(supabase, d.auditLogs);
+          }
+        }
+        break;
+      }
       default:
         break;
     }

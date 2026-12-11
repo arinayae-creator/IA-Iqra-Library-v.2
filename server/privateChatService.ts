@@ -1,0 +1,757 @@
+import type { Request, Response } from 'express';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { AdminSessionPayload, ChatUpdatedHook } from './adminAuth';
+
+export interface ChatMessageRecord {
+  id: string;
+  conversationId: string;
+  mbrid: number;
+  senderRole: 'member' | 'admin';
+  senderName: string;
+  senderAvatar?: string;
+  content: string;
+  isRead: boolean;
+  isAutoReply?: boolean;
+  createdAt: string;
+}
+
+export interface ChatConversationRecord {
+  id: string;
+  mbrid: number;
+  memberBarcode: string;
+  memberName: string;
+  memberAvatar?: string;
+  isPinned: boolean;
+  unreadForAdmin: number;
+  unreadForMember: number;
+  lastMessageText: string;
+  lastMessageSender: 'member' | 'admin' | null;
+  lastMessageAt: string | null;
+  updatedAt: string;
+}
+
+interface ChatStorePayload {
+  conversations: ChatConversationRecord[];
+  messages: ChatMessageRecord[];
+  updatedAt: string;
+}
+
+interface ChatRuntimeSettings {
+  chatEnabled: boolean;
+  chatWelcomeMessage: string;
+  chatAutoReplyEnabled: boolean;
+  chatAwayMessage: string;
+  chatNotifyAdminOnMessage: boolean;
+  chatNotifyMemberOnReply: boolean;
+  chatSoundEnabled: boolean;
+}
+
+export interface PrivateChatDeps {
+  supabase: SupabaseClient | null;
+  verifyMemberSession: (req: Request) => {
+    mbrid: number;
+    barcode_nmbr: string;
+    fullName: string;
+  } | null;
+  verifyAdminBearer: (req: Request) => AdminSessionPayload | null;
+  recordMemberNotification: (
+    supabase: SupabaseClient | null,
+    mbrid: number,
+    entry: {
+      type: string;
+      title: string;
+      body: string;
+      bookId?: string;
+      bookTitle?: string;
+      dueDate?: string;
+    }
+  ) => Promise<void>;
+  onChatUpdated?: ChatUpdatedHook;
+}
+
+const CHAT_STORE_KEY = 'private_chat_store';
+const MAX_MESSAGE_LENGTH = 2000;
+const MAX_MESSAGES_PER_CONVERSATION = 250;
+
+const DEFAULT_CHAT_RUNTIME_SETTINGS: ChatRuntimeSettings = {
+  chatEnabled: true,
+  chatWelcomeMessage:
+    'สวัสดีครับ/ค่ะ ยินดีต้อนรับสู่บริการแชตสอบถามบรรณารักษ์ ห้องสมุดสถาบันการศึกษาอิบนุอับบาส พิมพ์คำถามไว้ได้เลยครับ/ค่ะ',
+  chatAutoReplyEnabled: false,
+  chatAwayMessage:
+    'ขณะนี้เจ้าหน้าที่ห้องสมุดได้รับข้อความของท่านแล้ว จะรีบติดต่อกลับในเวลาทำการ (จันทร์-ศุกร์ 08:00 - 17:00 น.) ครับ/ค่ะ',
+  chatNotifyAdminOnMessage: true,
+  chatNotifyMemberOnReply: true,
+  chatSoundEnabled: true,
+};
+
+let inMemoryChatStore: ChatStorePayload = {
+  conversations: [],
+  messages: [],
+  updatedAt: new Date(0).toISOString(),
+};
+
+function sanitizeChatText(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, MAX_MESSAGE_LENGTH);
+}
+
+async function loadChatRuntimeSettings(supabase: SupabaseClient | null): Promise<ChatRuntimeSettings> {
+  if (!supabase) return DEFAULT_CHAT_RUNTIME_SETTINGS;
+  try {
+    const { data, error } = await supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'notification_settings')
+      .maybeSingle();
+    if (!error && data?.config_value && typeof data.config_value === 'object') {
+      const cfg = data.config_value as Record<string, any>;
+      return {
+        chatEnabled: cfg.chatEnabled !== false,
+        chatWelcomeMessage:
+          typeof cfg.chatWelcomeMessage === 'string' && cfg.chatWelcomeMessage.trim()
+            ? cfg.chatWelcomeMessage.trim()
+            : DEFAULT_CHAT_RUNTIME_SETTINGS.chatWelcomeMessage,
+        chatAutoReplyEnabled: Boolean(cfg.chatAutoReplyEnabled),
+        chatAwayMessage:
+          typeof cfg.chatAwayMessage === 'string' && cfg.chatAwayMessage.trim()
+            ? cfg.chatAwayMessage.trim()
+            : DEFAULT_CHAT_RUNTIME_SETTINGS.chatAwayMessage,
+        chatNotifyAdminOnMessage: cfg.chatNotifyAdminOnMessage !== false,
+        chatNotifyMemberOnReply: cfg.chatNotifyMemberOnReply !== false,
+        chatSoundEnabled: cfg.chatSoundEnabled !== false,
+      };
+    }
+  } catch {}
+  return DEFAULT_CHAT_RUNTIME_SETTINGS;
+}
+
+async function loadChatStore(supabase: SupabaseClient | null): Promise<ChatStorePayload> {
+  if (!supabase) return inMemoryChatStore;
+  try {
+    const { data, error } = await supabase
+      .from('system_admin_configs')
+      .select('config_value, updated_at')
+      .eq('config_key', CHAT_STORE_KEY)
+      .maybeSingle();
+    if (!error && data?.config_value && typeof data.config_value === 'object') {
+      const val = data.config_value as Partial<ChatStorePayload>;
+      const store: ChatStorePayload = {
+        conversations: Array.isArray(val.conversations) ? val.conversations : [],
+        messages: Array.isArray(val.messages) ? val.messages : [],
+        updatedAt: String(data.updated_at || val.updatedAt || new Date().toISOString()),
+      };
+      inMemoryChatStore = store;
+      return store;
+    }
+  } catch {}
+  return inMemoryChatStore;
+}
+
+async function saveChatStore(
+  supabase: SupabaseClient | null,
+  store: ChatStorePayload,
+  touchedConversation?: ChatConversationRecord,
+  newMessages?: ChatMessageRecord[]
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const nextStore: ChatStorePayload = {
+    conversations: store.conversations,
+    messages: store.messages,
+    updatedAt: nowIso,
+  };
+  inMemoryChatStore = nextStore;
+  if (!supabase) return;
+
+  try {
+    await supabase.from('system_admin_configs').upsert(
+      [
+        {
+          config_key: CHAT_STORE_KEY,
+          config_value: nextStore,
+          updated_at: nowIso,
+        },
+      ],
+      { onConflict: 'config_key' }
+    );
+  } catch {}
+
+  // Best-effort mirror to normalized chat tables if the admin ran the SQL schema
+  if (touchedConversation) {
+    try {
+      await supabase.from('chat_conversations').upsert(
+        [
+          {
+            id: touchedConversation.id,
+            mbrid: touchedConversation.mbrid,
+            member_barcode: touchedConversation.memberBarcode,
+            member_name: touchedConversation.memberName,
+            member_avatar: touchedConversation.memberAvatar || null,
+            is_pinned: touchedConversation.isPinned,
+            unread_for_admin: touchedConversation.unreadForAdmin,
+            unread_for_member: touchedConversation.unreadForMember,
+            last_message_text: touchedConversation.lastMessageText,
+            last_message_sender: touchedConversation.lastMessageSender,
+            last_message_at: touchedConversation.lastMessageAt,
+            updated_at: nowIso,
+          },
+        ],
+        { onConflict: 'id' }
+      );
+    } catch {}
+  }
+
+  if (Array.isArray(newMessages) && newMessages.length > 0) {
+    try {
+      await supabase.from('chat_messages').upsert(
+        newMessages.map((m) => ({
+          id: m.id,
+          conversation_id: m.conversationId,
+          mbrid: m.mbrid,
+          sender_role: m.senderRole,
+          sender_name: m.senderName,
+          sender_avatar: m.senderAvatar || null,
+          content: m.content,
+          is_read: m.isRead,
+          created_at: m.createdAt,
+        })),
+        { onConflict: 'id' }
+      );
+    } catch {}
+  }
+}
+
+async function lookupMemberInfo(
+  supabase: SupabaseClient | null,
+  mbrid: number
+): Promise<{ mbrid: number; barcode: string; fullName: string; avatar?: string } | null> {
+  if (!supabase || !Number.isInteger(mbrid) || mbrid <= 0) return null;
+  try {
+    const { data, error } = await supabase
+      .from('member')
+      .select('mbrid, barcode_nmbr, first_name, last_name, image_url')
+      .eq('mbrid', mbrid)
+      .maybeSingle();
+    if (!error && data) {
+      const fullName = `${String((data as any).first_name || '').trim()} ${String((data as any).last_name || '').trim()}`.trim();
+      return {
+        mbrid: Number((data as any).mbrid),
+        barcode: String((data as any).barcode_nmbr || '').trim(),
+        fullName: fullName || `สมาชิก #${mbrid}`,
+        avatar: String((data as any).image_url || '').trim() || undefined,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function getOrCreateConversation(
+  store: ChatStorePayload,
+  member: { mbrid: number; barcode: string; fullName: string; avatar?: string }
+): ChatConversationRecord {
+  let conv = store.conversations.find((c) => Number(c.mbrid) === Number(member.mbrid));
+  if (!conv) {
+    const nowIso = new Date().toISOString();
+    conv = {
+      id: `chat_${member.mbrid}`,
+      mbrid: member.mbrid,
+      memberBarcode: member.barcode || '',
+      memberName: member.fullName || `สมาชิก #${member.mbrid}`,
+      memberAvatar: member.avatar,
+      isPinned: false,
+      unreadForAdmin: 0,
+      unreadForMember: 0,
+      lastMessageText: '',
+      lastMessageSender: null,
+      lastMessageAt: null,
+      updatedAt: nowIso,
+    };
+    store.conversations.push(conv);
+  } else {
+    if (member.fullName) conv.memberName = member.fullName;
+    if (member.barcode) conv.memberBarcode = member.barcode;
+    if (member.avatar) conv.memberAvatar = member.avatar;
+  }
+  return conv;
+}
+
+function trimConversationMessages(store: ChatStorePayload, conversationId: string): void {
+  const convMsgs = store.messages.filter((m) => m.conversationId === conversationId);
+  if (convMsgs.length <= MAX_MESSAGES_PER_CONVERSATION) return;
+  const keepIds = new Set(convMsgs.slice(-MAX_MESSAGES_PER_CONVERSATION).map((m) => m.id));
+  store.messages = store.messages.filter(
+    (m) => m.conversationId !== conversationId || keepIds.has(m.id)
+  );
+}
+
+export async function getAdminUnreadChatSummary(supabase: SupabaseClient | null): Promise<{
+  totalUnread: number;
+  notifyAdminEnabled: boolean;
+  items: Array<{
+    id: string;
+    mbrid: number;
+    memberName: string;
+    memberBarcode: string;
+    memberAvatar?: string;
+    lastMessageText: string;
+    lastMessageAt: string;
+    unreadCount: number;
+  }>;
+}> {
+  const [settings, store] = await Promise.all([
+    loadChatRuntimeSettings(supabase),
+    loadChatStore(supabase),
+  ]);
+  if (!settings.chatEnabled || !settings.chatNotifyAdminOnMessage) {
+    return { totalUnread: 0, notifyAdminEnabled: false, items: [] };
+  }
+  const unreadConvs = store.conversations
+    .filter((c) => (c.unreadForAdmin || 0) > 0)
+    .sort((a, b) => String(b.lastMessageAt || '').localeCompare(String(a.lastMessageAt || '')));
+  const totalUnread = unreadConvs.reduce((sum, c) => sum + Number(c.unreadForAdmin || 0), 0);
+  return {
+    totalUnread,
+    notifyAdminEnabled: true,
+    items: unreadConvs.slice(0, 20).map((c) => ({
+      id: `chat_unread_${c.mbrid}`,
+      mbrid: c.mbrid,
+      memberName: c.memberName,
+      memberBarcode: c.memberBarcode,
+      memberAvatar: c.memberAvatar,
+      lastMessageText: c.lastMessageText,
+      lastMessageAt: c.lastMessageAt || c.updatedAt,
+      unreadCount: Number(c.unreadForAdmin || 0),
+    })),
+  };
+}
+
+export async function handlePrivateChatAction(
+  cleanAction: string,
+  req: Request,
+  res: Response,
+  deps: PrivateChatDeps
+): Promise<boolean> {
+  if (!cleanAction.startsWith('chat-')) return false;
+
+  const method = String(req.method || 'GET').toUpperCase();
+  res.setHeader('Cache-Control', 'no-store');
+
+  // 1. GET /api/auth/admin/chat-settings-public — safe public subset for OPAC
+  if (cleanAction === 'chat-settings-public' && method === 'GET') {
+    const settings = await loadChatRuntimeSettings(deps.supabase);
+    res.json({
+      success: true,
+      settings: {
+        chatEnabled: settings.chatEnabled,
+        chatWelcomeMessage: settings.chatWelcomeMessage,
+        chatSoundEnabled: settings.chatSoundEnabled,
+      },
+    });
+    return true;
+  }
+
+  // 2. GET /api/auth/admin/chat-member-unread — Member unread count
+  if (cleanAction === 'chat-member-unread' && method === 'GET') {
+    const memberSession = deps.verifyMemberSession(req);
+    if (!memberSession) {
+      res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบสมาชิกก่อนใช้งานแชต' });
+      return true;
+    }
+    const [settings, store] = await Promise.all([
+      loadChatRuntimeSettings(deps.supabase),
+      loadChatStore(deps.supabase),
+    ]);
+    const conv = store.conversations.find((c) => Number(c.mbrid) === Number(memberSession.mbrid));
+    res.json({
+      success: true,
+      chatEnabled: settings.chatEnabled,
+      unreadCount: Number(conv?.unreadForMember || 0),
+    });
+    return true;
+  }
+
+  // 3. GET /api/auth/admin/chat-member-thread — Member's own private conversation
+  if (cleanAction === 'chat-member-thread' && method === 'GET') {
+    const memberSession = deps.verifyMemberSession(req);
+    if (!memberSession) {
+      res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบสมาชิกก่อนใช้งานแชต' });
+      return true;
+    }
+    const [settings, store, memberDb] = await Promise.all([
+      loadChatRuntimeSettings(deps.supabase),
+      loadChatStore(deps.supabase),
+      lookupMemberInfo(deps.supabase, memberSession.mbrid),
+    ]);
+
+    const conv = getOrCreateConversation(store, {
+      mbrid: memberSession.mbrid,
+      barcode: memberDb?.barcode || memberSession.barcode_nmbr,
+      fullName: memberDb?.fullName || memberSession.fullName,
+      avatar: memberDb?.avatar,
+    });
+
+    const convMsgs = store.messages
+      .filter((m) => m.conversationId === conv.id)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    // Mark admin messages as read when member opens thread
+    let changed = false;
+    if (conv.unreadForMember > 0) {
+      conv.unreadForMember = 0;
+      changed = true;
+    }
+    for (const m of convMsgs) {
+      if (m.senderRole === 'admin' && !m.isRead) {
+        m.isRead = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await saveChatStore(deps.supabase, store, conv);
+    }
+
+    res.json({
+      success: true,
+      settings: {
+        chatEnabled: settings.chatEnabled,
+        chatWelcomeMessage: settings.chatWelcomeMessage,
+        chatSoundEnabled: settings.chatSoundEnabled,
+      },
+      conversation: conv,
+      messages: convMsgs,
+    });
+    return true;
+  }
+
+  // 4. POST /api/auth/admin/chat-member-send — Member sends a message to library admin
+  if (cleanAction === 'chat-member-send' && method === 'POST') {
+    const memberSession = deps.verifyMemberSession(req);
+    if (!memberSession) {
+      res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบสมาชิกก่อนส่งข้อความ' });
+      return true;
+    }
+    const settings = await loadChatRuntimeSettings(deps.supabase);
+    if (!settings.chatEnabled) {
+      res.status(403).json({ success: false, error: 'ขณะนี้ห้องสมุดปิดใช้งานระบบแชตชั่วคราว' });
+      return true;
+    }
+
+    const content = sanitizeChatText(req.body?.content);
+    if (!content) {
+      res.status(400).json({ success: false, error: 'กรุณาพิมพ์ข้อความก่อนส่ง' });
+      return true;
+    }
+
+    const [store, memberDb] = await Promise.all([
+      loadChatStore(deps.supabase),
+      lookupMemberInfo(deps.supabase, memberSession.mbrid),
+    ]);
+
+    const conv = getOrCreateConversation(store, {
+      mbrid: memberSession.mbrid,
+      barcode: memberDb?.barcode || memberSession.barcode_nmbr,
+      fullName: memberDb?.fullName || memberSession.fullName,
+      avatar: memberDb?.avatar,
+    });
+
+    const nowIso = new Date().toISOString();
+    const newMsg: ChatMessageRecord = {
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      conversationId: conv.id,
+      mbrid: conv.mbrid,
+      senderRole: 'member',
+      senderName: conv.memberName,
+      senderAvatar: conv.memberAvatar,
+      content,
+      isRead: false,
+      createdAt: nowIso,
+    };
+
+    store.messages.push(newMsg);
+    conv.lastMessageText = content;
+    conv.lastMessageSender = 'member';
+    conv.lastMessageAt = nowIso;
+    conv.updatedAt = nowIso;
+    conv.unreadForAdmin = Number(conv.unreadForAdmin || 0) + 1;
+
+    const appended: ChatMessageRecord[] = [newMsg];
+
+    // Optional Auto-Reply / Away message configured in Notification Manager (throttled 15 min)
+    if (settings.chatAutoReplyEnabled && settings.chatAwayMessage) {
+      const recentAutoReply = store.messages
+        .filter((m) => m.conversationId === conv.id && m.isAutoReply)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+      const elapsedMs = recentAutoReply ? Date.now() - Date.parse(recentAutoReply.createdAt) : Infinity;
+      if (elapsedMs > 15 * 60 * 1000) {
+        const replyIso = new Date(Date.now() + 200).toISOString();
+        const autoMsg: ChatMessageRecord = {
+          id: `msg_${Date.now() + 1}_auto`,
+          conversationId: conv.id,
+          mbrid: conv.mbrid,
+          senderRole: 'admin',
+          senderName: 'ระบบตอบรับอัตโนมัติ (ห้องสมุด)',
+          content: settings.chatAwayMessage,
+          isRead: true,
+          isAutoReply: true,
+          createdAt: replyIso,
+        };
+        store.messages.push(autoMsg);
+        appended.push(autoMsg);
+      }
+    }
+
+    trimConversationMessages(store, conv.id);
+    await saveChatStore(deps.supabase, store, conv, appended);
+
+    deps.onChatUpdated?.({
+      conversationId: conv.id,
+      mbrid: conv.mbrid,
+      senderRole: 'member',
+      updatedAt: nowIso,
+    });
+
+    res.json({
+      success: true,
+      message: newMsg,
+      appended,
+      conversation: conv,
+    });
+    return true;
+  }
+
+  // =========================================================================
+  // ADMIN-ONLY CHAT ENDPOINTS
+  // =========================================================================
+  const adminSession = deps.verifyAdminBearer(req);
+  if (!adminSession) {
+    res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนใช้งานแชตหลังบ้าน' });
+    return true;
+  }
+
+  // 5. GET /api/auth/admin/chat-admin-unread — Admin unread badge count
+  if (cleanAction === 'chat-admin-unread' && method === 'GET') {
+    const summary = await getAdminUnreadChatSummary(deps.supabase);
+    res.json({
+      success: true,
+      totalUnread: summary.totalUnread,
+      notifyAdminEnabled: summary.notifyAdminEnabled,
+    });
+    return true;
+  }
+
+  // 6. GET /api/auth/admin/chat-admin-conversations — All conversations for Admin sidebar
+  if (cleanAction === 'chat-admin-conversations' && method === 'GET') {
+    const [settings, store] = await Promise.all([
+      loadChatRuntimeSettings(deps.supabase),
+      loadChatStore(deps.supabase),
+    ]);
+    const sorted = [...store.conversations].sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+      return String(b.lastMessageAt || b.updatedAt || '').localeCompare(
+        String(a.lastMessageAt || a.updatedAt || '')
+      );
+    });
+    const totalUnread = sorted.reduce((sum, c) => sum + Number(c.unreadForAdmin || 0), 0);
+    res.json({
+      success: true,
+      settings,
+      totalUnread,
+      conversations: sorted,
+    });
+    return true;
+  }
+
+  // 7. GET /api/auth/admin/chat-admin-thread?mbrid=123 — Messages for a specific member
+  if (cleanAction === 'chat-admin-thread' && method === 'GET') {
+    const mbrid = Number(req.query?.mbrid);
+    if (!Number.isInteger(mbrid) || mbrid <= 0) {
+      res.status(400).json({ success: false, error: 'รหัสสมาชิก (mbrid) ไม่ถูกต้อง' });
+      return true;
+    }
+
+    const [store, memberDb] = await Promise.all([
+      loadChatStore(deps.supabase),
+      lookupMemberInfo(deps.supabase, mbrid),
+    ]);
+
+    const existingConv = store.conversations.find((c) => Number(c.mbrid) === mbrid);
+    const conv = existingConv
+      ? existingConv
+      : getOrCreateConversation(store, {
+          mbrid,
+          barcode: memberDb?.barcode || '',
+          fullName: memberDb?.fullName || `สมาชิก #${mbrid}`,
+          avatar: memberDb?.avatar,
+        });
+
+    const convMsgs = store.messages
+      .filter((m) => m.conversationId === conv.id)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    let changed = !existingConv;
+    if (conv.unreadForAdmin > 0) {
+      conv.unreadForAdmin = 0;
+      changed = true;
+    }
+    for (const m of convMsgs) {
+      if (m.senderRole === 'member' && !m.isRead) {
+        m.isRead = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await saveChatStore(deps.supabase, store, conv);
+    }
+
+    res.json({
+      success: true,
+      conversation: conv,
+      messages: convMsgs,
+    });
+    return true;
+  }
+
+  // 8. POST /api/auth/admin/chat-admin-send — Admin sends reply to member
+  if (cleanAction === 'chat-admin-send' && method === 'POST') {
+    const mbrid = Number(req.body?.mbrid);
+    if (!Number.isInteger(mbrid) || mbrid <= 0) {
+      res.status(400).json({ success: false, error: 'กรุณาระบุสมาชิกผู้รับข้อความ' });
+      return true;
+    }
+    const content = sanitizeChatText(req.body?.content);
+    if (!content) {
+      res.status(400).json({ success: false, error: 'กรุณาพิมพ์ข้อความก่อนส่ง' });
+      return true;
+    }
+
+    const [settings, store, memberDb] = await Promise.all([
+      loadChatRuntimeSettings(deps.supabase),
+      loadChatStore(deps.supabase),
+      lookupMemberInfo(deps.supabase, mbrid),
+    ]);
+
+    const conv = getOrCreateConversation(store, {
+      mbrid,
+      barcode: memberDb?.barcode || String(req.body?.memberBarcode || '').trim(),
+      fullName: memberDb?.fullName || String(req.body?.memberName || '').trim() || `สมาชิก #${mbrid}`,
+      avatar: memberDb?.avatar,
+    });
+
+    const nowIso = new Date().toISOString();
+    const adminDisplayName = String(adminSession.fullName || adminSession.sub || 'เจ้าหน้าที่ห้องสมุด').trim();
+
+    const newMsg: ChatMessageRecord = {
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      conversationId: conv.id,
+      mbrid: conv.mbrid,
+      senderRole: 'admin',
+      senderName: adminDisplayName,
+      content,
+      isRead: false,
+      createdAt: nowIso,
+    };
+
+    store.messages.push(newMsg);
+    conv.lastMessageText = content;
+    conv.lastMessageSender = 'admin';
+    conv.lastMessageAt = nowIso;
+    conv.updatedAt = nowIso;
+    conv.unreadForAdmin = 0;
+    conv.unreadForMember = Number(conv.unreadForMember || 0) + 1;
+
+    trimConversationMessages(store, conv.id);
+    await saveChatStore(deps.supabase, store, conv, [newMsg]);
+
+    // Trigger OPAC bell notification for the member if enabled in Notification Manager
+    if (settings.chatNotifyMemberOnReply) {
+      await deps
+        .recordMemberNotification(deps.supabase, conv.mbrid, {
+          type: 'chat_reply',
+          title: `ข้อความใหม่จาก ${adminDisplayName}`,
+          body: content.length > 140 ? `${content.slice(0, 140)}...` : content,
+        })
+        .catch(() => {});
+    }
+
+    deps.onChatUpdated?.({
+      conversationId: conv.id,
+      mbrid: conv.mbrid,
+      senderRole: 'admin',
+      updatedAt: nowIso,
+    });
+
+    res.json({
+      success: true,
+      message: newMsg,
+      conversation: conv,
+    });
+    return true;
+  }
+
+  // 9. POST /api/auth/admin/chat-admin-pin — Pin or unpin a conversation
+  if (cleanAction === 'chat-admin-pin' && method === 'POST') {
+    const mbrid = Number(req.body?.mbrid);
+    if (!Number.isInteger(mbrid) || mbrid <= 0) {
+      res.status(400).json({ success: false, error: 'รหัสสมาชิกไม่ถูกต้อง' });
+      return true;
+    }
+    const store = await loadChatStore(deps.supabase);
+    const conv = store.conversations.find((c) => Number(c.mbrid) === mbrid);
+    if (!conv) {
+      res.status(404).json({ success: false, error: 'ไม่พบห้องสนทนาที่ระบุ' });
+      return true;
+    }
+    conv.isPinned = typeof req.body?.isPinned === 'boolean' ? req.body.isPinned : !conv.isPinned;
+    conv.updatedAt = new Date().toISOString();
+    await saveChatStore(deps.supabase, store, conv);
+    res.json({ success: true, conversation: conv });
+    return true;
+  }
+
+  // 10. GET /api/auth/admin/chat-admin-members-search?q=... — Search members to start new chat
+  if (cleanAction === 'chat-admin-members-search' && method === 'GET') {
+    const q = String(req.query?.q || '').trim().toLowerCase();
+    if (!deps.supabase) {
+      res.json({ success: true, members: [] });
+      return true;
+    }
+    try {
+      const { data, error } = await deps.supabase
+        .from('member')
+        .select('mbrid, barcode_nmbr, first_name, last_name, image_url')
+        .limit(400);
+      if (error || !Array.isArray(data)) {
+        res.json({ success: true, members: [] });
+        return true;
+      }
+      const mapped = data
+        .map((r: any) => {
+          const fullName = `${String(r.first_name || '').trim()} ${String(r.last_name || '').trim()}`.trim();
+          return {
+            mbrid: Number(r.mbrid),
+            barcode: String(r.barcode_nmbr || '').trim(),
+            fullName: fullName || `สมาชิก #${r.mbrid}`,
+            avatar: String(r.image_url || '').trim() || undefined,
+          };
+        })
+        .filter((m) => {
+          if (!q) return true;
+          return (
+            m.fullName.toLowerCase().includes(q) ||
+            m.barcode.toLowerCase().includes(q) ||
+            String(m.mbrid).includes(q)
+          );
+        })
+        .slice(0, 30);
+      res.json({ success: true, members: mapped });
+      return true;
+    } catch {
+      res.json({ success: true, members: [] });
+      return true;
+    }
+  }
+
+  return false;
+}

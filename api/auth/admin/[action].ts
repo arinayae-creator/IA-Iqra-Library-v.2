@@ -2337,7 +2337,23 @@ type OpacMemberNotificationType =
 const OPAC_MEMBER_NOTIFICATIONS_KEY = 'member_notifications_store';
 const OPAC_ADMIN_NOTIFICATIONS_KEY = 'admin_notifications_store';
 
-async function opacLoadAdminNotificationStore(supabase: SupabaseClient): Promise<any> {
+function opacIsMissingTableErr(error: any): boolean {
+  if (!error) return false;
+  const code = String(error?.code || '').toUpperCase();
+  const msg = String(error?.message || error?.details || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === '42501' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('not exist')) ||
+    msg.includes('row-level security') ||
+    msg.includes('permission denied')
+  );
+}
+
+async function opacLoadLegacyAdminNotificationStore(supabase: SupabaseClient): Promise<any> {
   try {
     const { data, error } = await supabase
       .from('system_admin_configs')
@@ -2350,7 +2366,7 @@ async function opacLoadAdminNotificationStore(supabase: SupabaseClient): Promise
   } catch {
     // Ignore
   }
-  return { reserveAlerts: [], readIds: [], acknowledgedHoldIds: [] };
+  return { reserveAlerts: [], readIds: [], acknowledgedHoldIds: [], dismissedIds: [], dismissedHoldIds: [] };
 }
 
 async function opacSaveAdminNotificationStore(supabase: SupabaseClient, store: any): Promise<void> {
@@ -2360,6 +2376,12 @@ async function opacSaveAdminNotificationStore(supabase: SupabaseClient, store: a
       readIds: Array.isArray(store.readIds) ? Array.from(new Set(store.readIds)).slice(-400) : [],
       acknowledgedHoldIds: Array.isArray(store.acknowledgedHoldIds)
         ? Array.from(new Set(store.acknowledgedHoldIds)).slice(-300)
+        : [],
+      dismissedIds: Array.isArray(store.dismissedIds)
+        ? Array.from(new Set(store.dismissedIds)).slice(-500)
+        : [],
+      dismissedHoldIds: Array.isArray(store.dismissedHoldIds)
+        ? Array.from(new Set(store.dismissedHoldIds)).slice(-400)
         : [],
     };
     await supabase.from('system_admin_configs').upsert(
@@ -2371,21 +2393,146 @@ async function opacSaveAdminNotificationStore(supabase: SupabaseClient, store: a
   }
 }
 
+async function opacLoadAdminNotificationStore(supabase: SupabaseClient): Promise<any> {
+  try {
+    const [rowsRes, stateRes, legacy] = await Promise.all([
+      supabase.from('admin_notifications').select('*').order('created_at', { ascending: false }).limit(500),
+      supabase.from('admin_notification_states').select('*').eq('id', 1).maybeSingle(),
+      opacLoadLegacyAdminNotificationStore(supabase),
+    ]);
+    if (opacIsMissingTableErr(rowsRes.error) || opacIsMissingTableErr(stateRes.error)) {
+      return legacy;
+    }
+    const stateRow = stateRes.data || null;
+    const readSet = new Set<string>([
+      ...(Array.isArray(stateRow?.read_ids_json) ? stateRow.read_ids_json.map(String) : []),
+      ...(Array.isArray(legacy?.readIds) ? legacy.readIds.map(String) : []),
+    ]);
+    const ackHoldSet = new Set<number>([
+      ...(Array.isArray(stateRow?.acknowledged_hold_ids_json)
+        ? stateRow.acknowledged_hold_ids_json.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)
+        : []),
+      ...(Array.isArray(legacy?.acknowledgedHoldIds)
+        ? legacy.acknowledgedHoldIds.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)
+        : []),
+    ]);
+    const dismissedSet = new Set<string>([
+      ...(Array.isArray(stateRow?.dismissed_ids_json) ? stateRow.dismissed_ids_json.map(String) : []),
+      ...(Array.isArray(legacy?.dismissedIds) ? legacy.dismissedIds.map(String) : []),
+    ]);
+    const dismissedHoldSet = new Set<number>([
+      ...(Array.isArray(stateRow?.dismissed_hold_ids_json)
+        ? stateRow.dismissed_hold_ids_json.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)
+        : []),
+      ...(Array.isArray(legacy?.dismissedHoldIds)
+        ? legacy.dismissedHoldIds.map(Number).filter((n: number) => Number.isFinite(n) && n > 0)
+        : []),
+    ]);
+    const alertByKey = new Map<string, any>();
+    for (const row of rowsRes.data || []) {
+      const id = String((row as any).id || '');
+      const holdid = Number((row as any).holdid || 0);
+      if ((row as any).is_read && id) readSet.add(id);
+      if ((row as any).is_acknowledged && holdid > 0) ackHoldSet.add(holdid);
+      if ((row as any).is_dismissed) {
+        if (id) dismissedSet.add(id);
+        if (holdid > 0) dismissedHoldSet.add(holdid);
+      }
+      const key = holdid > 0 ? `hold_${holdid}` : id;
+      if (key && !alertByKey.has(key)) {
+        alertByKey.set(key, {
+          id,
+          type: 'self_reserve',
+          holdid,
+          bibid: Number((row as any).bibid || 0),
+          copyid: Number((row as any).copyid || 0),
+          mbrid: Number((row as any).mbrid || 0),
+          member_name: String((row as any).member_name || ''),
+          member_barcode: String((row as any).member_barcode || ''),
+          member_class: String((row as any).member_class || ''),
+          book_id: String((row as any).book_id || ''),
+          book_title: String((row as any).book_title || ''),
+          book_barcode: String((row as any).book_barcode || ''),
+          call_number: String((row as any).call_number || ''),
+          storage_location: String((row as any).storage_location || ''),
+          library_branch: String((row as any).library_branch || ''),
+          book_status: String((row as any).book_status || ''),
+          is_on_shelf: Boolean((row as any).is_on_shelf),
+          reserved_at: String((row as any).reserved_at || ''),
+          expires_at: String((row as any).expires_at || ''),
+          created_at: String((row as any).created_at || new Date().toISOString()),
+          acknowledged: Boolean((row as any).is_acknowledged),
+          acknowledged_by: (row as any).acknowledged_by ? String((row as any).acknowledged_by) : undefined,
+          acknowledged_at: (row as any).acknowledged_at ? String((row as any).acknowledged_at) : undefined,
+        });
+      }
+    }
+    for (const a of Array.isArray(legacy?.reserveAlerts) ? legacy.reserveAlerts : []) {
+      const id = String(a?.id || '');
+      const holdid = Number(a?.holdid || 0);
+      if (a?.acknowledged && holdid > 0) ackHoldSet.add(holdid);
+      const key = holdid > 0 ? `hold_${holdid}` : id;
+      if (key && !alertByKey.has(key)) alertByKey.set(key, a);
+    }
+    const reserveAlerts = Array.from(alertByKey.values()).sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+    return {
+      reserveAlerts,
+      readIds: Array.from(readSet),
+      acknowledgedHoldIds: Array.from(ackHoldSet),
+      dismissedIds: Array.from(dismissedSet),
+      dismissedHoldIds: Array.from(dismissedHoldSet),
+    };
+  } catch {
+    return await opacLoadLegacyAdminNotificationStore(supabase);
+  }
+}
+
 async function opacRecordAdminSelfReserveAlert(supabase: SupabaseClient, alert: Record<string, any>): Promise<void> {
   try {
-    const store = await opacLoadAdminNotificationStore(supabase);
-    const existing = Array.isArray(store.reserveAlerts) ? store.reserveAlerts : [];
-    const nextAlert = {
-      ...alert,
-      id: `admin_res_${alert.holdid || Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      type: 'self_reserve',
-      created_at: new Date().toISOString(),
-    };
-    store.reserveAlerts = [
-      nextAlert,
-      ...existing.filter((x: any) => Number(x.holdid) !== Number(alert.holdid)),
-    ].slice(0, 200);
-    await opacSaveAdminNotificationStore(supabase, store);
+    const nowIso = new Date().toISOString();
+    const id = `admin_res_${alert.holdid || Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const nextAlert = { ...alert, id, type: 'self_reserve', created_at: nowIso };
+    const { error } = await supabase.from('admin_notifications').upsert(
+      [
+        {
+          id: id.slice(0, 120),
+          type: 'self_reserve',
+          holdid: Number(alert.holdid || 0) || null,
+          bibid: Number(alert.bibid || 0) || null,
+          copyid: Number(alert.copyid || 0) || null,
+          mbrid: Number(alert.mbrid || 0) || null,
+          member_name: String(alert.member_name || '').slice(0, 255),
+          member_barcode: String(alert.member_barcode || '').slice(0, 64),
+          member_class: String(alert.member_class || '').slice(0, 120),
+          book_id: String(alert.book_id || '').slice(0, 80),
+          book_title: String(alert.book_title || '').slice(0, 500),
+          book_barcode: String(alert.book_barcode || '').slice(0, 64),
+          call_number: String(alert.call_number || '').slice(0, 120),
+          storage_location: String(alert.storage_location || '').slice(0, 255),
+          library_branch: String(alert.library_branch || '').slice(0, 160),
+          book_status: String(alert.book_status || '').slice(0, 64),
+          is_on_shelf: Boolean(alert.is_on_shelf),
+          reserved_at: String(alert.reserved_at || '').slice(0, 64),
+          expires_at: String(alert.expires_at || '').slice(0, 64),
+          is_read: false,
+          is_acknowledged: false,
+          is_dismissed: false,
+          created_at: nowIso,
+        },
+      ],
+      { onConflict: 'id' }
+    );
+    if (error) {
+      const store = await opacLoadLegacyAdminNotificationStore(supabase);
+      const existing = Array.isArray(store.reserveAlerts) ? store.reserveAlerts : [];
+      store.reserveAlerts = [
+        nextAlert,
+        ...existing.filter((x: any) => Number(x.holdid) !== Number(alert.holdid)),
+      ].slice(0, 200);
+      await opacSaveAdminNotificationStore(supabase, store);
+    }
   } catch {
     // Non-fatal
   }
@@ -2517,6 +2664,124 @@ async function opacDispatchWebPush(
   return expiredEndpoints;
 }
 
+async function opacLoadMemberNotificationContext(
+  supabase: SupabaseClient,
+  mbrid: number
+): Promise<{ bucket: any; broadcastBucket: any }> {
+  const safeMbrid = Math.floor(Number(mbrid || 0));
+  if (!Number.isFinite(safeMbrid) || safeMbrid <= 0) return { bucket: {}, broadcastBucket: {} };
+  try {
+    const [eventsRes, broadcastRes, stateRes, legacy] = await Promise.all([
+      supabase
+        .from('member_notifications')
+        .select('id, type, severity, title, message, book_id, book_title, is_read, is_dismissed, created_at')
+        .eq('mbrid', safeMbrid)
+        .order('created_at', { ascending: false })
+        .limit(200),
+      supabase
+        .from('member_notifications')
+        .select('id, type, severity, title, message, book_id, book_title, created_at')
+        .eq('mbrid', 0)
+        .eq('is_dismissed', false)
+        .order('created_at', { ascending: false })
+        .limit(100),
+      supabase
+        .from('member_notification_states')
+        .select('cleared_before_iso, read_ids_json, dismissed_ids_json, push_subscriptions_json')
+        .eq('mbrid', safeMbrid)
+        .maybeSingle(),
+      opacLoadMemberNotificationStore(supabase),
+    ]);
+    const legacyBucket = legacy[String(safeMbrid)] || {};
+    const legacyBroadcast = legacy._broadcasts || {};
+    if (
+      opacIsMissingTableErr(eventsRes.error) ||
+      opacIsMissingTableErr(broadcastRes.error) ||
+      opacIsMissingTableErr(stateRes.error)
+    ) {
+      return { bucket: legacyBucket, broadcastBucket: legacyBroadcast };
+    }
+    const stateRow = stateRes.data || null;
+    const readSet = new Set<string>([
+      ...(Array.isArray(stateRow?.read_ids_json) ? stateRow.read_ids_json.map(String) : []),
+      ...(Array.isArray(legacyBucket.readIds) ? legacyBucket.readIds.map(String) : []),
+    ]);
+    const dismissedSet = new Set<string>([
+      ...(Array.isArray(stateRow?.dismissed_ids_json) ? stateRow.dismissed_ids_json.map(String) : []),
+      ...(Array.isArray(legacyBucket.dismissedIds) ? legacyBucket.dismissedIds.map(String) : []),
+    ]);
+    const eventMap = new Map<string, any>();
+    for (const row of eventsRes.data || []) {
+      const id = String((row as any).id || '');
+      if (!id) continue;
+      if ((row as any).is_read) readSet.add(id);
+      if ((row as any).is_dismissed) {
+        dismissedSet.add(id);
+        continue;
+      }
+      if (!eventMap.has(id)) {
+        eventMap.set(id, {
+          id,
+          type: String((row as any).type || 'info'),
+          severity: String((row as any).severity || 'info'),
+          title: String((row as any).title || ''),
+          message: String((row as any).message || ''),
+          bookId: (row as any).book_id ? String((row as any).book_id) : undefined,
+          bookTitle: (row as any).book_title ? String((row as any).book_title) : undefined,
+          createdAt: String((row as any).created_at || new Date().toISOString()),
+        });
+      }
+    }
+    for (const ev of Array.isArray(legacyBucket.events) ? legacyBucket.events : []) {
+      if (ev?.id && !dismissedSet.has(ev.id) && !eventMap.has(ev.id)) eventMap.set(ev.id, ev);
+    }
+    const broadcastMap = new Map<string, any>();
+    for (const row of broadcastRes.data || []) {
+      const id = String((row as any).id || '');
+      if (id && !broadcastMap.has(id)) {
+        broadcastMap.set(id, {
+          id,
+          type: String((row as any).type || 'admin_broadcast'),
+          severity: String((row as any).severity || 'info'),
+          title: String((row as any).title || ''),
+          message: String((row as any).message || ''),
+          bookId: (row as any).book_id ? String((row as any).book_id) : undefined,
+          bookTitle: (row as any).book_title ? String((row as any).book_title) : undefined,
+          createdAt: String((row as any).created_at || new Date().toISOString()),
+        });
+      }
+    }
+    for (const ev of Array.isArray(legacyBroadcast.events) ? legacyBroadcast.events : []) {
+      if (ev?.id && !broadcastMap.has(ev.id)) broadcastMap.set(ev.id, ev);
+    }
+    const subMap = new Map<string, any>();
+    for (const s of [
+      ...(Array.isArray(stateRow?.push_subscriptions_json) ? stateRow.push_subscriptions_json : []),
+      ...(Array.isArray(legacyBucket.pushSubscriptions) ? legacyBucket.pushSubscriptions : []),
+    ]) {
+      if (s?.endpoint && !subMap.has(s.endpoint)) subMap.set(s.endpoint, s);
+    }
+    const tblClr = stateRow?.cleared_before_iso ? String(stateRow.cleared_before_iso) : '';
+    const legClr = typeof legacyBucket.clearedBeforeIso === 'string' ? legacyBucket.clearedBeforeIso : '';
+    const mergedClearedBefore = !tblClr ? legClr || undefined : !legClr ? tblClr : tblClr >= legClr ? tblClr : legClr;
+    return {
+      bucket: {
+        events: Array.from(eventMap.values()).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
+        readIds: Array.from(readSet),
+        dismissedIds: Array.from(dismissedSet),
+        clearedBeforeIso: mergedClearedBefore,
+        pushSubscriptions: Array.from(subMap.values()),
+      },
+      broadcastBucket: {
+        events: Array.from(broadcastMap.values()).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
+      },
+    };
+  } catch {
+    const legacy = await opacLoadMemberNotificationStore(supabase);
+    return { bucket: legacy[String(safeMbrid)] || {}, broadcastBucket: legacy._broadcasts || {} };
+  }
+}
+
 async function opacRecordMemberNotification(
   supabase: SupabaseClient,
   params: {
@@ -2531,9 +2796,7 @@ async function opacRecordMemberNotification(
 ): Promise<void> {
   if (!params.mbrid || params.mbrid <= 0) return;
   try {
-    const store = await opacLoadMemberNotificationStore(supabase);
-    const key = String(params.mbrid);
-    const bucket = store[key] || {};
+    const safeMbrid = Math.floor(Number(params.mbrid));
     const nowIso = new Date().toISOString();
     const id = `evt_${params.type}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const entry = {
@@ -2546,23 +2809,73 @@ async function opacRecordMemberNotification(
       bookTitle: params.bookTitle ? String(params.bookTitle).slice(0, 180) : undefined,
       createdAt: nowIso,
     };
-    const nextEvents = [entry, ...(Array.isArray(bucket.events) ? bucket.events : [])].slice(0, 60);
-    let nextSubs = Array.isArray(bucket.pushSubscriptions) ? bucket.pushSubscriptions : [];
-    if (nextSubs.length > 0) {
-      const expired = await opacDispatchWebPush(nextSubs, {
+
+    const { error: insErr } = await supabase.from('member_notifications').upsert(
+      [
+        {
+          id: id.slice(0, 120),
+          mbrid: safeMbrid,
+          type: String(entry.type).slice(0, 48),
+          severity: entry.severity,
+          title: entry.title,
+          message: entry.message,
+          book_id: entry.bookId ? entry.bookId.slice(0, 80) : null,
+          book_title: entry.bookTitle ? entry.bookTitle.slice(0, 500) : null,
+          is_read: false,
+          is_dismissed: false,
+          created_at: nowIso,
+        },
+      ],
+      { onConflict: 'id' }
+    );
+
+    if (insErr) {
+      const store = await opacLoadMemberNotificationStore(supabase);
+      const key = String(safeMbrid);
+      const bucket = store[key] || {};
+      const nextEvents = [entry, ...(Array.isArray(bucket.events) ? bucket.events : [])].slice(0, 60);
+      let nextSubs = Array.isArray(bucket.pushSubscriptions) ? bucket.pushSubscriptions : [];
+      if (nextSubs.length > 0) {
+        const expired = await opacDispatchWebPush(nextSubs, {
+          title: entry.title,
+          body: entry.message,
+          tag: id,
+          url: '/opac',
+        });
+        if (expired.length > 0) {
+          nextSubs = nextSubs.filter((s: any) => !expired.includes(s.endpoint));
+        }
+      }
+      await opacSaveMemberNotificationStore(supabase, {
+        ...store,
+        [key]: { ...bucket, events: nextEvents, pushSubscriptions: nextSubs },
+      });
+      return;
+    }
+
+    const { data: stateRow, error: stateErr } = await supabase
+      .from('member_notification_states')
+      .select('push_subscriptions_json')
+      .eq('mbrid', safeMbrid)
+      .maybeSingle();
+    if (!stateErr && Array.isArray(stateRow?.push_subscriptions_json) && stateRow.push_subscriptions_json.length > 0) {
+      const subs = stateRow.push_subscriptions_json;
+      const expired = await opacDispatchWebPush(subs, {
         title: entry.title,
         body: entry.message,
         tag: id,
         url: '/opac',
       });
       if (expired.length > 0) {
-        nextSubs = nextSubs.filter((s: any) => !expired.includes(s.endpoint));
+        await supabase
+          .from('member_notification_states')
+          .update({
+            push_subscriptions_json: subs.filter((s: any) => !expired.includes(s.endpoint)),
+            updated_at: nowIso,
+          })
+          .eq('mbrid', safeMbrid);
       }
     }
-    await opacSaveMemberNotificationStore(supabase, {
-      ...store,
-      [key]: { ...bucket, events: nextEvents, pushSubscriptions: nextSubs },
-    });
   } catch {
     // Non-fatal
   }
@@ -4313,7 +4626,7 @@ async function handleVercelOpacMemberAndAnalytics(
         supabase
           .from('system_admin_configs')
           .select('config_key, config_value')
-          .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings']),
+          .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'notification_settings']),
         supabase
           .from('biblio_hold')
           .select('holdid, bibid, copyid, mbrid, hold_begin_dt, user_id')
@@ -4335,9 +4648,89 @@ async function handleVercelOpacMemberAndAnalytics(
       );
       const holdMaxDays = Number.isFinite(holdMaxDaysRaw) && holdMaxDaysRaw > 0 ? Math.floor(holdMaxDaysRaw) : 7;
 
+      const notifSettingsCfg =
+        configMap.notification_settings && typeof configMap.notification_settings === 'object'
+          ? configMap.notification_settings
+          : null;
+      const resolveAdminMaxDays = (typeKey: string): number => {
+        const mapVal = notifSettingsCfg?.displayDurationDaysByType?.[typeKey];
+        const raw = Number(mapVal ?? notifSettingsCfg?.defaultDisplayDurationDays ?? 14);
+        if (!Number.isFinite(raw) || raw < 1) return 14;
+        return Math.min(365, Math.floor(raw));
+      };
+      const isAdminAlertExpired = (createdAtIso: string, maxDays: number): boolean => {
+        const ms = Date.parse(String(createdAtIso || ''));
+        if (!Number.isFinite(ms)) return false;
+        return Date.now() - ms > maxDays * 86_400_000;
+      };
+      const adminOverdueMaxDays = resolveAdminMaxDays('admin_overdue_14plus');
+      const adminReserveMaxDays = resolveAdminMaxDays('admin_self_reserve');
+      const dbRetentionDaysRaw = Number(notifSettingsCfg?.databaseRetentionDays ?? 90);
+      const dbRetentionDays =
+        Number.isFinite(dbRetentionDaysRaw) && dbRetentionDaysRaw >= 14
+          ? Math.min(365, Math.floor(dbRetentionDaysRaw))
+          : 90;
+      void (async () => {
+        try {
+          const g = globalThis as any;
+          const nowMs = Date.now();
+          if (g.__iabLastNotifPruneMs && nowMs - g.__iabLastNotifPruneMs < 30 * 60 * 1000) return;
+          g.__iabLastNotifPruneMs = nowMs;
+          const cutoffMs = nowMs - dbRetentionDays * 86_400_000;
+          const cutoffIso = new Date(cutoffMs).toISOString();
+          await supabase.from('member_notifications').delete().lt('created_at', cutoffIso).then(() => {}, () => {});
+          await supabase.from('admin_notifications').delete().lt('created_at', cutoffIso).then(() => {}, () => {});
+          const { data: legacyRows } = await supabase
+            .from('system_admin_configs')
+            .select('config_key, config_value')
+            .in('config_key', ['member_notifications_store', 'admin_notifications_store']);
+          for (const row of legacyRows || []) {
+            if (row.config_key === 'member_notifications_store' && row.config_value && typeof row.config_value === 'object') {
+              let dirty = false;
+              const nextMap: Record<string, any> = {};
+              for (const [k, b] of Object.entries(row.config_value as Record<string, any>)) {
+                if (b && Array.isArray(b.events)) {
+                  const kept = b.events.filter((ev: any) => {
+                    const ms = Date.parse(String(ev?.createdAt || ''));
+                    return !Number.isFinite(ms) || ms >= cutoffMs;
+                  });
+                  if (kept.length !== b.events.length) dirty = true;
+                  nextMap[k] = { ...b, events: kept };
+                } else {
+                  nextMap[k] = b;
+                }
+              }
+              if (dirty) {
+                await supabase.from('system_admin_configs').upsert(
+                  [{ config_key: 'member_notifications_store', config_value: nextMap, updated_at: new Date().toISOString() }],
+                  { onConflict: 'config_key' }
+                );
+              }
+            }
+            if (row.config_key === 'admin_notifications_store' && row.config_value && typeof row.config_value === 'object') {
+              const val: any = row.config_value;
+              if (Array.isArray(val.reserveAlerts)) {
+                const kept = val.reserveAlerts.filter((a: any) => {
+                  const ms = Date.parse(String(a?.created_at || ''));
+                  return !Number.isFinite(ms) || ms >= cutoffMs;
+                });
+                if (kept.length !== val.reserveAlerts.length) {
+                  await supabase.from('system_admin_configs').upsert(
+                    [{ config_key: 'admin_notifications_store', config_value: { ...val, reserveAlerts: kept }, updated_at: new Date().toISOString() }],
+                    { onConflict: 'config_key' }
+                  );
+                }
+              }
+            }
+          }
+        } catch {}
+      })();
+
       const todayYmd = opacBangkokTodayYmd();
       const readSet = new Set<string>(Array.isArray(adminStore.readIds) ? adminStore.readIds : []);
       const ackHoldSet = new Set<number>(Array.isArray(adminStore.acknowledgedHoldIds) ? adminStore.acknowledgedHoldIds : []);
+      const dismissedSet = new Set<string>(Array.isArray(adminStore.dismissedIds) ? adminStore.dismissedIds : []);
+      const dismissedHoldSet = new Set<number>(Array.isArray(adminStore.dismissedHoldIds) ? adminStore.dismissedHoldIds : []);
 
       const memberById = new Map<number, any>();
       const memberByBarcode = new Map<string, any>();
@@ -4369,6 +4762,9 @@ async function handleVercelOpacMemberAndAnalytics(
           ? opacSafeMember(matchedMember).fullName
           : String(bk.borrower_name || rawBorrowerId || 'ไม่ระบุชื่อสมาชิก');
         const alertId = `overdue14_${bk.id}_${dueYmd}`;
+        if (dismissedSet.has(alertId)) continue;
+        const alertCreatedAt = `${opacAddDays(dueYmd, 14)}T00:00:00.000Z`;
+        if (isAdminAlertExpired(alertCreatedAt, adminOverdueMaxDays)) continue;
         overdueItems.push({
           id: alertId,
           category: 'overdue_14plus',
@@ -4384,7 +4780,7 @@ async function handleVercelOpacMemberAndAnalytics(
           member_phone: String(matchedMember?.home_phone || ''),
           due_date: dueYmd,
           overdue_days: overdueDays,
-          created_at: `${dueYmd}T00:00:00.000Z`,
+          created_at: alertCreatedAt,
           read: readSet.has(alertId),
         });
       }
@@ -4398,18 +4794,22 @@ async function handleVercelOpacMemberAndAnalytics(
       for (const a of adminStore.reserveAlerts || []) {
         const hid = Number(a.holdid || 0);
         if (hid > 0 && seenHoldIds.has(hid)) continue;
+        const createdAtIso = a.created_at || a.reserved_at || '';
+        if (isAdminAlertExpired(createdAtIso, adminReserveMaxDays)) continue;
         const isActive = hid > 0 && activeHoldIdSet.has(hid);
-        const createdMs = Date.parse(a.created_at || '');
-        const isRecent = Number.isFinite(createdMs) && Date.now() - createdMs <= 7 * 86_400_000;
+        const createdMs = Date.parse(createdAtIso);
+        const isRecent = Number.isFinite(createdMs) && Date.now() - createdMs <= adminReserveMaxDays * 86_400_000;
         if (!isActive && !isRecent) continue;
         if (hid > 0) seenHoldIds.add(hid);
-        const ack = Boolean(a.acknowledged) || (hid > 0 && ackHoldSet.has(hid));
         const alertId = a.id || `admin_res_${hid}`;
+        const ack = Boolean(a.acknowledged) || (hid > 0 && ackHoldSet.has(hid));
+        if (ack || dismissedSet.has(alertId) || (hid > 0 && dismissedHoldSet.has(hid))) continue;
         selfReserveItems.push({
           ...a,
           id: alertId,
           category: 'self_reserve',
           severity: a.is_on_shelf ? 'warning' : 'info',
+          created_at: createdAtIso,
           acknowledged: ack,
           read: ack || readSet.has(alertId),
         });
@@ -4420,12 +4820,15 @@ async function handleVercelOpacMemberAndAnalytics(
         if (hid <= 0 || seenHoldIds.has(hid)) continue;
         if (h.user_id !== null && h.user_id !== undefined && Number(h.user_id) > 0) continue;
         seenHoldIds.add(hid);
+        const alertId = `admin_res_${hid}`;
+        const ack = ackHoldSet.has(hid);
+        if (ack || dismissedSet.has(alertId) || dismissedHoldSet.has(hid)) continue;
+        const createdAtIso = String(h.hold_begin_dt || new Date().toISOString());
+        if (isAdminAlertExpired(createdAtIso, adminReserveMaxDays)) continue;
         const bk = bookByCopyId.get(Number(h.copyid)) || bookByBibId.get(Number(h.bibid));
         const mem = memberById.get(Number(h.mbrid));
         const isOnShelf = bk ? !opacIsCheckedOut(bk.status, biblioStatuses) : false;
         const beginYmd = opacNormalizeYmd(h.hold_begin_dt) || todayYmd;
-        const alertId = `admin_res_${hid}`;
-        const ack = ackHoldSet.has(hid);
         selfReserveItems.push({
           id: alertId,
           category: 'self_reserve',
@@ -4444,7 +4847,7 @@ async function handleVercelOpacMemberAndAnalytics(
           is_on_shelf: isOnShelf,
           reserved_at: String(h.hold_begin_dt || ''),
           expires_at: opacAddDays(beginYmd, holdMaxDays),
-          created_at: String(h.hold_begin_dt || new Date().toISOString()),
+          created_at: createdAtIso,
           acknowledged: ack,
           read: ack || readSet.has(alertId),
         });
@@ -4484,33 +4887,277 @@ async function handleVercelOpacMemberAndAnalytics(
       return true;
     }
     try {
-      const store = await opacLoadAdminNotificationStore(supabase);
+      const nowIso = new Date().toISOString();
       const ids: string[] = Array.isArray(req.body?.ids)
         ? req.body.ids.map((x: any) => String(x || '').trim()).filter(Boolean)
         : req.body?.id
           ? [String(req.body.id).trim()]
           : [];
       const holdid = Number(req.body?.holdid || 0);
-      const readSet = new Set<string>(Array.isArray(store.readIds) ? store.readIds : []);
-      for (const id of ids) readSet.add(id);
-      store.readIds = Array.from(readSet);
-      if (holdid > 0) {
-        const ackSet = new Set<number>(Array.isArray(store.acknowledgedHoldIds) ? store.acknowledgedHoldIds : []);
-        ackSet.add(holdid);
-        store.acknowledgedHoldIds = Array.from(ackSet);
-        if (Array.isArray(store.reserveAlerts)) {
-          store.reserveAlerts = store.reserveAlerts.map((a: any) =>
-            Number(a.holdid) === holdid
-              ? { ...a, acknowledged: true, acknowledged_by: staff.fullName, acknowledged_at: new Date().toISOString() }
-              : a
-          );
+      const { data: stateRow, error: stateErr } = await supabase
+        .from('admin_notification_states')
+        .select('*')
+        .eq('id', 1)
+        .maybeSingle();
+
+      const saveLegacyRead = async () => {
+        const store = await opacLoadLegacyAdminNotificationStore(supabase);
+        const readSet = new Set<string>(Array.isArray(store.readIds) ? store.readIds : []);
+        for (const id of ids) readSet.add(id);
+        store.readIds = Array.from(readSet);
+        if (holdid > 0 || req.body?.dismiss === true) {
+          const dismissedSet = new Set<string>(Array.isArray(store.dismissedIds) ? store.dismissedIds : []);
+          for (const id of ids) dismissedSet.add(id);
+          if (holdid > 0) dismissedSet.add(`admin_res_${holdid}`);
+          store.dismissedIds = Array.from(dismissedSet);
+        }
+        if (holdid > 0) {
+          const ackSet = new Set<number>(Array.isArray(store.acknowledgedHoldIds) ? store.acknowledgedHoldIds : []);
+          ackSet.add(holdid);
+          store.acknowledgedHoldIds = Array.from(ackSet);
+          const dismissedHoldSet = new Set<number>(Array.isArray(store.dismissedHoldIds) ? store.dismissedHoldIds : []);
+          dismissedHoldSet.add(holdid);
+          store.dismissedHoldIds = Array.from(dismissedHoldSet);
+          if (Array.isArray(store.reserveAlerts)) {
+            store.reserveAlerts = store.reserveAlerts.map((a: any) =>
+              Number(a.holdid) === holdid
+                ? { ...a, acknowledged: true, acknowledged_by: staff.fullName, acknowledged_at: nowIso }
+                : a
+            );
+          }
+        }
+        await opacSaveAdminNotificationStore(supabase, store);
+      };
+
+      if (stateErr) {
+        await saveLegacyRead();
+      } else {
+        let tableErr: any = null;
+        if (ids.length > 0) {
+          const patch: Record<string, any> = { is_read: true };
+          if (holdid > 0 || req.body?.dismiss === true) patch.is_dismissed = true;
+          const { error } = await supabase.from('admin_notifications').update(patch).in('id', ids);
+          if (error) tableErr = error;
+        }
+        if (holdid > 0) {
+          const { error } = await supabase
+            .from('admin_notifications')
+            .update({
+              is_read: true,
+              is_acknowledged: true,
+              is_dismissed: true,
+              acknowledged_by: staff.fullName.slice(0, 120),
+              acknowledged_at: nowIso,
+            })
+            .eq('holdid', holdid);
+          if (error) tableErr = error;
+        }
+        const readSet = new Set<string>(Array.isArray(stateRow?.read_ids_json) ? stateRow.read_ids_json.map(String) : []);
+        for (const id of ids) readSet.add(id);
+        const dismissedSet = new Set<string>(
+          Array.isArray(stateRow?.dismissed_ids_json) ? stateRow.dismissed_ids_json.map(String) : []
+        );
+        if (holdid > 0 || req.body?.dismiss === true) {
+          for (const id of ids) dismissedSet.add(id);
+          if (holdid > 0) dismissedSet.add(`admin_res_${holdid}`);
+        }
+        const ackSet = new Set<number>(
+          Array.isArray(stateRow?.acknowledged_hold_ids_json) ? stateRow.acknowledged_hold_ids_json.map(Number) : []
+        );
+        const dismissedHoldSet = new Set<number>(
+          Array.isArray(stateRow?.dismissed_hold_ids_json) ? stateRow.dismissed_hold_ids_json.map(Number) : []
+        );
+        if (holdid > 0) {
+          ackSet.add(holdid);
+          dismissedHoldSet.add(holdid);
+        }
+        const { error: upsertErr } = await supabase.from('admin_notification_states').upsert(
+          [
+            {
+              id: 1,
+              read_ids_json: Array.from(readSet).slice(-1500),
+              acknowledged_hold_ids_json: Array.from(ackSet).filter((n) => n > 0).slice(-1500),
+              dismissed_ids_json: Array.from(dismissedSet).slice(-1500),
+              dismissed_hold_ids_json: Array.from(dismissedHoldSet).filter((n) => n > 0).slice(-1500),
+              updated_at: nowIso,
+            },
+          ],
+          { onConflict: 'id' }
+        );
+        if (tableErr || upsertErr) {
+          await saveLegacyRead();
         }
       }
-      await opacSaveAdminNotificationStore(supabase, store);
       res.json({ success: true });
       return true;
     } catch {
       res.status(500).json({ success: false, error: 'ไม่สามารถอัปเดตสถานะการแจ้งเตือนได้' });
+      return true;
+    }
+  }
+
+  if (cleanAction === 'admin-notifications-clear' && method === 'POST') {
+    const staff = opacVerifyStaffSession(req);
+    if (!staff.ok) {
+      res.status(staff.status).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนดำเนินการ' });
+      return true;
+    }
+    try {
+      const nowIso = new Date().toISOString();
+      const scope = String(req.body?.scope || '').trim();
+      const ids: string[] = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((x: any) => String(x || '').trim()).filter(Boolean)
+        : req.body?.id
+          ? [String(req.body.id).trim()]
+          : [];
+      const holdids: number[] = Array.isArray(req.body?.holdids)
+        ? req.body.holdids.map((x: any) => Number(x || 0)).filter((n: number) => Number.isFinite(n) && n > 0)
+        : Number(req.body?.holdid || 0) > 0
+          ? [Number(req.body.holdid)]
+          : [];
+
+      const { data: stateRow, error: stateErr } = await supabase
+        .from('admin_notification_states')
+        .select('*')
+        .eq('id', 1)
+        .maybeSingle();
+
+      const saveLegacyClear = async () => {
+        const store = await opacLoadLegacyAdminNotificationStore(supabase);
+        const readSet = new Set<string>(Array.isArray(store.readIds) ? store.readIds : []);
+        const dismissedSet = new Set<string>(Array.isArray(store.dismissedIds) ? store.dismissedIds : []);
+        const ackHoldSet = new Set<number>(Array.isArray(store.acknowledgedHoldIds) ? store.acknowledgedHoldIds : []);
+        const dismissedHoldSet = new Set<number>(Array.isArray(store.dismissedHoldIds) ? store.dismissedHoldIds : []);
+        for (const id of ids) {
+          readSet.add(id);
+          dismissedSet.add(id);
+        }
+        for (const hid of holdids) {
+          ackHoldSet.add(hid);
+          dismissedHoldSet.add(hid);
+          dismissedSet.add(`admin_res_${hid}`);
+        }
+        if (scope === 'all' || scope === 'self_reserve') {
+          for (const alert of store.reserveAlerts || []) {
+            const aid = String(alert?.id || '').trim();
+            const ahid = Number(alert?.holdid || 0);
+            if (aid) {
+              readSet.add(aid);
+              dismissedSet.add(aid);
+            }
+            if (ahid > 0) {
+              ackHoldSet.add(ahid);
+              dismissedHoldSet.add(ahid);
+              dismissedSet.add(`admin_res_${ahid}`);
+            }
+          }
+        }
+        if (Array.isArray(store.reserveAlerts)) {
+          store.reserveAlerts = store.reserveAlerts.map((a: any) => {
+            const aid = String(a?.id || '').trim();
+            const ahid = Number(a?.holdid || 0);
+            const matched =
+              scope === 'all' ||
+              scope === 'self_reserve' ||
+              (aid && dismissedSet.has(aid)) ||
+              (ahid > 0 && dismissedHoldSet.has(ahid));
+            return matched
+              ? {
+                  ...a,
+                  acknowledged: true,
+                  acknowledged_by: a.acknowledged_by || staff.fullName,
+                  acknowledged_at: a.acknowledged_at || nowIso,
+                }
+              : a;
+          });
+        }
+        store.readIds = Array.from(readSet);
+        store.dismissedIds = Array.from(dismissedSet);
+        store.acknowledgedHoldIds = Array.from(ackHoldSet);
+        store.dismissedHoldIds = Array.from(dismissedHoldSet);
+        await opacSaveAdminNotificationStore(supabase, store);
+      };
+
+      if (stateErr) {
+        await saveLegacyClear();
+      } else {
+        const readSet = new Set<string>(Array.isArray(stateRow?.read_ids_json) ? stateRow.read_ids_json.map(String) : []);
+        const dismissedSet = new Set<string>(
+          Array.isArray(stateRow?.dismissed_ids_json) ? stateRow.dismissed_ids_json.map(String) : []
+        );
+        const ackHoldSet = new Set<number>(
+          Array.isArray(stateRow?.acknowledged_hold_ids_json) ? stateRow.acknowledged_hold_ids_json.map(Number) : []
+        );
+        const dismissedHoldSet = new Set<number>(
+          Array.isArray(stateRow?.dismissed_hold_ids_json) ? stateRow.dismissed_hold_ids_json.map(Number) : []
+        );
+        for (const id of ids) {
+          readSet.add(id);
+          dismissedSet.add(id);
+        }
+        for (const hid of holdids) {
+          ackHoldSet.add(hid);
+          dismissedHoldSet.add(hid);
+          dismissedSet.add(`admin_res_${hid}`);
+        }
+        const patch = {
+          is_read: true,
+          is_dismissed: true,
+          is_acknowledged: true,
+          acknowledged_by: staff.fullName.slice(0, 120),
+          acknowledged_at: nowIso,
+        };
+        let tableErr: any = null;
+        if (scope === 'all' || scope === 'self_reserve') {
+          const { data: activeRows } = await supabase
+            .from('admin_notifications')
+            .select('id, holdid')
+            .eq('is_dismissed', false);
+          for (const r of activeRows || []) {
+            if (r.id) {
+              readSet.add(String(r.id));
+              dismissedSet.add(String(r.id));
+            }
+            const hid = Number(r.holdid || 0);
+            if (hid > 0) {
+              ackHoldSet.add(hid);
+              dismissedHoldSet.add(hid);
+              dismissedSet.add(`admin_res_${hid}`);
+            }
+          }
+          const { error } = await supabase.from('admin_notifications').update(patch).eq('is_dismissed', false);
+          if (error) tableErr = error;
+        } else {
+          if (ids.length > 0) {
+            const { error } = await supabase.from('admin_notifications').update(patch).in('id', ids);
+            if (error) tableErr = error;
+          }
+          if (holdids.length > 0) {
+            const { error } = await supabase.from('admin_notifications').update(patch).in('holdid', holdids);
+            if (error) tableErr = error;
+          }
+        }
+        const { error: upsertErr } = await supabase.from('admin_notification_states').upsert(
+          [
+            {
+              id: 1,
+              read_ids_json: Array.from(readSet).slice(-1500),
+              acknowledged_hold_ids_json: Array.from(ackHoldSet).filter((n) => n > 0).slice(-1500),
+              dismissed_ids_json: Array.from(dismissedSet).slice(-1500),
+              dismissed_hold_ids_json: Array.from(dismissedHoldSet).filter((n) => n > 0).slice(-1500),
+              updated_at: nowIso,
+            },
+          ],
+          { onConflict: 'id' }
+        );
+        if (tableErr || upsertErr) {
+          await saveLegacyClear();
+        }
+      }
+      res.json({ success: true });
+      return true;
+    } catch {
+      res.status(500).json({ success: false, error: 'ไม่สามารถล้างรายการแจ้งเตือนได้' });
       return true;
     }
   }
@@ -4555,7 +5202,7 @@ async function handleVercelOpacMemberAndAnalytics(
             .limit(1)
             .then((r) => r, () => ({ data: [] })),
           opacFetchPagedBooks(supabase, OPAC_BOOKS_LITE_SELECT),
-          opacLoadMemberNotificationStore(supabase),
+          opacLoadMemberNotificationContext(supabase, session.mbrid),
         ]);
 
       if (memberRes.error || !memberRes.data) {
@@ -4575,6 +5222,23 @@ async function handleVercelOpacMemberAndAnalytics(
           7
       );
       const holdMaxDays = Number.isFinite(holdMaxDaysRaw) && holdMaxDaysRaw > 0 ? Math.floor(holdMaxDaysRaw) : 7;
+      const memberDbRetentionRaw = Number(configMap.notification_settings?.databaseRetentionDays ?? 90);
+      const memberDbRetentionDays =
+        Number.isFinite(memberDbRetentionRaw) && memberDbRetentionRaw >= 14
+          ? Math.min(365, Math.floor(memberDbRetentionRaw))
+          : 90;
+      void (async () => {
+        try {
+          const g = globalThis as any;
+          const nowMs = Date.now();
+          if (g.__iabLastNotifPruneMs && nowMs - g.__iabLastNotifPruneMs < 30 * 60 * 1000) return;
+          g.__iabLastNotifPruneMs = nowMs;
+          const cutoffMs = nowMs - memberDbRetentionDays * 86_400_000;
+          const cutoffIso = new Date(cutoffMs).toISOString();
+          await supabase.from('member_notifications').delete().lt('created_at', cutoffIso).then(() => {}, () => {});
+          await supabase.from('admin_notifications').delete().lt('created_at', cutoffIso).then(() => {}, () => {});
+        } catch {}
+      })();
 
       const bookByCopyId = new Map<number, any>();
       const bookByBibId = new Map<number, any>();
@@ -4601,26 +5265,39 @@ async function handleVercelOpacMemberAndAnalytics(
 
       const todayYmd = opacBangkokTodayYmd();
       const nowIso = new Date().toISOString();
-      const bucket = notifStore[String(member.mbrid)] || {};
-      const broadcastBucket = notifStore._broadcasts || {};
+      const bucket = notifStore?.bucket || {};
+      const broadcastBucket = notifStore?.broadcastBucket || {};
       const readSet = new Set<string>(Array.isArray(bucket.readIds) ? bucket.readIds : []);
       const dismissedSet = new Set<string>(Array.isArray(bucket.dismissedIds) ? bucket.dismissedIds : []);
       const clearedBeforeIso = typeof bucket.clearedBeforeIso === 'string' ? bucket.clearedBeforeIso : '';
       const notifById = new Map<string, any>();
 
+      const backOfficeNotifCfg =
+        configMap.notification_settings && typeof configMap.notification_settings === 'object'
+          ? configMap.notification_settings
+          : null;
+      const resolveMemberMaxDays = (typeKey: string): number => {
+        const mapVal = backOfficeNotifCfg?.displayDurationDaysByType?.[typeKey];
+        const raw = Number(mapVal ?? backOfficeNotifCfg?.defaultDisplayDurationDays ?? 14);
+        if (!Number.isFinite(raw) || raw < 1) return 14;
+        return Math.min(365, Math.floor(raw));
+      };
+      const isMemberNotifExpired = (createdAtIso: string, typeKey: string): boolean => {
+        const ms = Date.parse(String(createdAtIso || ''));
+        if (!Number.isFinite(ms)) return false;
+        return Date.now() - ms > resolveMemberMaxDays(typeKey) * 86_400_000;
+      };
+
       const pushNotif = (item: any, opts?: { bypassClearedBefore?: boolean }) => {
         if (!item.id || notifById.has(item.id)) return;
         if (dismissedSet.has(item.id)) return;
+        if (isMemberNotifExpired(item.createdAt, item.type)) return;
         if (clearedBeforeIso && !opts?.bypassClearedBefore && item.createdAt && item.createdAt <= clearedBeforeIso) {
           return;
         }
         notifById.set(item.id, { ...item, read: readSet.has(item.id) });
       };
 
-      const backOfficeNotifCfg =
-        configMap.notification_settings && typeof configMap.notification_settings === 'object'
-          ? configMap.notification_settings
-          : null;
       const backOfficeTemplates: any[] = Array.isArray(backOfficeNotifCfg?.templates)
         ? backOfficeNotifCfg.templates
         : [];
@@ -4652,7 +5329,7 @@ async function handleVercelOpacMemberAndAnalytics(
             message: `หนังสือ "${titleStr}" เกินกำหนดส่งแล้ว ${overdueDays} วัน (กำหนดส่ง ${opacFormatThaiShortYmd(dueDateYmd)}) ค่าปรับประมาณการ ฿${estFine.toFixed(2)} กรุณานำมาส่งคืนโดยด่วน`,
             bookId: String(book.id),
             bookTitle: titleStr,
-            createdAt: nowIso,
+            createdAt: `${opacAddDays(dueDateYmd, 14)}T00:00:00.000Z`,
           });
         } else if (overdueDays >= 1) {
           const estFine = Number((overdueDays * priv.dailyFineRate).toFixed(2));
@@ -4679,7 +5356,7 @@ async function handleVercelOpacMemberAndAnalytics(
               `หนังสือ "${titleStr}" เกินกำหนดส่ง ${overdueDays} วัน (กำหนดส่ง ${opacFormatThaiShortYmd(dueDateYmd)}) ค่าปรับประมาณการ ฿${estFine.toFixed(2)}`,
             bookId: String(book.id),
             bookTitle: titleStr,
-            createdAt: nowIso,
+            createdAt: `${opacAddDays(dueDateYmd, 1)}T00:00:00.000Z`,
           });
         } else if (dueDateYmd && daysRemaining >= 0 && daysRemaining <= dueSoonWindowDays) {
           pushNotif({
@@ -4693,7 +5370,7 @@ async function handleVercelOpacMemberAndAnalytics(
                 : `หนังสือ "${titleStr}" ใกล้ครบกำหนดส่ง เหลือเวลาอีก ${daysRemaining} วัน (กำหนดส่ง ${opacFormatThaiShortYmd(dueDateYmd)})`,
             bookId: String(book.id),
             bookTitle: titleStr,
-            createdAt: nowIso,
+            createdAt: `${opacAddDays(dueDateYmd, -dueSoonWindowDays)}T00:00:00.000Z`,
           });
         }
 
@@ -4706,7 +5383,7 @@ async function handleVercelOpacMemberAndAnalytics(
             message: `หนังสือ "${titleStr}" ได้ต่ออายุครบ ${renewalCount} ครั้งแล้ว กรุณานำส่งคืนภายในวันที่ ${opacFormatThaiShortYmd(dueDateYmd)}`,
             bookId: String(book.id),
             bookTitle: titleStr,
-            createdAt: String(book.updated_at || nowIso),
+            createdAt: String(book.updated_at || `${todayYmd}T00:00:00.000Z`),
           });
         }
       }
@@ -4725,7 +5402,7 @@ async function handleVercelOpacMemberAndAnalytics(
               expDaysLeft < 0
                 ? `บัตรสมาชิกของท่านหมดอายุแล้วตั้งแต่วันที่ ${opacFormatThaiShortYmd(expYmd)} กรุณาติดต่อต่ออายุที่ ${libraryDisplayName}`
                 : `บัตรสมาชิกของท่านจะหมดอายุในวันที่ ${opacFormatThaiShortYmd(expYmd)} (เหลืออีก ${expDaysLeft} วัน) กรุณาติดต่อต่ออายุที่ ${libraryDisplayName}`,
-            createdAt: nowIso,
+            createdAt: `${opacAddDays(expYmd, -expThreshold)}T00:00:00.000Z`,
           });
         }
       }
@@ -4735,13 +5412,21 @@ async function handleVercelOpacMemberAndAnalytics(
         accRows.reduce((sum: number, tx: any) => sum + Number(tx?.amount || 0), 0).toFixed(2)
       );
       if (unpaidBalance > 0 && (!fineNoticeTpl || fineNoticeTpl.enabled !== false)) {
+        const latestFineDt = accRows
+          .map((tx: any) => String(tx?.create_dt || '').trim())
+          .filter(Boolean)
+          .sort()
+          .pop();
+        const fineCreatedAt = latestFineDt
+          ? (latestFineDt.includes('T') ? latestFineDt : latestFineDt.replace(' ', 'T') + (latestFineDt.endsWith('Z') ? '' : 'Z'))
+          : `${todayYmd}T00:00:00.000Z`;
         pushNotif({
           id: `alert_fine_${member.mbrid}_${unpaidBalance.toFixed(2)}`,
           type: 'fine_notice',
           severity: 'warning',
           title: fineNoticeTpl?.title || 'แจ้งเตือนยอดค้างชำระค่าปรับห้องสมุด',
           message: `ท่านมียอดค้างชำระค่าปรับ / ค่าบริการห้องสมุดคงเหลือ ฿${unpaidBalance.toFixed(2)} กรุณาติดต่อชำระได้ที่เคาน์เตอร์ ${libraryDisplayName}`,
-          createdAt: nowIso,
+          createdAt: fineCreatedAt,
         });
       }
 
@@ -4830,11 +5515,12 @@ async function handleVercelOpacMemberAndAnalytics(
         const bookIdStr = matchedBook ? String(matchedBook.id) : '';
         const dtStr = String(hr.status_begin_dt || nowIso);
         const dayKey = dtStr.slice(0, 10);
+        const dtKey = dtStr.replace(/[^0-9]/g, '').slice(0, 14) || dayKey;
         const dueYmd = opacNormalizeYmd(hr.due_back_dt) || '';
 
         if (code === 'out' && !existingTypesByBookDay.has(`checkout_${bookIdStr || titleStr}_${dayKey}`)) {
           pushNotif({
-            id: `hist_out_${hr.copyid}_${dayKey}_${i}`,
+            id: `hist_out_${hr.copyid}_${dtKey}`,
             type: 'checkout',
             severity: 'info',
             title: 'แจ้งเตือนการยืมหนังสือออก',
@@ -4846,7 +5532,7 @@ async function handleVercelOpacMemberAndAnalytics(
         } else if (code === 'rnw' && !existingTypesByBookDay.has(`renewed_${bookIdStr || titleStr}_${dayKey}`)) {
           const rnwCnt = Number(hr.renewal_count || 1);
           pushNotif({
-            id: `hist_rnw_${hr.copyid}_${dayKey}_${i}`,
+            id: `hist_rnw_${hr.copyid}_${dtKey}`,
             type: rnwCnt >= 3 ? 'renewal_limit_3' : 'renewed',
             severity: rnwCnt >= 3 ? 'warning' : 'success',
             title: rnwCnt >= 3 ? 'แจ้งเตือนการต่ออายุครบ 3 ครั้ง' : 'แจ้งเตือนการต่ออายุหนังสือ',
@@ -4857,7 +5543,7 @@ async function handleVercelOpacMemberAndAnalytics(
           });
         } else if ((code === 'crt' || code === 'in') && !existingTypesByBookDay.has(`return_${bookIdStr || titleStr}_${dayKey}`)) {
           pushNotif({
-            id: `hist_ret_${hr.copyid}_${dayKey}_${i}`,
+            id: `hist_ret_${hr.copyid}_${dtKey}`,
             type: 'return',
             severity: 'success',
             title: 'แจ้งเตือนการคืนหนังสือเรียบร้อย',
@@ -4868,7 +5554,7 @@ async function handleVercelOpacMemberAndAnalytics(
           });
         } else if (code === 'hld' && !existingTypesByBookDay.has(`reserve_${bookIdStr || titleStr}_${dayKey}`)) {
           pushNotif({
-            id: `hist_hld_${hr.copyid}_${dayKey}_${i}`,
+            id: `hist_hld_${hr.copyid}_${dtKey}`,
             type: 'reserve',
             severity: 'info',
             title: 'แจ้งเตือนการจองหนังสือ',
@@ -4925,15 +5611,51 @@ async function handleVercelOpacMemberAndAnalytics(
       return true;
     }
     try {
-      const store = await opacLoadMemberNotificationStore(supabase);
-      const key = String(session.mbrid);
-      const bucket = store[key] || {};
-      const existingRead = Array.isArray(bucket.readIds) ? bucket.readIds : [];
-      const mergedRead = Array.from(new Set([...cleanIds, ...existingRead])).slice(0, 300);
-      await opacSaveMemberNotificationStore(supabase, {
-        ...store,
-        [key]: { ...bucket, readIds: mergedRead },
-      });
+      const saveLegacyMemberRead = async () => {
+        const store = await opacLoadMemberNotificationStore(supabase);
+        const key = String(session.mbrid);
+        const bucket = store[key] || {};
+        const existingRead = Array.isArray(bucket.readIds) ? bucket.readIds : [];
+        const mergedRead = Array.from(new Set([...cleanIds, ...existingRead])).slice(0, 500);
+        await opacSaveMemberNotificationStore(supabase, {
+          ...store,
+          [key]: { ...bucket, readIds: mergedRead },
+        });
+      };
+
+      const { error: updErr } = await supabase
+        .from('member_notifications')
+        .update({ is_read: true })
+        .eq('mbrid', session.mbrid)
+        .in('id', cleanIds);
+      if (updErr) {
+        await saveLegacyMemberRead();
+      } else {
+        const { data: stateRow, error: stateErr } = await supabase
+          .from('member_notification_states')
+          .select('read_ids_json, dismissed_ids_json, cleared_before_iso, push_subscriptions_json')
+          .eq('mbrid', session.mbrid)
+          .maybeSingle();
+        if (stateErr) {
+          await saveLegacyMemberRead();
+        } else {
+          const existingRead = Array.isArray(stateRow?.read_ids_json) ? stateRow.read_ids_json.map(String) : [];
+          const { error: upsertErr } = await supabase.from('member_notification_states').upsert(
+            [
+              {
+                mbrid: session.mbrid,
+                cleared_before_iso: stateRow?.cleared_before_iso ?? null,
+                read_ids_json: Array.from(new Set([...cleanIds, ...existingRead])).slice(0, 1000),
+                dismissed_ids_json: stateRow?.dismissed_ids_json ?? [],
+                push_subscriptions_json: stateRow?.push_subscriptions_json ?? [],
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            { onConflict: 'mbrid' }
+          );
+          if (upsertErr) await saveLegacyMemberRead();
+        }
+      }
       res.json({ success: true, readCount: cleanIds.length });
       return true;
     } catch {
@@ -4959,24 +5681,67 @@ async function handleVercelOpacMemberAndAnalytics(
       return true;
     }
     try {
-      const store = await opacLoadMemberNotificationStore(supabase);
-      const key = String(session.mbrid);
-      const bucket = store[key] || {};
-      const existingDismissed = Array.isArray(bucket.dismissedIds) ? bucket.dismissedIds : [];
-      const existingEvents = Array.isArray(bucket.events) ? bucket.events : [];
-      const idSet = new Set<string>(cleanIds);
-      const nextEvents = clearAll ? [] : existingEvents.filter((ev: any) => !idSet.has(ev.id));
-      const nextDismissed = Array.from(new Set([...cleanIds, ...existingDismissed])).slice(0, 400);
-      const nextClearedBefore = clearAll ? new Date().toISOString() : bucket.clearedBeforeIso;
-      await opacSaveMemberNotificationStore(supabase, {
-        ...store,
-        [key]: { ...bucket, events: nextEvents, dismissedIds: nextDismissed, clearedBeforeIso: nextClearedBefore },
-      });
-      res.json({
-        success: true,
-        clearAll,
-        clearedCount: clearAll ? Math.max(cleanIds.length, existingEvents.length) : cleanIds.length,
-      });
+      const nowIso = new Date().toISOString();
+      let clearedCount = clearAll ? Math.max(cleanIds.length, 1) : cleanIds.length;
+      const saveLegacyMemberClear = async () => {
+        const store = await opacLoadMemberNotificationStore(supabase);
+        const key = String(session.mbrid);
+        const bucket = store[key] || {};
+        const existingDismissed = Array.isArray(bucket.dismissedIds) ? bucket.dismissedIds : [];
+        const existingRead = Array.isArray(bucket.readIds) ? bucket.readIds : [];
+        const existingEvents = Array.isArray(bucket.events) ? bucket.events : [];
+        const idSet = new Set<string>(cleanIds);
+        const nextEvents = clearAll ? [] : existingEvents.filter((ev: any) => !idSet.has(ev.id));
+        const nextDismissed = Array.from(new Set([...cleanIds, ...existingDismissed])).slice(0, 600);
+        const nextRead = Array.from(new Set([...cleanIds, ...existingRead])).slice(0, 600);
+        const nextClearedBefore = clearAll ? nowIso : bucket.clearedBeforeIso;
+        await opacSaveMemberNotificationStore(supabase, {
+          ...store,
+          [key]: { ...bucket, events: nextEvents, readIds: nextRead, dismissedIds: nextDismissed, clearedBeforeIso: nextClearedBefore },
+        });
+        clearedCount = clearAll ? Math.max(cleanIds.length, existingEvents.length, 1) : cleanIds.length;
+      };
+
+      const notifQuery = clearAll
+        ? supabase.from('member_notifications').update({ is_dismissed: true, is_read: true }).eq('mbrid', session.mbrid)
+        : supabase
+            .from('member_notifications')
+            .update({ is_dismissed: true, is_read: true })
+            .eq('mbrid', session.mbrid)
+            .in('id', cleanIds);
+      const { error: updErr } = await notifQuery;
+      if (updErr) {
+        await saveLegacyMemberClear();
+      } else {
+        const { data: stateRow, error: stateErr } = await supabase
+          .from('member_notification_states')
+          .select('read_ids_json, dismissed_ids_json, cleared_before_iso, push_subscriptions_json')
+          .eq('mbrid', session.mbrid)
+          .maybeSingle();
+        if (stateErr) {
+          await saveLegacyMemberClear();
+        } else {
+          const existingDismissed = Array.isArray(stateRow?.dismissed_ids_json)
+            ? stateRow.dismissed_ids_json.map(String)
+            : [];
+          const existingRead = Array.isArray(stateRow?.read_ids_json) ? stateRow.read_ids_json.map(String) : [];
+          const { error: upsertErr } = await supabase.from('member_notification_states').upsert(
+            [
+              {
+                mbrid: session.mbrid,
+                cleared_before_iso: clearAll ? nowIso : stateRow?.cleared_before_iso ?? null,
+                read_ids_json: Array.from(new Set([...cleanIds, ...existingRead])).slice(0, 1000),
+                dismissed_ids_json: Array.from(new Set([...cleanIds, ...existingDismissed])).slice(0, 1000),
+                push_subscriptions_json: stateRow?.push_subscriptions_json ?? [],
+                updated_at: nowIso,
+              },
+            ],
+            { onConflict: 'mbrid' }
+          );
+          if (upsertErr) await saveLegacyMemberClear();
+        }
+      }
+      res.json({ success: true, clearAll, clearedCount });
       return true;
     } catch {
       res.status(500).json({ success: false, error: 'ไม่สามารถลบหรือล้างรายการแจ้งเตือนได้' });
@@ -5029,7 +5794,6 @@ async function handleVercelOpacMemberAndAnalytics(
       return true;
     }
     try {
-      const store = await opacLoadMemberNotificationStore(supabase);
       const nowIso = new Date().toISOString();
       const id = `bo_${type}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
@@ -5059,20 +5823,12 @@ async function handleVercelOpacMemberAndAnalytics(
           res.status(404).json({ success: false, error: `ไม่พบสมาชิกรหัส "${memberIdentifier}" ในระบบ` });
           return true;
         }
-        const key = String(targetMember.mbrid);
-        const bucket = store[key] || {};
-        const entry = { id, type, severity, title, message, createdAt: nowIso };
-        const nextEvents = [entry, ...(Array.isArray(bucket.events) ? bucket.events : [])].slice(0, 60);
-        let nextSubs = Array.isArray(bucket.pushSubscriptions) ? bucket.pushSubscriptions : [];
-        if (nextSubs.length > 0) {
-          const expired = await opacDispatchWebPush(nextSubs, { title, body: message, tag: id, url: '/opac' });
-          if (expired.length > 0) {
-            nextSubs = nextSubs.filter((s: any) => !expired.includes(s.endpoint));
-          }
-        }
-        await opacSaveMemberNotificationStore(supabase, {
-          ...store,
-          [key]: { ...bucket, events: nextEvents, pushSubscriptions: nextSubs },
+        await opacRecordMemberNotification(supabase, {
+          mbrid: Number(targetMember.mbrid),
+          type,
+          severity,
+          title,
+          message,
         });
         const recipientName = `${targetMember.pre_name && targetMember.pre_name !== 'ไม่ระบุ' ? targetMember.pre_name : ''}${targetMember.first_name || ''} ${targetMember.last_name || ''}`.trim();
         res.json({
@@ -5086,40 +5842,83 @@ async function handleVercelOpacMemberAndAnalytics(
         return true;
       }
 
-      const broadcastBucket = store._broadcasts || {};
-      const entry = { id, type, severity, title, message, createdAt: nowIso };
-      const nextBroadcasts = [entry, ...(Array.isArray(broadcastBucket.events) ? broadcastBucket.events : [])].slice(0, 40);
-      const allSubs: any[] = [];
-      for (const [k, b] of Object.entries(store)) {
-        if (k === '_broadcasts') continue;
-        if (Array.isArray((b as any)?.pushSubscriptions)) {
-          allSubs.push(...(b as any).pushSubscriptions);
+      const { error: insErr } = await supabase.from('member_notifications').upsert(
+        [
+          {
+            id: id.slice(0, 120),
+            mbrid: 0,
+            type: String(type).slice(0, 48),
+            severity,
+            title,
+            message,
+            is_read: false,
+            is_dismissed: false,
+            created_at: nowIso,
+          },
+        ],
+        { onConflict: 'id' }
+      );
+      let pushedDevices = 0;
+      if (insErr) {
+        const store = await opacLoadMemberNotificationStore(supabase);
+        const broadcastBucket = store._broadcasts || {};
+        const entry = { id, type, severity, title, message, createdAt: nowIso };
+        const nextBroadcasts = [entry, ...(Array.isArray(broadcastBucket.events) ? broadcastBucket.events : [])].slice(0, 40);
+        const allSubs: any[] = [];
+        for (const [k, b] of Object.entries(store)) {
+          if (k === '_broadcasts') continue;
+          if (Array.isArray((b as any)?.pushSubscriptions)) allSubs.push(...(b as any).pushSubscriptions);
+        }
+        pushedDevices = allSubs.length;
+        let expiredSet = new Set<string>();
+        if (allSubs.length > 0) {
+          expiredSet = new Set(await opacDispatchWebPush(allSubs, { title, body: message, tag: id, url: '/opac' }));
+        }
+        const nextStore: Record<string, any> = {
+          ...store,
+          _broadcasts: { ...broadcastBucket, events: nextBroadcasts },
+        };
+        if (expiredSet.size > 0) {
+          for (const [k, b] of Object.entries(nextStore)) {
+            if (k === '_broadcasts' || !Array.isArray(b?.pushSubscriptions)) continue;
+            nextStore[k] = {
+              ...b,
+              pushSubscriptions: b.pushSubscriptions.filter((s: any) => !expiredSet.has(s.endpoint)),
+            };
+          }
+        }
+        await opacSaveMemberNotificationStore(supabase, nextStore);
+      } else {
+        const { data: stateRows } = await supabase
+          .from('member_notification_states')
+          .select('mbrid, push_subscriptions_json');
+        const allSubs: any[] = [];
+        for (const r of stateRows || []) {
+          if (Array.isArray(r.push_subscriptions_json)) allSubs.push(...r.push_subscriptions_json);
+        }
+        pushedDevices = allSubs.length;
+        if (allSubs.length > 0) {
+          const expired = await opacDispatchWebPush(allSubs, { title, body: message, tag: id, url: '/opac' });
+          if (expired.length > 0) {
+            const expSet = new Set(expired);
+            for (const r of stateRows || []) {
+              if (!Array.isArray(r.push_subscriptions_json)) continue;
+              const filtered = r.push_subscriptions_json.filter((s: any) => !expSet.has(s.endpoint));
+              if (filtered.length !== r.push_subscriptions_json.length) {
+                await supabase
+                  .from('member_notification_states')
+                  .update({ push_subscriptions_json: filtered, updated_at: nowIso })
+                  .eq('mbrid', r.mbrid);
+              }
+            }
+          }
         }
       }
-      let expiredSet = new Set<string>();
-      if (allSubs.length > 0) {
-        const expired = await opacDispatchWebPush(allSubs, { title, body: message, tag: id, url: '/opac' });
-        expiredSet = new Set(expired);
-      }
-      const nextStore: Record<string, any> = {
-        ...store,
-        _broadcasts: { ...broadcastBucket, events: nextBroadcasts },
-      };
-      if (expiredSet.size > 0) {
-        for (const [k, b] of Object.entries(nextStore)) {
-          if (k === '_broadcasts' || !Array.isArray(b?.pushSubscriptions)) continue;
-          nextStore[k] = {
-            ...b,
-            pushSubscriptions: b.pushSubscriptions.filter((s: any) => !expiredSet.has(s.endpoint)),
-          };
-        }
-      }
-      await opacSaveMemberNotificationStore(supabase, nextStore);
       res.json({
         success: true,
         id,
         targetMode: 'all',
-        pushedDevices: allSubs.length,
+        pushedDevices,
         message: `ส่งประกาศแจ้งเตือน "${title}" ไปยังกระดิ่ง OPAC ของสมาชิกทุกคนเรียบร้อยแล้ว`,
       });
       return true;
@@ -5137,18 +5936,50 @@ async function handleVercelOpacMemberAndAnalytics(
     }
     const mode = String(req.body?.action || 'subscribe').trim().toLowerCase();
     try {
-      const store = await opacLoadMemberNotificationStore(supabase);
+      const { data: stateRow, error: stateErr } = await supabase
+        .from('member_notification_states')
+        .select('cleared_before_iso, read_ids_json, dismissed_ids_json, push_subscriptions_json')
+        .eq('mbrid', session.mbrid)
+        .maybeSingle();
+      const useLegacy = opacIsMissingTableErr(stateErr);
+      const legacyStore = useLegacy ? await opacLoadMemberNotificationStore(supabase) : null;
       const key = String(session.mbrid);
-      const bucket = store[key] || {};
-      const existingSubs = Array.isArray(bucket.pushSubscriptions) ? bucket.pushSubscriptions : [];
+      const legacyBucket = legacyStore ? legacyStore[key] || {} : {};
+      const existingSubs: any[] = useLegacy
+        ? Array.isArray(legacyBucket.pushSubscriptions)
+          ? legacyBucket.pushSubscriptions
+          : []
+        : Array.isArray(stateRow?.push_subscriptions_json)
+          ? stateRow.push_subscriptions_json
+          : [];
+
+      const persistSubs = async (nextSubs: any[]) => {
+        if (useLegacy && legacyStore) {
+          await opacSaveMemberNotificationStore(supabase, {
+            ...legacyStore,
+            [key]: { ...legacyBucket, pushSubscriptions: nextSubs },
+          });
+        } else {
+          await supabase.from('member_notification_states').upsert(
+            [
+              {
+                mbrid: session.mbrid,
+                cleared_before_iso: stateRow?.cleared_before_iso ?? null,
+                read_ids_json: stateRow?.read_ids_json ?? [],
+                dismissed_ids_json: stateRow?.dismissed_ids_json ?? [],
+                push_subscriptions_json: nextSubs,
+                updated_at: new Date().toISOString(),
+              },
+            ],
+            { onConflict: 'mbrid' }
+          );
+        }
+      };
 
       if (mode === 'unsubscribe') {
         const endpoint = String(req.body?.endpoint || '').trim();
         const nextSubs = endpoint ? existingSubs.filter((s: any) => s.endpoint !== endpoint) : [];
-        await opacSaveMemberNotificationStore(supabase, {
-          ...store,
-          [key]: { ...bucket, pushSubscriptions: nextSubs },
-        });
+        await persistSubs(nextSubs);
         res.json({ success: true, subscribed: nextSubs.length > 0 });
         return true;
       }
@@ -5192,10 +6023,7 @@ async function handleVercelOpacMemberAndAnalytics(
         createdAt: new Date().toISOString(),
       };
       const nextSubs = [nextSub, ...existingSubs.filter((s: any) => s.endpoint !== safeEndpoint)].slice(0, 5);
-      await opacSaveMemberNotificationStore(supabase, {
-        ...store,
-        [key]: { ...bucket, pushSubscriptions: nextSubs },
-      });
+      await persistSubs(nextSubs);
       res.json({ success: true, subscribed: true, subscriptionCount: nextSubs.length });
       return true;
     } catch {

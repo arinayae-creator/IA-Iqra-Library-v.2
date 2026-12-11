@@ -36,6 +36,7 @@ export interface ArticleNewsItem {
   summary: string;
   content: string;
   coverImageUrl: string;
+  galleryImages?: string[];
   mediaUrl?: string;
   attachments?: ArticleAttachment[];
   linkedBooks?: LinkedBookRef[];
@@ -61,6 +62,9 @@ export interface OpacSettingsConfig {
   opacSubtitle: string;
   opacWelcomeBanner: string;
   opacUrl: string;
+  homeSearchBannerBgUrl?: string;
+  opacSearchBannerBgUrl?: string;
+  catalogingSearchBannerBgUrl?: string;
   defaultSearchScope: 'all' | 'title' | 'author' | 'subject' | 'isbn' | 'call_number';
   resultsPerPage: number;
   showSearchBar: boolean;
@@ -142,7 +146,7 @@ export interface SystemScreenConfig {
   footerText: string;
 }
 
-export type NotificationChannelType = 'line' | 'email' | 'web_push';
+export type NotificationChannelType = 'line' | 'email' | 'web_push' | 'chat';
 
 export interface NotificationTemplate {
   id: string;
@@ -181,8 +185,138 @@ export interface NotificationSettingsConfig {
   smtpUseTls: boolean;
   smtpUsername: string;
   autoSendDailyTime: string;
+  chatEnabled?: boolean;
+  chatWelcomeMessage?: string;
+  chatAutoReplyEnabled?: boolean;
+  chatAwayMessage?: string;
+  chatNotifyAdminOnMessage?: boolean;
+  chatNotifyMemberOnReply?: boolean;
+  chatSoundEnabled?: boolean;
+  defaultDisplayDurationDays?: number;
+  displayDurationDaysByType?: Record<string, number>;
+  databaseRetentionDays?: number;
   templates: NotificationTemplate[];
 }
+
+export interface NotificationDisplayDurationMeta {
+  typeKey: string;
+  group: 'member' | 'admin';
+  label: string;
+  description: string;
+  defaultDays: number;
+}
+
+export const NOTIFICATION_DISPLAY_DURATION_ITEMS: NotificationDisplayDurationMeta[] = [
+  {
+    typeKey: 'due_soon',
+    group: 'member',
+    label: 'แจ้งเตือนหนังสือใกล้ครบกำหนดส่ง',
+    description: 'แจ้งเตือนสมาชิกก่อนถึงวันกำหนดคืนหนังสือบนกระดิ่ง OPAC',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'overdue',
+    group: 'member',
+    label: 'แจ้งเตือนหนังสือเกินกำหนดส่ง',
+    description: 'แจ้งเตือนสมาชิกเมื่อยืมหนังสือเกินกำหนดส่งคืน (1–14 วัน)',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'overdue_14',
+    group: 'member',
+    label: 'แจ้งเตือนหนังสือเกินกำหนดส่ง เกิน 14 วัน',
+    description: 'แจ้งเตือนเร่งด่วนสำหรับหนังสือค้างส่งเกิน 14 วัน',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'checkout',
+    group: 'member',
+    label: 'แจ้งเตือนการยืมหนังสือออก',
+    description: 'ประวัติข้อความยืนยันการยืมหนังสือสำเร็จ',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'renewed',
+    group: 'member',
+    label: 'แจ้งเตือนการต่ออายุหนังสือ',
+    description: 'ข้อความยืนยันเมื่อสมาชิกยืมต่อหนังสือสำเร็จ',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'renewal_limit_3',
+    group: 'member',
+    label: 'แจ้งเตือนการต่ออายุครบ 3 ครั้ง',
+    description: 'แจ้งเตือนเมื่อหนังสือต่ออายุครบสิทธิ์สูงสุดแล้ว',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'return',
+    group: 'member',
+    label: 'แจ้งเตือนการคืนหนังสือเรียบร้อย',
+    description: 'ข้อความยืนยันเมื่อห้องสมุดรับคืนหนังสือแล้ว',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'reserve',
+    group: 'member',
+    label: 'แจ้งเตือนการจองหนังสือ',
+    description: 'ข้อความยืนยันการทำรายการจองหนังสือของสมาชิก',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'cancel_reserve',
+    group: 'member',
+    label: 'แจ้งเตือนยกเลิกการจองหนังสือ',
+    description: 'ข้อความแจ้งเมื่อมีการยกเลิกรายการจองหนังสือ',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'pickup_ready',
+    group: 'member',
+    label: 'แจ้งเตือนมารับหนังสือจอง',
+    description: 'แจ้งเตือนเมื่อหนังสือที่จองไว้พร้อมให้มารับที่เคาน์เตอร์',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'membership_expiry',
+    group: 'member',
+    label: 'แจ้งเตือนบัตรสมาชิกใกล้หมดอายุ',
+    description: 'แจ้งเตือนล่วงหน้าก่อนวันหมดอายุบัตรสมาชิก',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'fine_notice',
+    group: 'member',
+    label: 'แจ้งเตือนยอดค้างชำระค่าปรับ',
+    description: 'แจ้งเตือนเมื่อสมาชิกมียอดค่าปรับหรือค่าชดใช้ค้างชำระ',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'admin_broadcast',
+    group: 'member',
+    label: 'ประกาศแจ้งเตือนจากห้องสมุด',
+    description: 'ประกาศข่าวสารหรือข้อความที่เจ้าหน้าที่ส่งไปยังกระดิ่ง OPAC',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'admin_self_reserve',
+    group: 'admin',
+    label: 'สมาชิกจองหนังสือด้วยตนเอง (หลังบ้าน)',
+    description: 'แจ้งเตือนเจ้าหน้าที่เมื่อสมาชิกทำรายการจองผ่านหน้า OPAC',
+    defaultDays: 14,
+  },
+  {
+    typeKey: 'admin_overdue_14plus',
+    group: 'admin',
+    label: 'สมาชิกยืมเกินกำหนด 14 วัน (หลังบ้าน)',
+    description: 'แจ้งเตือนเจ้าหน้าที่ติดตามหนังสือค้างส่งเกิน 14 วัน',
+    defaultDays: 14,
+  },
+];
+
+export const DEFAULT_NOTIFICATION_DISPLAY_DURATIONS: Record<string, number> = Object.fromEntries(
+  NOTIFICATION_DISPLAY_DURATION_ITEMS.map((item) => [item.typeKey, item.defaultDays])
+);
 
 export const DEFAULT_ARTICLE_TAXONOMY: ArticleTaxonomyConfig = {
   categories: [
@@ -266,6 +400,9 @@ export const DEFAULT_OPAC_SETTINGS: OpacSettingsConfig = {
   opacSubtitle: 'สถาบันการศึกษาอิบนุอับบาส · ค้นหาหนังสือ บทความ และตรวจสอบสถานะบนชั้นแบบเรียลไทม์',
   opacWelcomeBanner: 'ยินดีต้อนรับสู่ห้องสมุดอัจฉริยะ สืบค้นหนังสือ จองล่วงหน้า และตรวจประวัติการยืมได้ทันที',
   opacUrl: 'http://192.168.2.19/mylib/opac/index.php',
+  homeSearchBannerBgUrl: '',
+  opacSearchBannerBgUrl: '',
+  catalogingSearchBannerBgUrl: '',
   defaultSearchScope: 'all',
   resultsPerPage: 20,
   showSearchBar: true,
@@ -446,6 +583,16 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettingsConfig = {
   smtpUseTls: true,
   smtpUsername: 'library@iabs.ac.th',
   autoSendDailyTime: '08:30',
+  chatEnabled: true,
+  chatWelcomeMessage: 'สวัสดีครับ/ค่ะ ยินดีต้อนรับสู่บริการแชตสอบถามบรรณารักษ์ ห้องสมุดสถาบันการศึกษาอิบนุอับบาส พิมพ์คำถามไว้ได้เลยครับ/ค่ะ',
+  chatAutoReplyEnabled: false,
+  chatAwayMessage: 'ขณะนี้เจ้าหน้าที่ห้องสมุดได้รับข้อความของท่านแล้ว จะรีบติดต่อกลับในเวลาทำการ (จันทร์-ศุกร์ 08:00 - 17:00 น.) ครับ/ค่ะ',
+  chatNotifyAdminOnMessage: true,
+  chatNotifyMemberOnReply: true,
+  chatSoundEnabled: true,
+  defaultDisplayDurationDays: 14,
+  displayDurationDaysByType: { ...DEFAULT_NOTIFICATION_DISPLAY_DURATIONS },
+  databaseRetentionDays: 90,
   templates: DEFAULT_NOTIFICATION_TEMPLATES
 };
 
@@ -478,13 +625,40 @@ const PORTAL_CONFIG_CACHE_TTL_MS = 300_000;
 const portalConfigCache = new Map<string, { ts: number; value: any }>();
 const portalConfigInFlight = new Map<string, Promise<any>>();
 
-export async function loadPortalConfigFromDb<T>(configKey: string, localKey: string, fallback: T): Promise<T> {
+// In-memory admin Bearer token (never persisted to localStorage)
+let portalAdminAuthToken: string | null = null;
+
+export function setPortalAdminAuthToken(token: string | null | undefined): void {
+  portalAdminAuthToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getPortalAdminAuthToken(): string | null {
+  return portalAdminAuthToken;
+}
+
+export function invalidatePortalConfigCache(configKey?: string): void {
+  if (configKey) {
+    portalConfigCache.delete(configKey);
+    portalConfigInFlight.delete(configKey);
+  } else {
+    portalConfigCache.clear();
+    portalConfigInFlight.clear();
+  }
+}
+
+export async function loadPortalConfigFromDb<T>(
+  configKey: string,
+  localKey: string,
+  fallback: T,
+  options?: { forceRefresh?: boolean }
+): Promise<T> {
+  const forceRefresh = Boolean(options?.forceRefresh);
   const now = Date.now();
   const cached = portalConfigCache.get(configKey);
-  if (cached && now - cached.ts < PORTAL_CONFIG_CACHE_TTL_MS) {
+  if (!forceRefresh && cached && now - cached.ts < PORTAL_CONFIG_CACHE_TTL_MS) {
     return cached.value as T;
   }
-  const existingTask = portalConfigInFlight.get(configKey);
+  const existingTask = !forceRefresh ? portalConfigInFlight.get(configKey) : undefined;
   if (existingTask) {
     return existingTask as Promise<T>;
   }
@@ -500,7 +674,13 @@ export async function loadPortalConfigFromDb<T>(configKey: string, localKey: str
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
       try {
+        const headers: Record<string, string> = {};
+        if (portalAdminAuthToken) {
+          headers.Authorization = `Bearer ${portalAdminAuthToken}`;
+        }
         const dbRes = await fetch(`/api/db/config/${encodeURIComponent(configKey)}`, {
+          headers,
+          cache: 'no-store',
           ...(controller ? { signal: controller.signal } : {})
         });
         if (dbRes.ok) {
@@ -560,15 +740,21 @@ export async function savePortalConfigToDb<T>(configKey: string, localKey: strin
   let mysqlOk = false;
   let supabaseOk = false;
 
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (portalAdminAuthToken) {
+    headers.Authorization = `Bearer ${portalAdminAuthToken}`;
+  }
+
   const [mysqlResult, supaResult] = await Promise.allSettled([
     fetch(`/api/mysql/config/${encodeURIComponent(configKey)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
+      credentials: 'include',
       body: JSON.stringify({ value })
     }).then(async (res) => {
       if (!res.ok) return false;
       const json = await res.json();
-      return Boolean(json?.synced);
+      return Boolean(json?.synced || json?.supabaseSynced || json?.success);
     }),
     (async () => {
       if (!supabase) return false;

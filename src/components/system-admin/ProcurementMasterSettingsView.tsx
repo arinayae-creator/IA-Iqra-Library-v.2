@@ -105,7 +105,10 @@ export const ProcurementMasterSettingsView: React.FC<ProcurementMasterSettingsVi
   const persistSettings = async (next: ProcurementMasterSettings, message: string) => {
     setSettings(next);
     const ok = await saveProcurementMasterSettings(next);
-    onNotify(ok ? `${message} (ซิงค์ฐานข้อมูลแล้ว)` : message);
+    onNotify(
+      ok ? `${message} (บันทึกลงฐานข้อมูล Supabase แล้ว)` : `${message} (บันทึกในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ)`,
+      !ok
+    );
   };
 
   const handleResetAll = async () => {

@@ -41,14 +41,29 @@ import {
   Library,
   ClipboardPaste,
   Building,
-  XCircle
+  XCircle,
+  SlidersHorizontal,
+  RotateCw
 } from 'lucide-react';
+import defaultHeroBackdropImg from '../assets/images/library_header_banner_1795332126353.jpg';
+import {
+  DEFAULT_OPAC_SETTINGS,
+  loadPortalConfigFromDb,
+  type OpacSettingsConfig,
+} from '../types/systemAdminPortal';
+import { AlphabeticSearchModal } from './OpacSearchModals';
 import {
   EbookMarcSection,
   createEmptyEbookFormState,
   type EbookFormState,
 } from './EbookMarcSection';
-import { DEFAULT_STORAGE_LOCATIONS, DEFAULT_RESOURCE_TYPES, DEFAULT_BRANCHES } from './SystemAdminPanel';
+import {
+  DEFAULT_STORAGE_LOCATIONS,
+  DEFAULT_RESOURCE_TYPES,
+  DEFAULT_BRANCHES,
+  EBOOK_RESOURCE_TYPE_NAME,
+  isEbookResourceTypeLabel,
+} from './SystemAdminPanel';
 import {
   Marc21Record,
   generateThaiCutter,
@@ -327,6 +342,48 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
   handleExportAllBooksToExcel
 }) => {
   // ---------------------------------------------------------------------------
+  // 0. Configurable Banner Background from OPAC Settings (catalogingSearchBannerBgUrl)
+  // ---------------------------------------------------------------------------
+  const [catalogingBannerBgUrl, setCatalogingBannerBgUrl] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('iab_sys_opac_settings');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return String(parsed?.catalogingSearchBannerBgUrl || '');
+      }
+    } catch {}
+    return '';
+  });
+
+  useEffect(() => {
+    let active = true;
+    loadPortalConfigFromDb<OpacSettingsConfig>('opac_settings', 'iab_sys_opac_settings', DEFAULT_OPAC_SETTINGS).then(
+      loaded => {
+        if (active && loaded) {
+          setCatalogingBannerBgUrl(String(loaded.catalogingSearchBannerBgUrl || ''));
+        }
+      }
+    );
+    const onOpacUpdated = (e: Event) => {
+      const detail = (e as CustomEvent).detail as Partial<OpacSettingsConfig> | undefined;
+      if (detail && 'catalogingSearchBannerBgUrl' in detail) {
+        setCatalogingBannerBgUrl(String(detail.catalogingSearchBannerBgUrl || ''));
+      } else {
+        loadPortalConfigFromDb<OpacSettingsConfig>('opac_settings', 'iab_sys_opac_settings', DEFAULT_OPAC_SETTINGS, {
+          forceRefresh: true
+        }).then(loaded => {
+          if (active && loaded) setCatalogingBannerBgUrl(String(loaded.catalogingSearchBannerBgUrl || ''));
+        });
+      }
+    };
+    window.addEventListener('iab_opac_settings_updated', onOpacUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('iab_opac_settings_updated', onOpacUpdated);
+    };
+  }, []);
+
+  // ---------------------------------------------------------------------------
   // 1. Dynamic Storage Locations, Resource Types, Branches & Biblio Statuses from DB
   // ---------------------------------------------------------------------------
   const getSavedStorageLocations = (): string[] => {
@@ -459,12 +516,17 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
 
 
   // ---------------------------------------------------------------------------
-  // 2. State for "ค้นหา" (adm_search) matching attached screenshot
+  // 2. State for "ค้นหา" (adm_search) - Sleek Library Banner + Unified Search
   // ---------------------------------------------------------------------------
   const [barcodeInput, setBarcodeInput] = useState('');
-  const [keywordField, setKeywordField] = useState('title');
+  const [keywordField, setKeywordField] = useState('all');
   const [keywordInput, setKeywordInput] = useState('');
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
+  const [showCatalogAlphaModal, setShowCatalogAlphaModal] = useState(false);
+  const [searchWithinResults, setSearchWithinResults] = useState(false);
+  const [withinResultFilters, setWithinResultFilters] = useState<Array<{ field: string; query: string }>>([]);
+  const [catalogAlphaFilter, setCatalogAlphaFilter] = useState('');
+  const [sortCatalogAlpha, setSortCatalogAlpha] = useState(false);
 
   const [advPrimaryField, setAdvPrimaryField] = useState('title');
   const [advPrimaryValue, setAdvPrimaryValue] = useState('');
@@ -478,19 +540,56 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
   const [advStartDate, setAdvStartDate] = useState('');
   const [advEndDate, setAdvEndDate] = useState('');
 
-  // Side Facet Filter state
+  // Side Facet Filter state (live dynamic facets matching /opac/search behavior)
   const [selectedFacetResourceType, setSelectedFacetResourceType] = useState<string>('ALL');
   const [selectedFacetStorageLocation, setSelectedFacetStorageLocation] = useState<string>('ALL');
+  const [selectedFacetBranch, setSelectedFacetBranch] = useState<string>('ALL');
+  const [selectedFacetSubject, setSelectedFacetSubject] = useState<string>('ALL');
   const [selectedFacetAuthor, setSelectedFacetAuthor] = useState<string>('ALL');
   const [selectedFacetPublisher, setSelectedFacetPublisher] = useState<string>('ALL');
+  const [selectedFacetLanguage, setSelectedFacetLanguage] = useState<string>('ALL');
   const [selectedFacetPubYear, setSelectedFacetPubYear] = useState<string>('ALL');
+  const [selectedFacetYearRange, setSelectedFacetYearRange] = useState<{ min: number | null; max: number | null }>({
+    min: null,
+    max: null
+  });
+  const [yearRangeDraft, setYearRangeDraft] = useState<{ min: string; max: string }>({ min: '', max: '' });
+  const [expandedCatalogFacets, setExpandedCatalogFacets] = useState<Record<string, boolean>>({});
+  const [failedCoverIds, setFailedCoverIds] = useState<Record<string, boolean>>({});
+  const [isRotatingCover, setIsRotatingCover] = useState<boolean>(false);
+  const [ebookPublicMap, setEbookPublicMap] = useState<Record<string, { has_ebook?: boolean }>>({});
+
+  useEffect(() => {
+    let active = true;
+    const loadEbookIndex = () => {
+      fetch('/api/auth/admin/ebook-public-index')
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (active && data?.ebooks && typeof data.ebooks === 'object') {
+            setEbookPublicMap(data.ebooks);
+          }
+        })
+        .catch(() => {});
+    };
+    loadEbookIndex();
+    window.addEventListener('iab_ebook_index_updated', loadEbookIndex);
+    return () => {
+      active = false;
+      window.removeEventListener('iab_ebook_index_updated', loadEbookIndex);
+    };
+  }, []);
 
   const handleClearFacetFilters = () => {
     setSelectedFacetResourceType('ALL');
     setSelectedFacetStorageLocation('ALL');
+    setSelectedFacetBranch('ALL');
+    setSelectedFacetSubject('ALL');
     setSelectedFacetAuthor('ALL');
     setSelectedFacetPublisher('ALL');
+    setSelectedFacetLanguage('ALL');
     setSelectedFacetPubYear('ALL');
+    setSelectedFacetYearRange({ min: null, max: null });
+    setYearRangeDraft({ min: '', max: '' });
   };
 
   // Handle "ย้อนกลับ" (adm_back) sidebar tab navigation
@@ -532,6 +631,17 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
 
   useEffect(() => {
     if (!externalSelectedBook) return;
+    if (externalSelectedBook.__fromCoverScanner) {
+      setBibForm((prev) => ({
+        ...createInitialBibForm(),
+        title: externalSelectedBook.title || prev.title,
+        author: externalSelectedBook.author || prev.author,
+        publisher: externalSelectedBook.publisher || prev.publisher,
+        cover_image: externalSelectedBook.cover_image || prev.cover_image,
+        description: externalSelectedBook.description || prev.description,
+      }));
+      return;
+    }
     const match = books.find(
       b =>
         (externalSelectedBook.id && b.id === externalSelectedBook.id) ||
@@ -704,9 +814,21 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     } catch {}
   };
 
-  // Perform search and navigate to "จัดการบรรณานุกรม" (adm_manage_bib)
+  // Perform search from hero banner, barcode scan, or advanced panel
   const handlePerformSearchAndNavigate = (mode: 'barcode' | 'keyword' | 'advanced') => {
+    if (mode === 'keyword' && searchWithinResults && keywordInput.trim()) {
+      const refinedQuery = keywordInput.trim();
+      const nextFilters = [...withinResultFilters, { field: keywordField, query: refinedQuery }];
+      setWithinResultFilters(nextFilters);
+      setKeywordInput('');
+      setActiveSearchMode('keyword');
+      setSearchPage(1);
+      showNotice(`กรองเพิ่มเติมจากผลลัพธ์เดิมด้วยคำว่า "${refinedQuery}"`);
+      return;
+    }
+
     setActiveSearchMode(mode);
+    setSearchPage(1);
     let matches = books;
     if (mode === 'barcode' && barcodeInput.trim()) {
       const q = barcodeInput.trim().toLowerCase();
@@ -735,14 +857,27 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
           const bookLang = String(b.language || 'ไทย').toLowerCase();
           if (!bookLang.includes(advLanguage.toLowerCase())) return false;
         }
-        return result;
+        if (advResourceType !== 'ALL') {
+          const bookLoc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
+          const bookResType = resolveResourceTypeWithDdc(b.resource_type, bookLoc, b.ddc);
+          if (bookResType !== advResourceType && !String(b.category || '').includes(advResourceType)) return false;
+        }
+        if (advStorageLocation !== 'ALL') {
+          const bookLoc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
+          if (bookLoc !== advStorageLocation && b.category !== advStorageLocation) return false;
+        }
+        return true;
       });
     }
 
     if (matches.length > 0) {
-      setSelectedBook(matches[0]);
-      showNotice(`พบ ${matches.length} รายการ - กำลังแสดงข้อมูลบรรณานุกรมของ "${matches[0].title}"`);
-      onSelectSubItemId('adm_manage_bib');
+      if ((mode === 'barcode' || (mode === 'keyword' && (keywordField === 'barcode' || keywordField === 'accession'))) && matches.length === 1) {
+        setSelectedBook(matches[0]);
+        showNotice(`พบรายการ "${matches[0].title}" - กำลังเปิดข้อมูลบรรณานุกรม`);
+        onSelectSubItemId('adm_manage_bib');
+      } else {
+        showNotice(`พบ ${matches.length.toLocaleString('th-TH')} รายการที่ตรงกับคำค้นหา`);
+      }
     } else {
       showNotice('ไม่พบรายการบรรณานุกรมที่ตรงกับเงื่อนไขการค้นหา');
     }
@@ -751,6 +886,10 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
   const handleClearAdvancedSearch = () => {
     setBarcodeInput('');
     setKeywordInput('');
+    setWithinResultFilters([]);
+    setSearchWithinResults(false);
+    setCatalogAlphaFilter('');
+    setSortCatalogAlpha(false);
     setAdvPrimaryField('title');
     setAdvPrimaryValue('');
     setAdvConditions([{ id: 'cond_1', operator: 'AND', field: 'title', value: '' }]);
@@ -902,7 +1041,41 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     const q = query.trim().toLowerCase();
     if (!q) return true;
     const nq = normalizeSearchToken(query);
+    const hasBarcodeMatch =
+      String(b.barcode || '').toLowerCase().includes(q) ||
+      String(b.accession_no || '').toLowerCase().includes(q) ||
+      (Array.isArray(b.accession_numbers) &&
+        b.accession_numbers.some((acc: string) => String(acc || '').toLowerCase().includes(q))) ||
+      (Array.isArray(b.copies_list) &&
+        b.copies_list.some(
+          (cp: any) =>
+            String(cp?.barcode || '').toLowerCase().includes(q) ||
+            String(cp?.accession_no || '').toLowerCase().includes(q)
+        ));
+
     switch (field) {
+      case 'all':
+        return (
+          String(b.title || '').toLowerCase().includes(q) ||
+          String(b.subtitle || '').toLowerCase().includes(q) ||
+          String(b.author || '').toLowerCase().includes(q) ||
+          String(b.co_authors || '').toLowerCase().includes(q) ||
+          String(b.isbn || '').toLowerCase().includes(q) ||
+          String(b.issn_022 || '').toLowerCase().includes(q) ||
+          String(b.call_number || '').toLowerCase().includes(q) ||
+          String(b.ddc || '').toLowerCase().includes(q) ||
+          String(b.publisher || '').toLowerCase().includes(q) ||
+          String(b.subject || '').toLowerCase().includes(q) ||
+          String(b.subject_2 || '').toLowerCase().includes(q) ||
+          String(b.subject_3 || '').toLowerCase().includes(q) ||
+          String(b.id || '').toLowerCase().includes(q) ||
+          hasBarcodeMatch ||
+          extractBookAuthorsSearchList(b).some(a => normalizeSearchToken(a).includes(nq)) ||
+          extractBookSubjects650List(b).some(s => normalizeSearchToken(s).includes(nq))
+        );
+      case 'barcode':
+      case 'accession':
+        return hasBarcodeMatch;
       case 'title':
         return String(b.title || '').toLowerCase().includes(q) || String(b.subtitle || '').toLowerCase().includes(q);
       case 'author': {
@@ -925,17 +1098,42 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       }
       case 'publisher':
         return String(b.publisher || '').toLowerCase().includes(q);
-      case 'accession':
-        return (
-          String(b.accession_no || '').toLowerCase().includes(q) ||
-          String(b.barcode || '').toLowerCase().includes(q)
-        );
       default:
         return String(b.title || '').toLowerCase().includes(q);
     }
   };
 
-  const searchedBooks = useMemo(() => {
+  const parseCatalogBookYear = (b: any): number | null => {
+    const raw = String(b?.publication_year || '').trim();
+    const match = raw.match(/\d{4}/);
+    if (match) {
+      const y = parseInt(match[0], 10);
+      if (y >= 1800 && y <= 2700) return y < 2400 ? y + 543 : y;
+    }
+    const pubMatch = String(b?.publisher || '').match(/(25\d{2}|24\d{2}|19\d{2}|20\d{2})/);
+    if (pubMatch) {
+      const y = parseInt(pubMatch[1], 10);
+      if (y >= 1800 && y <= 2700) return y < 2400 ? y + 543 : y;
+    }
+    return null;
+  };
+
+  const catalogBookHasEbook = (b: any): boolean => {
+    if (!b) return false;
+    if (b.has_ebook === true || String(b.ebook_file_name || '').trim() !== '') return true;
+    const directId = String(b.id || '').trim();
+    if (directId && ebookPublicMap[directId]?.has_ebook) return true;
+    if (Array.isArray(b.copies_list)) {
+      for (const cp of b.copies_list) {
+        const cid = String(cp?.id || '').trim();
+        if (cid && ebookPublicMap[cid]?.has_ebook) return true;
+        if (cp?.has_ebook === true) return true;
+      }
+    }
+    return false;
+  };
+
+  const searchBaseBooks = useMemo(() => {
     let list = books;
 
     // 1. Text Search Filtering (Barcode / Keyword / Advanced)
@@ -991,32 +1189,19 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       }
     }
 
-    // 2. Interactive Side Facet Filters
-    if (selectedFacetResourceType !== 'ALL') {
-      list = list.filter(b => {
-        const bookLoc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
-        const rType = resolveResourceTypeWithDdc(b.resource_type, bookLoc, b.ddc);
-        return rType.toLowerCase().includes(selectedFacetResourceType.toLowerCase()) || String(b.resource_type || '').toLowerCase().includes(selectedFacetResourceType.toLowerCase());
-      });
+    // 1b. Search Within Results (Stacked refinement filters)
+    if (withinResultFilters.length > 0) {
+      for (const wf of withinResultFilters) {
+        if (wf.query.trim()) {
+          list = list.filter(b => matchBookByField(b, wf.field, wf.query));
+        }
+      }
     }
 
-    if (selectedFacetStorageLocation !== 'ALL') {
-      list = list.filter(b => {
-        const loc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
-        return loc.toLowerCase().includes(selectedFacetStorageLocation.toLowerCase()) || String(b.category || '').toLowerCase().includes(selectedFacetStorageLocation.toLowerCase());
-      });
-    }
-
-    if (selectedFacetAuthor !== 'ALL') {
-      list = list.filter(b => String(b.author || '').toLowerCase().includes(selectedFacetAuthor.toLowerCase()));
-    }
-
-    if (selectedFacetPublisher !== 'ALL') {
-      list = list.filter(b => String(b.publisher || '').toLowerCase().includes(selectedFacetPublisher.toLowerCase()));
-    }
-
-    if (selectedFacetPubYear !== 'ALL') {
-      list = list.filter(b => String(b.publication_year || '').includes(selectedFacetPubYear));
+    // 1c. Alphabetic Starts-With Filter (when set)
+    if (catalogAlphaFilter.trim()) {
+      const prefix = catalogAlphaFilter.trim().toLowerCase();
+      list = list.filter(b => String(b.title || '').trim().toLowerCase().startsWith(prefix));
     }
 
     return list;
@@ -1026,18 +1211,215 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     barcodeInput,
     keywordField,
     keywordInput,
+    withinResultFilters,
+    catalogAlphaFilter,
     advPrimaryField,
     advPrimaryValue,
     advConditions,
     advPubYear,
     advLanguage,
     advResourceType,
-    advStorageLocation,
+    advStorageLocation
+  ]);
+
+  const catalogYearBounds = useMemo(() => {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const b of searchBaseBooks) {
+      const y = parseCatalogBookYear(b);
+      if (y !== null) {
+        if (y < min) min = y;
+        if (y > max) max = y;
+      }
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      return { min: 2500, max: 2569, hasYears: false };
+    }
+    return { min, max, hasYears: true };
+  }, [searchBaseBooks]);
+
+  // Dynamic live facet counts computed exclusively from the current searchBaseBooks
+  const catalogFacets = useMemo(() => {
+    const branchCounts = new Map<string, number>();
+    const subjectCounts = new Map<string, number>();
+    const resourceTypeCounts = new Map<string, number>();
+    const locationCounts = new Map<string, number>();
+    const authorCounts = new Map<string, number>();
+    const publisherCounts = new Map<string, number>();
+    const languageCounts = new Map<string, number>();
+    const pubYearCounts = new Map<string, number>();
+
+    for (const b of searchBaseBooks) {
+      const bList: string[] =
+        Array.isArray(b.branches_list) && b.branches_list.length > 0
+          ? b.branches_list
+          : [String(b.library_branch || '').trim()];
+      for (const br of new Set(bList.filter(v => Boolean(v) && v !== '-'))) {
+        branchCounts.set(br, (branchCounts.get(br) || 0) + 1);
+      }
+
+      for (const subj of new Set(extractBookSubjects650List(b))) {
+        subjectCounts.set(subj, (subjectCounts.get(subj) || 0) + 1);
+      }
+
+      const bookLoc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
+      const resType = String(resolveResourceTypeWithDdc(b.resource_type, bookLoc, b.ddc) || '').trim();
+      if (resType && resType !== '-') {
+        resourceTypeCounts.set(resType, (resourceTypeCounts.get(resType) || 0) + 1);
+      }
+      if (catalogBookHasEbook(b) && !isEbookResourceTypeLabel(resType)) {
+        resourceTypeCounts.set(
+          EBOOK_RESOURCE_TYPE_NAME,
+          (resourceTypeCounts.get(EBOOK_RESOURCE_TYPE_NAME) || 0) + 1
+        );
+      }
+
+      const locClean = String(bookLoc || '').trim();
+      if (locClean && locClean !== '-') {
+        locationCounts.set(locClean, (locationCounts.get(locClean) || 0) + 1);
+      }
+
+      const auth = cleanMarcDataDisplay(b.author || '');
+      if (auth && auth !== '-' && auth !== 'ไม่ระบุผู้แต่ง') {
+        authorCounts.set(auth, (authorCounts.get(auth) || 0) + 1);
+      }
+
+      const pub = cleanMarcDataDisplay(b.publisher || '');
+      if (pub && pub !== '-') {
+        publisherCounts.set(pub, (publisherCounts.get(pub) || 0) + 1);
+      }
+
+      const lang = String(b.language || '').trim();
+      if (lang && lang !== '-') {
+        languageCounts.set(lang, (languageCounts.get(lang) || 0) + 1);
+      }
+
+      const yr = parseCatalogBookYear(b);
+      if (yr !== null) {
+        const yKey = String(yr);
+        pubYearCounts.set(yKey, (pubYearCounts.get(yKey) || 0) + 1);
+      }
+    }
+
+    const toSortedArr = (m: Map<string, number>) =>
+      Array.from(m.entries())
+        .map(([label, count]) => ({ label, count }))
+        .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'th'));
+
+    return {
+      branches: toSortedArr(branchCounts),
+      subjects: toSortedArr(subjectCounts),
+      resourceTypes: toSortedArr(resourceTypeCounts),
+      locations: toSortedArr(locationCounts),
+      authors: toSortedArr(authorCounts),
+      publishers: toSortedArr(publisherCounts),
+      languages: toSortedArr(languageCounts),
+      pubYears: Array.from(pubYearCounts.entries())
+        .map(([label, count]) => ({ label, count }))
+        .sort((a, b) => Number(b.label) - Number(a.label))
+    };
+  }, [searchBaseBooks, ebookPublicMap]);
+
+  const searchedBooks = useMemo(() => {
+    let list = searchBaseBooks;
+
+    if (selectedFacetBranch !== 'ALL') {
+      const target = selectedFacetBranch.toLowerCase();
+      list = list.filter(b => {
+        const bList: string[] =
+          Array.isArray(b.branches_list) && b.branches_list.length > 0
+            ? b.branches_list
+            : [String(b.library_branch || '').trim()];
+        return bList.some(br => String(br || '').trim().toLowerCase() === target);
+      });
+    }
+
+    if (selectedFacetSubject !== 'ALL') {
+      const target = selectedFacetSubject.toLowerCase();
+      list = list.filter(b =>
+        extractBookSubjects650List(b).some(s => s.toLowerCase() === target)
+      );
+    }
+
+    if (selectedFacetResourceType !== 'ALL') {
+      if (isEbookResourceTypeLabel(selectedFacetResourceType)) {
+        list = list.filter(b => {
+          const bookLoc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
+          const rType = resolveResourceTypeWithDdc(b.resource_type, bookLoc, b.ddc);
+          return (
+            catalogBookHasEbook(b) ||
+            isEbookResourceTypeLabel(rType) ||
+            isEbookResourceTypeLabel(b.resource_type)
+          );
+        });
+      } else {
+        const target = selectedFacetResourceType.toLowerCase();
+        list = list.filter(b => {
+          const bookLoc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
+          const rType = resolveResourceTypeWithDdc(b.resource_type, bookLoc, b.ddc);
+          return rType.toLowerCase() === target || String(b.resource_type || '').toLowerCase() === target;
+        });
+      }
+    }
+
+    if (selectedFacetStorageLocation !== 'ALL') {
+      const target = selectedFacetStorageLocation.toLowerCase();
+      list = list.filter(b => {
+        const loc = resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category);
+        return loc.toLowerCase() === target || String(b.category || '').toLowerCase() === target;
+      });
+    }
+
+    if (selectedFacetAuthor !== 'ALL') {
+      const target = selectedFacetAuthor.toLowerCase();
+      list = list.filter(b => cleanMarcDataDisplay(b.author || '').toLowerCase() === target);
+    }
+
+    if (selectedFacetPublisher !== 'ALL') {
+      const target = selectedFacetPublisher.toLowerCase();
+      list = list.filter(b => cleanMarcDataDisplay(b.publisher || '').toLowerCase() === target);
+    }
+
+    if (selectedFacetLanguage !== 'ALL') {
+      const target = selectedFacetLanguage.toLowerCase();
+      list = list.filter(b => String(b.language || '').trim().toLowerCase() === target);
+    }
+
+    if (selectedFacetPubYear !== 'ALL') {
+      list = list.filter(b => {
+        const yr = parseCatalogBookYear(b);
+        return yr !== null ? String(yr) === selectedFacetPubYear : String(b.publication_year || '').includes(selectedFacetPubYear);
+      });
+    }
+
+    if (selectedFacetYearRange.min !== null || selectedFacetYearRange.max !== null) {
+      list = list.filter(b => {
+        const y = parseCatalogBookYear(b);
+        if (y === null) return false;
+        if (selectedFacetYearRange.min !== null && y < selectedFacetYearRange.min) return false;
+        if (selectedFacetYearRange.max !== null && y > selectedFacetYearRange.max) return false;
+        return true;
+      });
+    }
+
+    if (sortCatalogAlpha) {
+      list = [...list].sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'th'));
+    }
+
+    return list;
+  }, [
+    searchBaseBooks,
+    sortCatalogAlpha,
+    ebookPublicMap,
+    selectedFacetBranch,
+    selectedFacetSubject,
     selectedFacetResourceType,
     selectedFacetStorageLocation,
     selectedFacetAuthor,
     selectedFacetPublisher,
-    selectedFacetPubYear
+    selectedFacetLanguage,
+    selectedFacetPubYear,
+    selectedFacetYearRange
   ]);
 
   // ---------------------------------------------------------------------------
@@ -1060,10 +1442,76 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     }
   }, [totalPages, searchPage]);
 
-  // Reset to page 1 whenever search criteria or mode changes
+  // Reset to page 1 whenever search criteria, mode, or side facet changes
   useEffect(() => {
     setSearchPage(1);
-  }, [activeSearchMode, barcodeInput, keywordInput, advPrimaryValue]);
+  }, [
+    activeSearchMode,
+    barcodeInput,
+    keywordInput,
+    advPrimaryValue,
+    selectedFacetBranch,
+    selectedFacetSubject,
+    selectedFacetResourceType,
+    selectedFacetStorageLocation,
+    selectedFacetAuthor,
+    selectedFacetPublisher,
+    selectedFacetLanguage,
+    selectedFacetPubYear,
+    selectedFacetYearRange
+  ]);
+
+  const rotateImage90ClockwiseDataUrl = async (rawSrc: string): Promise<string> => {
+    const src = String(rawSrc || '').trim();
+    if (!src || src === '-') {
+      throw new Error('ไม่มีรูปปกหนังสือสำหรับหมุน');
+    }
+    let objectUrlToRevoke: string | null = null;
+    try {
+      let loadUrl = src;
+      if (!src.startsWith('data:') && !src.startsWith('blob:')) {
+        try {
+          const resp = await fetch(src, { mode: 'cors' });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            objectUrlToRevoke = URL.createObjectURL(blob);
+            loadUrl = objectUrlToRevoke;
+          }
+        } catch {
+          loadUrl = src;
+        }
+      }
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        if (!loadUrl.startsWith('data:') && !loadUrl.startsWith('blob:')) {
+          el.crossOrigin = 'anonymous';
+        }
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('ไม่สามารถโหลดรูปภาพเพื่อหมุนได้'));
+        el.src = loadUrl;
+      });
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) {
+        throw new Error('ขนาดรูปภาพไม่ถูกต้อง');
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = h;
+      canvas.height = w;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('เบราว์เซอร์ไม่รองรับการประมวลผลรูปภาพ');
+      }
+      ctx.translate(h / 2, w / 2);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(img, -w / 2, -h / 2);
+      return canvas.toDataURL('image/jpeg', 0.9);
+    } finally {
+      if (objectUrlToRevoke) {
+        URL.revokeObjectURL(objectUrlToRevoke);
+      }
+    }
+  };
 
   const paginatedBooks = useMemo(() => {
     const start = (searchPage - 1) * searchPageSize;
@@ -4352,13 +4800,6 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (activeSubItemId === 'adm_bib_history' && selectedBook?.id) {
-      fetchBibHistory(selectedBook, relatedCopies);
-      fetchBibEbookHistory(selectedBook, relatedCopies);
-    }
-  }, [activeSubItemId, selectedBook?.id, relatedCopies.length]);
-
   // Copy Management: Add Copy & Edit Copy states
   const [addCopyForm, setAddCopyForm] = useState({
     barcode: '',
@@ -4378,6 +4819,32 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     max_hold_count: 4
   });
   const [isSavingEditCopy, setIsSavingEditCopy] = useState(false);
+
+  useEffect(() => {
+    if (!selectedBook?.id) return;
+    if (activeSubItemId === 'adm_bib_history') {
+      fetchBibHistory(selectedBook, relatedCopies);
+      fetchBibEbookHistory(selectedBook, relatedCopies);
+      return;
+    }
+    if (activeSubItemId === 'adm_manage_bib' || activeSubItemId === 'adm_edit_copy') {
+      const copiesToCheck =
+        activeSubItemId === 'adm_edit_copy' && editingCopyOriginal
+          ? [editingCopyOriginal]
+          : relatedCopies.length > 0
+            ? relatedCopies
+            : [selectedBook];
+      const hasLostWithoutDetail = copiesToCheck.some((c: any) => {
+        const stDesc = resolveBiblioStatusDescription(c.status, localBiblioStatuses).toLowerCase();
+        const isLost = stDesc.includes('หาย') || stDesc.includes('lost') || stDesc === 'lst';
+        const detail = String(c.copy_detail || '').trim();
+        return isLost && (!detail || detail === '-');
+      });
+      if (hasLostWithoutDetail) {
+        fetchBibHistory(selectedBook, relatedCopies);
+      }
+    }
+  }, [activeSubItemId, selectedBook?.id, editingCopyOriginal?.id, relatedCopies.length]);
 
   // Return Scan state ("สแกนคืนหนังสือ")
   const [returnBarcodeInput, setReturnBarcodeInput] = useState('');
@@ -4410,19 +4877,80 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
   const [checkoutFinePerDay, setCheckoutFinePerDay] = useState('');
   const [isSubmittingCheckout, setIsSubmittingCheckout] = useState(false);
 
+  const resolveCopyDetailWithLostFallback = (copy: any): string => {
+    if (!copy) return '';
+    let detail = String(copy.copy_detail || '').trim();
+    if (detail === '-') detail = '';
+    if (detail) return detail;
+
+    const statusDesc = resolveBiblioStatusDescription(copy.status, localBiblioStatuses).trim().toLowerCase();
+    const isLost =
+      statusDesc.includes('หาย') ||
+      statusDesc.includes('lost') ||
+      statusDesc === 'lst' ||
+      localBiblioStatuses.some(
+        st => st.code.toLowerCase() === 'lst' && st.description.trim().toLowerCase() === statusDesc
+      );
+    if (!isLost) return '';
+
+    const copyBarcode = formatAccessionNo(copy.accession_no) || String(copy.barcode || '').trim();
+    const cleanPersonName = (raw: string) =>
+      String(raw || '')
+        .replace(/^(เด็กชาย|เด็กหญิง|นาย|นางสาว|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const matchedLostHist = bibHistoryRows.find((h: any) => {
+      const hCd = String(h.status_cd || '').trim().toLowerCase();
+      const hSt = String(h.new_status || '').trim().toLowerCase();
+      const isHistLost = hCd === 'lst' || hSt.includes('หาย') || hSt.includes('lost');
+      if (!isHistLost) return false;
+      const hBar = formatAccessionNo(h.barcode || '') || String(h.barcode || '').trim();
+      return (
+        String(h.book_id || '') === String(copy.id || '') ||
+        (copyBarcode && copyBarcode !== '-' && hBar === copyBarcode)
+      );
+    });
+
+    let lostByName = cleanPersonName(matchedLostHist?.member_name || '');
+    if (!lostByName) {
+      const noteEntry = damageHistoryNotes[copy.id]?.note || '';
+      const borrowerMatch = noteEntry.match(/ผู้ยืม\s*:\s*([^,)\n]+)/);
+      if (borrowerMatch && borrowerMatch[1] && borrowerMatch[1].trim() !== '-') {
+        lostByName = cleanPersonName(borrowerMatch[1]);
+      }
+    }
+    return lostByName ? `แจ้งหายโดย ${lostByName}` : '';
+  };
+
   const openEditCopyForBook = (copy: any) => {
     const defBr = normalizeLibraryBranch(copy.library_branch || branchesOptions[0] || '');
     const defStatus = String(copy.status || getDefaultBiblioStatus(localBiblioStatuses)).trim();
+    const prefilledDetail = resolveCopyDetailWithLostFallback(copy);
     setEditingCopyOriginal(copy);
     setEditCopyForm({
       barcode: formatAccessionNo(copy.accession_no) || copy.barcode || '',
-      copy_detail: copy.copy_detail || '',
+      copy_detail: prefilledDetail,
       library_branch: defBr,
       status: defStatus,
       max_hold_count: Number(copy.max_hold_count ?? 4)
     });
     onSelectSubItemId('adm_edit_copy');
   };
+
+  useEffect(() => {
+    if (activeSubItemId !== 'adm_edit_copy') return;
+    const targetCopy = editingCopyOriginal || selectedBook;
+    if (!targetCopy) return;
+    const resolved = resolveCopyDetailWithLostFallback(targetCopy);
+    if (!resolved) return;
+    setEditCopyForm(prev => {
+      if (prev.copy_detail && prev.copy_detail.trim() && prev.copy_detail.trim() !== '-') {
+        return prev;
+      }
+      return { ...prev, copy_detail: resolved };
+    });
+  }, [activeSubItemId, editingCopyOriginal?.id, selectedBook?.id, bibHistoryRows, damageHistoryNotes]);
 
   useEffect(() => {
     if (activeSubItemId === 'adm_add_copy' && selectedBook) {
@@ -4667,13 +5195,10 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     }
   };
 
-  const handleSubmitQuickCheckout = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const [lostCheckoutConfirm, setLostCheckoutConfirm] = useState<any | null>(null);
+
+  const executeQuickCheckout = async () => {
     if (!onQuickCheckoutBook) return;
-    if (!checkoutCodeInput.trim() || !checkoutBorrowerName.trim()) {
-      showNotice('กรุณาระบุรหัสบาร์โค้ดและชื่อผู้ยืม');
-      return;
-    }
     setIsSubmittingCheckout(true);
     try {
       const res = await onQuickCheckoutBook({
@@ -4696,6 +5221,38 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     } finally {
       setIsSubmittingCheckout(false);
     }
+  };
+
+  const handleSubmitQuickCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onQuickCheckoutBook) return;
+    if (!checkoutCodeInput.trim() || !checkoutBorrowerName.trim()) {
+      showNotice('กรุณาระบุรหัสบาร์โค้ดและชื่อผู้ยืม');
+      return;
+    }
+    const clean = checkoutCodeInput.trim();
+    const lower = clean.toLowerCase();
+    const fmt = formatAccessionNo(clean).toLowerCase();
+    const stripped = clean.replace(/^0+/, '').toLowerCase();
+    const matched =
+      books.find(b => {
+        const bId = String(b.id || '').toLowerCase();
+        const bBar = String(b.barcode || '').trim().toLowerCase();
+        const bAcc = String(b.accession_no || '').trim().toLowerCase();
+        const bAccFmt = formatAccessionNo(b.accession_no || b.barcode).toLowerCase();
+        return (
+          bId === lower ||
+          bBar === lower ||
+          bAcc === lower ||
+          (fmt && bAccFmt === fmt) ||
+          (stripped && (bAcc.replace(/^0+/, '') === stripped || bBar.replace(/^0+/, '') === stripped))
+        );
+      }) || null;
+    if (matched && isLostStatusTarget(matched.status || '')) {
+      setLostCheckoutConfirm(matched);
+      return;
+    }
+    await executeQuickCheckout();
   };
 
   const isLostStatusTarget = (statusText: string) => {
@@ -4902,120 +5459,282 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       )}
 
       {/* =====================================================================
-          VIEW 1: ค้นหา (adm_search) - Exact Match to Reference Image
+          VIEW 1: ค้นหา (adm_search) - Dark Glassmorphic Library Banner
          ===================================================================== */}
-      {activeSubItemId === 'adm_search' && (
+      {(activeSubItemId === 'adm_search' || activeSubItemId === 'adm_list') && (
         <div className="space-y-6">
-          {/* Page Title matching screenshot */}
-          <div className="flex items-center gap-2.5 pb-1">
-            <BookOpen className="w-7 h-7 text-slate-600 dark:text-slate-300 stroke-[1.75]" />
-            <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
-              งานลงรายการบรรณานุกรม
-            </h2>
-          </div>
+          {/* HERO SEARCH BANNER */}
+          <section className="relative overflow-hidden rounded-2xl bg-slate-950 text-white shadow-sm border border-slate-800/80">
+            <img
+              src={catalogingBannerBgUrl || defaultHeroBackdropImg}
+              alt="ชั้นหนังสือห้องสมุด"
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 w-full h-full object-cover object-center opacity-35"
+            />
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 bg-gradient-to-b from-slate-950/80 via-slate-900/75 to-slate-950/88"
+            />
 
-          {/* Box 1: ค้นหาบรรณานุกรมจากบาร์โค้ด */}
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 shadow-xs overflow-hidden">
-            <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50">
-              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                ค้นหาบรรณานุกรมจากบาร์โค้ด:
-              </h3>
-            </div>
-            <form
-              onSubmit={e => {
-                e.preventDefault();
-                handlePerformSearchAndNavigate('barcode');
-              }}
-              className="p-5 flex flex-wrap items-center gap-3"
-            >
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                รหัสบาร์โค้ด:
-              </label>
-              <input
-                type="text"
-                value={barcodeInput}
-                onChange={e => setBarcodeInput(e.target.value)}
-                placeholder=""
-                className="w-60 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500 shadow-2xs"
-              />
-              <button
-                type="submit"
-                className="px-6 py-1.5 bg-gradient-to-b from-[#f85032] to-[#e73827] hover:from-[#e73827] hover:to-[#d62818] text-white font-bold text-xs rounded-full shadow-xs border border-[#c62818] transition cursor-pointer"
-              >
-                ค้นหา
-              </button>
-            </form>
-          </div>
+            <div className="relative z-10 px-4 sm:px-8 py-8 sm:py-10 max-w-4xl mx-auto space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-center sm:text-left">
+                <div>
+                  <h2 className="text-lg sm:text-xl font-bold tracking-tight text-white">
+                    งานลงรายการบรรณานุกรม
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-300 mt-0.5">
+                    ค้นหาและจัดการระเบียนบรรณานุกรม · บาร์โค้ด เลขทะเบียน ชื่อเรื่อง ผู้แต่ง หัวเรื่อง ISBN หรือเลขเรียกหนังสือ
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectSubItemId('adm_add_bib')}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border border-white/20 bg-white/10 hover:bg-white/15 text-xs font-semibold text-white shrink-0 transition cursor-pointer whitespace-nowrap self-center sm:self-auto"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>เพิ่มรายการบรรณานุกรม</span>
+                </button>
+              </div>
 
-          {/* Box 2: ค้นหารายการบรรณานุกรมโดย ค้นจากคำ */}
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 shadow-xs overflow-hidden">
-            <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50">
-              <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                ค้นหารายการบรรณานุกรมโดย ค้นจากคำ:
-              </h3>
-            </div>
-            <form
-              onSubmit={e => {
-                e.preventDefault();
-                handlePerformSearchAndNavigate('keyword');
-              }}
-              className="p-5 flex flex-wrap items-center gap-3"
-            >
-              <select
-                value={keywordField}
-                onChange={e => setKeywordField(e.target.value)}
-                className="px-3 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer min-w-[140px]"
-              >
-                <option value="title">ชื่อเรื่อง</option>
-                <option value="author">ผู้แต่ง</option>
-                <option value="isbn">ISBN / ISSN</option>
-                <option value="call_number">เลขเรียกหนังสือ</option>
-                <option value="subject">หัวเรื่อง</option>
-                <option value="publisher">สำนักพิมพ์</option>
-                <option value="accession">เลขทะเบียน</option>
-              </select>
-              <input
-                type="text"
-                value={keywordInput}
-                onChange={e => setKeywordInput(e.target.value)}
-                className="w-full sm:w-80 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500 shadow-2xs"
-              />
-              <button
-                type="submit"
-                className="px-6 py-1.5 bg-gradient-to-b from-[#f85032] to-[#e73827] hover:from-[#e73827] hover:to-[#d62818] text-white font-bold text-xs rounded-full shadow-xs border border-[#c62818] transition cursor-pointer"
-              >
-                ค้นหา
-              </button>
-            </form>
-          </div>
-
-          {/* Box 3: [-] การค้นหาขั้นสูง */}
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              onClick={() => setIsAdvancedOpen(prev => !prev)}
-              className="text-base font-extrabold text-[#00008b] dark:text-indigo-300 hover:underline flex items-center gap-1 cursor-pointer"
-            >
-              <span>{isAdvancedOpen ? '[-]' : '[+]'}</span>
-              <span>การค้นหาขั้นสูง</span>
-            </button>
-
-            {isAdvancedOpen && (
+              {/* Centered Glass Search Pill */}
               <form
                 onSubmit={e => {
                   e.preventDefault();
-                  handlePerformSearchAndNavigate('advanced');
+                  handlePerformSearchAndNavigate('keyword');
                 }}
-                className="bg-white dark:bg-slate-900 p-6 border border-slate-200 dark:border-slate-700/80 rounded-sm shadow-2xs space-y-5"
+                className="space-y-3"
               >
-                {/* Condition Rows */}
-                <div className="space-y-3">
-                  {/* First Primary Row */}
-                  <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center rounded-full bg-slate-900/75 backdrop-blur-md border border-white/25 focus-within:border-orange-400 focus-within:ring-2 focus-within:ring-orange-400/30 transition shadow-lg">
+                  <div className="relative flex items-center shrink-0 border-r border-white/20">
                     <select
-                      value={advPrimaryField}
-                      onChange={e => setAdvPrimaryField(e.target.value)}
-                      className="px-3 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100 min-w-[140px]"
+                      value={keywordField}
+                      onChange={e => setKeywordField(e.target.value)}
+                      aria-label="ขอบเขตการสืบค้นบรรณานุกรม"
+                      className="appearance-none bg-transparent text-white text-xs sm:text-sm font-semibold pl-5 pr-8 py-3.5 focus:outline-none cursor-pointer"
+                    >
+                      <option value="all" className="bg-slate-900 text-white">
+                        KEYWORD
+                      </option>
+                      <option value="barcode" className="bg-slate-900 text-white">
+                        บาร์โค้ด / ทะเบียน
+                      </option>
+                      <option value="title" className="bg-slate-900 text-white">
+                        ชื่อเรื่อง
+                      </option>
+                      <option value="author" className="bg-slate-900 text-white">
+                        ผู้แต่ง
+                      </option>
+                      <option value="subject" className="bg-slate-900 text-white">
+                        หัวเรื่อง
+                      </option>
+                      <option value="isbn" className="bg-slate-900 text-white">
+                        ISBN / ISSN
+                      </option>
+                      <option value="call_number" className="bg-slate-900 text-white">
+                        เลขเรียกหนังสือ
+                      </option>
+                      <option value="publisher" className="bg-slate-900 text-white">
+                        สำนักพิมพ์
+                      </option>
+                    </select>
+                    <ChevronDown className="w-3.5 h-3.5 text-white/75 absolute right-2.5 pointer-events-none" />
+                  </div>
+
+                  <input
+                    type="text"
+                    value={keywordInput}
+                    onChange={e => {
+                      setKeywordInput(e.target.value);
+                      if (barcodeInput) setBarcodeInput('');
+                      if (activeSearchMode !== 'keyword' && e.target.value.trim()) {
+                        setActiveSearchMode('keyword');
+                      }
+                    }}
+                    placeholder={
+                      searchWithinResults
+                        ? 'พิมพ์คำค้นเพิ่มเติมเพื่อกรองจากผลลัพธ์เดิม แล้วกด Enter...'
+                        : 'พิมพ์คำค้นหา ชื่อหนังสือ ผู้แต่ง หัวเรื่อง ISBN เลขเรียก หรือรหัสบาร์โค้ด...'
+                    }
+                    className="flex-1 min-w-0 bg-transparent px-4 py-3.5 text-sm sm:text-[15px] text-white placeholder:text-slate-300/75 focus:outline-none"
+                  />
+
+                  {(keywordInput || barcodeInput) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setKeywordInput('');
+                        setBarcodeInput('');
+                      }}
+                      aria-label="ล้างคำค้นหา"
+                      className="p-2 text-slate-300 hover:text-white transition cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  <button
+                    type="submit"
+                    aria-label="ค้นหาบรรณานุกรม"
+                    className="mr-1.5 p-2.5 rounded-full bg-orange-600 hover:bg-orange-500 text-white transition cursor-pointer shrink-0"
+                  >
+                    <Search className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Bottom Utility Row: Alphabetic / Advanced + ค้นจากผลลัพธ์เดิม switch */}
+                <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-slate-200 font-medium">
+                    <button
+                      type="button"
+                      onClick={() => setShowCatalogAlphaModal(true)}
+                      className="inline-flex items-center gap-1.5 hover:text-orange-300 transition cursor-pointer"
+                    >
+                      <span className="font-serif font-bold text-sm leading-none">T</span>
+                      <span>การสืบค้นตามลำดับตัวอักษร</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsAdvancedOpen(prev => !prev)}
+                      className={`inline-flex items-center gap-1.5 transition cursor-pointer ${
+                        isAdvancedOpen ? 'text-orange-300 font-semibold' : 'hover:text-orange-300'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>การสืบค้นขั้นสูง</span>
+                    </button>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none text-slate-100 font-medium">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={searchWithinResults}
+                      onClick={() => {
+                        setSearchWithinResults(prev => {
+                          const next = !prev;
+                          if (next && keywordInput.trim()) {
+                            setWithinResultFilters(curr => [
+                              ...curr,
+                              { field: keywordField, query: keywordInput.trim() }
+                            ]);
+                            setKeywordInput('');
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`relative w-9 h-5 rounded-full transition-colors cursor-pointer ${
+                        searchWithinResults ? 'bg-orange-500' : 'bg-white/30'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow-xs transition-transform ${
+                          searchWithinResults ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                    <span>ค้นจากผลลัพธ์เดิม</span>
+                  </label>
+                </div>
+              </form>
+            </div>
+          </section>
+
+          {/* Alphabetic Search Modal for Cataloging */}
+          <AlphabeticSearchModal
+            open={showCatalogAlphaModal}
+            onClose={() => setShowCatalogAlphaModal(false)}
+            books={books}
+            uiLang="th"
+            onInspectBook={(b) => {
+              setSelectedBook(b);
+              onSelectSubItemId('adm_manage_bib');
+            }}
+            onSearchInOpac={({ query, scope }) => {
+              setKeywordInput(query);
+              setKeywordField(scope);
+              setActiveSearchMode('keyword');
+              setSortCatalogAlpha(true);
+              setSearchPage(1);
+            }}
+          />
+
+          {/* Expandable Advanced Search Panel */}
+          {isAdvancedOpen && (
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                handlePerformSearchAndNavigate('advanced');
+              }}
+              className="bg-white dark:bg-slate-900 p-5 sm:p-6 border border-slate-200 dark:border-slate-700/80 rounded-2xl shadow-xs space-y-5"
+            >
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-orange-600 dark:text-orange-400" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    การสืบค้นขั้นสูง (Advanced Cataloging Search)
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsAdvancedOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                  aria-label="ปิดการสืบค้นขั้นสูง"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Condition Rows */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <select
+                    value={advPrimaryField}
+                    onChange={e => setAdvPrimaryField(e.target.value)}
+                    className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 min-w-[140px]"
+                  >
+                    <option value="title">ชื่อเรื่อง</option>
+                    <option value="author">ผู้แต่ง</option>
+                    <option value="isbn">ISBN / ISSN</option>
+                    <option value="call_number">เลขเรียกหนังสือ</option>
+                    <option value="subject">หัวเรื่อง</option>
+                    <option value="publisher">สำนักพิมพ์</option>
+                    <option value="barcode">บาร์โค้ด / เลขทะเบียน</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={advPrimaryValue}
+                    onChange={e => setAdvPrimaryValue(e.target.value)}
+                    placeholder="ระบุคำค้นหลัก..."
+                    className="w-full sm:w-[420px] px-3.5 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-600 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-orange-500/30 focus:border-orange-500"
+                  />
+                </div>
+
+                {advConditions.map((cond, idx) => (
+                  <div key={cond.id} className="flex flex-wrap items-center gap-2.5">
+                    <select
+                      value={cond.operator}
+                      onChange={e => {
+                        const val = e.target.value as 'AND' | 'OR' | 'NOT';
+                        setAdvConditions(prev =>
+                          prev.map(c => (c.id === cond.id ? { ...c, operator: val } : c))
+                        );
+                      }}
+                      className="px-2.5 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100"
+                    >
+                      <option value="AND">และ (AND)</option>
+                      <option value="OR">หรือ (OR)</option>
+                      <option value="NOT">ไม่ใช่ (NOT)</option>
+                    </select>
+
+                    <select
+                      value={cond.field}
+                      onChange={e => {
+                        const val = e.target.value;
+                        setAdvConditions(prev =>
+                          prev.map(c => (c.id === cond.id ? { ...c, field: val } : c))
+                        );
+                      }}
+                      className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 min-w-[140px]"
                     >
                       <option value="title">ชื่อเรื่อง</option>
                       <option value="author">ผู้แต่ง</option>
@@ -5023,245 +5742,185 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                       <option value="call_number">เลขเรียกหนังสือ</option>
                       <option value="subject">หัวเรื่อง</option>
                       <option value="publisher">สำนักพิมพ์</option>
+                      <option value="barcode">บาร์โค้ด / เลขทะเบียน</option>
                     </select>
+
                     <input
                       type="text"
-                      value={advPrimaryValue}
-                      onChange={e => setAdvPrimaryValue(e.target.value)}
-                      className="w-full sm:w-[420px] px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500 shadow-2xs"
+                      value={cond.value}
+                      onChange={e => {
+                        const val = e.target.value;
+                        setAdvConditions(prev =>
+                          prev.map(c => (c.id === cond.id ? { ...c, value: val } : c))
+                        );
+                      }}
+                      placeholder="ระบุเงื่อนไขเพิ่มเติม..."
+                      className="w-full sm:w-[420px] px-3.5 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-600 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-orange-500/30 focus:border-orange-500"
                     />
-                  </div>
 
-                  {/* Dynamic Secondary Rows with Boolean Operators */}
-                  {advConditions.map((cond, idx) => (
-                    <div key={cond.id} className="flex flex-wrap items-center gap-2.5">
-                      <select
-                        value={cond.operator}
-                        onChange={e => {
-                          const val = e.target.value as 'AND' | 'OR' | 'NOT';
-                          setAdvConditions(prev =>
-                            prev.map(c => (c.id === cond.id ? { ...c, operator: val } : c))
-                          );
-                        }}
-                        className="px-2.5 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100"
-                      >
-                        <option value="AND">และ</option>
-                        <option value="OR">หรือ</option>
-                        <option value="NOT">ไม่ใช่</option>
-                      </select>
-
-                      <select
-                        value={cond.field}
-                        onChange={e => {
-                          const val = e.target.value;
-                          setAdvConditions(prev =>
-                            prev.map(c => (c.id === cond.id ? { ...c, field: val } : c))
-                          );
-                        }}
-                        className="px-3 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100 min-w-[140px]"
-                      >
-                        <option value="title">ชื่อเรื่อง</option>
-                        <option value="author">ผู้แต่ง</option>
-                        <option value="isbn">ISBN / ISSN</option>
-                        <option value="call_number">เลขเรียกหนังสือ</option>
-                        <option value="subject">หัวเรื่อง</option>
-                        <option value="publisher">สำนักพิมพ์</option>
-                      </select>
-
-                      <input
-                        type="text"
-                        value={cond.value}
-                        onChange={e => {
-                          const val = e.target.value;
-                          setAdvConditions(prev =>
-                            prev.map(c => (c.id === cond.id ? { ...c, value: val } : c))
-                          );
-                        }}
-                        className="w-full sm:w-[420px] px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500 shadow-2xs"
-                      />
-
-                      {idx === advConditions.length - 1 && (
-                        <button
-                          type="button"
-                          onClick={handleAddConditionRow}
-                          className="text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer px-1"
-                          title="เพิ่มเงื่อนไขการค้นหา"
-                        >
-                          [+]
-                        </button>
-                      )}
-                      {advConditions.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveConditionRow(cond.id)}
-                          className="text-xs font-bold text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-300 cursor-pointer px-1"
-                          title="ลบเงื่อนไขนี้"
-                        >
-                          [-]
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                {/* Filter Criteria Fields matching screenshot */}
-                <div className="space-y-3 pt-2 max-w-3xl">
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2">
-                    <label className="sm:col-span-3 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      ปีที่ตีพิมพ์:
-                    </label>
-                    <div className="sm:col-span-9">
-                      <input
-                        type="text"
-                        value={advPubYear}
-                        onChange={e => setAdvPubYear(e.target.value)}
-                        className="w-56 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500 shadow-2xs"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2">
-                    <label className="sm:col-span-3 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      ภาษา:
-                    </label>
-                    <div className="sm:col-span-9">
-                      <select
-                        value={advLanguage}
-                        onChange={e => setAdvLanguage(e.target.value)}
-                        className="px-3 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100 min-w-[110px]"
-                      >
-                        <option value="ALL">ทุกประเภท</option>
-                        <option value="ไทย">ภาษาไทย</option>
-                        <option value="อังกฤษ">ภาษาอังกฤษ</option>
-                        <option value="จีน">ภาษาจีน</option>
-                        <option value="อาหรับ">ภาษาอาหรับ</option>
-                        <option value="มลายู">ภาษามลายู</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2">
-                    <label className="sm:col-span-3 text-xs font-semibold text-slate-800 dark:text-slate-100 leading-snug">
-                      ประเภททรัพยากร<br className="hidden sm:inline" />สารสนเทศ:
-                    </label>
-                    <div className="sm:col-span-9">
-                      <select
-                        value={advResourceType}
-                        onChange={e => setAdvResourceType(e.target.value)}
-                        className="w-56 px-3 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100"
-                      >
-                        <option value="ALL">ทุกประเภท</option>
-                        {resourceTypesList.map(rt => (
-                          <option key={rt} value={rt}>
-                            {rt}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2">
-                    <label className="sm:col-span-3 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      หมวดหมู่/สถานที่จัดเก็บ:
-                    </label>
-                    <div className="sm:col-span-9">
-                      <select
-                        value={advStorageLocation}
-                        onChange={e => setAdvStorageLocation(e.target.value)}
-                        className="w-full sm:w-[520px] px-3 py-1.5 bg-gradient-to-b from-white dark:from-slate-900 to-slate-100 dark:to-slate-800 border border-slate-300 dark:border-slate-600 rounded text-xs font-semibold text-slate-800 dark:text-slate-100"
-                      >
-                        <option value="ALL">ทุกประเภท</option>
-                        {storageLocationsList.map(loc => (
-                          <option key={loc} value={loc}>
-                            {loc}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2">
-                    <label className="sm:col-span-3 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      วันที่บันทึกเริ่มต้น:
-                    </label>
-                    <div className="sm:col-span-9">
-                      <input
-                        type="text"
-                        value={advStartDate}
-                        onChange={e => setAdvStartDate(e.target.value)}
-                        placeholder="วว/ดด/ปปปป"
-                        className="w-56 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500 shadow-2xs"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2">
-                    <label className="sm:col-span-3 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      วันที่บันทึกสิ้นสุด:
-                    </label>
-                    <div className="sm:col-span-9">
-                      <input
-                        type="text"
-                        value={advEndDate}
-                        onChange={e => setAdvEndDate(e.target.value)}
-                        placeholder="วว/ดด/ปปปป"
-                        className="w-56 px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded text-sm focus:outline-none focus:ring-1 focus:ring-red-500 shadow-2xs"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Bottom Buttons matching screenshot */}
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2 pt-3">
-                    <div className="sm:col-span-3" />
-                    <div className="sm:col-span-9 flex flex-wrap items-center gap-2.5">
-                      <button
-                        type="submit"
-                        className="px-6 py-1.5 bg-gradient-to-b from-[#f85032] to-[#e73827] hover:from-[#e73827] hover:to-[#d62818] text-white font-bold text-xs rounded-full shadow-xs border border-[#c62818] transition cursor-pointer"
-                      >
-                        ค้นหา
-                      </button>
+                    {idx === advConditions.length - 1 && (
                       <button
                         type="button"
-                        onClick={handleClearAdvancedSearch}
-                        className="px-5 py-1.5 bg-gradient-to-b from-[#f85032] to-[#e73827] hover:from-[#e73827] hover:to-[#d62818] text-white font-bold text-xs rounded-full shadow-xs border border-[#c62818] transition cursor-pointer"
+                        onClick={handleAddConditionRow}
+                        className="text-xs font-bold text-emerald-700 dark:text-emerald-300 hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer px-1.5 py-1"
+                        title="เพิ่มเงื่อนไขการค้นหา"
                       >
-                        ล้างเงื่อนไข
+                        + เพิ่มเงื่อนไข
                       </button>
-                      <span className="text-xs text-slate-700 dark:text-slate-200">
-                        หรือ{' '}
-                        <button
-                          type="button"
-                          onClick={() => setIsAdvancedOpen(false)}
-                          className="text-emerald-700 dark:text-emerald-300 hover:text-emerald-900 dark:hover:text-emerald-200 underline font-semibold cursor-pointer"
-                        >
-                          ยกเลิก
-                        </button>
-                      </span>
-                    </div>
+                    )}
+                    {advConditions.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveConditionRow(cond.id)}
+                        className="text-xs font-bold text-rose-600 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-300 cursor-pointer px-1.5 py-1"
+                        title="ลบเงื่อนไขนี้"
+                      >
+                        ลบ
+                      </button>
+                    )}
                   </div>
-                </div>
-              </form>
-            )}
-          </div>
+                ))}
+              </div>
 
-          {/* Search Results & Facet Filter Section matching image_93c5a403.png & image_20467813.png */}
-          <div className="pt-6 border-t border-slate-200 dark:border-slate-700/80 space-y-4">
-            <div className="flex flex-col lg:flex-row gap-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-2">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">ปีที่ตีพิมพ์</label>
+                  <input
+                    type="text"
+                    value={advPubYear}
+                    onChange={e => setAdvPubYear(e.target.value)}
+                    placeholder="เช่น 2566"
+                    className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-600 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-orange-500/30"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">ภาษา</label>
+                  <select
+                    value={advLanguage}
+                    onChange={e => setAdvLanguage(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="ALL">ทุกภาษา</option>
+                    <option value="ไทย">ภาษาไทย</option>
+                    <option value="อังกฤษ">ภาษาอังกฤษ</option>
+                    <option value="จีน">ภาษาจีน</option>
+                    <option value="อาหรับ">ภาษาอาหรับ</option>
+                    <option value="มลายู">ภาษามลายู</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">ประเภททรัพยากรสารสนเทศ</label>
+                  <select
+                    value={advResourceType}
+                    onChange={e => setAdvResourceType(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="ALL">ทุกประเภท</option>
+                    {resourceTypesList.map(rt => (
+                      <option key={rt} value={rt}>
+                        {rt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1 sm:col-span-2 lg:col-span-3">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">หมวดหมู่/สถานที่จัดเก็บ</label>
+                  <select
+                    value={advStorageLocation}
+                    onChange={e => setAdvStorageLocation(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="ALL">ทุกสถานที่จัดเก็บ</option>
+                    {storageLocationsList.map(loc => (
+                      <option key={loc} value={loc}>
+                        {loc}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsAdvancedOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                >
+                  ปิด
+                </button>
+                <button
+                  type="button"
+                  onClick={handleClearAdvancedSearch}
+                  className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                >
+                  ล้างเงื่อนไข
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap"
+                >
+                  ค้นหาขั้นสูง
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Stacked Search-Within-Results Chips */}
+          {(withinResultFilters.length > 0 || catalogAlphaFilter) && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-500 dark:text-slate-400 font-semibold">เงื่อนไขที่กรองซ้อน:</span>
+              {withinResultFilters.map((wf, i) => (
+                <button
+                  key={`${wf.field}_${wf.query}_${i}`}
+                  type="button"
+                  onClick={() => setWithinResultFilters(prev => prev.filter((_, idx) => idx !== i))}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-200 border border-orange-200 dark:border-orange-800/70 font-medium cursor-pointer hover:bg-orange-100 dark:hover:bg-orange-900/50 transition"
+                >
+                  <span>{wf.query}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              ))}
+              {catalogAlphaFilter && (
+                <button
+                  type="button"
+                  onClick={() => setCatalogAlphaFilter('')}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-medium cursor-pointer"
+                >
+                  <span>ขึ้นต้น: {catalogAlphaFilter}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Search Results & Facet Filter Section */}
+          <div className="pt-2 space-y-4 overflow-x-hidden">
+            <div className="flex flex-col lg:flex-row gap-5 items-start">
               {/* Left Column: Book Cards List & Pagination */}
-              <div className="flex-1 space-y-4">
+              <div className="flex-1 min-w-0 w-full space-y-4">
                 {/* Search Count Header & Active Filters Bar */}
                 <div className="flex flex-wrap items-center justify-between text-xs text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/60 px-4 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700/80 gap-2">
                   <div>
-                    แสดงรายการที่ <span className="font-bold text-slate-900 dark:text-slate-100">{searchedBooks.length > 0 ? (searchPage - 1) * searchPageSize + 1 : 0} - {Math.min(searchPage * searchPageSize, searchedBooks.length)}</span> จากทั้งหมด <span className="font-bold text-slate-900 dark:text-slate-100">{searchedBooks.length.toLocaleString('th-TH')}</span> รายการ
+                    แสดงรายการที่ <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">{searchedBooks.length > 0 ? (searchPage - 1) * searchPageSize + 1 : 0} - {Math.min(searchPage * searchPageSize, searchedBooks.length)}</span> จากทั้งหมด <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">{searchedBooks.length.toLocaleString('th-TH')}</span> รายการ
                   </div>
 
-                  {(selectedFacetResourceType !== 'ALL' ||
+                  {(selectedFacetBranch !== 'ALL' ||
+                    selectedFacetSubject !== 'ALL' ||
+                    selectedFacetResourceType !== 'ALL' ||
                     selectedFacetStorageLocation !== 'ALL' ||
                     selectedFacetAuthor !== 'ALL' ||
                     selectedFacetPublisher !== 'ALL' ||
+                    selectedFacetLanguage !== 'ALL' ||
                     selectedFacetPubYear !== 'ALL' ||
+                    selectedFacetYearRange.min !== null ||
+                    selectedFacetYearRange.max !== null ||
                     barcodeInput.trim() !== '' ||
                     keywordInput.trim() !== '' ||
+                    withinResultFilters.length > 0 ||
+                    catalogAlphaFilter !== '' ||
                     activeSearchMode !== 'none') && (
                     <button
                       type="button"
@@ -5296,144 +5955,154 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                   </div>
                 ) : (
                   <div className="space-y-4">
-                    {paginatedBooks.map(b => (
-                      <div
-                        key={b.id}
-                        className="flex flex-col sm:flex-row items-stretch gap-4 cursor-pointer group"
-                        onClick={() => {
-                          setSelectedBook(b);
-                          onSelectSubItemId('adm_manage_bib');
-                        }}
-                      >
-                        {/* Book Cover Image */}
-                        <div className="w-28 shrink-0 bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700/80 shadow-xs flex items-center justify-center min-h-[140px]">
-                          {b.cover_image ? (
-                            <img
-                              src={b.cover_image}
-                              alt={b.title}
-                              className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
-                              onError={e => {
-                                (e.target as HTMLImageElement).src =
-                                  'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?w=300&q=80';
-                              }}
-                            />
-                          ) : (
-                            <BookOpen className="w-10 h-10 text-slate-400" />
-                          )}
-                        </div>
-
-                        {/* Blue/Purple Outline Box matching image_93c5a403.png */}
-                        <div className="flex-1 bg-white dark:bg-slate-900 border-2 border-[#5b86e5] group-hover:border-[#36d1dc] rounded-2xl p-4 transition shadow-2xs space-y-1.5 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <h4 className="text-base font-bold text-slate-900 dark:text-slate-100 group-hover:text-[#2b5876] transition line-clamp-1">
-                              {b.title}
-                            </h4>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {b.show_in_opac === false && (
-                                <span className="px-2 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70 text-[10px] font-bold">
-                                  ซ่อนจาก OPAC
-                                </span>
-                              )}
-                              {(b.is_recommended || recommendedIds.includes(b.id)) && (
-                                <span className="px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 text-[10px] font-bold">
-                                  ★ หนังสือแนะนำ
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <div className="text-slate-700 dark:text-slate-200">
-                            <span className="font-bold">ประเภททรัพยากรสารสนเทศ : </span>
-                            <span>
-                              {resolveResourceTypeWithDdc(b.resource_type, b.storage_location || b.category || '', b.ddc)}
-                            </span>
-                          </div>
-                          <div className="text-slate-700 dark:text-slate-200">
-                            <span className="font-bold">สถานที่จัดเก็บ : </span>
-                            <span>{resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category) || '-'}</span>
-                          </div>
-                          <div className="text-slate-700 dark:text-slate-200">
-                            <span className="font-bold">ผู้แต่ง : </span>
-                            <span>{b.author || '-'}</span>
-                          </div>
-                          <div className="text-slate-700 dark:text-slate-200">
-                            <span className="font-bold">ผู้แปล : </span>
-                            <span>
-                              {b.author_statement
-                                ? `โดย : ${b.author_statement}`
-                                : b.author
-                                ? `โดย : ${b.author}`
-                                : '-'}
-                            </span>
-                          </div>
-                          <div className="text-slate-700 dark:text-slate-200">
-                            <span className="font-bold">สำนักพิมพ์ : </span>
-                            <span>
-                              {b.publisher || 'กรุงเทพฯ'}{' '}
-                              {b.publication_year ? `[${b.publication_year}]` : ''}
-                            </span>
-                          </div>
-                          <div className="text-slate-700 dark:text-slate-200 flex flex-wrap gap-x-4">
-                            <span>
-                              <span className="font-bold">เลข ISBN : </span>
-                              <span>{(b.isbn && b.isbn !== '-') ? b.isbn : '-'}</span>
-                            </span>
-                            {((b.issn_022 && b.issn_022 !== '-') || extractBookMarcTagSubfieldValue(b, '022', 'a')) && (
-                              <span>
-                                <span className="font-bold">เลข ISSN : </span>
-                                <span>{(b.issn_022 && b.issn_022 !== '-') ? b.issn_022 : extractBookMarcTagSubfieldValue(b, '022', 'a')}</span>
-                              </span>
+                    {paginatedBooks.map(b => {
+                      const rawCover = typeof b.cover_image === 'string' ? b.cover_image.trim() : '';
+                      const hasValidCover =
+                        rawCover !== '' &&
+                        rawCover !== '-' &&
+                        !rawCover.includes('default-cover') &&
+                        !failedCoverIds[String(b.id)];
+                      return (
+                        <div
+                          key={b.id}
+                          className="flex flex-col sm:flex-row items-start gap-4 cursor-pointer group min-w-0"
+                          onClick={() => {
+                            setSelectedBook(b);
+                            onSelectSubItemId('adm_manage_bib');
+                          }}
+                        >
+                          {/* Book Cover Image (Strict 4:5 Aspect Ratio) */}
+                          <div className="w-28 sm:w-32 aspect-[4/5] shrink-0 bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700/80 shadow-xs flex items-center justify-center">
+                            {hasValidCover ? (
+                              <img
+                                src={rawCover}
+                                alt={b.title}
+                                className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
+                                onError={() => {
+                                  setFailedCoverIds(prev => ({ ...prev, [String(b.id)]: true }));
+                                }}
+                              />
+                            ) : (
+                              <div className="flex flex-col items-center justify-center p-2 text-center text-slate-400 dark:text-slate-500 gap-1.5">
+                                <BookOpen className="w-8 h-8" />
+                                <span className="text-[10px] font-semibold line-clamp-2 leading-tight">{b.title}</span>
+                              </div>
                             )}
                           </div>
-                          <div className="text-slate-700 dark:text-slate-200">
-                            <span className="font-bold">เลขเรียกหนังสือ : </span>
-                            <span>{b.call_number || '-'}</span>
-                          </div>
-                          {/* Combined Status & Barcode Row */}
-                          <div className="text-slate-700 dark:text-slate-200 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800 mt-1">
-                            {/* Left: Status */}
-                            {(() => {
-                              const resolvedStatus = resolveBiblioStatusDescription(b.status, localBiblioStatuses);
-                              const isAvail = isAvailableBiblioStatus(resolvedStatus, localBiblioStatuses);
-                              const isLoaned = isCheckedOutStatus(resolvedStatus, localBiblioStatuses);
-                              return (
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-bold">สถานะ : </span>
-                                  <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold shadow-2xs ${
-                                    isAvail
-                                      ? 'bg-emerald-100 dark:bg-emerald-900/45 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700/80'
-                                      : isLoaned
-                                      ? 'bg-amber-100 dark:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/80'
-                                      : 'bg-rose-100 dark:bg-rose-900/45 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700/80'
-                                  }`}>
-                                    <span className={`w-1.5 h-1.5 rounded-full ${
-                                      isAvail
-                                        ? 'bg-emerald-500'
-                                        : isLoaned
-                                        ? 'bg-amber-500'
-                                        : 'bg-rose-500'
-                                    }`}></span>
-                                    <span>{resolvedStatus}</span>
-                                  </span>
-                                </div>
-                              );
-                            })()}
 
-                            {/* Right: Barcode / Accession No. */}
-                            <div className="flex items-center gap-1.5 text-right ml-auto">
-                              <span className="font-bold">รหัสบาร์โค้ด / เลขทะเบียน : </span>
-                              <span className="font-mono bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700/80 font-semibold">
-                                {b.barcode || b.accession_no || (Array.isArray(b.accession_numbers) && b.accession_numbers.length > 0 ? b.accession_numbers[0] : '-')}
+                          {/* Blue/Purple Outline Box */}
+                          <div className="flex-1 min-w-0 w-full bg-white dark:bg-slate-900 border-2 border-[#5b86e5] group-hover:border-[#36d1dc] rounded-2xl p-4 transition shadow-2xs space-y-1.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <h4 className="text-base font-bold text-slate-900 dark:text-slate-100 group-hover:text-[#2b5876] transition line-clamp-1">
+                                {b.title}
+                              </h4>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {b.show_in_opac === false && (
+                                  <span className="px-2 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70 text-[10px] font-bold">
+                                    ซ่อนจาก OPAC
+                                  </span>
+                                )}
+                                {(b.is_recommended || recommendedIds.includes(b.id)) && (
+                                  <span className="px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 text-[10px] font-bold">
+                                    ★ หนังสือแนะนำ
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-slate-700 dark:text-slate-200">
+                              <span className="font-bold">ประเภททรัพยากรสารสนเทศ : </span>
+                              <span>
+                                {resolveResourceTypeWithDdc(b.resource_type, b.storage_location || b.category || '', b.ddc)}
                               </span>
-                              {b.copy_count && b.copy_count > 1 && (
-                                <span className="text-[11px] bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 rounded-full font-bold border border-indigo-200 dark:border-indigo-800/70">
-                                  มี {b.copy_count} เล่มในระบบ
+                            </div>
+                            <div className="text-slate-700 dark:text-slate-200">
+                              <span className="font-bold">สถานที่จัดเก็บ : </span>
+                              <span>{resolveStorageLocationWithDdc(b.storage_location, b.ddc, b.category) || '-'}</span>
+                            </div>
+                            <div className="text-slate-700 dark:text-slate-200">
+                              <span className="font-bold">ผู้แต่ง : </span>
+                              <span>{b.author || '-'}</span>
+                            </div>
+                            <div className="text-slate-700 dark:text-slate-200">
+                              <span className="font-bold">ผู้แปล : </span>
+                              <span>
+                                {b.author_statement
+                                  ? `โดย : ${b.author_statement}`
+                                  : b.author
+                                  ? `โดย : ${b.author}`
+                                  : '-'}
+                              </span>
+                            </div>
+                            <div className="text-slate-700 dark:text-slate-200">
+                              <span className="font-bold">สำนักพิมพ์ : </span>
+                              <span>
+                                {b.publisher || 'กรุงเทพฯ'}{' '}
+                                {b.publication_year ? `[${b.publication_year}]` : ''}
+                              </span>
+                            </div>
+                            <div className="text-slate-700 dark:text-slate-200 flex flex-wrap gap-x-4">
+                              <span>
+                                <span className="font-bold">เลข ISBN : </span>
+                                <span>{(b.isbn && b.isbn !== '-') ? b.isbn : '-'}</span>
+                              </span>
+                              {((b.issn_022 && b.issn_022 !== '-') || extractBookMarcTagSubfieldValue(b, '022', 'a')) && (
+                                <span>
+                                  <span className="font-bold">เลข ISSN : </span>
+                                  <span>{(b.issn_022 && b.issn_022 !== '-') ? b.issn_022 : extractBookMarcTagSubfieldValue(b, '022', 'a')}</span>
                                 </span>
                               )}
                             </div>
+                            <div className="text-slate-700 dark:text-slate-200">
+                              <span className="font-bold">เลขเรียกหนังสือ : </span>
+                              <span>{b.call_number || '-'}</span>
+                            </div>
+                            {/* Combined Status & Barcode Row */}
+                            <div className="text-slate-700 dark:text-slate-200 flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800 mt-1">
+                              {/* Left: Status */}
+                              {(() => {
+                                const resolvedStatus = resolveBiblioStatusDescription(b.status, localBiblioStatuses);
+                                const isAvail = isAvailableBiblioStatus(resolvedStatus, localBiblioStatuses);
+                                const isLoaned = isCheckedOutStatus(resolvedStatus, localBiblioStatuses);
+                                return (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-bold">สถานะ : </span>
+                                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold shadow-2xs ${
+                                      isAvail
+                                        ? 'bg-emerald-100 dark:bg-emerald-900/45 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700/80'
+                                        : isLoaned
+                                        ? 'bg-amber-100 dark:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/80'
+                                        : 'bg-rose-100 dark:bg-rose-900/45 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700/80'
+                                    }`}>
+                                      <span className={`w-1.5 h-1.5 rounded-full ${
+                                        isAvail
+                                          ? 'bg-emerald-500'
+                                          : isLoaned
+                                          ? 'bg-amber-500'
+                                          : 'bg-rose-500'
+                                      }`}></span>
+                                      <span>{resolvedStatus}</span>
+                                    </span>
+                                  </div>
+                                );
+                              })()}
+
+                              {/* Right: Barcode / Accession No. */}
+                              <div className="flex items-center gap-1.5 text-right ml-auto">
+                                <span className="font-bold">รหัสบาร์โค้ด / เลขทะเบียน : </span>
+                                <span className="font-mono bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700/80 font-semibold">
+                                  {b.barcode || b.accession_no || (Array.isArray(b.accession_numbers) && b.accession_numbers.length > 0 ? b.accession_numbers[0] : '-')}
+                                </span>
+                                {b.copy_count && b.copy_count > 1 && (
+                                  <span className="text-[11px] bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 px-2 py-0.5 rounded-full font-bold border border-indigo-200 dark:border-indigo-800/70">
+                                    มี {b.copy_count} เล่มในระบบ
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -5490,8 +6159,8 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                 )}
               </div>
 
-              {/* Right Column: Interactive Facet Filters Accordion */}
-              <div className="w-full lg:w-72 shrink-0 space-y-3">
+              {/* Right Column: Live Dynamic Facet Filters matching /opac/search data with Original Colors */}
+              <div className="w-full lg:w-64 xl:w-72 shrink-0 space-y-3">
                 {/* Header Panel with Clear Filters Button */}
                 <div className="flex items-center justify-between bg-slate-900 dark:bg-slate-700 text-white px-3.5 py-2.5 rounded-lg shadow-2xs">
                   <span className="font-bold text-xs flex items-center gap-1.5">
@@ -5507,190 +6176,276 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                   </button>
                 </div>
 
-                {/* Facet 1: ประเภททรัพยากรสารสนเทศ (Resource Type) */}
-                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
-                  <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
-                    <span>ประเภททรัพยากรสารสนเทศ</span>
-                    <ChevronDown className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-                  </div>
-                  <div className="p-2.5 text-xs space-y-1 max-h-48 overflow-y-auto">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedFacetResourceType('ALL')}
-                      className={`w-full text-left px-2.5 py-1.5 rounded transition flex items-center justify-between cursor-pointer ${
-                        selectedFacetResourceType === 'ALL'
-                          ? 'bg-[#5346e0] text-white font-bold'
-                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                      }`}
-                    >
-                      <span>ทุกประเภท</span>
-                    </button>
-                    {resourceTypesList.map(rt => {
-                      const isSelected = selectedFacetResourceType === rt;
-                      return (
+                {[
+                  {
+                    key: 'branch',
+                    title: 'สาขาห้องสมุด',
+                    allLabel: 'ทุกสาขา',
+                    items: catalogFacets.branches,
+                    active: selectedFacetBranch,
+                    onSelect: setSelectedFacetBranch
+                  },
+                  {
+                    key: 'resourceType',
+                    title: 'ประเภททรัพยากรสารสนเทศ',
+                    allLabel: 'ทุกประเภท',
+                    items: catalogFacets.resourceTypes,
+                    active: selectedFacetResourceType,
+                    onSelect: setSelectedFacetResourceType
+                  },
+                  {
+                    key: 'location',
+                    title: 'สถานที่จัดเก็บ',
+                    allLabel: 'ทุกสถานที่จัดเก็บ',
+                    items: catalogFacets.locations,
+                    active: selectedFacetStorageLocation,
+                    onSelect: setSelectedFacetStorageLocation
+                  },
+                  {
+                    key: 'subject',
+                    title: 'หัวเรื่อง',
+                    allLabel: 'ทุกหัวเรื่อง',
+                    items: catalogFacets.subjects,
+                    active: selectedFacetSubject,
+                    onSelect: setSelectedFacetSubject
+                  },
+                  {
+                    key: 'author',
+                    title: 'ผู้แต่ง',
+                    allLabel: 'ทุกผู้แต่ง',
+                    items: catalogFacets.authors,
+                    active: selectedFacetAuthor,
+                    onSelect: setSelectedFacetAuthor
+                  },
+                  {
+                    key: 'publisher',
+                    title: 'สำนักพิมพ์',
+                    allLabel: 'ทุกสำนักพิมพ์',
+                    items: catalogFacets.publishers,
+                    active: selectedFacetPublisher,
+                    onSelect: setSelectedFacetPublisher
+                  },
+                  {
+                    key: 'language',
+                    title: 'ภาษา',
+                    allLabel: 'ทุกภาษา',
+                    items: catalogFacets.languages,
+                    active: selectedFacetLanguage,
+                    onSelect: setSelectedFacetLanguage
+                  }
+                ]
+                  .filter(group => group.items.length > 0 || group.active !== 'ALL')
+                  .map(group => {
+                    const isExpanded = Boolean(expandedCatalogFacets[group.key]);
+                    const visibleItems = isExpanded ? group.items.slice(0, 30) : group.items.slice(0, 6);
+                    const hasMore = group.items.length > 6;
+                    return (
+                      <div
+                        key={group.key}
+                        className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden"
+                      >
+                        <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
+                          <span className="truncate">{group.title}</span>
+                          <ChevronDown className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
+                        </div>
+                        <div className="p-2.5 text-xs space-y-1 max-h-64 overflow-y-auto">
+                          <button
+                            type="button"
+                            onClick={() => group.onSelect('ALL')}
+                            className={`w-full text-left px-2.5 py-1.5 rounded transition flex items-center justify-between gap-2 cursor-pointer ${
+                              group.active === 'ALL'
+                                ? 'bg-[#5346e0] text-white font-bold'
+                                : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                            }`}
+                          >
+                            <span className="truncate">{group.allLabel}</span>
+                            <span
+                              className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
+                                group.active === 'ALL'
+                                  ? 'bg-white/20 text-white'
+                                  : 'bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {searchBaseBooks.length.toLocaleString('th-TH')}
+                            </span>
+                          </button>
+                          {visibleItems.map(item => {
+                            const isSelected = group.active.toLowerCase() === item.label.toLowerCase();
+                            return (
+                              <button
+                                key={item.label}
+                                type="button"
+                                onClick={() => group.onSelect(isSelected ? 'ALL' : item.label)}
+                                className={`w-full text-left px-2.5 py-1.5 rounded transition flex items-center justify-between gap-2 cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-[#5346e0] text-white font-bold'
+                                    : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                                }`}
+                              >
+                                <span className="truncate">{item.label}</span>
+                                <span
+                                  className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
+                                    isSelected
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                                  }`}
+                                >
+                                  {item.count.toLocaleString('th-TH')}
+                                </span>
+                              </button>
+                            );
+                          })}
+                          {hasMore && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedCatalogFacets(prev => ({
+                                  ...prev,
+                                  [group.key]: !isExpanded
+                                }))
+                              }
+                              className="w-full text-left px-2.5 pt-1.5 text-[11px] font-bold text-[#5346e0] dark:text-indigo-300 hover:underline cursor-pointer"
+                            >
+                              {isExpanded ? 'แสดงน้อยลง' : `+ เพิ่มเติม (${group.items.length - 6})`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                {/* Facet: ปีพิมพ์ (Dynamic Slider & Min/Max + Matching Year Buckets) */}
+                {(catalogYearBounds.hasYears || catalogFacets.pubYears.length > 0) && (
+                  <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
+                    <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
+                      <span>ปีพิมพ์ (พ.ศ.)</span>
+                      <ChevronDown className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
+                    </div>
+                    <div className="p-2.5 text-xs space-y-2">
+                      {catalogYearBounds.hasYears && (
+                        <div className="space-y-2 pb-2 border-b border-slate-200/80 dark:border-slate-700/80">
+                          <input
+                            type="range"
+                            min={catalogYearBounds.min}
+                            max={catalogYearBounds.max}
+                            value={
+                              yearRangeDraft.min && Number.isFinite(parseInt(yearRangeDraft.min, 10))
+                                ? Math.max(
+                                    catalogYearBounds.min,
+                                    Math.min(catalogYearBounds.max, parseInt(yearRangeDraft.min, 10))
+                                  )
+                                : catalogYearBounds.min
+                            }
+                            onChange={e =>
+                              setYearRangeDraft(prev => ({
+                                min: e.target.value,
+                                max: prev.max || String(catalogYearBounds.max)
+                              }))
+                            }
+                            className="w-full accent-[#5346e0] cursor-pointer"
+                            aria-label="ปีพิมพ์เริ่มต้น"
+                          />
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <input
+                              type="number"
+                              placeholder={String(catalogYearBounds.min)}
+                              value={yearRangeDraft.min}
+                              onChange={e => setYearRangeDraft(prev => ({ ...prev, min: e.target.value }))}
+                              className="w-full px-2 py-1 text-xs font-mono tabular-nums rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#5346e0]"
+                            />
+                            <input
+                              type="number"
+                              placeholder={String(catalogYearBounds.max)}
+                              value={yearRangeDraft.max}
+                              onChange={e => setYearRangeDraft(prev => ({ ...prev, max: e.target.value }))}
+                              className="w-full px-2 py-1 text-xs font-mono tabular-nums rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-[#5346e0]"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const parsedMin = yearRangeDraft.min.trim() ? parseInt(yearRangeDraft.min.trim(), 10) : null;
+                              const parsedMax = yearRangeDraft.max.trim() ? parseInt(yearRangeDraft.max.trim(), 10) : null;
+                              setSelectedFacetYearRange({
+                                min: parsedMin !== null && Number.isFinite(parsedMin) ? parsedMin : null,
+                                max: parsedMax !== null && Number.isFinite(parsedMax) ? parsedMax : null
+                              });
+                              setSelectedFacetPubYear('ALL');
+                            }}
+                            className="w-full py-1 px-2.5 rounded bg-[#5346e0] hover:bg-indigo-700 text-white font-bold text-[11px] transition cursor-pointer"
+                          >
+                            กรองช่วงปีพิมพ์
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="space-y-1 max-h-40 overflow-y-auto">
                         <button
-                          key={rt}
                           type="button"
-                          onClick={() => setSelectedFacetResourceType(isSelected ? 'ALL' : rt)}
-                          className={`w-full text-left px-2.5 py-1.5 rounded transition flex items-center justify-between cursor-pointer ${
-                            isSelected
+                          onClick={() => {
+                            setSelectedFacetPubYear('ALL');
+                            setSelectedFacetYearRange({ min: null, max: null });
+                            setYearRangeDraft({ min: '', max: '' });
+                          }}
+                          className={`w-full text-left px-2.5 py-1 rounded transition flex items-center justify-between gap-2 cursor-pointer ${
+                            selectedFacetPubYear === 'ALL' &&
+                            selectedFacetYearRange.min === null &&
+                            selectedFacetYearRange.max === null
                               ? 'bg-[#5346e0] text-white font-bold'
                               : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
                           }`}
                         >
-                          <span className="truncate">{rt}</span>
+                          <span>ทุกปีพิมพ์</span>
                         </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Facet 2: สถานที่จัดเก็บ (Storage Location) */}
-                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
-                  <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
-                    <span>สถานที่จัดเก็บ</span>
-                    <ChevronDown className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-                  </div>
-                  <div className="p-2.5 text-xs space-y-1 max-h-56 overflow-y-auto">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedFacetStorageLocation('ALL')}
-                      className={`w-full text-left px-2.5 py-1.5 rounded transition flex items-center justify-between cursor-pointer ${
-                        selectedFacetStorageLocation === 'ALL'
-                          ? 'bg-[#5346e0] text-white font-bold'
-                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                      }`}
-                    >
-                      <span>ทุกสถานที่จัดเก็บ</span>
-                    </button>
-                    {storageLocationsList.map(loc => {
-                      const isSelected = selectedFacetStorageLocation === loc;
-                      return (
-                        <button
-                          key={loc}
-                          type="button"
-                          onClick={() => setSelectedFacetStorageLocation(isSelected ? 'ALL' : loc)}
-                          className={`w-full text-left px-2.5 py-1.5 rounded transition flex items-center justify-between cursor-pointer ${
-                            isSelected
-                              ? 'bg-[#5346e0] text-white font-bold'
-                              : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                          }`}
-                        >
-                          <span className="truncate">{loc}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Facet 3: ผู้แต่ง (Author) */}
-                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
-                  <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
-                    <span>ผู้แต่ง</span>
-                    <ChevronDown className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-                  </div>
-                  <div className="p-2.5 text-xs space-y-1 max-h-48 overflow-y-auto">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedFacetAuthor('ALL')}
-                      className={`w-full text-left px-2.5 py-1 rounded transition ${
-                        selectedFacetAuthor === 'ALL' ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                      }`}
-                    >
-                      ทุกผู้แต่ง
-                    </button>
-                    {Array.from(new Set(books.map(b => b.author).filter(Boolean)))
-                      .slice(0, 12)
-                      .map((authorName, idx) => {
-                        const isSelected = selectedFacetAuthor === authorName;
-                        return (
+                        {(expandedCatalogFacets.pubYear ? catalogFacets.pubYears.slice(0, 24) : catalogFacets.pubYears.slice(0, 6)).map(yr => {
+                          const isSelected = selectedFacetPubYear === yr.label;
+                          return (
+                            <button
+                              key={yr.label}
+                              type="button"
+                              onClick={() => {
+                                setSelectedFacetYearRange({ min: null, max: null });
+                                setSelectedFacetPubYear(isSelected ? 'ALL' : yr.label);
+                              }}
+                              className={`w-full text-left px-2.5 py-1 rounded transition flex items-center justify-between gap-2 cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[#5346e0] text-white font-bold'
+                                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
+                              }`}
+                            >
+                              <span>พ.ศ. {yr.label}</span>
+                              <span
+                                className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
+                                  isSelected
+                                    ? 'bg-white/20 text-white'
+                                    : 'bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {yr.count.toLocaleString('th-TH')}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {catalogFacets.pubYears.length > 6 && (
                           <button
-                            key={idx}
                             type="button"
-                            onClick={() => setSelectedFacetAuthor(isSelected ? 'ALL' : authorName)}
-                            className={`w-full text-left px-2.5 py-1 rounded transition truncate ${
-                              isSelected ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                            }`}
+                            onClick={() =>
+                              setExpandedCatalogFacets(prev => ({
+                                ...prev,
+                                pubYear: !prev.pubYear
+                              }))
+                            }
+                            className="w-full text-left px-2.5 pt-1 text-[11px] font-bold text-[#5346e0] dark:text-indigo-300 hover:underline cursor-pointer"
                           >
-                            {authorName}
+                            {expandedCatalogFacets.pubYear
+                              ? 'แสดงน้อยลง'
+                              : `+ เพิ่มเติม (${catalogFacets.pubYears.length - 6})`}
                           </button>
-                        );
-                      })}
+                        )}
+                      </div>
+                    </div>
                   </div>
-                </div>
-
-                {/* Facet 4: สำนักพิมพ์ (Publisher) */}
-                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
-                  <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
-                    <span>สำนักพิมพ์</span>
-                    <ChevronDown className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-                  </div>
-                  <div className="p-2.5 text-xs space-y-1 max-h-48 overflow-y-auto">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedFacetPublisher('ALL')}
-                      className={`w-full text-left px-2.5 py-1 rounded transition ${
-                        selectedFacetPublisher === 'ALL' ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                      }`}
-                    >
-                      ทุกสำนักพิมพ์
-                    </button>
-                    {Array.from(new Set(books.map(b => b.publisher).filter(Boolean)))
-                      .slice(0, 12)
-                      .map((pubName, idx) => {
-                        const isSelected = selectedFacetPublisher === pubName;
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => setSelectedFacetPublisher(isSelected ? 'ALL' : pubName)}
-                            className={`w-full text-left px-2.5 py-1 rounded transition truncate ${
-                              isSelected ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                            }`}
-                          >
-                            {pubName}
-                          </button>
-                        );
-                      })}
-                  </div>
-                </div>
-
-                {/* Facet 5: ปีพิมพ์ (Publication Year) */}
-                <div className="bg-[#f0f4fc] dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden">
-                  <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-[#e3ecfc] dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
-                    <span>ปีพิมพ์</span>
-                    <ChevronDown className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-                  </div>
-                  <div className="p-2.5 text-xs space-y-1 max-h-36 overflow-y-auto">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedFacetPubYear('ALL')}
-                      className={`w-full text-left px-2.5 py-1 rounded transition ${
-                        selectedFacetPubYear === 'ALL' ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                      }`}
-                    >
-                      ทุกปีพิมพ์
-                    </button>
-                    {Array.from(new Set(books.map(b => String(b.publication_year || '')).filter(yr => yr && yr.length === 4)))
-                      .sort((a, b) => b.localeCompare(a))
-                      .slice(0, 10)
-                      .map(yr => {
-                        const isSelected = selectedFacetPubYear === yr;
-                        return (
-                          <button
-                            key={yr}
-                            type="button"
-                            onClick={() => setSelectedFacetPubYear(isSelected ? 'ALL' : yr)}
-                            className={`w-full text-left px-2.5 py-1 rounded transition ${
-                              isSelected ? 'bg-[#5346e0] text-white font-bold' : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/80'
-                            }`}
-                          >
-                            พ.ศ. {yr}
-                          </button>
-                        );
-                      })}
-                  </div>
-                </div>
+                )}
               </div>
             </div>
           </div>
@@ -5699,175 +6454,208 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       )}
 
       {/* =====================================================================
-          VIEW 2: จัดการบรรณานุกรม (adm_manage_bib) - Exact Match to image_15ec280f.png
+          VIEW 2: จัดการบรรณานุกรม (adm_manage_bib)
          ===================================================================== */}
       {(activeSubItemId === 'adm_manage_bib' || activeSubItemId === 'adm_back') && selectedBook && (
         <div className="space-y-6 text-xs text-slate-800 dark:text-slate-100">
-          {/* Top Section 1: รายการบรรณานุกรม */}
-          <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 p-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50 font-bold text-slate-800 dark:text-slate-100 rounded-t-lg">
-            รายการบรรณานุกรม:
-          </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-b-lg overflow-hidden shadow-2xs divide-y divide-slate-200 dark:divide-slate-700/80">
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">ประเภททรัพยากรสารสนเทศ:</div>
-              <div className="sm:col-span-8 font-medium">
-                {resolveResourceTypeWithDdc(selectedBook.resource_type, selectedBook.storage_location || selectedBook.category || '', selectedBook.ddc)}
-              </div>
+          {/* Top Section 1: รายการบรรณานุกรม (with Cover Image on Top-Right) */}
+          <div>
+            <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 p-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50 font-bold text-slate-800 dark:text-slate-100 rounded-t-lg">
+              รายการบรรณานุกรม:
             </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-b-lg overflow-hidden shadow-2xs flex flex-col lg:flex-row">
+              {/* Left Column: Bibliographic Fields */}
+              <div className="flex-1 min-w-0 divide-y divide-slate-200 dark:divide-slate-700/80">
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">ประเภททรัพยากรสารสนเทศ:</div>
+                  <div className="sm:col-span-8 font-medium">
+                    {resolveResourceTypeWithDdc(selectedBook.resource_type, selectedBook.storage_location || selectedBook.category || '', selectedBook.ddc)}
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">หมวดหมู่/สถานที่จัดเก็บ:</div>
-              <div className="sm:col-span-8 font-medium">
-                {resolveStorageLocationWithDdc(selectedBook.storage_location, selectedBook.ddc, selectedBook.category)}
-              </div>
-            </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">หมวดหมู่/สถานที่จัดเก็บ:</div>
+                  <div className="sm:col-span-8 font-medium">
+                    {resolveStorageLocationWithDdc(selectedBook.storage_location, selectedBook.ddc, selectedBook.category)}
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">เลขหมู่:</div>
-              <div className="sm:col-span-8 font-mono font-medium">
-                {selectedBook.call_number || 'ย ป271ดส 2567 ล.1'}
-              </div>
-            </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">เลขหมู่:</div>
+                  <div className="sm:col-span-8 font-mono font-medium">
+                    {selectedBook.call_number || 'ย ป271ดส 2567 ล.1'}
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">245 ชื่อเรื่อง :</div>
-              <div className="sm:col-span-8 font-bold text-slate-900 dark:text-slate-100">
-                {selectedBook.title}
-                {selectedBook.subtitle ? ` = ${selectedBook.subtitle}` : ''}
-              </div>
-            </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">245 ชื่อเรื่อง :</div>
+                  <div className="sm:col-span-8 font-bold text-slate-900 dark:text-slate-100">
+                    {selectedBook.title}
+                    {selectedBook.subtitle ? ` = ${selectedBook.subtitle}` : ''}
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">245 ส่วนแจ้งความรับผิดชอบ :</div>
-              <div className="sm:col-span-8 font-medium">
-                {selectedBook.author_statement || selectedBook.co_authors || 'Park, Song-eui.'}
-              </div>
-            </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">245 ส่วนแจ้งความรับผิดชอบ :</div>
+                  <div className="sm:col-span-8 font-medium">
+                    {selectedBook.author_statement || selectedBook.co_authors || 'Park, Song-eui.'}
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">100 ผู้แต่ง(บุคคล) :</div>
-              <div className="sm:col-span-8 font-medium space-y-1">
-                {getBookAuthors100(selectedBook).filter(Boolean).length > 0 ? (
-                  getBookAuthors100(selectedBook).filter(Boolean).map((auth, idx) => (
-                    <div key={`v100_${idx}`}>
-                      <button
-                        type="button"
-                        onClick={() => navigateToSearchByTagValue('author', auth)}
-                        title="คลิกเพื่อค้นหารายการหนังสือทั้งหมดของผู้แต่งท่านนี้"
-                        className="text-emerald-700 dark:text-emerald-300 underline font-semibold hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer text-left"
-                      >
-                        {idx > 0 ? `คนที่ ${idx + 1}: ` : ''}{auth}
-                      </button>
-                    </div>
-                  ))
-                ) : (
-                  <span className="text-slate-400">-</span>
-                )}
-              </div>
-            </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">100 ผู้แต่ง(บุคคล) :</div>
+                  <div className="sm:col-span-8 font-medium space-y-1">
+                    {getBookAuthors100(selectedBook).filter(Boolean).length > 0 ? (
+                      getBookAuthors100(selectedBook).filter(Boolean).map((auth, idx) => (
+                        <div key={`v100_${idx}`}>
+                          <button
+                            type="button"
+                            onClick={() => navigateToSearchByTagValue('author', auth)}
+                            title="คลิกเพื่อค้นหารายการหนังสือทั้งหมดของผู้แต่งท่านนี้"
+                            className="text-emerald-700 dark:text-emerald-300 underline font-semibold hover:text-emerald-900 dark:hover:text-emerald-200 cursor-pointer text-left"
+                          >
+                            {idx > 0 ? `คนที่ ${idx + 1}: ` : ''}{auth}
+                          </button>
+                        </div>
+                      ))
+                    ) : (
+                      <span className="text-slate-400">-</span>
+                    )}
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">แสดงใน OPAC:</div>
-              <div className="sm:col-span-8 font-medium flex flex-wrap items-center gap-3">
-                <span className={selectedBook.show_in_opac === false ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-emerald-700 dark:text-emerald-300 font-bold'}>
-                  {selectedBook.show_in_opac === false ? 'ไม่แสดง (ซ่อนจาก OPAC)' : 'ใช่ (แสดงใน OPAC)'}
-                </span>
-                {(selectedBook.is_recommended || recommendedIds.includes(selectedBook.id)) && (
-                  <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 text-[11px] font-bold">
-                    ★ หนังสือแนะนำ
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-12 p-3 bg-teal-50/35 dark:bg-teal-950/20">
-              <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">
-                538 / 856 ไฟล์และลิงก์ E-book :
-              </div>
-              <div className="sm:col-span-8 font-medium space-y-1">
-                {isLoadingEditEbook ? (
-                  <span className="inline-flex items-center gap-1.5 text-slate-500">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    กำลังตรวจสอบข้อมูล E-book...
-                  </span>
-                ) : editEbookForm.drive_file_id || editEbookForm.tag_856_url.trim() ? (
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-600 text-white text-[11px] font-bold">
-                        <BookOpen className="w-3 h-3" />
-                        พร้อมให้สมาชิกยืมอ่าน E-book ({editEbookForm.loan_days || 7} วัน)
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">แสดงใน OPAC:</div>
+                  <div className="sm:col-span-8 font-medium flex flex-wrap items-center gap-3">
+                    <span className={selectedBook.show_in_opac === false ? 'text-rose-700 dark:text-rose-300 font-bold' : 'text-emerald-700 dark:text-emerald-300 font-bold'}>
+                      {selectedBook.show_in_opac === false ? 'ไม่แสดง (ซ่อนจาก OPAC)' : 'ใช่ (แสดงใน OPAC)'}
+                    </span>
+                    {(selectedBook.is_recommended || recommendedIds.includes(selectedBook.id)) && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 text-[11px] font-bold">
+                        ★ หนังสือแนะนำ
                       </span>
-                      {editEbookForm.file_name && (
-                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                          ไฟล์: {editEbookForm.file_name}
-                        </span>
-                      )}
-                      {editEbookForm.tag_856_url.trim() && (
-                        <span className="text-[11px] text-teal-700 dark:text-teal-300 font-semibold">
-                          • มีลิงก์ URL (856 $u)
-                        </span>
-                      )}
-                    </div>
-                    {editEbookForm.tag_538.trim() && (
-                      <div className="text-[11px] text-slate-600 dark:text-slate-300">
-                        <span className="font-semibold">538 $a:</span> {editEbookForm.tag_538}
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 p-3 gap-2 bg-teal-50/35 dark:bg-teal-950/20">
+                  <div className="sm:col-span-4 font-semibold text-slate-700 dark:text-slate-200">
+                    538 / 856 ไฟล์และลิงก์ E-book :
+                  </div>
+                  <div className="sm:col-span-8 font-medium space-y-1">
+                    {isLoadingEditEbook ? (
+                      <span className="inline-flex items-center gap-1.5 text-slate-500">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        กำลังตรวจสอบข้อมูล E-book...
+                      </span>
+                    ) : editEbookForm.drive_file_id || editEbookForm.tag_856_url.trim() ? (
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-600 text-white text-[11px] font-bold">
+                            <BookOpen className="w-3 h-3" />
+                            พร้อมให้สมาชิกยืมอ่าน E-book ({editEbookForm.loan_days || 7} วัน)
+                          </span>
+                          {editEbookForm.file_name && (
+                            <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                              ไฟล์: {editEbookForm.file_name}
+                            </span>
+                          )}
+                          {editEbookForm.tag_856_url.trim() && (
+                            <span className="text-[11px] text-teal-700 dark:text-teal-300 font-semibold">
+                              • มีลิงก์ URL (856 $u)
+                            </span>
+                          )}
+                        </div>
+                        {editEbookForm.tag_538.trim() && (
+                          <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                            <span className="font-semibold">538 $a:</span> {editEbookForm.tag_538}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400">
+                        <span>ยังไม่ได้แนบไฟล์หรือลิงก์ E-book (จะไม่แสดงปุ่มยืม E-book ในหน้าบ้าน OPAC)</span>
+                        <button
+                          type="button"
+                          onClick={() => onSelectSubItemId('adm_edit_bib')}
+                          className="text-teal-700 dark:text-teal-300 underline font-semibold cursor-pointer"
+                        >
+                          เพิ่ม E-book (Tag 538/856)
+                        </button>
                       </div>
                     )}
                   </div>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2 text-slate-500 dark:text-slate-400">
-                    <span>ยังไม่ได้แนบไฟล์หรือลิงก์ E-book (จะไม่แสดงปุ่มยืม E-book ในหน้าบ้าน OPAC)</span>
-                    <button
-                      type="button"
-                      onClick={() => onSelectSubItemId('adm_edit_bib')}
-                      className="text-teal-700 dark:text-teal-300 underline font-semibold cursor-pointer"
-                    >
-                      เพิ่ม E-book (Tag 538/856)
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Middle Section 2: ปกหนังสือ */}
-          <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 p-2.5 border-b border-[#d5e8e1] dark:border-emerald-900/50 font-bold text-slate-800 dark:text-slate-100 rounded-t-lg">
-            ปกหนังสือ
-          </div>
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 rounded-b-lg p-5 shadow-2xs space-y-3">
-            <div className="w-28 h-40 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded overflow-hidden relative flex items-center justify-center">
-              {selectedBook.cover_image && selectedBook.cover_image !== '-' ? (
-                <img
-                  src={selectedBook.cover_image}
-                  alt={selectedBook.title}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="p-2 text-center text-[10px] text-slate-500 dark:text-slate-400 font-bold">
-                  {selectedBook.title}
                 </div>
-              )}
-            </div>
-            <div className="flex items-center gap-4 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-              <button
-                type="button"
-                onClick={() => showNotice('หมุนรูปภาพเรียบร้อย')}
-                className="hover:underline cursor-pointer"
-              >
-                หมุนรูปภาพ
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const updated = { ...selectedBook, cover_image: '-' };
-                  setSelectedBook(updated);
-                  await onEditBook(updated);
-                  showNotice('ลบภาพออกและอัปเดตฐานข้อมูลเรียบร้อย');
-                }}
-                className="hover:underline cursor-pointer"
-              >
-                ลบภาพออก
-              </button>
+              </div>
+
+              {/* Right Column (Top-Right of รายการบรรณานุกรม): ปกหนังสือ 4:5 + หมุนรูปภาพ / ลบภาพออก */}
+              <div className="w-full lg:w-56 shrink-0 p-4 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-700/80 bg-slate-50/40 dark:bg-slate-800/30 flex flex-col items-center justify-start gap-3">
+                <div className="w-36 aspect-[4/5] bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg overflow-hidden relative flex items-center justify-center shadow-xs">
+                  {selectedBook.cover_image &&
+                  selectedBook.cover_image !== '-' &&
+                  !String(selectedBook.cover_image).includes('default-cover') &&
+                  !failedCoverIds[String(selectedBook.id)] ? (
+                    <img
+                      src={selectedBook.cover_image}
+                      alt={selectedBook.title}
+                      className="w-full h-full object-cover"
+                      onError={() => {
+                        setFailedCoverIds(prev => ({ ...prev, [String(selectedBook.id)]: true }));
+                      }}
+                    />
+                  ) : (
+                    <div className="p-3 text-center flex flex-col items-center justify-center gap-1.5 text-slate-500 dark:text-slate-400">
+                      <BookOpen className="w-8 h-8 opacity-60" />
+                      <span className="text-[11px] font-bold line-clamp-3 leading-tight">{selectedBook.title}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-center gap-3 text-xs font-semibold">
+                  <button
+                    type="button"
+                    disabled={
+                      isRotatingCover ||
+                      !selectedBook.cover_image ||
+                      selectedBook.cover_image === '-' ||
+                      String(selectedBook.cover_image).includes('default-cover')
+                    }
+                    onClick={async () => {
+                      setIsRotatingCover(true);
+                      try {
+                        const rotatedDataUrl = await rotateImage90ClockwiseDataUrl(selectedBook.cover_image);
+                        const updated = { ...selectedBook, cover_image: rotatedDataUrl };
+                        setFailedCoverIds(prev => ({ ...prev, [String(selectedBook.id)]: false }));
+                        setSelectedBook(updated);
+                        await onEditBook(updated);
+                        showNotice('หมุนรูปภาพปก 90° และบันทึกลงฐานข้อมูลเรียบร้อยแล้ว');
+                      } catch (err: any) {
+                        showNotice(err?.message || 'ไม่สามารถหมุนรูปภาพปกได้ (แหล่งภาพต้นทางไม่อนุญาตให้แก้ไขข้ามโดเมน)');
+                      } finally {
+                        setIsRotatingCover(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {isRotatingCover ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCw className="w-3.5 h-3.5" />}
+                    <span>หมุนรูปภาพ</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!selectedBook.cover_image || selectedBook.cover_image === '-'}
+                    onClick={async () => {
+                      const updated = { ...selectedBook, cover_image: '-' };
+                      setSelectedBook(updated);
+                      await onEditBook(updated);
+                      showNotice('ลบภาพปกออกและอัปเดตฐานข้อมูลเรียบร้อยแล้ว');
+                    }}
+                    className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 hover:underline cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>ลบภาพออก</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -5903,6 +6691,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                   const copyStatusDisplay = resolveBiblioStatusDescription(copy.status, localBiblioStatuses);
                   const copyCheckedOut = isCheckedOutStatus(copyStatusDisplay, localBiblioStatuses);
                   const copyAvailable = isAvailableBiblioStatus(copyStatusDisplay, localBiblioStatuses);
+                  const resolvedCopyDetail = resolveCopyDetailWithLostFallback(copy);
                   const updatedDisplay = copy.updated_at
                     ? new Date(copy.updated_at).toLocaleString('th-TH', {
                         year: 'numeric',
@@ -5951,7 +6740,15 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                       <td className="p-2.5 font-mono font-bold text-slate-900 dark:text-slate-100">
                         {copyBarcode}
                       </td>
-                      <td className="p-2.5 text-slate-600 dark:text-slate-300">{copy.copy_detail || '-'}</td>
+                      <td
+                        className={`p-2.5 ${
+                          resolvedCopyDetail.includes('แจ้งหายโดย')
+                            ? 'text-rose-700 dark:text-rose-300 font-medium'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {resolvedCopyDetail || '-'}
+                      </td>
                       <td className={`p-2.5 font-bold ${copyCheckedOut ? 'text-amber-700 dark:text-amber-300' : copyAvailable ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'}`}>
                         {copyStatusDisplay}
                       </td>
@@ -12932,6 +13729,72 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
           </div>
         );
       })()}
+      {lostCheckoutConfirm && (
+        <div className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/70 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-800/70 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-900/60 text-rose-600 dark:text-rose-300 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-rose-900 dark:text-rose-100">
+                  ยืนยันการยืมหนังสือสถานะ "สูญหาย"
+                </h3>
+                <p className="text-xs text-rose-700 dark:text-rose-300">
+                  กรุณาตรวจสอบบาร์โค้ดและชื่อหนังสืออีกครั้งก่อนดำเนินการ
+                </p>
+              </div>
+            </div>
+            <div className="p-5 space-y-4 text-sm">
+              <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
+                หนังสือเล่มนี้มีสถานะ <strong className="text-rose-600 dark:text-rose-400">"{lostCheckoutConfirm.status || 'สูญหาย'}"</strong>{' '}
+                กรุณาตรวจสอบอีกครั้งว่าบาร์โค้ดและชื่อหนังสือตรงกับเล่มจริงที่ต้องการให้ยืมหรือไม่
+              </p>
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">ชื่อหนังสือ:</span>
+                  <span className="font-bold text-slate-900 dark:text-white text-right">{lostCheckoutConfirm.title || '-'}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">รหัสบาร์โค้ด / เลขทะเบียน:</span>
+                  <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                    {lostCheckoutConfirm.accession_no || lostCheckoutConfirm.barcode || checkoutCodeInput}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">สถานะปัจจุบัน:</span>
+                  <span className="font-bold text-rose-600 dark:text-rose-400">{lostCheckoutConfirm.status || 'สูญหาย'}</span>
+                </div>
+              </div>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isSubmittingCheckout}
+                onClick={() => setLostCheckoutConfirm(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={isSubmittingCheckout}
+                onClick={async () => {
+                  setLostCheckoutConfirm(null);
+                  await executeQuickCheckout();
+                }}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {isSubmittingCheckout ? 'กำลังบันทึก...' : 'ยืนยันการยืมหนังสือ'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

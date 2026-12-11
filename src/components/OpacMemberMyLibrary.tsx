@@ -11,9 +11,10 @@ import {
   EyeOff,
   Heart,
   History,
+  Library,
   Lock,
   LogIn,
-  LogOut,
+  MessageSquare,
   Monitor,
   RefreshCw,
   RotateCw,
@@ -23,6 +24,9 @@ import {
   UserCheck,
   XCircle,
 } from 'lucide-react';
+import { OpacMemberProfilePanel } from './OpacMemberProfilePanel';
+import { PrivateChatWorkspace } from './PrivateChatWorkspace';
+import type { StaffProfileTab } from './StaffProfilePanel';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import {
   OPAC_MY_LIST_EVENT,
@@ -213,7 +217,18 @@ interface OpacMemberMyLibraryProps {
   onReturnEbook?: (bookId: string) => Promise<void>;
   activeSubTab?: MyLibraryTab | 'my_list';
   onChangeSubTab?: (tab: MyLibraryTab | 'my_list') => void;
+  activePrimarySection?: MemberPrimarySection;
+  onChangePrimarySection?: (section: MemberPrimarySection) => void;
+  memberProfileTab?: StaffProfileTab;
+  onMemberProfileTabChange?: (tab: StaffProfileTab) => void;
+  onMemberProfileUpdated?: (updatedMember: OpacMemberProfile) => void;
+  libraryNameTh?: string;
+  chatEnabled?: boolean;
+  memberChatUnreadCount?: number;
+  onMemberChatUnreadCountChange?: (count: number) => void;
 }
+
+export type MemberPrimarySection = 'profile' | 'bookshelf' | 'my_list' | 'chat';
 
 type MyLibraryTab =
   | 'active_loans'
@@ -267,6 +282,15 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   onReturnEbook,
   activeSubTab,
   onChangeSubTab,
+  activePrimarySection,
+  onChangePrimarySection,
+  memberProfileTab = 'personal',
+  onMemberProfileTabChange,
+  onMemberProfileUpdated,
+  libraryNameTh = 'ห้องสมุด IAB IQRA',
+  chatEnabled = true,
+  memberChatUnreadCount = 0,
+  onMemberChatUnreadCountChange,
 }) => {
   const isEn = uiLang === 'en';
 
@@ -281,6 +305,13 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   const [activeTab, setActiveTab] = useState<MyLibraryTab>(
     activeSubTab && activeSubTab !== 'my_list' ? activeSubTab : 'active_loans'
   );
+  const [internalPrimarySection, setInternalPrimarySection] = useState<MemberPrimarySection>(() => {
+    if (activePrimarySection) return activePrimarySection;
+    if (activeSubTab === 'my_list') return 'my_list';
+    return 'bookshelf';
+  });
+  const currentPrimarySection: MemberPrimarySection = activePrimarySection ?? internalPrimarySection;
+
   const [libraryData, setLibraryData] = useState<MemberLibraryPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -289,17 +320,37 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   const [renewingBookId, setRenewingBookId] = useState<string | null>(null);
   const [confirmingHoldId, setConfirmingHoldId] = useState<number | null>(null);
   const [cancelingHoldId, setCancelingHoldId] = useState<number | null>(null);
-  const [showMyListPanel, setShowMyListPanel] = useState<boolean>(activeSubTab === 'my_list');
+
+  useEffect(() => {
+    if (activePrimarySection) {
+      setInternalPrimarySection(activePrimarySection);
+    }
+  }, [activePrimarySection]);
 
   useEffect(() => {
     if (!activeSubTab) return;
     if (activeSubTab === 'my_list') {
-      setShowMyListPanel(true);
+      if (!activePrimarySection) setInternalPrimarySection('my_list');
     } else {
       setActiveTab(activeSubTab);
-      setShowMyListPanel(false);
+      if (!activePrimarySection) setInternalPrimarySection('bookshelf');
     }
-  }, [activeSubTab]);
+  }, [activeSubTab, activePrimarySection]);
+
+  const handleSelectPrimarySection = (section: MemberPrimarySection) => {
+    setInternalPrimarySection(section);
+    if (onChangePrimarySection) {
+      onChangePrimarySection(section);
+    } else {
+      if (section === 'profile') {
+        onOpenMemberProfile?.('personal');
+      } else if (section === 'my_list') {
+        onChangeSubTab?.('my_list');
+      } else if (section === 'bookshelf') {
+        onChangeSubTab?.(activeTab);
+      }
+    }
+  };
   const [myListEntries, setMyListEntries] = useState<OpacMyListEntry[]>(() => readOpacMyList());
   const [reservingBookKey, setReservingBookKey] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<{
@@ -1206,60 +1257,14 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {onOpenMemberProfile && (
-            <button
-              type="button"
-              onClick={() => onOpenMemberProfile('personal')}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <User className="w-4 h-4" />
-              <span>{isEn ? 'My Profile' : 'โปรไฟล์ของฉัน'}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              const next = !showMyListPanel;
-              setShowMyListPanel(next);
-              onChangeSubTab?.(next ? 'my_list' : activeTab);
-            }}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              showMyListPanel
-                ? 'text-white border-transparent'
-                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
-            }`}
-            style={showMyListPanel ? { backgroundColor: resolvedAccent } : undefined}
-          >
-            <Bookmark className={`w-4 h-4 ${showMyListPanel ? 'fill-current' : ''}`} />
-            <span>{isEn ? 'My List' : 'ลิสต์ของฉัน'}</span>
-            {resolvedMyListItems.length > 0 && (
-              <span
-                className={`text-xs font-bold tabular-nums px-1.5 py-0.5 rounded-md ${
-                  showMyListPanel
-                    ? 'bg-white/20 text-white'
-                    : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
-                }`}
-              >
-                {resolvedMyListItems.length}
-              </span>
-            )}
-          </button>
           <button
             type="button"
             onClick={fetchMemberLibrary}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             <span>{isEn ? 'Refresh' : 'รีเฟรช'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-700 dark:text-slate-200 hover:text-rose-600 dark:hover:text-rose-400 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <LogOut className="w-4 h-4" />
-            <span>{isEn ? 'Sign Out' : 'ออกจากระบบ'}</span>
           </button>
         </div>
       </div>
@@ -1369,339 +1374,459 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
         </div>
       )}
 
-      {/* MY LIST PANEL (ลิสต์ของฉัน — แสดงรายการจากปุ่ม บันทึก และ ทรัพยากรของฉัน พร้อมปุ่มจองหนังสือ) */}
-      {showMyListPanel && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Bookmark className="w-4 h-4" style={{ color: resolvedAccent }} />
-                <span>
-                  {isEn ? 'My List' : 'ลิสต์ของฉัน'} ({resolvedMyListItems.length})
-                </span>
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {isEn
-                  ? 'Books saved from Save and My Resources buttons'
-                  : 'รายการหนังสือที่ท่านบันทึกไว้จากปุ่ม บันทึก และ ทรัพยากรของฉัน'}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setShowMyListPanel(false);
-                onChangeSubTab?.(activeTab);
-              }}
-              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap"
-            >
-              {isEn ? 'Close' : 'ปิดหน้าต่าง'}
-            </button>
-          </div>
-
-          {resolvedMyListItems.length === 0 ? (
-            <div className="p-10 text-center space-y-2">
-              <Bookmark className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600" />
-              <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                {isEn ? 'Your list is empty' : 'ยังไม่มีหนังสือในลิสต์ของฉัน'}
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {isEn
-                  ? 'Click Save or My List on any book page to bookmark it here.'
-                  : 'กดปุ่ม "บันทึก" หรือ "ทรัพยากรของฉัน" ที่หน้ารายละเอียดหนังสือเพื่อเก็บไว้จองหรืออ่านภายหลัง'}
-              </p>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {resolvedMyListItems.map(
-                ({
-                  entry,
-                  matchedBook,
-                  title,
-                  author,
-                  cover,
-                  callNumber,
-                  storageLocation,
-                  isAlreadyReserved,
-                }) => {
-                  const hasValidCover =
-                    Boolean(cover) && cover !== '-' && cover !== 'null' && cover !== 'undefined';
-                  const isReserving = reservingBookKey === entry.key;
-
-                  return (
-                    <div
-                      key={entry.key}
-                      className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <div className="flex items-start gap-4 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (matchedBook && onOpenBookDetail) onOpenBookDetail(matchedBook);
-                          }}
-                          className="w-16 h-24 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
-                        >
-                          {hasValidCover ? (
-                            <img
-                              src={cover}
-                              alt={title}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <div className="w-full h-full bg-gradient-to-br from-slate-700 to-slate-900 text-white p-1.5 flex flex-col justify-center text-center">
-                              <span className="text-[10px] font-bold leading-tight line-clamp-3">
-                                {title}
-                              </span>
-                            </div>
-                          )}
-                        </button>
-
-                        <div className="min-w-0 space-y-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (matchedBook && onOpenBookDetail) onOpenBookDetail(matchedBook);
-                            }}
-                            className="text-left text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 hover:underline line-clamp-2 cursor-pointer"
-                          >
-                            {title}
-                          </button>
-                          <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
-                            {isEn ? 'Author:' : 'ผู้แต่ง:'} {author}
-                          </p>
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                            {callNumber && (
-                              <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                                {callNumber}
-                              </span>
-                            )}
-                            {callNumber && storageLocation && <span aria-hidden="true">·</span>}
-                            {storageLocation && <span>{storageLocation}</span>}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-semibold">
-                            {entry.savedBookmark && (
-                              <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
-                                <Bookmark className="w-3 h-3 fill-current" />
-                                <span>{isEn ? 'Saved' : 'บันทึก'}</span>
-                              </span>
-                            )}
-                            {entry.savedFavorite && (
-                              <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
-                                <Heart className="w-3 h-3 fill-current" />
-                                <span>{isEn ? 'My Resources' : 'ทรัพยากรของฉัน'}</span>
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 shrink-0 sm:self-center">
-                        {isAlreadyReserved ? (
-                          <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs sm:text-sm font-semibold whitespace-nowrap">
-                            <CheckCircle2 className="w-4 h-4" />
-                            <span>{isEn ? 'Reserved' : 'จองแล้ว'}</span>
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={Boolean(reservingBookKey)}
-                            onClick={() => handleReserveFromMyList(entry, matchedBook)}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs sm:text-sm font-semibold transition-opacity hover:opacity-95 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                            style={{ backgroundColor: resolvedAccent }}
-                          >
-                            <BookMarked className="w-4 h-4" />
-                            <span>
-                              {isReserving
-                                ? isEn
-                                  ? 'Reserving...'
-                                  : 'กำลังจอง...'
-                                : isEn
-                                  ? 'Reserve Book'
-                                  : 'จองหนังสือ'}
-                            </span>
-                          </button>
-                        )}
-
-                        {matchedBook && onOpenBookDetail && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenBookDetail(matchedBook)}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
-                          >
-                            <BookOpen className="w-4 h-4" />
-                            <span>{isEn ? 'Details' : 'ดูรายละเอียด'}</span>
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const updated = removeOpacMyListItem(entry.key);
-                            setMyListEntries(updated);
-                          }}
-                          title={isEn ? 'Remove from My List' : 'ลบออกจากลิสต์'}
-                          className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                          <span className="sr-only sm:not-sr-only">
-                            {isEn ? 'Remove' : 'ลบ'}
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                }
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Main Tabbed Workspace Surface */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
-        {/* Interactive Segmented Tab Header */}
-        <div className="border-b border-slate-200 dark:border-slate-800 px-3 sm:px-5 pt-3 flex items-center gap-1 overflow-x-auto">
-          {tabItems.map((tab) => {
-            const active = activeTab === tab.id;
+      {/* Main Unified Workspace Surface */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-2xs">
+        {/* Top Horizontal Primary Tab Bar (Image 4 Style: Clean Icon + Label + Bottom Accent Underline) */}
+        <div
+          className={`border-b border-slate-200 dark:border-slate-800 grid ${
+            chatEnabled ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'
+          } bg-white dark:bg-slate-900`}
+        >
+          {(
+            [
+              {
+                id: 'profile' as MemberPrimarySection,
+                label: isEn ? 'My Profile' : 'โปรไฟล์ของฉัน',
+                icon: <User className="w-[18px] h-[18px] shrink-0" />,
+                badge: 0,
+                badgeTone: 'neutral' as const,
+              },
+              {
+                id: 'bookshelf' as MemberPrimarySection,
+                label: isEn ? 'Bookshelf' : 'ชั้นหนังสือ',
+                icon: <Library className="w-[18px] h-[18px] shrink-0" />,
+                badge: 0,
+                badgeTone: 'neutral' as const,
+              },
+              {
+                id: 'my_list' as MemberPrimarySection,
+                label: isEn ? 'My List' : 'ลิสต์ของฉัน',
+                icon: <Bookmark className="w-[18px] h-[18px] shrink-0" />,
+                badge: resolvedMyListItems.length,
+                badgeTone: 'neutral' as const,
+              },
+              ...(chatEnabled
+                ? [
+                    {
+                      id: 'chat' as MemberPrimarySection,
+                      label: isEn ? 'Messages (Chat)' : 'กล่องข้อความ (Chat)',
+                      icon: <MessageSquare className="w-[18px] h-[18px] shrink-0" />,
+                      badge: memberChatUnreadCount,
+                      badgeTone: 'alert' as const,
+                    },
+                  ]
+                : []),
+            ]
+          ).map((item) => {
+            const active = currentPrimarySection === item.id;
             return (
               <button
-                key={tab.id}
+                key={item.id}
                 type="button"
-                onClick={() => {
-                  setActiveTab(tab.id);
-                  setShowMyListPanel(false);
-                  onChangeSubTab?.(tab.id);
-                }}
-                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                onClick={() => handleSelectPrimarySection(item.id)}
+                className={`relative flex items-center justify-center gap-2 px-3 sm:px-5 py-3.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
                   active
-                    ? 'text-slate-900 dark:text-slate-100'
-                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    ? ''
+                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50/60 dark:hover:bg-slate-800/40'
                 }`}
-                style={active ? { borderBottomColor: resolvedAccent, color: resolvedAccent } : undefined}
+                style={
+                  active
+                    ? { borderBottomColor: resolvedAccent, color: resolvedAccent }
+                    : undefined
+                }
               >
-                {tab.icon}
-                <span>{tab.label}</span>
-                <span className="tabular-nums opacity-75">({tab.count})</span>
+                {item.icon}
+                <span>{item.label}</span>
+                {item.badge > 0 && (
+                  <span
+                    className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold flex items-center justify-center tabular-nums ${
+                      item.badgeTone === 'alert'
+                        ? 'bg-rose-600 text-white'
+                        : active
+                          ? 'bg-slate-100 dark:bg-slate-800'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                    style={
+                      item.badgeTone !== 'alert' && active
+                        ? { backgroundColor: `${resolvedAccent}1A`, color: resolvedAccent }
+                        : undefined
+                    }
+                  >
+                    {item.badge > 99 ? '99+' : item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
 
-        {/* Loading / Error Handling */}
-        {loading && !libraryData ? (
-          <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 flex flex-col items-center gap-3">
-            <RefreshCw className="w-5 h-5 animate-spin text-slate-400" />
-            <span>{isEn ? 'Loading your library records...' : 'กำลังโหลดข้อมูลห้องสมุดของฉัน...'}</span>
-          </div>
-        ) : loadError ? (
-          <div className="p-8 text-center space-y-3">
-            <p className="text-sm text-rose-600 dark:text-rose-400">{loadError}</p>
-            <button
-              type="button"
-              onClick={fetchMemberLibrary}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer"
-              style={{ backgroundColor: resolvedAccent }}
-            >
-              <RefreshCw className="w-4 h-4" />
-              <span>{isEn ? 'Retry' : 'ลองใหม่อีกครั้ง'}</span>
-            </button>
-          </div>
-        ) : (
-          <div>
-            {/* TAB 1: ACTIVE LOANS & ONLINE RENEWAL */}
-            {activeTab === 'active_loans' && (
-              <div>
-                {/* Active E-Book Loans Section (Shown only when member has active E-book loans) */}
-                {(() => {
-                  const activeEbooks = (ebookLoans || []).filter((l) => l.status === 'active');
-                  if (activeEbooks.length === 0) return null;
-                  return (
-                    <div className="p-4 sm:p-5 bg-teal-50/45 dark:bg-teal-950/25 border-b border-teal-200/80 dark:border-teal-800/70 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-sm font-extrabold text-teal-900 dark:text-teal-200">
-                          <BookOpen className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-                          <span>
-                            {isEn
-                              ? `Borrowed E-Books (${activeEbooks.length})`
-                              : `E-book ที่กำลังยืมอ่าน (${activeEbooks.length} รายการ)`}
-                          </span>
-                        </div>
-                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 dark:text-teal-300">
-                          <Lock className="w-3 h-3" />
-                          {isEn ? 'Protected In-App Reader' : 'อ่านผ่านตัวอ่านปลอดภัยในระบบ'}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        {activeEbooks.map((ebLoan) => {
-                          const matchedBook = bookMapById.get(ebLoan.book_id);
-                          const title = matchedBook?.title || `E-book (${ebLoan.book_id})`;
-                          const author = matchedBook?.author || '';
-                          return (
-                            <div
-                              key={ebLoan.id}
-                              className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-teal-200/80 dark:border-teal-800/70 flex items-center justify-between gap-3 shadow-2xs"
-                            >
-                              <div className="min-w-0 space-y-1">
-                                <div className="font-bold text-xs sm:text-sm text-slate-900 dark:text-slate-100 line-clamp-1">
-                                  {title}
-                                </div>
-                                {author && (
-                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                                    {author}
-                                  </div>
-                                )}
-                                <div className="text-[11px] text-teal-700 dark:text-teal-300 font-semibold">
-                                  {isEn ? 'Due:' : 'กำหนดคืน:'} {formatDisplayDate(ebLoan.due_date, isEn)}
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                {onOpenEbookReader && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onOpenEbookReader({
-                                        bookId: ebLoan.book_id,
-                                        title,
-                                        author,
-                                        dueDate: ebLoan.due_date,
-                                      })
-                                    }
-                                    className="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer transition"
-                                  >
-                                    {isEn ? 'Read' : 'เปิดอ่าน'}
-                                  </button>
-                                )}
-                                {onReturnEbook && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onReturnEbook(ebLoan.book_id)}
-                                    className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-xs font-bold cursor-pointer transition"
-                                  >
-                                    {isEn ? 'Return' : 'คืน'}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })()}
+        {/* SECTION A: โปรไฟล์ของฉัน (Embedded Member Profile Panel) */}
+        {currentPrimarySection === 'profile' && (
+          <OpacMemberProfilePanel
+            embedded
+            session={memberSession}
+            initialTab={memberProfileTab}
+            libraryNameTh={libraryNameTh}
+            resolvedAccent={resolvedAccent}
+            uiLang={uiLang}
+            onProfileUpdated={onMemberProfileUpdated || (() => {})}
+            onClose={() => handleSelectPrimarySection('bookshelf')}
+            onUnauthorized={onLogout}
+            onTabChange={onMemberProfileTabChange}
+          />
+        )}
 
-                {(libraryData?.activeLoans || []).length === 0 && (ebookLoans || []).filter((l) => l.status === 'active').length === 0 ? (
-                  <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2">
-                    <BookOpen className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700" />
-                    <p className="font-medium text-slate-700 dark:text-slate-300">
-                      {isEn ? 'You have no active loans right now.' : 'ขณะนี้ท่านไม่มีรายการหนังสือที่กำลังยืมอยู่'}
-                    </p>
-                    <p className="text-xs">
-                      {isEn
-                        ? 'Search the OPAC catalog to discover books available in the library.'
-                        : 'ท่านสามารถสืบค้นทรัพยากรสารสนเทศที่สนใจได้จากหน้าสืบค้น OPAC'}
-                    </p>
-                  </div>
-                ) : (libraryData?.activeLoans || []).length === 0 ? null : (
+        {/* SECTION B: ลิสต์ของฉัน (My List) */}
+        {currentPrimarySection === 'my_list' && (
+          <div>
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <Bookmark className="w-4 h-4" style={{ color: resolvedAccent }} />
+                  <span>
+                    {isEn ? 'My List' : 'ลิสต์ของฉัน'} ({resolvedMyListItems.length})
+                  </span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {isEn
+                    ? 'Books saved from Save and My Resources buttons'
+                    : 'รายการหนังสือที่ท่านบันทึกไว้จากปุ่ม บันทึก และ ทรัพยากรของฉัน'}
+                </p>
+              </div>
+            </div>
+
+            {resolvedMyListItems.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <Bookmark className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600" />
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  {isEn ? 'Your list is empty' : 'ยังไม่มีหนังสือในลิสต์ของฉัน'}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {isEn
+                    ? 'Click Save or My List on any book page to bookmark it here.'
+                    : 'กดปุ่ม "บันทึก" หรือ "ทรัพยากรของฉัน" ที่หน้ารายละเอียดหนังสือเพื่อเก็บไว้จองหรืออ่านภายหลัง'}
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {resolvedMyListItems.map(
+                  ({
+                    entry,
+                    matchedBook,
+                    title,
+                    author,
+                    cover,
+                    callNumber,
+                    storageLocation,
+                    isAlreadyReserved,
+                  }) => {
+                    const hasValidCover =
+                      Boolean(cover) && cover !== '-' && cover !== 'null' && cover !== 'undefined';
+                    const isReserving = reservingBookKey === entry.key;
+
+                    return (
+                      <div
+                        key={entry.key}
+                        className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <div className="flex items-start gap-4 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (matchedBook && onOpenBookDetail) onOpenBookDetail(matchedBook);
+                            }}
+                            className="w-16 h-24 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
+                          >
+                            {hasValidCover ? (
+                              <img
+                                src={cover}
+                                alt={title}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <div className="w-full h-full bg-gradient-to-br from-slate-700 to-slate-900 text-white p-1.5 flex flex-col justify-center text-center">
+                                <span className="text-[10px] font-bold leading-tight line-clamp-3">
+                                  {title}
+                                </span>
+                              </div>
+                            )}
+                          </button>
+
+                          <div className="min-w-0 space-y-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (matchedBook && onOpenBookDetail) onOpenBookDetail(matchedBook);
+                              }}
+                              className="text-left text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 hover:underline line-clamp-2 cursor-pointer"
+                            >
+                              {title}
+                            </button>
+                            <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
+                              {isEn ? 'Author:' : 'ผู้แต่ง:'} {author}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                              {callNumber && (
+                                <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
+                                  {callNumber}
+                                </span>
+                              )}
+                              {callNumber && storageLocation && <span aria-hidden="true">·</span>}
+                              {storageLocation && <span>{storageLocation}</span>}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-semibold">
+                              {entry.savedBookmark && (
+                                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
+                                  <Bookmark className="w-3 h-3 fill-current" />
+                                  <span>{isEn ? 'Saved' : 'บันทึก'}</span>
+                                </span>
+                              )}
+                              {entry.savedFavorite && (
+                                <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                                  <Heart className="w-3 h-3 fill-current" />
+                                  <span>{isEn ? 'My Resources' : 'ทรัพยากรของฉัน'}</span>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0 sm:self-center">
+                          {isAlreadyReserved ? (
+                            <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs sm:text-sm font-semibold whitespace-nowrap">
+                              <CheckCircle2 className="w-4 h-4" />
+                              <span>{isEn ? 'Reserved' : 'จองแล้ว'}</span>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={Boolean(reservingBookKey)}
+                              onClick={() => handleReserveFromMyList(entry, matchedBook)}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs sm:text-sm font-semibold transition-opacity hover:opacity-95 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                              style={{ backgroundColor: resolvedAccent }}
+                            >
+                              <BookMarked className="w-4 h-4" />
+                              <span>
+                                {isReserving
+                                  ? isEn
+                                    ? 'Reserving...'
+                                    : 'กำลังจอง...'
+                                  : isEn
+                                    ? 'Reserve Book'
+                                    : 'จองหนังสือ'}
+                              </span>
+                            </button>
+                          )}
+
+                          {matchedBook && onOpenBookDetail && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenBookDetail(matchedBook)}
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs sm:text-sm font-medium transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <BookOpen className="w-4 h-4" />
+                              <span>{isEn ? 'Details' : 'ดูรายละเอียด'}</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const updated = removeOpacMyListItem(entry.key);
+                              setMyListEntries(updated);
+                            }}
+                            title={isEn ? 'Remove from My List' : 'ลบออกจากลิสต์'}
+                            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                            <span className="sr-only sm:not-sr-only">
+                              {isEn ? 'Remove' : 'ลบ'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* SECTION C: กล่องข้อความ (Chat) */}
+        {currentPrimarySection === 'chat' && (
+          <PrivateChatWorkspace
+            embedded
+            mode="member"
+            authToken={memberSession.token}
+            currentUserName={memberSession.member.fullName || member.fullName}
+            currentUserSubtitle={`${member.barcode_nmbr || `#${member.mbrid}`} · ${member.classifyDescription}`}
+            currentUserAvatar={memberSession.member.image_url || member.image_url}
+            libraryName={libraryNameTh}
+            uiLang={uiLang}
+            onUnreadCountChange={onMemberChatUnreadCountChange}
+          />
+        )}
+
+        {/* SECTION D: ชั้นหนังสือ (Bookshelf — Left Vertical Navigation Matching Image 3 + Content Area) */}
+        {currentPrimarySection === 'bookshelf' && (
+          <div className="flex flex-col lg:flex-row min-h-[480px]">
+            {/* Left Vertical Sidebar Navigation (Image 3 Style) */}
+            <aside className="w-full lg:w-[272px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 sm:p-4">
+              {/* Primary Services Group */}
+              <nav className="space-y-1" aria-label={isEn ? 'Bookshelf navigation' : 'เมนูชั้นหนังสือ'}>
+                {tabItems.slice(0, 2).map((tab) => {
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(tab.id);
+                        onChangeSubTab?.(tab.id);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-left text-xs sm:text-[13px] transition-colors cursor-pointer ${
+                        active
+                          ? 'font-bold bg-indigo-50/90 dark:bg-indigo-950/50'
+                          : 'font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                      style={
+                        active
+                          ? {
+                              backgroundColor: `${resolvedAccent}14`,
+                              color: resolvedAccent,
+                            }
+                          : undefined
+                      }
+                    >
+                      <span className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={`shrink-0 ${
+                            active ? '' : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                          style={active ? { color: resolvedAccent } : undefined}
+                        >
+                          {tab.icon}
+                        </span>
+                        <span className="truncate">{tab.label}</span>
+                      </span>
+                      {tab.count > 0 && (
+                        <span
+                          className={`shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
+                            active
+                              ? 'bg-orange-100/95 text-orange-700 dark:bg-orange-950/70 dark:text-orange-300'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          {tab.count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+
+              {/* Divider + History Section Header (matching "OTHER" in Image 3) */}
+              <div className="my-3.5 border-t border-slate-100 dark:border-slate-800" />
+              <div className="px-3.5 mb-2 flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  {isEn ? 'History' : 'ประวัติการใช้งาน'}
+                </span>
+              </div>
+
+              <nav className="space-y-1" aria-label={isEn ? 'Library history navigation' : 'เมนูประวัติการใช้งาน'}>
+                {tabItems.slice(2).map((tab) => {
+                  const active = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(tab.id);
+                        onChangeSubTab?.(tab.id);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-left text-xs sm:text-[13px] transition-colors cursor-pointer ${
+                        active
+                          ? 'font-bold bg-indigo-50/90 dark:bg-indigo-950/50'
+                          : 'font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                      style={
+                        active
+                          ? {
+                              backgroundColor: `${resolvedAccent}14`,
+                              color: resolvedAccent,
+                            }
+                          : undefined
+                      }
+                    >
+                      <span className="flex items-center gap-3 min-w-0">
+                        <span
+                          className={`shrink-0 ${
+                            active ? '' : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                          style={active ? { color: resolvedAccent } : undefined}
+                        >
+                          {tab.icon}
+                        </span>
+                        <span className="truncate">{tab.label}</span>
+                      </span>
+                      {tab.count > 0 && (
+                        <span
+                          className={`shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
+                            active
+                              ? 'bg-orange-100/95 text-orange-700 dark:bg-orange-950/70 dark:text-orange-300'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          {tab.count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </aside>
+
+            {/* Right Main Bookshelf Content */}
+            <div className="flex-1 min-w-0">
+              {/* Loading / Error Handling */}
+              {loading && !libraryData ? (
+                <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 flex flex-col items-center gap-3">
+                  <RefreshCw className="w-5 h-5 animate-spin text-slate-400" />
+                  <span>{isEn ? 'Loading your library records...' : 'กำลังโหลดข้อมูลห้องสมุดของฉัน...'}</span>
+                </div>
+              ) : loadError ? (
+                <div className="p-8 text-center space-y-3">
+                  <p className="text-sm text-rose-600 dark:text-rose-400">{loadError}</p>
+                  <button
+                    type="button"
+                    onClick={fetchMemberLibrary}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-sm font-semibold cursor-pointer"
+                    style={{ backgroundColor: resolvedAccent }}
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>{isEn ? 'Retry' : 'ลองใหม่อีกครั้ง'}</span>
+                  </button>
+                </div>
+              ) : (
+                <div>
+                  {/* TAB 1: ACTIVE LOANS & ONLINE RENEWAL */}
+                  {activeTab === 'active_loans' && (
+                    <div>
+                      {(libraryData?.activeLoans || []).length === 0 && (ebookLoans || []).filter((l) => l.status === 'active').length === 0 ? (
+                        <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2">
+                          <BookOpen className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700" />
+                          <p className="font-medium text-slate-700 dark:text-slate-300">
+                            {isEn ? 'You have no active loans right now.' : 'ขณะนี้ท่านไม่มีรายการหนังสือที่กำลังยืมอยู่'}
+                          </p>
+                          <p className="text-xs">
+                            {isEn
+                              ? 'Search the OPAC catalog to discover books available in the library.'
+                              : 'ท่านสามารถสืบค้นทรัพยากรสารสนเทศที่สนใจได้จากหน้าสืบค้น OPAC'}
+                          </p>
+                        </div>
+                      ) : (libraryData?.activeLoans || []).length === 0 ? null : (
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
                     {(libraryData?.activeLoans || []).map((loan) => {
                       const isOverdue = loan.overdue_days > 0;
@@ -1880,25 +2005,211 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                   </div>
                 )}
 
-                {/* Member's Own Reservations Section (with cover, metadata, queue & self-cancel) */}
-                {(libraryData?.reservations || []).length > 0 && (
-                  <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900/40">
-                    <div className="px-4 sm:px-5 pt-4 pb-2 flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                        <BookMarked className="w-4 h-4" style={{ color: resolvedAccent }} />
-                        <span>
-                          {isEn ? 'My Active Holds / Reservations' : 'รายการจองหนังสือของฉัน'}
+                {/* Active E-Book Loans Section (Pulled down here & styled identically to Reservations) */}
+                {(() => {
+                  const activeEbooks = (ebookLoans || []).filter((l) => l.status === 'active');
+                  if (activeEbooks.length === 0) return null;
+                  const hasPhysicalAbove = (libraryData?.activeLoans || []).length > 0;
+                  return (
+                    <div
+                      className={`${
+                        hasPhysicalAbove ? 'border-t border-slate-200 dark:border-slate-800' : ''
+                      } bg-slate-50/40 dark:bg-slate-900/40`}
+                    >
+                      <div className="px-4 sm:px-5 pt-4 pb-2 flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                          <BookOpen className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                          <span>
+                            {isEn ? 'Active E-book Loans' : 'รายการยืมอีบุ๊กส์ (E-book)'}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+                            ({activeEbooks.length})
+                          </span>
+                        </h3>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 dark:text-teal-300">
+                          <Lock className="w-3 h-3" />
+                          <span>{isEn ? 'Protected In-App Reader' : 'อ่านผ่านตัวอ่านปลอดภัยในระบบ'}</span>
                         </span>
-                        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
-                          ({(libraryData?.reservations || []).length})
-                        </span>
-                      </h3>
+                      </div>
+                      <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                        {activeEbooks.map((ebLoan) => {
+                          const matchedBook = bookMapById.get(ebLoan.book_id);
+                          const title = matchedBook?.title || `E-book (${ebLoan.book_id})`;
+                          const author = matchedBook?.author || '-';
+                          const barcode = matchedBook?.barcode || matchedBook?.accession_no || '-';
+                          const callNumber = matchedBook?.call_number || '-';
+                          const cover = String(matchedBook?.cover_image || '').trim();
+                          const hasCover = Boolean(cover && cover !== '-' && cover !== 'null' && cover !== 'undefined');
+                          const clickableBook = Boolean(matchedBook);
+
+                          const dueMs = Date.parse(
+                            /^\d{4}-\d{2}-\d{2}$/.test(String(ebLoan.due_date || '').trim())
+                              ? `${ebLoan.due_date}T23:59:59`
+                              : String(ebLoan.due_date || '')
+                          );
+                          const daysLeft = Number.isFinite(dueMs)
+                            ? Math.ceil((dueMs - Date.now()) / 86_400_000)
+                            : null;
+
+                          return (
+                            <div
+                              key={ebLoan.id}
+                              className="p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                            >
+                              <div className="flex items-start gap-4 min-w-0">
+                                {hasCover ? (
+                                  <img
+                                    src={cover}
+                                    alt={title}
+                                    referrerPolicy="no-referrer"
+                                    className="w-16 h-22 sm:w-[70px] sm:h-24 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0 shadow-xs"
+                                  />
+                                ) : (
+                                  <div className="w-16 h-22 sm:w-[70px] sm:h-24 rounded-lg border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/50 flex items-center justify-center text-teal-600 dark:text-teal-400 shrink-0">
+                                    <BookOpen className="w-6 h-6" />
+                                  </div>
+                                )}
+
+                                <div className="min-w-0 space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {clickableBook ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenBook(ebLoan.book_id)}
+                                        className="text-left font-bold text-sm sm:text-base text-slate-900 dark:text-slate-100 hover:underline line-clamp-2 cursor-pointer"
+                                      >
+                                        {title}
+                                      </button>
+                                    ) : (
+                                      <h4 className="font-bold text-sm sm:text-base text-slate-900 dark:text-slate-100 line-clamp-2">
+                                        {title}
+                                      </h4>
+                                    )}
+                                  </div>
+
+                                  <div className="text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-1">
+                                    <span>
+                                      <span className="text-slate-400 dark:text-slate-500">
+                                        {isEn ? 'Author' : 'ผู้แต่ง'}:{' '}
+                                      </span>
+                                      <span className="font-medium">{author}</span>
+                                    </span>
+                                    <span>
+                                      <span className="text-slate-400 dark:text-slate-500">
+                                        {isEn ? 'Barcode' : 'บาร์โค้ด'}:{' '}
+                                      </span>
+                                      <span className="font-mono font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                                        {barcode}
+                                      </span>
+                                    </span>
+                                    <span>
+                                      <span className="text-slate-400 dark:text-slate-500">
+                                        {isEn ? 'Call No.' : 'เลขเรียกหนังสือ'}:{' '}
+                                      </span>
+                                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                                        {callNumber}
+                                      </span>
+                                    </span>
+                                  </div>
+
+                                  <div className="pt-0.5 text-xs flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+                                    <span className="text-slate-600 dark:text-slate-300">
+                                      {isEn ? 'Due Date' : 'กำหนดคืน E-book'}:{' '}
+                                      <strong className="font-semibold text-slate-800 dark:text-slate-100">
+                                        {ebLoan.due_date ? formatDisplayDate(ebLoan.due_date, isEn) : '-'}
+                                      </strong>
+                                    </span>
+                                    {typeof daysLeft === 'number' && (
+                                      <>
+                                        <span className="text-slate-400" aria-hidden="true">
+                                          ·
+                                        </span>
+                                        <span
+                                          className={`font-semibold ${
+                                            daysLeft < 0
+                                              ? 'text-rose-600 dark:text-rose-400'
+                                              : daysLeft <= 2
+                                                ? 'text-amber-600 dark:text-amber-400'
+                                                : 'text-emerald-600 dark:text-emerald-400'
+                                          }`}
+                                        >
+                                          {daysLeft > 0
+                                            ? isEn
+                                              ? `${daysLeft} day${daysLeft === 1 ? '' : 's'} left`
+                                              : `เหลือเวลาอีก ${daysLeft} วัน`
+                                            : daysLeft === 0
+                                              ? isEn
+                                                ? 'Due today'
+                                                : 'ครบกำหนดคืนวันนี้'
+                                              : isEn
+                                                ? `Expired ${Math.abs(daysLeft)} day${Math.abs(daysLeft) === 1 ? '' : 's'} ago`
+                                                : `เกินกำหนดคืน ${Math.abs(daysLeft)} วัน`}
+                                        </span>
+                                      </>
+                                    )}
+                                    <span className="text-slate-400" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="text-slate-600 dark:text-slate-300">
+                                      {isEn ? 'Borrowed' : 'วันที่ยืม'}:{' '}
+                                      <strong className="font-semibold text-slate-800 dark:text-slate-100">
+                                        {formatDisplayDate(ebLoan.borrowed_at, isEn)}
+                                      </strong>
+                                    </span>
+                                  </div>
+
+                                  <div className="text-xs flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+                                    <span className="font-semibold text-teal-700 dark:text-teal-400">
+                                      {isEn ? 'Format: Digital E-book' : 'รูปแบบ: อีบุ๊กส์ (E-book)'}
+                                    </span>
+                                    <span className="text-slate-400" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                                      {isEn
+                                        ? `Opened ${ebLoan.read_count || 0} time(s)`
+                                        : `เปิดอ่านแล้ว ${ebLoan.read_count || 0} ครั้ง`}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                {onOpenEbookReader && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenEbookReader({
+                                        bookId: ebLoan.book_id,
+                                        title,
+                                        author: author === '-' ? '' : author,
+                                        dueDate: ebLoan.due_date,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                                  >
+                                    <BookOpen className="w-4 h-4" />
+                                    <span>{isEn ? 'Read E-book' : 'เปิดอ่าน'}</span>
+                                  </button>
+                                )}
+                                {onReturnEbook && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onReturnEbook(ebLoan.book_id)}
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/40 hover:bg-amber-600 hover:border-amber-600 text-amber-800 dark:text-amber-300 hover:text-white text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                                  >
+                                    <RotateCw className="w-4 h-4" />
+                                    <span>{isEn ? 'Return' : 'คืน E-book'}</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-                      {(libraryData?.reservations || []).map((r) => renderReservationRow(r))}
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             )}
 
@@ -2315,6 +2626,9 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                 )}
               </div>
             )}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

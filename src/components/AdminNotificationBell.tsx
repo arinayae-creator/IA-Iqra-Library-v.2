@@ -8,9 +8,12 @@ import {
   Clock,
   ExternalLink,
   MapPin,
+  MessageSquare,
   Phone,
   RefreshCw,
+  Trash2,
   User,
+  X,
 } from 'lucide-react';
 
 export interface AdminOverdue14Alert {
@@ -55,6 +58,18 @@ export interface AdminSelfReserveAlert {
   read: boolean;
 }
 
+export interface AdminChatAlert {
+  id: string;
+  category?: 'chat_message';
+  mbrid: number;
+  memberName: string;
+  memberBarcode: string;
+  memberAvatar?: string;
+  lastMessageText: string;
+  lastMessageAt: string;
+  unreadCount: number;
+}
+
 interface AdminNotificationCounts {
   total: number;
   unread: number;
@@ -63,6 +78,7 @@ interface AdminNotificationCounts {
   selfReserve: number;
   unreadSelfReserve: number;
   onShelfPending: number;
+  unreadChat?: number;
 }
 
 interface AdminNotificationBellProps {
@@ -70,6 +86,7 @@ interface AdminNotificationBellProps {
   uiLang: 'th' | 'en';
   onOpenMemberCirculation?: (mbrid: number, barcode?: string) => void;
   onOpenReservationsTab?: () => void;
+  onOpenAdminChat?: (mbrid?: number) => void;
 }
 
 function formatThaiShortDate(raw?: string | null, isEn = false): string {
@@ -94,14 +111,17 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
   uiLang,
   onOpenMemberCirculation,
   onOpenReservationsTab,
+  onOpenAdminChat,
 }) => {
   const isEn = uiLang === 'en';
   const [open, setOpen] = useState(false);
-  const [activeFilter, setActiveFilter] = useState<'all' | 'self_reserve' | 'overdue_14plus'>('all');
+  const [activeFilter, setActiveFilter] = useState<'all' | 'chat' | 'self_reserve' | 'overdue_14plus'>('all');
   const [loading, setLoading] = useState(false);
   const [markingId, setMarkingId] = useState<string | null>(null);
+  const [clearing, setClearing] = useState(false);
   const [overdueItems, setOverdueItems] = useState<AdminOverdue14Alert[]>([]);
   const [selfReserveItems, setSelfReserveItems] = useState<AdminSelfReserveAlert[]>([]);
+  const [chatItems, setChatItems] = useState<AdminChatAlert[]>([]);
   const [counts, setCounts] = useState<AdminNotificationCounts>({
     total: 0,
     unread: 0,
@@ -110,6 +130,7 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
     selfReserve: 0,
     unreadSelfReserve: 0,
     onShelfPending: 0,
+    unreadChat: 0,
   });
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -128,6 +149,7 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
       if (json?.success) {
         setOverdueItems(Array.isArray(json.overdueItems) ? json.overdueItems : []);
         setSelfReserveItems(Array.isArray(json.selfReserveItems) ? json.selfReserveItems : []);
+        setChatItems(Array.isArray(json.chatItems) ? json.chatItems : []);
         if (json.counts) setCounts(json.counts);
       }
     } catch {
@@ -137,14 +159,18 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
     }
   }, [adminToken]);
 
-  // Fetch once on mount + on explicit refresh event (zero aggressive polling to conserve Supabase Egress)
+  // Fetch once on mount + on explicit refresh or live chat event (zero aggressive polling to conserve Supabase Egress)
   useEffect(() => {
     fetchAdminNotifications();
     const onRefresh = () => {
       void fetchAdminNotifications();
     };
     window.addEventListener('iab_admin_notifications_refresh', onRefresh);
-    return () => window.removeEventListener('iab_admin_notifications_refresh', onRefresh);
+    window.addEventListener('iab_chat_updated', onRefresh);
+    return () => {
+      window.removeEventListener('iab_admin_notifications_refresh', onRefresh);
+      window.removeEventListener('iab_chat_updated', onRefresh);
+    };
   }, [fetchAdminNotifications]);
 
   useEffect(() => {
@@ -174,9 +200,31 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
     });
   };
 
+  const recomputeCounts = (
+    nextOverdue: AdminOverdue14Alert[],
+    nextReserves: AdminSelfReserveAlert[],
+    nextChats: AdminChatAlert[] = chatItems
+  ): AdminNotificationCounts => {
+    const unreadOverdue14 = nextOverdue.filter((x) => !x.read).length;
+    const unreadSelfReserve = nextReserves.filter((x) => !x.read).length;
+    const onShelfPending = nextReserves.filter((x) => x.is_on_shelf && !x.acknowledged).length;
+    const unreadChat = nextChats.reduce((sum, x) => sum + Number(x.unreadCount || 0), 0);
+    return {
+      total: nextOverdue.length + nextReserves.length + nextChats.length,
+      unread: unreadOverdue14 + unreadSelfReserve + unreadChat,
+      overdue14: nextOverdue.length,
+      unreadOverdue14,
+      selfReserve: nextReserves.length,
+      unreadSelfReserve,
+      onShelfPending,
+      unreadChat,
+    };
+  };
+
   const handleMarkItemRead = async (id: string, holdid?: number) => {
-    if (!adminToken || markingId) return;
+    if (!adminToken || markingId || clearing) return;
     setMarkingId(id);
+    const shouldDismiss = Boolean(holdid && holdid > 0);
     try {
       const res = await fetch('/api/auth/admin/admin-notifications-read', {
         method: 'POST',
@@ -184,21 +232,52 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify({ id, ...(holdid && holdid > 0 ? { holdid } : {}) }),
+        body: JSON.stringify({
+          id,
+          ...(holdid && holdid > 0 ? { holdid, dismiss: true } : {}),
+        }),
       });
       if (res.ok) {
-        setOverdueItems((prev) => prev.map((x) => (x.id === id ? { ...x, read: true } : x)));
-        setSelfReserveItems((prev) =>
-          prev.map((x) =>
-            x.id === id || (holdid && x.holdid === holdid)
-              ? { ...x, read: true, acknowledged: holdid ? true : x.acknowledged }
-              : x
-          )
+        if (shouldDismiss) {
+          const nextReserves = selfReserveItems.filter(
+            (x) => x.id !== id && (!holdid || x.holdid !== holdid)
+          );
+          setSelfReserveItems(nextReserves);
+          setCounts(recomputeCounts(overdueItems, nextReserves));
+        } else {
+          const nextOverdue = overdueItems.map((x) => (x.id === id ? { ...x, read: true } : x));
+          setOverdueItems(nextOverdue);
+          setCounts(recomputeCounts(nextOverdue, selfReserveItems));
+        }
+      }
+    } finally {
+      setMarkingId(null);
+    }
+  };
+
+  const handleDismissItem = async (id: string, holdid?: number) => {
+    if (!adminToken || markingId || clearing) return;
+    setMarkingId(id);
+    try {
+      const res = await fetch('/api/auth/admin/admin-notifications-clear', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          id,
+          ...(holdid && holdid > 0 ? { holdid } : {}),
+        }),
+      });
+      if (res.ok) {
+        const nextOverdue = overdueItems.filter((x) => x.id !== id);
+        const nextReserves = selfReserveItems.filter(
+          (x) => x.id !== id && (!holdid || x.holdid !== holdid)
         );
-        setCounts((prev) => {
-          const nextUnread = Math.max(0, prev.unread - 1);
-          return { ...prev, unread: nextUnread };
-        });
+        setOverdueItems(nextOverdue);
+        setSelfReserveItems(nextReserves);
+        setCounts(recomputeCounts(nextOverdue, nextReserves));
       }
     } finally {
       setMarkingId(null);
@@ -206,7 +285,7 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
   };
 
   const handleMarkAllRead = async () => {
-    if (!adminToken) return;
+    if (!adminToken || clearing) return;
     const allIds = [
       ...overdueItems.filter((x) => !x.read).map((x) => x.id),
       ...selfReserveItems.filter((x) => !x.read).map((x) => x.id),
@@ -223,34 +302,83 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
         body: JSON.stringify({ ids: allIds }),
       });
       if (res.ok) {
-        setOverdueItems((prev) => prev.map((x) => ({ ...x, read: true })));
-        setSelfReserveItems((prev) => prev.map((x) => ({ ...x, read: true })));
-        setCounts((prev) => ({
-          ...prev,
-          unread: 0,
-          unreadOverdue14: 0,
-          unreadSelfReserve: 0,
-        }));
+        const nextOverdue = overdueItems.map((x) => ({ ...x, read: true }));
+        const nextReserves = selfReserveItems.map((x) => ({ ...x, read: true }));
+        setOverdueItems(nextOverdue);
+        setSelfReserveItems(nextReserves);
+        setCounts(recomputeCounts(nextOverdue, nextReserves));
       }
     } finally {
       setMarkingId(null);
     }
   };
 
-  const visibleItems = useMemo(() => {
+  const handleClearNotifications = async () => {
+    if (!adminToken || clearing || activeFilter === 'chat') return;
+    const targetOverdue = activeFilter === 'self_reserve' ? [] : overdueItems;
+    const targetReserves = activeFilter === 'overdue_14plus' ? [] : selfReserveItems;
+    const ids = [...targetOverdue.map((x) => x.id), ...targetReserves.map((x) => x.id)];
+    const holdids = targetReserves
+      .map((x) => Number(x.holdid || 0))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (ids.length === 0 && holdids.length === 0) return;
+
+    setClearing(true);
+    try {
+      const res = await fetch('/api/auth/admin/admin-notifications-clear', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          scope: activeFilter,
+          ids,
+          holdids,
+        }),
+      });
+      if (res.ok) {
+        const nextOverdue = activeFilter === 'self_reserve' ? overdueItems : [];
+        const nextReserves = activeFilter === 'overdue_14plus' ? selfReserveItems : [];
+        setOverdueItems(nextOverdue);
+        setSelfReserveItems(nextReserves);
+        setCounts(recomputeCounts(nextOverdue, nextReserves, chatItems));
+      }
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  type CombinedAdminAlert =
+    | (AdminChatAlert & { category: 'chat_message' })
+    | AdminSelfReserveAlert
+    | AdminOverdue14Alert;
+
+  const visibleItems = useMemo<CombinedAdminAlert[]>(() => {
+    const normalizedChats: Array<AdminChatAlert & { category: 'chat_message' }> = chatItems.map(
+      (c) => ({ ...c, category: 'chat_message' as const })
+    );
+    if (activeFilter === 'chat') return normalizedChats;
     if (activeFilter === 'self_reserve') return selfReserveItems;
     if (activeFilter === 'overdue_14plus') return overdueItems;
-    const combined: Array<AdminSelfReserveAlert | AdminOverdue14Alert> = [
+    const combined: CombinedAdminAlert[] = [
+      ...normalizedChats,
       ...selfReserveItems,
       ...overdueItems,
     ];
     return combined.sort((a, b) => {
-      if (a.read !== b.read) return a.read ? 1 : -1;
+      const aUnread = a.category === 'chat_message' ? true : !a.read;
+      const bUnread = b.category === 'chat_message' ? true : !b.read;
+      if (aUnread !== bUnread) return aUnread ? -1 : 1;
+      if (a.category === 'chat_message' && b.category !== 'chat_message') return -1;
+      if (b.category === 'chat_message' && a.category !== 'chat_message') return 1;
       if (a.category === 'self_reserve' && a.is_on_shelf && !a.acknowledged) return -1;
       if (b.category === 'self_reserve' && b.is_on_shelf && !b.acknowledged) return 1;
-      return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+      const aTime = a.category === 'chat_message' ? a.lastMessageAt : a.created_at;
+      const bTime = b.category === 'chat_message' ? b.lastMessageAt : b.created_at;
+      return String(bTime || '').localeCompare(String(aTime || ''));
     });
-  }, [activeFilter, overdueItems, selfReserveItems]);
+  }, [activeFilter, chatItems, overdueItems, selfReserveItems]);
 
   const badgeCount = counts.unread;
 
@@ -297,21 +425,10 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
               </p>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              {badgeCount > 0 && (
-                <button
-                  type="button"
-                  onClick={handleMarkAllRead}
-                  disabled={markingId === '__all__'}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/40 transition cursor-pointer disabled:opacity-50"
-                >
-                  <CheckCheck className="w-3.5 h-3.5" />
-                  <span>{isEn ? 'Read all' : 'อ่านทั้งหมด'}</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => void fetchAdminNotifications()}
-                disabled={loading}
+                disabled={loading || clearing}
                 aria-label={isEn ? 'Refresh alerts' : 'รีเฟรชรายการแจ้งเตือน'}
                 className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
               >
@@ -321,12 +438,12 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
           </div>
 
           {/* Filter Tabs */}
-          <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900">
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 text-[11px] font-semibold">
+          <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+            <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 text-[11px] font-semibold">
               <button
                 type="button"
                 onClick={() => setActiveFilter('all')}
-                className={`py-1.5 px-2 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
+                className={`py-1.5 px-1.5 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
                   activeFilter === 'all'
                     ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -336,27 +453,88 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setActiveFilter('chat')}
+                className={`py-1.5 px-1.5 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
+                  activeFilter === 'chat'
+                    ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-2xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {isEn ? 'Chat' : 'แชต'} ({counts.unreadChat || 0})
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveFilter('self_reserve')}
-                className={`py-1.5 px-2 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
+                className={`py-1.5 px-1.5 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
                   activeFilter === 'self_reserve'
                     ? 'bg-white dark:bg-slate-900 text-orange-700 dark:text-orange-300 shadow-2xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                {isEn ? 'Self-Hold' : 'จองเอง'} ({counts.selfReserve})
+                {isEn ? 'Holds' : 'จองเอง'} ({counts.selfReserve})
               </button>
               <button
                 type="button"
                 onClick={() => setActiveFilter('overdue_14plus')}
-                className={`py-1.5 px-2 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
+                className={`py-1.5 px-1.5 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
                   activeFilter === 'overdue_14plus'
                     ? 'bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 shadow-2xs'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
-                {isEn ? 'Overdue 14d+' : 'เกิน 14 วัน'} ({counts.overdue14})
+                {isEn ? '14d+' : 'เกิน 14 วัน'} ({counts.overdue14})
               </button>
             </div>
+
+            {visibleItems.length > 0 && activeFilter !== 'chat' && (
+              <div className="flex items-center justify-between gap-2 px-0.5 text-[11px]">
+                <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                  {badgeCount > 0
+                    ? isEn
+                      ? `${badgeCount} unread`
+                      : `ยังไม่อ่าน ${badgeCount} รายการ`
+                    : isEn
+                      ? `${visibleItems.length} alert(s)`
+                      : `แสดง ${visibleItems.length} รายการ`}
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {(counts.unreadOverdue14 + counts.unreadSelfReserve) > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleMarkAllRead}
+                      disabled={markingId === '__all__' || clearing}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/40 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" />
+                      <span>{isEn ? 'Read all' : 'อ่านทั้งหมด'}</span>
+                    </button>
+                  )}
+                  {(overdueItems.length > 0 || selfReserveItems.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={handleClearNotifications}
+                      disabled={clearing || Boolean(markingId)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>
+                        {clearing
+                          ? isEn
+                            ? 'Clearing...'
+                            : 'กำลังล้าง...'
+                          : activeFilter === 'all'
+                            ? isEn
+                              ? 'Clear all'
+                              : 'ล้างแจ้งเตือน'
+                            : isEn
+                              ? 'Clear tab'
+                              : 'ล้างรายการในแท็บนี้'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Alerts List */}
@@ -380,6 +558,65 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
               </div>
             ) : (
               visibleItems.map((item) => {
+                if (item.category === 'chat_message') {
+                  return (
+                    <div
+                      key={item.id}
+                      className="p-3.5 space-y-2 bg-indigo-50/55 dark:bg-indigo-950/20 transition-colors"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                          <MessageSquare className="w-4 h-4 shrink-0" />
+                          <span>
+                            {isEn ? 'New Private Chat Message' : 'ข้อความแชตใหม่จากสมาชิก'}
+                          </span>
+                          {item.unreadCount > 0 && (
+                            <span className="ml-1 text-[11px] font-bold text-indigo-600 dark:text-indigo-300 tabular-nums">
+                              · {item.unreadCount} {isEn ? 'new' : 'ใหม่'}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                          {formatThaiShortDate(item.lastMessageAt, isEn)}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1 text-xs">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                          <span className="inline-flex items-center gap-1 font-bold text-slate-900 dark:text-slate-100">
+                            <User className="w-3 h-3 text-indigo-500" />
+                            {item.memberName}
+                          </span>
+                          {item.memberBarcode && (
+                            <span className="font-mono text-slate-500 tabular-nums">
+                              ({item.memberBarcode})
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-700 dark:text-slate-300 line-clamp-2 leading-relaxed">
+                          {item.lastMessageText || (isEn ? 'Sent a new message' : 'ส่งข้อความถึงเจ้าหน้าที่')}
+                        </p>
+                      </div>
+
+                      {onOpenAdminChat && (
+                        <div className="flex items-center justify-end pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpen(false);
+                              onOpenAdminChat(item.mbrid);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#4f5eff] hover:bg-[#3f4ee8] text-white text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
+                          >
+                            <MessageSquare className="w-3 h-3" />
+                            <span>{isEn ? 'Reply in Chat →' : 'เปิดแชตตอบกลับ →'}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
                 if (item.category === 'self_reserve') {
                   return (
                     <div
@@ -397,9 +634,21 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
                             {isEn ? 'Member Self-Reservation' : 'สมาชิกจองหนังสือด้วยตนเอง'}
                           </span>
                         </div>
-                        <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
-                          {formatThaiShortDate(item.reserved_at || item.created_at, isEn)}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-[11px] text-slate-400 tabular-nums">
+                            {formatThaiShortDate(item.reserved_at || item.created_at, isEn)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleDismissItem(item.id, item.holdid)}
+                            disabled={markingId === item.id || clearing}
+                            aria-label={isEn ? 'Dismiss alert' : 'ล้างแจ้งเตือนนี้'}
+                            title={isEn ? 'Dismiss alert' : 'ล้างแจ้งเตือนนี้'}
+                            className="p-0.5 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer disabled:opacity-40"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
 
                       {item.is_on_shelf && !item.acknowledged && (
@@ -513,9 +762,21 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
                             : `ยืมเกินกำหนด ${item.overdue_days} วัน`}
                         </span>
                       </div>
-                      <span className="text-[11px] text-rose-600/80 dark:text-rose-400/80 tabular-nums shrink-0">
-                        {isEn ? 'Due' : 'ครบกำหนด'} {formatThaiShortDate(item.due_date, isEn)}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[11px] text-rose-600/80 dark:text-rose-400/80 tabular-nums">
+                          {isEn ? 'Due' : 'ครบกำหนด'} {formatThaiShortDate(item.due_date, isEn)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleDismissItem(item.id)}
+                          disabled={markingId === item.id || clearing}
+                          aria-label={isEn ? 'Dismiss alert' : 'ล้างแจ้งเตือนนี้'}
+                          title={isEn ? 'Dismiss alert' : 'ล้างแจ้งเตือนนี้'}
+                          className="p-0.5 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer disabled:opacity-40"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
 
                     <div className="space-y-1 text-xs">

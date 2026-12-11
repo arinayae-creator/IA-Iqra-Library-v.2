@@ -57,6 +57,7 @@ interface OpacMemberProfilePanelProps {
   onClose: () => void;
   onUnauthorized?: () => void;
   onTabChange?: (tab: StaffProfileTab) => void;
+  embedded?: boolean;
 }
 
 const PRE_NAME_OPTIONS = ['ไม่ระบุ', 'เด็กชาย', 'เด็กหญิง', 'นาย', 'นาง', 'นางสาว', 'อ.', 'ดร.'];
@@ -143,6 +144,7 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
   onClose,
   onUnauthorized,
   onTabChange,
+  embedded = false,
 }) => {
   const isEn = uiLang === 'en';
   const [activeSubTab, setActiveSubTab] = useState<StaffProfileTab>(initialTab);
@@ -385,12 +387,12 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
   ];
 
   return (
-    <div className="max-w-5xl mx-auto">
+    <div className={embedded ? 'w-full' : 'max-w-5xl mx-auto'}>
       {/* Inline Toast */}
       {toast && (
         <div
           role="status"
-          className={`mb-4 px-4 py-3 rounded-xl border text-sm font-medium flex items-center justify-between gap-3 shadow-sm ${
+          className={`${embedded ? 'mx-4 sm:mx-6 mt-4' : 'mb-4'} px-4 py-3 rounded-xl border text-sm font-medium flex items-center justify-between gap-3 shadow-sm ${
             toast.type === 'success'
               ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
               : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
@@ -415,17 +417,25 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
       )}
 
       {/* Main Card matching reference screenshot */}
-      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+      <div
+        className={
+          embedded
+            ? 'bg-white dark:bg-slate-900 overflow-hidden'
+            : 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden'
+        }
+      >
         {/* Top Tab Navigation Bar */}
-        <div className="print:hidden border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center gap-1 sm:gap-2 overflow-x-auto bg-white dark:bg-slate-900">
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex items-center gap-1.5 pr-4 py-3.5 mr-2 border-r border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition whitespace-nowrap cursor-pointer shrink-0"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span>{isEn ? 'Back' : 'กลับ'}</span>
-          </button>
+        <div className="print:hidden border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center gap-1 sm:gap-2 overflow-x-auto bg-slate-50/50 dark:bg-slate-900/60">
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1.5 pr-4 py-3.5 mr-2 border-r border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition whitespace-nowrap cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>{isEn ? 'Back' : 'กลับ'}</span>
+            </button>
+          )}
 
           {tabs.map((tab) => {
             const active = activeSubTab === tab.id;

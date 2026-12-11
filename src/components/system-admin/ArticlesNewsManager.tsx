@@ -22,7 +22,8 @@ import {
   Sparkles,
   ExternalLink,
   Paperclip,
-  Download
+  Download,
+  X
 } from 'lucide-react';
 import {
   ArticleAttachment,
@@ -135,14 +136,22 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
       'iab_articles_news_updated'
     );
     if (toastMsg) {
-      onNotify(ok ? toastMsg : `${toastMsg} (บันทึกลงเครื่องแล้ว)`);
+      onNotify(
+        ok ? toastMsg : `${toastMsg} (บันทึกลงเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ)`,
+        !ok
+      );
     }
   };
 
   const persistTaxonomy = async (nextTax: ArticleTaxonomyConfig, toastMsg?: string) => {
     setTaxonomy(nextTax);
-    await savePortalConfigToDb('articles_news_taxonomy', 'iab_sys_articles_taxonomy', nextTax);
-    if (toastMsg) onNotify(toastMsg);
+    const ok = await savePortalConfigToDb('articles_news_taxonomy', 'iab_sys_articles_taxonomy', nextTax);
+    if (toastMsg) {
+      onNotify(
+        ok ? toastMsg : `${toastMsg} (บันทึกลงเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ)`,
+        !ok
+      );
+    }
   };
 
   const selectArticleForWork = (item: ArticleNewsItem, targetSubTab?: string) => {
@@ -151,6 +160,7 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
     setDraft({
       ...item,
       tags: item.tags || [],
+      galleryImages: Array.isArray(item.galleryImages) ? item.galleryImages : [],
       linkedBooks: item.linkedBooks || [],
       attachments: item.attachments || []
     });
@@ -168,6 +178,7 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
       summary: '',
       content: '',
       coverImageUrl: '',
+      galleryImages: [],
       mediaUrl: '',
       attachments: [],
       linkedBooks: [],
@@ -206,6 +217,9 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
       summary: draft.summary.trim() || plainContentText.slice(0, 140),
       content: cleanRichHtml,
       coverImageUrl: (draft.coverImageUrl || '').trim(),
+      galleryImages: Array.isArray(draft.galleryImages)
+        ? draft.galleryImages.map(u => String(u || '').trim()).filter(Boolean)
+        : [],
       mediaUrl: (draft.mediaUrl || '').trim(),
       attachments: Array.isArray(draft.attachments) ? draft.attachments : [],
       author: (draft.author || '').trim() || 'บรรณารักษ์ห้องสมุด',
@@ -246,12 +260,64 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
     await persistItems(nextItems);
   };
 
-  const handleDeleteArticle = async (item: ArticleNewsItem) => {
+  const [pendingDeleteArticle, setPendingDeleteArticle] = useState<ArticleNewsItem | null>(null);
+  const [galleryUrlInput, setGalleryUrlInput] = useState('');
+
+  const handleDeleteArticle = (item: ArticleNewsItem) => {
+    setPendingDeleteArticle(item);
+  };
+
+  const confirmDeleteArticle = async () => {
+    if (!pendingDeleteArticle) return;
+    const item = pendingDeleteArticle;
+    setPendingDeleteArticle(null);
     const nextItems = items.filter(it => it.id !== item.id);
     await persistItems(nextItems, `ลบบทความ "${item.title}" ออกจากระบบแล้ว`);
     if (selectedArticleId === item.id && nextItems.length > 0) {
       selectArticleForWork(nextItems[0]);
     }
+  };
+
+  const handleUploadGalleryImages = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    Array.from(files).forEach(file => {
+      if (!file.type.startsWith('image/')) {
+        onNotify(`ไฟล์ "${file.name}" ไม่ใช่รูปภาพ`, true);
+        return;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        onNotify(`รูปภาพ "${file.name}" มีขนาดเกิน 10 MB`, true);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = ev => {
+        const raw = String(ev.target?.result || '');
+        const img = new Image();
+        img.onload = () => {
+          const maxW = 1280;
+          const scale = img.width > maxW ? maxW / img.width : 1;
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          let outUrl = raw;
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            try {
+              outUrl = canvas.toDataURL('image/webp', 0.8);
+            } catch {
+              outUrl = canvas.toDataURL('image/jpeg', 0.8);
+            }
+          }
+          setDraft(prev => ({
+            ...prev,
+            galleryImages: [...(prev.galleryImages || []), outUrl]
+          }));
+        };
+        img.src = raw;
+      };
+      reader.readAsDataURL(file);
+    });
   };
 
   const formatFileSize = (bytes: number): string => {
@@ -889,6 +955,93 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
                         className="w-full px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-mono text-slate-700 dark:text-slate-200"
                       />
                     </div>
+                  </div>
+
+                  {/* Multi-Image Bento Gallery Uploader */}
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-700/80 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-slate-800 dark:text-slate-100">
+                          แกลเลอรีภาพประกอบหลายภาพ (แสดงผลแบบคอลลาจเมื่อมีหลายภาพ)
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          เพิ่มภาพกิจกรรมหรือภาพประกอบหลายภาพได้ เมื่อมี 4 ภาพขึ้นไปจะแสดงแบบ Bento Collage พร้อมปุ่ม "ดูทั้งหมด"
+                        </p>
+                      </div>
+                      <label className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>เพิ่มรูปเข้าแกลเลอรี (เลือกได้หลายรูป)</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          className="hidden"
+                          onChange={e => {
+                            handleUploadGalleryImages(e.target.files);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="url"
+                        value={galleryUrlInput}
+                        onChange={e => setGalleryUrlInput(e.target.value)}
+                        placeholder="หรือวาง URL รูปภาพเพิ่มเติม (https://...) แล้วกดเพิ่ม"
+                        className="flex-1 px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-mono text-xs text-slate-700 dark:text-slate-200"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const url = galleryUrlInput.trim();
+                          if (!url) return;
+                          setDraft(prev => ({
+                            ...prev,
+                            galleryImages: [...(prev.galleryImages || []), url]
+                          }));
+                          setGalleryUrlInput('');
+                        }}
+                        className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        เพิ่ม URL
+                      </button>
+                    </div>
+
+                    {Array.isArray(draft.galleryImages) && draft.galleryImages.length > 0 && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 pt-1">
+                        {draft.galleryImages.map((imgUrl, idx) => (
+                          <div
+                            key={`gal_edit_${idx}`}
+                            className="relative group rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 aspect-[4/3] bg-white dark:bg-slate-900"
+                          >
+                            <img
+                              src={imgUrl}
+                              alt={`Gallery ${idx + 1}`}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDraft(prev => ({
+                                  ...prev,
+                                  galleryImages: (prev.galleryImages || []).filter((_, i) => i !== idx)
+                                }))
+                              }
+                              aria-label="ลบรูปภาพนี้"
+                              className="absolute top-1.5 right-1.5 p-1 rounded-lg bg-slate-950/75 hover:bg-rose-600 text-white cursor-pointer transition"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="absolute bottom-1 left-1.5 text-[10px] font-bold text-white bg-slate-950/65 px-1.5 py-0.5 rounded tabular-nums">
+                              #{idx + 1}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-1 pt-1">
@@ -1711,6 +1864,53 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
           </div>
         );
       })()}
+
+      {/* Delete Article Confirmation Modal */}
+      {pendingDeleteArticle && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-2xs flex items-center justify-center p-4"
+          onClick={() => setPendingDeleteArticle(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl max-w-md w-full p-6 space-y-4"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  ยืนยันการลบบทความ / ข่าวสาร
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  คุณต้องการลบข่าวสารเรื่อง{' '}
+                  <span className="font-bold text-slate-900 dark:text-white">
+                    "{pendingDeleteArticle.title}"
+                  </span>{' '}
+                  ออกจากระบบและหน้าเว็บ OPAC ใช่หรือไม่? การลบนี้ไม่สามารถย้อนกลับได้
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteArticle(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer transition"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteArticle}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer transition shadow-xs"
+              >
+                ยืนยันการลบ
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

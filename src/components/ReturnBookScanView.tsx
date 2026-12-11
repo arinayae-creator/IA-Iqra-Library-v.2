@@ -422,13 +422,42 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
     }
   };
 
-  const handleSubmitQuickCheckout = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const [lostCheckoutConfirm, setLostCheckoutConfirm] = useState<any | null>(null);
+
+  const isLostBookStatus = (statusText: any): boolean => {
+    const s = String(statusText || '').trim().toLowerCase();
+    if (!s) return false;
+    if (s.includes('หาย') || s.includes('lost') || s === 'lst') return true;
+    return localBiblioStatuses.some(
+      st => String(st.code || '').trim().toLowerCase() === 'lst' && String(st.description || '').trim().toLowerCase() === s
+    );
+  };
+
+  const findBookByCheckoutCode = (rawCode: string) => {
+    const clean = rawCode.trim();
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    const fmt = formatAccessionNo(clean).toLowerCase();
+    const stripped = clean.replace(/^0+/, '').toLowerCase();
+    return (
+      books.find(b => {
+        const bId = String(b.id || '').toLowerCase();
+        const bBar = String(b.barcode || '').trim().toLowerCase();
+        const bAcc = String(b.accession_no || '').trim().toLowerCase();
+        const bAccFmt = formatAccessionNo(b.accession_no || b.barcode).toLowerCase();
+        return (
+          bId === lower ||
+          bBar === lower ||
+          bAcc === lower ||
+          (fmt && bAccFmt === fmt) ||
+          (stripped && (bAcc.replace(/^0+/, '') === stripped || bBar.replace(/^0+/, '') === stripped))
+        );
+      }) || null
+    );
+  };
+
+  const executeQuickCheckout = async () => {
     if (!onQuickCheckoutBook) return;
-    if (!checkoutCodeInput.trim() || !checkoutBorrowerName.trim()) {
-      notify('กรุณาระบุรหัสบาร์โค้ดและชื่อผู้ยืม', 'error');
-      return;
-    }
     setIsSubmittingCheckout(true);
     try {
       const res = await onQuickCheckoutBook({
@@ -452,6 +481,21 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
     } finally {
       setIsSubmittingCheckout(false);
     }
+  };
+
+  const handleSubmitQuickCheckout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onQuickCheckoutBook) return;
+    if (!checkoutCodeInput.trim() || !checkoutBorrowerName.trim()) {
+      notify('กรุณาระบุรหัสบาร์โค้ดและชื่อผู้ยืม', 'error');
+      return;
+    }
+    const matched = findBookByCheckoutCode(checkoutCodeInput);
+    if (matched && isLostBookStatus(matched.status)) {
+      setLostCheckoutConfirm(matched);
+      return;
+    }
+    await executeQuickCheckout();
   };
 
   const returnCartDesc = getReturnCartBiblioStatus(localBiblioStatuses);
@@ -1005,6 +1049,72 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
                   ปิดหน้าต่าง
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {lostCheckoutConfirm && (
+        <div className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/70 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-800/70 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-900/60 text-rose-600 dark:text-rose-300 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-rose-900 dark:text-rose-100">
+                  ยืนยันการยืมหนังสือสถานะ "สูญหาย"
+                </h3>
+                <p className="text-xs text-rose-700 dark:text-rose-300">
+                  กรุณาตรวจสอบบาร์โค้ดและชื่อหนังสืออีกครั้งก่อนดำเนินการ
+                </p>
+              </div>
+            </div>
+            <div className="p-5 space-y-4 text-sm">
+              <p className="text-slate-700 dark:text-slate-200 leading-relaxed">
+                หนังสือเล่มนี้มีสถานะ <strong className="text-rose-600 dark:text-rose-400">"{lostCheckoutConfirm.status || 'สูญหาย'}"</strong>{' '}
+                กรุณาตรวจสอบอีกครั้งว่าบาร์โค้ดและชื่อหนังสือตรงกับเล่มจริงที่ต้องการให้ยืมหรือไม่
+              </p>
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">ชื่อหนังสือ:</span>
+                  <span className="font-bold text-slate-900 dark:text-white text-right">{lostCheckoutConfirm.title || '-'}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">รหัสบาร์โค้ด / เลขทะเบียน:</span>
+                  <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                    {lostCheckoutConfirm.accession_no || lostCheckoutConfirm.barcode || checkoutCodeInput}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0">สถานะปัจจุบัน:</span>
+                  <span className="font-bold text-rose-600 dark:text-rose-400">{lostCheckoutConfirm.status || 'สูญหาย'}</span>
+                </div>
+              </div>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isSubmittingCheckout}
+                onClick={() => setLostCheckoutConfirm(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                disabled={isSubmittingCheckout}
+                onClick={async () => {
+                  setLostCheckoutConfirm(null);
+                  await executeQuickCheckout();
+                }}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {isSubmittingCheckout ? 'กำลังบันทึก...' : 'ยืนยันการยืมหนังสือ'}
+              </button>
             </div>
           </div>
         </div>
