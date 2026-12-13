@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import type { OpacMemberProfile, OpacMemberSession } from './OpacMemberMyLibrary';
 import type { StaffProfileTab } from './StaffProfilePanel';
+import { RoundedPagination } from './RoundedPagination';
 import {
   STAFF_AVATAR_PRESETS,
   getPresetAvatarUrl,
@@ -139,6 +140,7 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
   session,
   initialTab = 'personal',
   libraryNameTh = 'ห้องสมุด IAB IQRA',
+  resolvedAccent,
   uiLang,
   onProfileUpdated,
   onClose,
@@ -148,6 +150,10 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
 }) => {
   const isEn = uiLang === 'en';
   const [activeSubTab, setActiveSubTab] = useState<StaffProfileTab>(initialTab);
+  const [loginHistoryPage, setLoginHistoryPage] = useState(1);
+  const [loginHistoryPageSize, setLoginHistoryPageSize] = useState(10);
+  const [editHistoryPage, setEditHistoryPage] = useState(1);
+  const [editHistoryPageSize, setEditHistoryPageSize] = useState(10);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -299,12 +305,6 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
     e.preventDefault();
     setPwdError(null);
 
-    const cleanFirst = firstName.trim();
-    if (!cleanFirst) {
-      showToastMessage('error', isEn ? 'First name is required.' : 'กรุณาระบุชื่อจริง');
-      return;
-    }
-
     if (newPassword || confirmPassword) {
       if (newPassword.length < 4) {
         setPwdError('กรุณากำหนดรหัสผ่านใหม่อย่างน้อย 4 ตัวอักษร');
@@ -326,9 +326,6 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
           Accept: 'application/json',
         },
         body: JSON.stringify({
-          pre_name: preName.trim(),
-          first_name: cleanFirst,
-          last_name: lastName.trim(),
           nickname: nickname.trim(),
           home_phone: homePhone.trim(),
           email: email.trim(),
@@ -379,15 +376,64 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
   const memberInitials = getMemberInitials(firstName || profile.first_name, lastName || profile.last_name, profile.barcode_nmbr);
   const isSuspended = profile.is_active === 'N';
 
-  const tabs: Array<{ id: StaffProfileTab; label: string }> = [
-    { id: 'personal', label: isEn ? 'Personal Profile' : 'ประวัติส่วนตัว' },
-    { id: 'id_card', label: isEn ? 'Member ID Card' : 'บัตรประจำตัว' },
-    { id: 'login_history', label: isEn ? 'Sign-In History' : 'ประวัติเข้าใช้งาน' },
-    { id: 'edit_history', label: isEn ? 'Edit History' : 'ประวัติแก้ไขข้อมูล' },
+  const primaryTabs: Array<{
+    id: StaffProfileTab;
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+  }> = [
+    {
+      id: 'personal',
+      label: isEn ? 'Personal Profile' : 'ประวัติส่วนตัว',
+      icon: <User className="w-4 h-4" />,
+    },
+    {
+      id: 'id_card',
+      label: isEn ? 'Member ID Card' : 'บัตรประจำตัว',
+      icon: <CreditCard className="w-4 h-4" />,
+    },
   ];
 
+  const activityTabs: Array<{
+    id: StaffProfileTab;
+    label: string;
+    icon: React.ReactNode;
+    count: number;
+  }> = [
+    {
+      id: 'login_history',
+      label: isEn ? 'Sign-In History' : 'ประวัติเข้าใช้งาน',
+      icon: <History className="w-4 h-4" />,
+      count: profile.loginHistory.length,
+    },
+    {
+      id: 'edit_history',
+      label: isEn ? 'Edit History' : 'ประวัติแก้ไขข้อมูล',
+      icon: <FileEdit className="w-4 h-4" />,
+      count: profile.editHistory.length,
+    },
+  ];
+
+  const loginTotalPages = Math.max(1, Math.ceil(profile.loginHistory.length / loginHistoryPageSize));
+  const safeLoginPage = Math.min(loginHistoryPage, loginTotalPages);
+  const loginStartIdx = (safeLoginPage - 1) * loginHistoryPageSize;
+  const paginatedLoginHistory = profile.loginHistory.slice(
+    loginStartIdx,
+    loginStartIdx + loginHistoryPageSize
+  );
+
+  const editTotalPages = Math.max(1, Math.ceil(profile.editHistory.length / editHistoryPageSize));
+  const safeEditPage = Math.min(editHistoryPage, editTotalPages);
+  const editStartIdx = (safeEditPage - 1) * editHistoryPageSize;
+  const paginatedEditHistory = profile.editHistory.slice(
+    editStartIdx,
+    editStartIdx + editHistoryPageSize
+  );
+
+  const activeAccent = resolvedAccent || '#4f5eff';
+
   return (
-    <div className={embedded ? 'w-full' : 'max-w-5xl mx-auto'}>
+    <div className={embedded ? 'w-full' : 'max-w-[1600px] mx-auto'}>
       {/* Inline Toast */}
       {toast && (
         <div
@@ -416,7 +462,7 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
         </div>
       )}
 
-      {/* Main Card matching reference screenshot */}
+      {/* Main Card with Vertical Left Sidebar Menu (Image 2 Style) */}
       <div
         className={
           embedded
@@ -424,49 +470,155 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
             : 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden'
         }
       >
-        {/* Top Tab Navigation Bar */}
-        <div className="print:hidden border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center gap-1 sm:gap-2 overflow-x-auto bg-slate-50/50 dark:bg-slate-900/60">
-          {!embedded && (
-            <button
-              type="button"
-              onClick={onClose}
-              className="inline-flex items-center gap-1.5 pr-4 py-3.5 mr-2 border-r border-slate-200 dark:border-slate-800 text-xs sm:text-sm font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition whitespace-nowrap cursor-pointer shrink-0"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              <span>{isEn ? 'Back' : 'กลับ'}</span>
-            </button>
-          )}
-
-          {tabs.map((tab) => {
-            const active = activeSubTab === tab.id;
-            return (
+        <div className="flex flex-col lg:flex-row min-h-[480px]">
+          {/* Left Vertical Sidebar Navigation (Hidden on mobile when embedded — mobile uses Quick Menu) */}
+          <aside
+            className={`print:hidden w-full lg:w-[272px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 sm:p-4 ${
+              embedded ? 'hidden md:block' : ''
+            }`}
+          >
+            {!embedded && (
               <button
-                key={tab.id}
                 type="button"
-                onClick={() => {
-                  setActiveSubTab(tab.id);
-                  onTabChange?.(tab.id);
-                }}
-                className={`px-3 sm:px-4 py-3.5 text-xs sm:text-sm font-semibold border-b-2 transition whitespace-nowrap cursor-pointer shrink-0 ${
-                  active
-                    ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white'
-                    : 'border-transparent text-blue-600 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300'
-                }`}
+                onClick={onClose}
+                className="w-full mb-3 flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
               >
-                {tab.label}
+                <ArrowLeft className="w-4 h-4" />
+                <span>{isEn ? 'Back' : 'กลับ'}</span>
               </button>
-            );
-          })}
-        </div>
+            )}
 
-        {/* Body */}
-        {loading ? (
-          <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400 text-sm">
-            <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
-            <span>{isEn ? 'Loading member profile...' : 'กำลังโหลดข้อมูลโปรไฟล์สมาชิก...'}</span>
-          </div>
-        ) : (
-          <div className="p-6 sm:p-10">
+            {/* Primary Account Group */}
+            <nav className="space-y-1" aria-label={isEn ? 'Account menu' : 'เมนูบัญชีผู้ใช้'}>
+              {primaryTabs.map((tab) => {
+                const active = activeSubTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveSubTab(tab.id);
+                      onTabChange?.(tab.id);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-left text-xs sm:text-[13px] transition-colors cursor-pointer ${
+                      active
+                        ? 'font-bold bg-indigo-50/90 dark:bg-indigo-950/50'
+                        : 'font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    }`}
+                    style={
+                      active
+                        ? {
+                            backgroundColor: `${activeAccent}14`,
+                            color: activeAccent,
+                          }
+                        : undefined
+                    }
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`shrink-0 ${
+                          active ? '' : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                        style={active ? { color: activeAccent } : undefined}
+                      >
+                        {tab.icon}
+                      </span>
+                      <span className="truncate">{tab.label}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Divider + Activity Section Header */}
+            <div className="my-3.5 border-t border-slate-100 dark:border-slate-800" />
+            <div className="px-3.5 mb-2 flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                {isEn ? 'Activity' : 'ประวัติบัญชี'}
+              </span>
+            </div>
+
+            <nav className="space-y-1" aria-label={isEn ? 'Account activity menu' : 'เมนูประวัติบัญชี'}>
+              {activityTabs.map((tab) => {
+                const active = activeSubTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveSubTab(tab.id);
+                      onTabChange?.(tab.id);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-left text-xs sm:text-[13px] transition-colors cursor-pointer ${
+                      active
+                        ? 'font-bold bg-indigo-50/90 dark:bg-indigo-950/50'
+                        : 'font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    }`}
+                    style={
+                      active
+                        ? {
+                            backgroundColor: `${activeAccent}14`,
+                            color: activeAccent,
+                          }
+                        : undefined
+                    }
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`shrink-0 ${
+                          active ? '' : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                        style={active ? { color: activeAccent } : undefined}
+                      >
+                        {tab.icon}
+                      </span>
+                      <span className="truncate">{tab.label}</span>
+                    </span>
+                    <span
+                      className={`shrink-0 px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
+                        active
+                          ? 'bg-orange-100/95 text-orange-700 dark:bg-orange-950/70 dark:text-orange-300'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </nav>
+          </aside>
+
+          {/* Right Main Content Body */}
+          <div className="flex-1 min-w-0">
+            {embedded && (
+              <div className="md:hidden px-4 py-3 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                <h2 className="text-[15px] font-bold text-slate-900 dark:text-slate-100 truncate">
+                  {activeSubTab === 'personal'
+                    ? isEn
+                      ? 'Personal Profile'
+                      : 'ประวัติส่วนตัว'
+                    : activeSubTab === 'id_card'
+                      ? isEn
+                        ? 'Member ID Card'
+                        : 'บัตรประจำตัวสมาชิก'
+                      : activeSubTab === 'login_history'
+                        ? isEn
+                          ? 'Sign-In History'
+                          : 'ประวัติเข้าใช้งาน'
+                        : isEn
+                          ? 'Edit History'
+                          : 'ประวัติแก้ไขข้อมูล'}
+                </h2>
+              </div>
+            )}
+            {loading ? (
+              <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400 text-sm">
+                <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+                <span>{isEn ? 'Loading member profile...' : 'กำลังโหลดข้อมูลโปรไฟล์สมาชิก...'}</span>
+              </div>
+            ) : (
+              <div className="p-4 sm:p-8">
             {/* ==============================================================
                 TAB 1: ประวัติส่วนตัว (Personal Profile + Password + Avatar)
                ============================================================== */}
@@ -604,42 +756,43 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
                     </div>
                   )}
 
-                  {/* Prefix + First Name + Last Name */}
-                  <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-2 sm:gap-4">
-                    <label className="sm:col-span-3 text-sm font-bold text-slate-800 dark:text-slate-200">
+                  {/* Prefix + First Name + Last Name (Read-only — contact librarian to modify) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-12 items-start gap-2 sm:gap-4">
+                    <label className="sm:col-span-3 sm:pt-2.5 text-sm font-bold text-slate-800 dark:text-slate-200">
                       {isEn ? 'Prefix & Full Name' : 'คำนำหน้า / ชื่อ-สกุล'}
                     </label>
-                    <div className="sm:col-span-9 grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                      <select
-                        value={PRE_NAME_OPTIONS.includes(preName) ? preName : preName || 'ไม่ระบุ'}
-                        onChange={(e) => setPreName(e.target.value === 'ไม่ระบุ' ? '' : e.target.value)}
-                        aria-label="คำนำหน้า"
-                        className="sm:col-span-3 px-3.5 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      >
-                        {PRE_NAME_OPTIONS.map((opt) => (
-                          <option key={opt} value={opt === 'ไม่ระบุ' ? '' : opt}>
-                            {opt}
-                          </option>
-                        ))}
-                        {preName && !PRE_NAME_OPTIONS.includes(preName) && (
-                          <option value={preName}>{preName}</option>
-                        )}
-                      </select>
-                      <input
-                        type="text"
-                        required
-                        value={firstName}
-                        onChange={(e) => setFirstName(e.target.value)}
-                        placeholder={isEn ? 'First name' : 'ชื่อจริง'}
-                        className="sm:col-span-4 px-4 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
-                      <input
-                        type="text"
-                        value={lastName}
-                        onChange={(e) => setLastName(e.target.value)}
-                        placeholder={isEn ? 'Last name' : 'นามสกุล'}
-                        className="sm:col-span-5 px-4 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
+                    <div className="sm:col-span-9 space-y-1.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                        <input
+                          type="text"
+                          readOnly
+                          disabled
+                          value={preName && preName !== 'ไม่ระบุ' ? preName : '-'}
+                          aria-label="คำนำหน้า"
+                          className="sm:col-span-3 px-4 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-sm cursor-not-allowed"
+                        />
+                        <input
+                          type="text"
+                          readOnly
+                          disabled
+                          value={firstName || '-'}
+                          aria-label={isEn ? 'First name' : 'ชื่อจริง'}
+                          className="sm:col-span-4 px-4 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-sm cursor-not-allowed"
+                        />
+                        <input
+                          type="text"
+                          readOnly
+                          disabled
+                          value={lastName || '-'}
+                          aria-label={isEn ? 'Last name' : 'นามสกุล'}
+                          className="sm:col-span-5 px-4 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-sm cursor-not-allowed"
+                        />
+                      </div>
+                      <p className="text-[11.5px] text-slate-500 dark:text-slate-400 px-1">
+                        {isEn
+                          ? 'Prefix, first name, and last name cannot be edited directly. Please contact a librarian if a correction is needed.'
+                          : 'ไม่สามารถแก้ไขคำนำหน้า ชื่อ และนามสกุลด้วยตนเองได้ หากต้องการเปลี่ยนแปลงกรุณาติดต่อบรรณารักษ์'}
+                      </p>
                     </div>
                   </div>
 
@@ -878,31 +1031,45 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
                     {isEn ? 'No sign-in history recorded yet.' : 'ยังไม่มีบันทึกประวัติการเข้าสู่ระบบ'}
                   </div>
                 ) : (
-                  <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                          <th className="py-3 px-4 w-14 text-center">{isEn ? '#' : 'ลำดับ'}</th>
-                          <th className="py-3 px-4">{isEn ? 'Date / Time' : 'วันที่ - เวลา'}</th>
-                          <th className="py-3 px-4">{isEn ? 'Detail' : 'รายละเอียด'}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                        {profile.loginHistory.map((item, idx) => (
-                          <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                            <td className="py-3 px-4 text-xs text-center text-slate-500 tabular-nums">
-                              {idx + 1}
-                            </td>
-                            <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
-                              {formatThaiDateTime(item.at)}
-                            </td>
-                            <td className="py-3 px-4 text-sm text-slate-800 dark:text-slate-200">
-                              {item.detail}
-                            </td>
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                            <th className="py-3 px-4 w-14 text-center">{isEn ? '#' : 'ลำดับ'}</th>
+                            <th className="py-3 px-4">{isEn ? 'Date / Time' : 'วันที่ - เวลา'}</th>
+                            <th className="py-3 px-4">{isEn ? 'Detail' : 'รายละเอียด'}</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                          {paginatedLoginHistory.map((item, idx) => (
+                            <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="py-3 px-4 text-xs text-center text-slate-500 tabular-nums">
+                                {loginStartIdx + idx + 1}
+                              </td>
+                              <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
+                                {formatThaiDateTime(item.at)}
+                              </td>
+                              <td className="py-3 px-4 text-sm text-slate-800 dark:text-slate-200">
+                                {item.detail}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <RoundedPagination
+                      currentPage={safeLoginPage}
+                      totalItems={profile.loginHistory.length}
+                      pageSize={loginHistoryPageSize}
+                      onPageChange={setLoginHistoryPage}
+                      onPageSizeChange={(size) => {
+                        setLoginHistoryPageSize(size);
+                        setLoginHistoryPage(1);
+                      }}
+                      accentColor={activeAccent}
+                      isEn={isEn}
+                    />
                   </div>
                 )}
               </div>
@@ -928,41 +1095,57 @@ export const OpacMemberProfilePanel: React.FC<OpacMemberProfilePanelProps> = ({
                     {isEn ? 'No profile changes recorded yet.' : 'ยังไม่มีประวัติการแก้ไขข้อมูลส่วนตัว'}
                   </div>
                 ) : (
-                  <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400">
-                          <th className="py-3 px-4 w-14 text-center">{isEn ? '#' : 'ลำดับ'}</th>
-                          <th className="py-3 px-4">{isEn ? 'Date / Time' : 'วันที่ - เวลา'}</th>
-                          <th className="py-3 px-4">{isEn ? 'Action' : 'กิจกรรม'}</th>
-                          <th className="py-3 px-4">{isEn ? 'Summary' : 'รายละเอียดการแก้ไข'}</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                        {profile.editHistory.map((item, idx) => (
-                          <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                            <td className="py-3 px-4 text-xs text-center text-slate-500 tabular-nums">
-                              {idx + 1}
-                            </td>
-                            <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
-                              {formatThaiDateTime(item.at)}
-                            </td>
-                            <td className="py-3 px-4 text-xs font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                              {item.action}
-                            </td>
-                            <td className="py-3 px-4 text-sm text-slate-700 dark:text-slate-300">
-                              {item.summary}
-                            </td>
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                            <th className="py-3 px-4 w-14 text-center">{isEn ? '#' : 'ลำดับ'}</th>
+                            <th className="py-3 px-4">{isEn ? 'Date / Time' : 'วันที่ - เวลา'}</th>
+                            <th className="py-3 px-4">{isEn ? 'Action' : 'กิจกรรม'}</th>
+                            <th className="py-3 px-4">{isEn ? 'Summary' : 'รายละเอียดการแก้ไข'}</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                          {paginatedEditHistory.map((item, idx) => (
+                            <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                              <td className="py-3 px-4 text-xs text-center text-slate-500 tabular-nums">
+                                {editStartIdx + idx + 1}
+                              </td>
+                              <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
+                                {formatThaiDateTime(item.at)}
+                              </td>
+                              <td className="py-3 px-4 text-xs font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                {item.action}
+                              </td>
+                              <td className="py-3 px-4 text-sm text-slate-700 dark:text-slate-300">
+                                {item.summary}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    <RoundedPagination
+                      currentPage={safeEditPage}
+                      totalItems={profile.editHistory.length}
+                      pageSize={editHistoryPageSize}
+                      onPageChange={setEditHistoryPage}
+                      onPageSizeChange={(size) => {
+                        setEditHistoryPageSize(size);
+                        setEditHistoryPage(1);
+                      }}
+                      accentColor={activeAccent}
+                      isEn={isEn}
+                    />
                   </div>
                 )}
               </div>
             )}
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </div>
 
       {/* ====================================================================

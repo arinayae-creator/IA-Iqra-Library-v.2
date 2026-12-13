@@ -453,7 +453,7 @@ const BookCarouselRow: React.FC<BookCarouselRowProps> = ({
         setIsHovering(false);
         endMouseDrag();
       }}
-      className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5"
+      className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 space-y-5"
     >
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-1">
@@ -668,7 +668,7 @@ const BookCoverGalleryModal: React.FC<BookCoverGalleryModalProps> = ({
       }}
       className="fixed inset-0 z-[45] bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
     >
-      <div className="w-full max-w-6xl max-h-[90vh] bg-white dark:bg-slate-900 rounded-[28px] shadow-[0_24px_64px_rgba(15,23,42,0.32)] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden">
+      <div className="w-full max-w-7xl max-h-[90vh] bg-white dark:bg-slate-900 rounded-[28px] shadow-[0_24px_64px_rgba(15,23,42,0.32)] border border-slate-200/80 dark:border-slate-800 flex flex-col overflow-hidden">
         {/* Modal Header */}
         <div className="flex items-center justify-between gap-4 px-6 sm:px-8 py-5 border-b border-slate-100 dark:border-slate-800 shrink-0">
           <div className="min-w-0">
@@ -698,7 +698,7 @@ const BookCoverGalleryModal: React.FC<BookCoverGalleryModalProps> = ({
               {isEn ? 'No books available in this list.' : 'ยังไม่มีรายการหนังสือในหมวดนี้'}
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-x-5 gap-y-7">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-7">
               {pageBooks.map((book, idx) => (
                 <button
                   key={`gal_${book.id || 'bk'}_${startIndex + idx}`}
@@ -1114,7 +1114,7 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
       {/* =====================================================================
           1. FULL-WIDTH HERO SEARCH BANNER (100% Edge-to-Edge, No Side Gaps, No Outer Rounded)
       ===================================================================== */}
-      <section className="relative w-full overflow-hidden min-h-[380px] sm:min-h-[440px] lg:min-h-[480px] flex items-center justify-center px-4 sm:px-6 lg:px-8 py-14 border-b border-slate-200/70 dark:border-slate-800">
+      <section className="relative w-full overflow-hidden min-h-[380px] sm:min-h-[440px] lg:min-h-[480px] flex items-center justify-center py-14 border-b border-slate-200/70 dark:border-slate-800">
         {/* Background illustration */}
         <img
           src={opacConfig.homeSearchBannerBgUrl || heroCloudsBg}
@@ -1147,8 +1147,9 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
           </div>
         )}
 
-        {/* Full max-w Frosted Glass Search Card */}
-        <div className="relative z-10 w-full max-w-7xl mx-auto rounded-[28px] bg-slate-500/35 dark:bg-slate-900/75 backdrop-blur-md border border-white/45 dark:border-slate-700/80 shadow-[0_20px_50px_rgba(15,23,42,0.18)] px-5 sm:px-10 lg:px-14 py-9 sm:py-12 text-center space-y-6">
+        {/* Full max-w Frosted Glass Search Card aligned to 1600px Header Ruler */}
+        <div className="relative z-10 w-full max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="w-full rounded-[28px] bg-slate-500/35 dark:bg-slate-900/75 backdrop-blur-md border border-white/45 dark:border-slate-700/80 shadow-[0_20px_50px_rgba(15,23,42,0.18)] px-5 sm:px-10 lg:px-14 py-9 sm:py-12 text-center space-y-6">
           <div className="space-y-1.5">
             <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white drop-shadow-[0_2px_8px_rgba(15,23,42,0.28)]">
               {isEn ? 'Search Library Catalog' : 'สืบค้นหนังสือ'}
@@ -1223,6 +1224,7 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
             </>
           )}
         </div>
+        </div>
       </section>
 
       {/* =====================================================================
@@ -1251,7 +1253,7 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
       ===================================================================== */}
       {opacConfig.showPopularBooks !== false && (
       <section className="w-full bg-[#efedf8] dark:bg-slate-900/90 border-y border-indigo-100/90 dark:border-slate-800 py-9 sm:py-11">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1">
               <h2 className="text-2xl sm:text-[28px] font-extrabold tracking-tight text-slate-900 dark:text-slate-100 leading-tight">
@@ -1422,7 +1424,7 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
           6. Top Categories Book — Full-Width Framed Circular Medallion Carousel
       ===================================================================== */}
       <section className="w-full bg-[#cfe0e8] dark:bg-slate-900/95 py-12 sm:py-16">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8">
           <div className="relative border-[1.5px] border-[#1d5b79] dark:border-sky-700/80 rounded-[26px] px-5 sm:px-10 pt-11 pb-9">
             <h2 className="absolute -top-5 left-1/2 -translate-x-1/2 bg-[#cfe0e8] dark:bg-slate-900 px-5 sm:px-7 text-xl sm:text-[26px] font-extrabold tracking-tight text-[#0c2d48] dark:text-sky-100 whitespace-nowrap">
               Top Categories Book
@@ -1496,7 +1498,7 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
           7. ข่าวสาร บทความ และเวลาทำการห้องสมุด
       ===================================================================== */}
       {opacConfig.showNewsSection !== false && (
-        <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <section className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-8 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xs p-6 space-y-4">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2.5 text-lg font-extrabold text-slate-900 dark:text-slate-100">
@@ -1622,18 +1624,6 @@ export const OpacHomeShowcase: React.FC<OpacHomeShowcaseProps> = ({
           onNavigateOpacSearch({ advancedConditions: conditions });
         }}
       />
-
-      {/* Floating Scroll-to-Top Button */}
-      {showBackToTop && (
-        <button
-          type="button"
-          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-          aria-label={isEn ? 'Back to top' : 'กลับขึ้นด้านบน'}
-          className="fixed bottom-6 right-6 z-30 w-11 h-11 rounded-xl bg-[#0b5573] hover:bg-[#083f56] text-white shadow-lg flex items-center justify-center transition-transform duration-150 hover:-translate-y-0.5 cursor-pointer"
-        >
-          <ArrowUp className="w-5 h-5" />
-        </button>
-      )}
     </div>
   );
 };

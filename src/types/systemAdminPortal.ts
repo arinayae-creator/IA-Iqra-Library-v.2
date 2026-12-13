@@ -329,71 +329,22 @@ export const DEFAULT_ARTICLE_TAXONOMY: ArticleTaxonomyConfig = {
   tags: ['OPAC', 'หนังสือใหม่', 'ภาคเรียนที่ 1/2569', 'ความรู้ทั่วไป', 'บริการยืม-คืน', 'อิสลามศึกษา', 'วิทยาศาสตร์']
 };
 
-export const DEFAULT_ARTICLES_NEWS: ArticleNewsItem[] = [
-  {
-    id: 'art_1',
-    title: 'ประกาศเปิดให้บริการห้องสมุดอัจฉริยะ ภาคเรียนที่ 1/2569',
-    category: 'ประกาศสำคัญ',
-    tags: ['OPAC', 'ภาคเรียนที่ 1/2569', 'บริการยืม-คืน'],
-    summary: 'แจ้งเวลาเปิด-ปิดให้บริการห้องสมุด การยืม-คืนทรัพยากร และการใช้ระบบสืบค้น OPAC ออนไลน์',
-    content:
-      'ห้องสมุดสถาบันการศึกษาอิบนุอับบาส เปิดให้บริการนักเรียน นักศึกษา และบุคลากร วันจันทร์ - ศุกร์ เวลา 08:00 - 17:00 น. และวันเสาร์ เวลา 09:00 - 15:00 น. สมาชิกสามารถตรวจสอบรายการหนังสือและจองหนังสือล่วงหน้าผ่านหน้า OPAC ได้ตลอด 24 ชั่วโมง',
-    coverImageUrl: '',
-    mediaUrl: '',
-    linkedBooks: [],
-    author: 'บรรณารักษ์ห้องสมุด',
-    publishedAt: '2026-11-15',
-    publishStatus: 'published',
-    scheduledAt: '2026-11-15T08:00',
-    expiresAt: '',
-    isPublished: true,
-    isPinned: true,
-    featuredOnOpac: true,
-    views: 342
-  },
-  {
-    id: 'art_2',
-    title: 'แนะนำหนังสือใหม่ประจำเดือน: หมวดวิทยาศาสตร์และเทคโนโลยีสารสนเทศ',
-    category: 'แนะนำหนังสือใหม่',
-    tags: ['หนังสือใหม่', 'วิทยาศาสตร์', 'OPAC'],
-    summary: 'คัดสรรหนังสือใหม่กว่า 45 รายการเข้าสู่คลังบริการ ทั้งภาษาไทย ภาษาอังกฤษ และภาษาอาหรับ',
-    content:
-      'ขอเชิญชวนสมาชิกห้องสมุดเยี่ยมชมชั้นหนังสือแนะนำประจำเดือน บริเวณโซนหน้าทางเข้าห้องสมุด หรือค้นหารายการหนังสือใหม่ได้ผ่านแท็บหนังสือแนะนำในระบบ OPAC โดยสามารถยืมได้สูงสุดตามสิทธิของแต่ละประเภทสมาชิก',
-    coverImageUrl: '',
-    mediaUrl: '',
-    linkedBooks: [],
-    author: 'ฝ่ายพัฒนาทรัพยากรสารสนเทศ',
-    publishedAt: '2026-11-10',
-    publishStatus: 'published',
-    scheduledAt: '2026-11-10T09:00',
-    expiresAt: '',
-    isPublished: true,
-    isPinned: false,
-    featuredOnOpac: false,
-    views: 218
-  },
-  {
-    id: 'art_3',
-    title: 'แนวทางการสืบค้นข้อมูลบรรณานุกรมด้วยเลขหมู่ระบบทศนิยมดิวอี้ (DDC)',
-    category: 'บทความวิชาการ',
-    tags: ['ความรู้ทั่วไป', 'OPAC'],
-    summary: 'ทำความเข้าใจโครงสร้างหมวดหมู่ 000-900 เพื่อค้นหาหนังสือบนชั้นได้อย่างรวดเร็วและแม่นยำ',
-    content:
-      'การจัดหมวดหมู่ระบบทศนิยมดิวอี้ (Dewey Decimal Classification) แบ่งสรรพวิชาออกเป็น 10 หมวดหลัก ตั้งแต่ 000 เบ็ดเตล็ด ถึง 900 ประวัติศาสตร์และภูมิศาสตร์ ผู้ใช้บริการสามารถสังเกตแถบสีสันหนังสือและเลขเรียกหนังสือบน OPAC เพื่อตรงไปยังชั้นวางที่ถูกต้องทันที',
-    coverImageUrl: '',
-    mediaUrl: '',
-    linkedBooks: [],
-    author: 'งานบริการสารสนเทศ',
-    publishedAt: '2026-11-02',
-    publishStatus: 'published',
-    scheduledAt: '2026-11-02T08:30',
-    expiresAt: '',
-    isPublished: true,
-    isPinned: false,
-    featuredOnOpac: false,
-    views: 164
-  }
-];
+export const DEFAULT_ARTICLES_NEWS: ArticleNewsItem[] = [];
+
+const LEGACY_SAMPLE_ARTICLE_SIGNATURES = new Map<string, string>([
+  ['art_1', 'ประกาศเปิดให้บริการห้องสมุดอัจฉริยะ ภาคเรียนที่ 1/2569'],
+  ['art_2', 'แนะนำหนังสือใหม่ประจำเดือน: หมวดวิทยาศาสตร์และเทคโนโลยีสารสนเทศ'],
+  ['art_3', 'แนวทางการสืบค้นข้อมูลบรรณานุกรมด้วยเลขหมู่ระบบทศนิยมดิวอี้ (DDC)']
+]);
+
+export function filterLegacySampleArticles(list: ArticleNewsItem[]): ArticleNewsItem[] {
+  if (!Array.isArray(list)) return [];
+  return list.filter(item => {
+    if (!item) return false;
+    const legacyTitle = LEGACY_SAMPLE_ARTICLE_SIGNATURES.get(item.id);
+    return !(legacyTitle && item.title === legacyTitle);
+  });
+}
 
 export const DEFAULT_OPAC_SETTINGS: OpacSettingsConfig = {
   opacTitle: 'ระบบสืบค้นทรัพยากรสารสนเทศออนไลน์ (OPAC)',

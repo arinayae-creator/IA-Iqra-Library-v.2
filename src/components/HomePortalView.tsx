@@ -29,6 +29,7 @@ import {
   ArticleNewsItem,
   DEFAULT_ARTICLES_NEWS,
   DEFAULT_OPAC_SETTINGS,
+  filterLegacySampleArticles,
   loadPortalConfigFromDb,
   OpacSettingsConfig,
   savePortalConfigToDb
@@ -204,7 +205,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
       const saved = localStorage.getItem('iab_sys_articles_news');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return filterLegacySampleArticles(parsed);
       }
     } catch {}
     return DEFAULT_ARTICLES_NEWS;
@@ -228,7 +229,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
         { forceRefresh }
       ).then(data => {
         if (active && Array.isArray(data)) {
-          setArticles(data.length > 0 ? data : DEFAULT_ARTICLES_NEWS);
+          setArticles(filterLegacySampleArticles(data));
         }
       });
     };

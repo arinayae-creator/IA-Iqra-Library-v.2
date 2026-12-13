@@ -32,10 +32,32 @@ import {
   ArticleTaxonomyConfig,
   DEFAULT_ARTICLES_NEWS,
   DEFAULT_ARTICLE_TAXONOMY,
+  filterLegacySampleArticles,
   LinkedBookRef,
   loadPortalConfigFromDb,
   savePortalConfigToDb
 } from '../../types/systemAdminPortal';
+
+const createEmptyArticleDraft = (): ArticleNewsItem => ({
+  id: `art_${Date.now()}`,
+  title: '',
+  category: 'ประกาศสำคัญ',
+  tags: [],
+  summary: '',
+  content: '',
+  coverImageUrl: '',
+  mediaUrl: '',
+  linkedBooks: [],
+  author: 'บรรณารักษ์ห้องสมุด',
+  publishedAt: new Date().toISOString().slice(0, 10),
+  publishStatus: 'draft',
+  scheduledAt: '',
+  expiresAt: '',
+  isPublished: false,
+  isPinned: false,
+  featuredOnOpac: false,
+  views: 0
+});
 import {
   RichTextEditor,
   isSafeAttachmentUrl,
@@ -62,7 +84,7 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
       const saved = localStorage.getItem('iab_sys_articles_news');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return filterLegacySampleArticles(parsed);
       }
     } catch {}
     return DEFAULT_ARTICLES_NEWS;
@@ -79,9 +101,9 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
     return DEFAULT_ARTICLE_TAXONOMY;
   });
 
-  const [selectedArticleId, setSelectedArticleId] = useState<string>(() => items[0]?.id || 'art_1');
-  const [draft, setDraft] = useState<ArticleNewsItem>(() => items[0] || DEFAULT_ARTICLES_NEWS[0]);
-  const [isNewDraft, setIsNewDraft] = useState(false);
+  const [selectedArticleId, setSelectedArticleId] = useState<string>(() => items[0]?.id || '');
+  const [draft, setDraft] = useState<ArticleNewsItem>(() => items[0] || createEmptyArticleDraft());
+  const [isNewDraft, setIsNewDraft] = useState(() => items.length === 0);
 
   // List & Reader filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -104,12 +126,18 @@ export const ArticlesNewsManager: React.FC<ArticlesNewsManagerProps> = ({
       'iab_sys_articles_news',
       DEFAULT_ARTICLES_NEWS
     ).then(loaded => {
-      if (active && Array.isArray(loaded) && loaded.length > 0) {
-        setItems(loaded);
-        const match = loaded.find(i => i.id === selectedArticleId) || loaded[0];
-        if (match && !isNewDraft) {
-          setSelectedArticleId(match.id);
-          setDraft({ ...match });
+      if (active && Array.isArray(loaded)) {
+        const cleaned = filterLegacySampleArticles(loaded);
+        setItems(cleaned);
+        if (cleaned.length > 0) {
+          const match = cleaned.find(i => i.id === selectedArticleId) || cleaned[0];
+          if (match && !isNewDraft) {
+            setSelectedArticleId(match.id);
+            setDraft({ ...match });
+          }
+        } else {
+          setSelectedArticleId('');
+          setIsNewDraft(true);
         }
       }
     });

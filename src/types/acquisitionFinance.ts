@@ -704,363 +704,8 @@ export const SAMPLE_PURCHASE_RECEIPT_DATA_URL =
     </svg>`
   );
 
-export const DEFAULT_PROCUREMENT_STATE: AcquisitionProcurementState = {
-  activeFiscalYear: '2569',
-  annualBudgetCaps: {
-    '2568': 280000,
-    '2569': 315000,
-    '2570': 350000
-  },
-  projectAnnualBudgetCaps: {
-    '2568': { [DEFAULT_LIBRARY_PROJECT_NAME]: 280000 },
-    '2569': { [DEFAULT_LIBRARY_PROJECT_NAME]: 315000 },
-    '2570': { [DEFAULT_LIBRARY_PROJECT_NAME]: 350000 }
-  },
-  funds: [
-    {
-      id: 'fund_2569_books',
-      fiscalYear: '2569',
-      code: 'BGT-2569-01',
-      name: 'ค่าจัดซื้อหนังสือและทรัพยากร',
-      category: DEFAULT_LIBRARY_PROJECT_NAME,
-      allocatedAmount: 180000,
-      committedAmount: 18500,
-      spentAmount: 24600,
-      notes: 'งบประมาณประจำปีการศึกษา 2569 หมวดตำราเรียนและวิชาการ'
-    },
-    {
-      id: 'fund_2569_journals',
-      fiscalYear: '2569',
-      code: 'BGT-2569-02',
-      name: 'ค่าบอกรับวารสารและฐานข้อมูลรายปี',
-      category: DEFAULT_LIBRARY_PROJECT_NAME,
-      allocatedAmount: 45000,
-      committedAmount: 0,
-      spentAmount: 12000,
-      notes: 'ต่ออายุวารสารรายปีและนิตยสารความรู้'
-    },
-    {
-      id: 'fund_2569_digital',
-      fiscalYear: '2569',
-      code: 'BGT-2569-03',
-      name: 'ค่าวัสดุอุปกรณ์สำนักงาน',
-      category: DEFAULT_LIBRARY_PROJECT_NAME,
-      allocatedAmount: 60000,
-      committedAmount: 0,
-      spentAmount: 0,
-      notes: 'E-Books และระบบสืบค้นสารสนเทศ'
-    },
-    {
-      id: 'fund_2569_ops',
-      fiscalYear: '2569',
-      code: 'BGT-2569-04',
-      name: 'ค่าซ่อมแซมและบำรุงรักษาหนังสือ',
-      category: DEFAULT_LIBRARY_PROJECT_NAME,
-      allocatedAmount: 30000,
-      committedAmount: 0,
-      spentAmount: 3850,
-      notes: 'สันปก สติ๊กเกอร์บาร์โค้ด และอุปกรณ์ห้องสมุด'
-    }
-  ],
-  purchaseOrders: [
-    {
-      id: 'po_2569_001',
-      poNumber: 'PO-2569-0001',
-      fiscalYear: '2569',
-      vendorName: 'ศูนย์หนังสือจุฬาลงกรณ์มหาวิทยาลัย',
-      vendorContact: '02-255-4433 / order@chulabook.com',
-      fundId: 'fund_2569_books',
-      fundName: 'งบจัดซื้อหนังสือวิชาการและอ้างอิง',
-      orderDate: '2026-10-08',
-      expectedDate: '2026-10-22',
-      status: 'received',
-      items: [
-        {
-          id: 'poi_1',
-          title: 'ประวัติศาสตร์อิสลามร่วมสมัยในเอเชียตะวันออกเฉียงใต้',
-          author: 'รศ.ดร.อับดุลเลาะ',
-          isbn: '9786160045123',
-          quantity: 30,
-          unitPrice: 480,
-          discountPercent: 10,
-          lineTotal: 12960
-        },
-        {
-          id: 'poi_2',
-          title: 'คู่มือการจัดหมวดหมู่ระบบทศนิยมดิวอี้ ฉบับปรับปรุง',
-          author: 'สำนักหอสมุดแห่งชาติ',
-          isbn: '9789744178812',
-          quantity: 20,
-          unitPrice: 646.67,
-          discountPercent: 10,
-          lineTotal: 11640
-        }
-      ],
-      subtotal: 27333.4,
-      discountTotal: 2733.4,
-      netTotal: 24600,
-      notes: 'จัดส่งพร้อมห่อปกพลาสติกและติดแถบแม่เหล็ก',
-      createdBy: 'admin.fosiiz',
-      approvedBy: 'อ.ฟารีดา อับดุลเลาะ',
-      approvedAt: '2026-10-09T09:15:00.000Z',
-      receiptImageName: 'ใบเสร็จสินค้า_PO-2569-0001.svg',
-      receiptImageMimeType: 'image/svg+xml',
-      receiptImageDataUrl: SAMPLE_PURCHASE_RECEIPT_DATA_URL
-    },
-    {
-      id: 'po_2569_002',
-      poNumber: 'PO-2569-0002',
-      fiscalYear: '2569',
-      vendorName: 'บริษัท ซีเอ็ดยูเคชั่น จำกัด (มหาชน)',
-      vendorContact: '02-826-8000 / library@se-ed.com',
-      fundId: 'fund_2569_books',
-      fundName: 'งบจัดซื้อหนังสือวิชาการและอ้างอิง',
-      orderDate: '2026-11-12',
-      expectedDate: '2026-11-28',
-      status: 'ordered',
-      items: [
-        {
-          id: 'poi_3',
-          title: 'ทักษะการคิดเชิงคำนวณและ AI สำหรับผู้เรียนยุคใหม่',
-          author: 'ดร.สุรชัย กิจสวัสดิ์',
-          isbn: '9786160852341',
-          quantity: 50,
-          unitPrice: 411.11,
-          discountPercent: 10,
-          lineTotal: 18500
-        }
-      ],
-      subtotal: 20555.5,
-      discountTotal: 2055.5,
-      netTotal: 18500,
-      notes: 'รอผู้ขายจัดส่งตามกำหนด',
-      createdBy: 'admin.fosiiz',
-      approvedBy: 'อ.ฟารีดา อับดุลเลาะ',
-      approvedAt: '2026-11-13T10:30:00.000Z'
-    }
-  ],
-  goodsReceipts: [
-    {
-      id: 'gr_2569_001',
-      receiptNo: 'GR-2569-0001',
-      poId: 'po_2569_001',
-      poNumber: 'PO-2569-0001',
-      deliveryNoteNo: 'DN-CHULA-691019',
-      vendorName: 'ศูนย์หนังสือจุฬาลงกรณ์มหาวิทยาลัย',
-      receivedDate: '2026-10-19',
-      receivedBy: 'บรรณารักษ์ฝ่ายจัดหา',
-      totalQtyReceived: 50,
-      condition: 'complete',
-      itemsSummary: 'ตรวจรับหนังสือ 2 รายการ จำนวน 50 เล่ม สภาพสมบูรณ์ครบถ้วน',
-      notes: 'ส่งต่อฝ่ายวิเคราะห์ทรัพยากรลงทะเบียน MARC 21',
-      receiptImageName: 'ใบเสร็จสินค้า_PO-2569-0001.svg',
-      receiptImageMimeType: 'image/svg+xml',
-      receiptImageDataUrl: SAMPLE_PURCHASE_RECEIPT_DATA_URL
-    }
-  ],
-  vendorInvoices: [
-    {
-      id: 'vinv_2569_001',
-      invoiceNo: 'INV-CHULA-69/0412',
-      poId: 'po_2569_001',
-      poNumber: 'PO-2569-0001',
-      deliveryNoteNo: 'DN-CHULA-691019',
-      vendorName: 'ศูนย์หนังสือจุฬาลงกรณ์มหาวิทยาลัย',
-      invoiceDate: '2026-10-19',
-      dueDate: '2026-11-18',
-      amountBeforeVat: 24600,
-      vatAmount: 0,
-      netAmount: 24600,
-      status: 'paid',
-      notes: 'หนังสือเรียนและสิ่งพิมพ์ยกเว้นภาษีมูลค่าเพิ่ม'
-    }
-  ],
-  paymentVouchers: [
-    {
-      id: 'pv_2569_001',
-      voucherNo: 'PV-2569-0001',
-      invoiceId: 'vinv_2569_001',
-      invoiceNo: 'INV-CHULA-69/0412',
-      poId: 'po_2569_001',
-      poNumber: 'PO-2569-0001',
-      vendorName: 'ศูนย์หนังสือจุฬาลงกรณ์มหาวิทยาลัย',
-      paymentDate: '2026-10-24',
-      method: 'bank_transfer',
-      referenceNo: 'KTB-TR-20261024-8821',
-      amount: 24600,
-      paidBy: 'ฝ่ายการเงินสถาบันฯ',
-      proofFileName: 'สลิปโอนเงิน_PO-2569-0001.svg',
-      proofMimeType: 'image/svg+xml',
-      proofDataUrl: SAMPLE_TRANSFER_SLIP_DATA_URL,
-      notes: 'โอนชำระเรียบร้อยตามใบแจ้งหนี้'
-    }
-  ],
-  substituteReceipts: []
-};
-
-export const DEFAULT_CASHFLOW_STATE: CashFlowBudgetState = {
-  entries: [
-    {
-      id: 'cf_1',
-      type: 'expense',
-      date: '2026-10-24',
-      category: 'ค่าจัดซื้อหนังสือและทรัพยากร',
-      title: 'ชำระค่าจัดซื้อหนังสือตาม PO-2569-0001 (ศูนย์หนังสือจุฬาฯ)',
-      referenceNo: 'PV-2569-0001',
-      paymentMethod: 'transfer',
-      amount: 24600,
-      fundId: 'fund_2569_books',
-      linkedPoId: 'po_2569_001',
-      recordedBy: 'admin.fosiiz'
-    },
-    {
-      id: 'cf_2',
-      type: 'expense',
-      date: '2026-11-02',
-      category: 'ค่าบอกรับวารสารและฐานข้อมูลรายปี',
-      title: 'ค่าบอกรับวารสารวิชาการประจำปี 2569 (ชุดภาษาไทย-อาหรับ)',
-      referenceNo: 'EXP-2569-011',
-      paymentMethod: 'transfer',
-      amount: 12000,
-      fundId: 'fund_2569_journals',
-      recordedBy: 'admin.fosiiz'
-    },
-    {
-      id: 'cf_3',
-      type: 'expense',
-      date: '2026-11-10',
-      category: 'ค่าซ่อมแซมและบำรุงรักษาหนังสือ',
-      title: 'ค่าวัสดุซ่อมสันปกหนังสือ กาว และสติ๊กเกอร์บาร์โค้ด',
-      referenceNo: 'EXP-2569-018',
-      paymentMethod: 'cash',
-      amount: 3850,
-      fundId: 'fund_2569_ops',
-      recordedBy: 'admin.fosiiz'
-    },
-    {
-      id: 'cf_4',
-      type: 'income',
-      date: getTodayIsoDate(),
-      category: 'ค่าปรับเกินกำหนด',
-      title: 'รับชำระค่าปรับเกินกำหนดคืน (RCP-2569-0001)',
-      referenceNo: 'RCP-2569-0001',
-      paymentMethod: 'cash',
-      amount: 35,
-      linkedReceiptId: 'rcp_2569_001',
-      recordedBy: 'admin.fosiiz'
-    },
-    {
-      id: 'cf_5',
-      type: 'income',
-      date: getTodayIsoDate(),
-      category: 'ค่าถ่ายเอกสาร/พิมพ์งาน',
-      title: 'ค่าบริการถ่ายเอกสารและพิมพ์รายงานนักเรียน (RCP-2569-0002)',
-      referenceNo: 'RCP-2569-0002',
-      paymentMethod: 'qr',
-      amount: 120,
-      linkedReceiptId: 'rcp_2569_002',
-      recordedBy: 'admin.fosiiz'
-    },
-    {
-      id: 'cf_6',
-      type: 'income',
-      date: '2026-11-15',
-      category: 'เงินบริจาคและสนับสนุน',
-      title: 'เงินบริจาคสมทบทุนซื้อหนังสือเข้าห้องสมุด (ผู้ปกครอง)',
-      referenceNo: 'DON-2569-003',
-      paymentMethod: 'transfer',
-      amount: 5000,
-      recordedBy: 'อ.ฟารีดา อับดุลเลาะ'
-    }
-  ],
-  closings: [
-    {
-      id: 'cls_2569_001',
-      closingDate: '2026-11-20',
-      openingFloat: 1000,
-      expectedCashIncome: 185,
-      expectedTransferIncome: 250,
-      expectedExpense: 0,
-      countedDrawerCash: 1185,
-      countedBankTransfer: 250,
-      variance: 0,
-      receiptCount: 4,
-      closedBy: 'admin.fosiiz',
-      closedAt: '2026-11-20T17:05:00.000Z',
-      notes: 'ปิดรอบตรงตามยอดใบเสร็จครบถ้วน'
-    }
-  ]
-};
-
-export const DEFAULT_BILLING_POS_STATE: BillingPosState = {
-  notices: [
-    {
-      id: 'ntc_2569_001',
-      noticeNo: 'INV-2569-0001',
-      memberBarcode: '691377',
-      memberName: 'เด็กหญิงซุลฮา หะยีดาราโอะ',
-      reasonType: 'overdue_fine',
-      bookTitle: '46 วิธี ฝึกวันละนิด ฉลาดคิด ฉลาดพูด',
-      description: 'ค่าปรับส่งหนังสือเกินกำหนด 7 วัน (วันละ 5 บาท)',
-      originalAmount: 35,
-      waivedAmount: 0,
-      netAmount: 35,
-      status: 'paid',
-      createdAt: getTodayIsoDate(),
-      dueDate: getTodayIsoDate(),
-      receiptNo: 'RCP-2569-0001'
-    },
-    {
-      id: 'ntc_2569_002',
-      noticeNo: 'INV-2569-0002',
-      memberBarcode: '691402',
-      memberName: 'เด็กชายมูฮัมหมัด อามีน',
-      reasonType: 'damaged_lost',
-      bookTitle: 'วิทยาศาสตร์น่ารู้รอบตัว',
-      description: 'ค่าชดใช้หนังสือชำรุด (ปกฉีกขาดและคราบน้ำ)',
-      originalAmount: 180,
-      waivedAmount: 0,
-      netAmount: 180,
-      status: 'unpaid',
-      createdAt: getTodayIsoDate(),
-      dueDate: '2026-11-30'
-    }
-  ],
-  receipts: [
-    {
-      id: 'rcp_2569_001',
-      receiptNo: 'RCP-2569-0001',
-      noticeId: 'ntc_2569_001',
-      noticeNo: 'INV-2569-0001',
-      payerName: 'เด็กหญิงซุลฮา หะยีดาราโอะ',
-      payerCode: '691377',
-      items: [{ description: 'ค่าปรับส่งหนังสือเกินกำหนด 7 วัน (46 วิธี ฝึกวันละนิด ฉลาดคิด ฉลาดพูด)', amount: 35 }],
-      totalAmount: 35,
-      paymentMethod: 'cash',
-      format: 'paper',
-      issuedAt: new Date().toISOString(),
-      issuedBy: 'admin.fosiiz',
-      status: 'issued'
-    },
-    {
-      id: 'rcp_2569_002',
-      receiptNo: 'RCP-2569-0002',
-      payerName: 'บุคคลทั่วไป / นักเรียน',
-      payerCode: 'WALKIN',
-      items: [{ description: 'ค่าบริการถ่ายเอกสารและพิมพ์งาน 24 แผ่น', amount: 120 }],
-      totalAmount: 120,
-      paymentMethod: 'qr',
-      format: 'e_receipt',
-      issuedAt: new Date().toISOString(),
-      issuedBy: 'admin.fosiiz',
-      status: 'issued'
-    }
-  ],
-  auditLogs: []
-};
-
 export const EMPTY_PROCUREMENT_STATE: AcquisitionProcurementState = {
-  activeFiscalYear: '2569',
+  activeFiscalYear: String(new Date().getFullYear() + 543),
   annualBudgetCaps: {},
   projectAnnualBudgetCaps: {},
   funds: [],
@@ -1071,18 +716,53 @@ export const EMPTY_PROCUREMENT_STATE: AcquisitionProcurementState = {
   substituteReceipts: []
 };
 
+export const DEFAULT_PROCUREMENT_STATE: AcquisitionProcurementState = {
+  ...EMPTY_PROCUREMENT_STATE
+};
+
+export const DEFAULT_CASHFLOW_STATE: CashFlowBudgetState = {
+  entries: [],
+  closings: [],
+  fineSummaryArchives: []
+};
+
+export const DEFAULT_BILLING_POS_STATE: BillingPosState = {
+  notices: [],
+  receipts: [],
+  auditLogs: []
+};
+
+const LEGACY_SEED_PO_IDS = new Set(['po_2569_001', 'po_2569_002']);
+const LEGACY_SEED_GR_IDS = new Set(['gr_2569_001']);
+const LEGACY_SEED_VINV_IDS = new Set(['vinv_2569_001']);
+const LEGACY_SEED_PV_IDS = new Set(['pv_2569_001']);
+const LEGACY_SEED_FUND_SIGNATURES = new Map<string, string>([
+  ['fund_2569_books', 'งบประมาณประจำปีการศึกษา 2569 หมวดตำราเรียนและวิชาการ'],
+  ['fund_2569_journals', 'ต่ออายุวารสารรายปีและนิตยสารความรู้'],
+  ['fund_2569_digital', 'E-Books และระบบสืบค้นสารสนเทศ'],
+  ['fund_2569_ops', 'สันปก สติ๊กเกอร์บาร์โค้ด และอุปกรณ์ห้องสมุด']
+]);
+const LEGACY_SEED_CF_IDS = new Set(['cf_1', 'cf_2', 'cf_3', 'cf_4', 'cf_5', 'cf_6']);
+const LEGACY_SEED_CLS_IDS = new Set(['cls_2569_001']);
+const LEGACY_SEED_NOTICE_IDS = new Set(['ntc_2569_001', 'ntc_2569_002']);
+const LEGACY_SEED_RECEIPT_IDS = new Set(['rcp_2569_001', 'rcp_2569_002']);
+
 function normalizeLoadedProcurementState(
   loaded: Partial<AcquisitionProcurementState> | null | undefined,
-  useDefaultFallback: boolean
+  _useDefaultFallback: boolean
 ): AcquisitionProcurementState {
-  const base = useDefaultFallback ? DEFAULT_PROCUREMENT_STATE : EMPTY_PROCUREMENT_STATE;
-  const rawFunds = Array.isArray(loaded?.funds) ? loaded.funds : base.funds;
-  const hasExplicitCaps =
-    (loaded?.projectAnnualBudgetCaps && Object.keys(loaded.projectAnnualBudgetCaps).length > 0) ||
-    (loaded?.annualBudgetCaps && Object.keys(loaded.annualBudgetCaps).length > 0);
-  const mergedProjectCaps: Record<string, Record<string, number>> = hasExplicitCaps
-    ? {}
-    : { ...(base.projectAnnualBudgetCaps || {}) };
+  const base = EMPTY_PROCUREMENT_STATE;
+  const realPOs = (Array.isArray(loaded?.purchaseOrders) ? loaded.purchaseOrders : []).filter(
+    po => po && !LEGACY_SEED_PO_IDS.has(po.id)
+  );
+  const referencedFundIds = new Set(realPOs.map(po => po.fundId).filter(Boolean));
+  const rawFunds = (Array.isArray(loaded?.funds) ? loaded.funds : []).filter(f => {
+    if (!f) return false;
+    const seedNote = LEGACY_SEED_FUND_SIGNATURES.get(f.id);
+    if (seedNote && f.notes === seedNote && !referencedFundIds.has(f.id)) return false;
+    return true;
+  });
+  const mergedProjectCaps: Record<string, Record<string, number>> = {};
 
   if (loaded?.annualBudgetCaps && typeof loaded.annualBudgetCaps === 'object') {
     for (const [fy, amount] of Object.entries(loaded.annualBudgetCaps)) {
@@ -1112,10 +792,16 @@ function normalizeLoadedProcurementState(
       ...f,
       category: normalizeFundProjectCategory(f.category)
     })),
-    purchaseOrders: Array.isArray(loaded?.purchaseOrders) ? loaded.purchaseOrders : base.purchaseOrders,
-    goodsReceipts: Array.isArray(loaded?.goodsReceipts) ? loaded.goodsReceipts : base.goodsReceipts,
-    vendorInvoices: Array.isArray(loaded?.vendorInvoices) ? loaded.vendorInvoices : base.vendorInvoices,
-    paymentVouchers: Array.isArray(loaded?.paymentVouchers) ? loaded.paymentVouchers : base.paymentVouchers,
+    purchaseOrders: realPOs,
+    goodsReceipts: (Array.isArray(loaded?.goodsReceipts) ? loaded.goodsReceipts : []).filter(
+      gr => gr && !LEGACY_SEED_GR_IDS.has(gr.id)
+    ),
+    vendorInvoices: (Array.isArray(loaded?.vendorInvoices) ? loaded.vendorInvoices : []).filter(
+      vi => vi && !LEGACY_SEED_VINV_IDS.has(vi.id)
+    ),
+    paymentVouchers: (Array.isArray(loaded?.paymentVouchers) ? loaded.paymentVouchers : []).filter(
+      pv => pv && !LEGACY_SEED_PV_IDS.has(pv.id)
+    ),
     substituteReceipts: Array.isArray(loaded?.substituteReceipts) ? loaded.substituteReceipts : []
   };
 }
@@ -1138,7 +824,7 @@ export async function loadProcurementData(): Promise<AcquisitionProcurementState
     'iab_acq_procurement_data',
     DEFAULT_PROCUREMENT_STATE
   );
-  return normalizeLoadedProcurementState(loaded, loaded === DEFAULT_PROCUREMENT_STATE);
+  return normalizeLoadedProcurementState(loaded, false);
 }
 
 export async function saveProcurementData(data: AcquisitionProcurementState): Promise<boolean> {
@@ -1146,11 +832,16 @@ export async function saveProcurementData(data: AcquisitionProcurementState): Pr
 }
 
 export async function loadCashFlowData(): Promise<CashFlowBudgetState> {
-  return loadPortalConfigFromDb<CashFlowBudgetState>(
+  const loaded = await loadPortalConfigFromDb<CashFlowBudgetState>(
     'acq_cashflow_data',
     'iab_acq_cashflow_data',
     DEFAULT_CASHFLOW_STATE
   );
+  return {
+    entries: (Array.isArray(loaded?.entries) ? loaded.entries : []).filter(e => e && !LEGACY_SEED_CF_IDS.has(e.id)),
+    closings: (Array.isArray(loaded?.closings) ? loaded.closings : []).filter(c => c && !LEGACY_SEED_CLS_IDS.has(c.id)),
+    fineSummaryArchives: Array.isArray(loaded?.fineSummaryArchives) ? loaded.fineSummaryArchives : []
+  };
 }
 
 export async function saveCashFlowData(data: CashFlowBudgetState): Promise<boolean> {
@@ -1158,11 +849,18 @@ export async function saveCashFlowData(data: CashFlowBudgetState): Promise<boole
 }
 
 export async function loadBillingPosData(): Promise<BillingPosState> {
-  return loadPortalConfigFromDb<BillingPosState>(
+  const loaded = await loadPortalConfigFromDb<BillingPosState>(
     'acq_billing_pos_data',
     'iab_acq_billing_pos_data',
     DEFAULT_BILLING_POS_STATE
   );
+  return {
+    notices: (Array.isArray(loaded?.notices) ? loaded.notices : []).filter(n => n && !LEGACY_SEED_NOTICE_IDS.has(n.id)),
+    receipts: (Array.isArray(loaded?.receipts) ? loaded.receipts : []).filter(
+      r => r && !LEGACY_SEED_RECEIPT_IDS.has(r.id)
+    ),
+    auditLogs: Array.isArray(loaded?.auditLogs) ? loaded.auditLogs : []
+  };
 }
 
 export async function saveBillingPosData(data: BillingPosState): Promise<boolean> {

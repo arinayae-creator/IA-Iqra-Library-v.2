@@ -18,6 +18,7 @@ import {
 import {
   ArticleNewsItem,
   DEFAULT_ARTICLES_NEWS,
+  filterLegacySampleArticles,
   loadPortalConfigFromDb,
   savePortalConfigToDb,
 } from '../types/systemAdminPortal';
@@ -197,7 +198,7 @@ export const OpacArticleDetailPage: React.FC<OpacArticleDetailPageProps> = ({
       const saved = localStorage.getItem('iab_sys_articles_news');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return filterLegacySampleArticles(parsed);
       }
     } catch {}
     return DEFAULT_ARTICLES_NEWS;
@@ -217,7 +218,7 @@ export const OpacArticleDetailPage: React.FC<OpacArticleDetailPageProps> = ({
         { forceRefresh }
       ).then((data) => {
         if (active && Array.isArray(data)) {
-          setArticles(data.length > 0 ? data : DEFAULT_ARTICLES_NEWS);
+          setArticles(filterLegacySampleArticles(data));
         }
       });
     };
@@ -227,7 +228,7 @@ export const OpacArticleDetailPage: React.FC<OpacArticleDetailPageProps> = ({
     const onUpdated = (e: Event) => {
       const custom = e as CustomEvent<ArticleNewsItem[]>;
       if (Array.isArray(custom.detail)) {
-        setArticles(custom.detail);
+        setArticles(filterLegacySampleArticles(custom.detail));
       } else {
         reload(true);
       }
@@ -354,7 +355,7 @@ export const OpacArticleDetailPage: React.FC<OpacArticleDetailPageProps> = ({
   }, [activeArticle]);
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+    <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
       {/* Top Navigation / Breadcrumb */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
         <div className="flex items-center gap-2 text-xs sm:text-sm text-slate-500 dark:text-slate-400">

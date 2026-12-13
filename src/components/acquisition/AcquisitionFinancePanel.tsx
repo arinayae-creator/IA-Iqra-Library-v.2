@@ -242,6 +242,13 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         syncMemberFinePayments(c);
       });
     };
+    const handleBillingExternalUpdate = () => {
+      loadBillingPosData()
+        .then(b => {
+          if (mounted && b) setBilling(b);
+        })
+        .catch(() => {});
+    };
     const handleMasterSettingsUpdate = (evt?: Event) => {
       const detail = (evt as CustomEvent)?.detail as ProcurementMasterSettings | undefined;
       if (detail) {
@@ -252,12 +259,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     };
 
     window.addEventListener('iab-cashflow-updated', handleExternalUpdate);
+    window.addEventListener('iab-billing-pos-updated', handleBillingExternalUpdate);
     window.addEventListener('iab_acq_master_settings_updated', handleMasterSettingsUpdate);
     window.addEventListener('storage', handleMasterSettingsUpdate);
 
     return () => {
       mounted = false;
       window.removeEventListener('iab-cashflow-updated', handleExternalUpdate);
+      window.removeEventListener('iab-billing-pos-updated', handleBillingExternalUpdate);
       window.removeEventListener('iab_acq_master_settings_updated', handleMasterSettingsUpdate);
       window.removeEventListener('storage', handleMasterSettingsUpdate);
     };
@@ -270,6 +279,21 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       activeSubItemId === 'fin_history'
     ) {
       syncMemberFinePayments();
+    }
+    if (
+      activeSubItemId === 'pos_notices' ||
+      activeSubItemId === 'pos_receipts' ||
+      activeSubItemId === 'pos_void_waiver'
+    ) {
+      let active = true;
+      loadBillingPosData()
+        .then(b => {
+          if (active && b) setBilling(b);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
     }
     if (
       activeSubItemId === 'fin_budgets' ||
@@ -1209,7 +1233,8 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             payment_method: receipt.paymentMethod,
             payment_method_label: payLabel,
             operator_name: currentOperator,
-            skip_cashflow_sync: true
+            skip_cashflow_sync: true,
+            skip_billing_sync: true
           })
         });
         if (payResp.ok) {
@@ -1375,6 +1400,45 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     });
   };
 
+  const handleUpdateReceipt = (updated: FinancialReceipt) => {
+    updateBilling({
+      ...billing,
+      receipts: billing.receipts.map(r => (r.id === updated.id ? updated : r)),
+      notices: updated.noticeId
+        ? billing.notices.map(n =>
+            n.id === updated.noticeId ? { ...n, receiptNo: updated.receiptNo } : n
+          )
+        : billing.notices
+    });
+
+    const baseCf = cashflowRef.current;
+    const hasLinkedCf = baseCf.entries.some(e => e.linkedReceiptId === updated.id);
+    if (hasLinkedCf) {
+      const updatedDate = String(updated.issuedAt || '').slice(0, 10) || getTodayIsoDate();
+      const linkedEntriesCount = baseCf.entries.filter(e => e.linkedReceiptId === updated.id).length;
+      updateCashflow({
+        ...baseCf,
+        entries: baseCf.entries.map(e => {
+          if (e.linkedReceiptId !== updated.id) return e;
+          return {
+            ...e,
+            date: updatedDate,
+            documentDate: updatedDate,
+            documentNo: updated.receiptNo,
+            referenceNo: updated.receiptNo,
+            paymentMethod: updated.paymentMethod,
+            paymentMethodLabel: updated.paymentMethodLabel,
+            category: updated.accountCategory || e.category,
+            memberName: updated.payerName || e.memberName,
+            memberBarcode: updated.payerCode || e.memberBarcode,
+            memberDepartment: updated.payerClass || e.memberDepartment,
+            ...(linkedEntriesCount === 1 ? { amount: updated.totalAmount } : {})
+          };
+        })
+      });
+    }
+  };
+
   const handleVoidReceipt = (receiptId: string, reason: string, approvedBy: string) => {
     const target = billing.receipts.find(r => r.id === receiptId);
     if (!target || target.status === 'voided') return;
@@ -1538,6 +1602,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           }
           onSyncBackendFines={(list) => updateBilling({ ...billing, notices: [...list, ...billing.notices] })}
           onIssueReceipt={handleIssueReceipt}
+          onUpdateReceipt={handleUpdateReceipt}
           onWaiveNotice={handleWaiveNotice}
           onVoidReceipt={handleVoidReceipt}
           onNavigateToReceipts={() => onSelectSubItemId('pos_receipts')}

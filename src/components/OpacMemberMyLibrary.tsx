@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { OpacMemberProfilePanel } from './OpacMemberProfilePanel';
 import { PrivateChatWorkspace } from './PrivateChatWorkspace';
+import { RoundedPagination } from './RoundedPagination';
 import type { StaffProfileTab } from './StaffProfilePanel';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import {
@@ -34,6 +35,12 @@ import {
   readOpacMyList,
   removeOpacMyListItem,
 } from '../utils/opacMyList';
+import {
+  OpacDocumentSettings,
+  OpacMemberFineInvoicePage,
+  OpacMemberFineMobileList,
+  OpacOverdueFineRecord,
+} from './OpacMemberFineDocuments';
 export interface OpacCatalogBook {
   id: string;
   title: string;
@@ -143,20 +150,7 @@ interface BorrowingHistoryItem {
   borrow_times: number;
 }
 
-interface OverdueHistoryItem {
-  id: string;
-  source: 'active_overdue' | 'returned_late' | 'fine_record';
-  book_id: string;
-  paid_at: string;
-  fee_type: 'ค่าปรับ' | 'เครดิต' | 'ค่าปรับหนังสือหาย/ชำรุด';
-  book_title: string;
-  book_detail: string;
-  due_date: string;
-  overdue_days: number;
-  fine_amount: number;
-  payment_status: 'ชำระแล้ว' | 'ค้างชำระ';
-  created_at?: string;
-}
+type OverdueHistoryItem = OpacOverdueFineRecord;
 
 interface UsageHistoryItem {
   id: string;
@@ -171,6 +165,7 @@ interface UsageHistoryItem {
 
 interface MemberLibraryPayload {
   member: OpacMemberProfile;
+  documentSettings?: OpacDocumentSettings | null;
   activeLoans: ActiveLoanItem[];
   reservations: ReservationItem[];
   borrowingHistory: BorrowingHistoryItem[];
@@ -320,6 +315,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   const [renewingBookId, setRenewingBookId] = useState<string | null>(null);
   const [confirmingHoldId, setConfirmingHoldId] = useState<number | null>(null);
   const [cancelingHoldId, setCancelingHoldId] = useState<number | null>(null);
+  const [selectedFineDoc, setSelectedFineDoc] = useState<OverdueHistoryItem | null>(null);
 
   useEffect(() => {
     if (activePrimarySection) {
@@ -375,6 +371,28 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   const [historyStatusFilter, setHistoryStatusFilter] = useState<string>('all');
   const [usageTypeFilter, setUsageTypeFilter] = useState<'all' | 'attendance' | 'computer'>('all');
 
+  // Rounded Pagination states for all lists & tables
+  const [myListPage, setMyListPage] = useState(1);
+  const [myListPageSize, setMyListPageSize] = useState(10);
+  const [activeLoansPage, setActiveLoansPage] = useState(1);
+  const [activeLoansPageSize, setActiveLoansPageSize] = useState(10);
+  const [reservationsPage, setReservationsPage] = useState(1);
+  const [reservationsPageSize, setReservationsPageSize] = useState(10);
+  const [borrowingHistoryPage, setBorrowingHistoryPage] = useState(1);
+  const [borrowingHistoryPageSize, setBorrowingHistoryPageSize] = useState(10);
+  const [overdueHistoryPage, setOverdueHistoryPage] = useState(1);
+  const [overdueHistoryPageSize, setOverdueHistoryPageSize] = useState(10);
+  const [usageHistoryPage, setUsageHistoryPage] = useState(1);
+  const [usageHistoryPageSize, setUsageHistoryPageSize] = useState(10);
+
+  useEffect(() => {
+    setBorrowingHistoryPage(1);
+  }, [historySearch, historyTypeFilter, historyStatusFilter]);
+
+  useEffect(() => {
+    setUsageHistoryPage(1);
+  }, [usageTypeFilter]);
+
   const bookMapById = useMemo(() => {
     const map = new Map<string, OpacCatalogBook>();
     for (const b of books) {
@@ -408,6 +426,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
       }
       setLibraryData({
         member: json.member,
+        documentSettings: json.documentSettings || null,
         activeLoans: Array.isArray(json.activeLoans) ? json.activeLoans : [],
         reservations: Array.isArray(json.reservations) ? json.reservations : [],
         borrowingHistory: Array.isArray(json.borrowingHistory) ? json.borrowingHistory : [],
@@ -1210,9 +1229,9 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   };
 
   return (
-    <section className="space-y-6">
-      {/* Compact Member Profile Header */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+    <section className="space-y-0 md:space-y-6">
+      {/* Compact Member Profile Header (PC & Tablet only) */}
+      <div className="hidden md:flex bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-4 min-w-0">
           {resolveStaffAvatarSrc(memberSession.member.image_url || member.image_url) ? (
             <img
@@ -1269,8 +1288,8 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
         </div>
       </div>
 
-      {/* 4-Metric Hairline Summary Strip */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
+      {/* 4-Metric Hairline Summary Strip (PC & Tablet only) */}
+      <div className="hidden md:grid bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
         <div className="p-4 sm:p-5">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             {isEn ? 'Active Loans' : 'หนังสือที่กำลังยืมอยู่'}
@@ -1374,11 +1393,11 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
         </div>
       )}
 
-      {/* Main Unified Workspace Surface */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-2xs">
-        {/* Top Horizontal Primary Tab Bar (Image 4 Style: Clean Icon + Label + Bottom Accent Underline) */}
+      {/* Main Unified Workspace Surface (Edge-to-edge full-frame on Mobile, Card on PC/Tablet) */}
+      <div className="bg-white dark:bg-slate-900 overflow-hidden border-0 md:border md:border-slate-200 md:dark:border-slate-800 rounded-none md:rounded-2xl shadow-none md:shadow-2xs min-h-[calc(100dvh-112px)] md:min-h-0">
+        {/* Top Horizontal Primary Tab Bar (PC & Tablet only) */}
         <div
-          className={`border-b border-slate-200 dark:border-slate-800 grid ${
+          className={`hidden md:grid border-b border-slate-200 dark:border-slate-800 ${
             chatEnabled ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'
           } bg-white dark:bg-slate-900`}
         >
@@ -1507,9 +1526,15 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                     : 'กดปุ่ม "บันทึก" หรือ "ทรัพยากรของฉัน" ที่หน้ารายละเอียดหนังสือเพื่อเก็บไว้จองหรืออ่านภายหลัง'}
                 </p>
               </div>
-            ) : (
+            ) : (() => {
+              const totalMyListPages = Math.max(1, Math.ceil(resolvedMyListItems.length / myListPageSize));
+              const safeMyListPage = Math.min(myListPage, totalMyListPages);
+              const myListStart = (safeMyListPage - 1) * myListPageSize;
+              const paginatedMyList = resolvedMyListItems.slice(myListStart, myListStart + myListPageSize);
+              return (
+              <>
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {resolvedMyListItems.map(
+                {paginatedMyList.map(
                   ({
                     entry,
                     matchedBook,
@@ -1650,7 +1675,21 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                   }
                 )}
               </div>
-            )}
+              <RoundedPagination
+                currentPage={safeMyListPage}
+                totalItems={resolvedMyListItems.length}
+                pageSize={myListPageSize}
+                onPageChange={setMyListPage}
+                onPageSizeChange={(size) => {
+                  setMyListPageSize(size);
+                  setMyListPage(1);
+                }}
+                accentColor={resolvedAccent}
+                isEn={isEn}
+              />
+              </>
+              );
+            })()}
           </div>
         )}
 
@@ -1658,6 +1697,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
         {currentPrimarySection === 'chat' && (
           <PrivateChatWorkspace
             embedded
+            mobileFullFrame
             mode="member"
             authToken={memberSession.token}
             currentUserName={memberSession.member.fullName || member.fullName}
@@ -1669,11 +1709,27 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
           />
         )}
 
-        {/* SECTION D: ชั้นหนังสือ (Bookshelf — Left Vertical Navigation Matching Image 3 + Content Area) */}
+        {/* SECTION D: ชั้นหนังสือ (Bookshelf — Left Vertical Navigation on PC/Tablet, Full-Frame on Mobile) */}
         {currentPrimarySection === 'bookshelf' && (
           <div className="flex flex-col lg:flex-row min-h-[480px]">
-            {/* Left Vertical Sidebar Navigation (Image 3 Style) */}
-            <aside className="w-full lg:w-[272px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 sm:p-4">
+            {/* Mobile Compact Active Section Bar */}
+            <div className="md:hidden px-4 py-3 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+              <h2 className="text-[15px] font-bold text-slate-900 dark:text-slate-100 truncate">
+                {tabItems.find((t) => t.id === activeTab)?.label || (isEn ? 'Bookshelf' : 'ชั้นหนังสือ')}
+              </h2>
+              <button
+                type="button"
+                onClick={fetchMemberLibrary}
+                disabled={loading}
+                aria-label={isEn ? 'Refresh' : 'รีเฟรช'}
+                className="w-9 h-9 rounded-full flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+
+            {/* Left Vertical Sidebar Navigation (PC & Tablet only) */}
+            <aside className="hidden md:block w-full lg:w-[272px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 sm:p-4">
               {/* Primary Services Group */}
               <nav className="space-y-1" aria-label={isEn ? 'Bookshelf navigation' : 'เมนูชั้นหนังสือ'}>
                 {tabItems.slice(0, 2).map((tab) => {
@@ -1826,9 +1882,16 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                               : 'ท่านสามารถสืบค้นทรัพยากรสารสนเทศที่สนใจได้จากหน้าสืบค้น OPAC'}
                           </p>
                         </div>
-                      ) : (libraryData?.activeLoans || []).length === 0 ? null : (
+                      ) : (libraryData?.activeLoans || []).length === 0 ? null : (() => {
+                        const allActiveLoans = libraryData?.activeLoans || [];
+                        const totalActiveLoanPages = Math.max(1, Math.ceil(allActiveLoans.length / activeLoansPageSize));
+                        const safeActiveLoanPage = Math.min(activeLoansPage, totalActiveLoanPages);
+                        const activeLoanStart = (safeActiveLoanPage - 1) * activeLoansPageSize;
+                        const paginatedActiveLoans = allActiveLoans.slice(activeLoanStart, activeLoanStart + activeLoansPageSize);
+                        return (
+                  <>
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {(libraryData?.activeLoans || []).map((loan) => {
+                    {paginatedActiveLoans.map((loan) => {
                       const isOverdue = loan.overdue_days > 0;
                       const isDueSoon = !isOverdue && loan.days_remaining <= 2;
                       const isRenewing = renewingBookId === loan.book_id;
@@ -2003,7 +2066,23 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                       );
                     })}
                   </div>
-                )}
+                  {allActiveLoans.length > activeLoansPageSize && (
+                    <RoundedPagination
+                      currentPage={safeActiveLoanPage}
+                      totalItems={allActiveLoans.length}
+                      pageSize={activeLoansPageSize}
+                      onPageChange={setActiveLoansPage}
+                      onPageSizeChange={(size) => {
+                        setActiveLoansPageSize(size);
+                        setActiveLoansPage(1);
+                      }}
+                      accentColor={resolvedAccent}
+                      isEn={isEn}
+                    />
+                  )}
+                  </>
+                        );
+                      })()}
 
                 {/* Active E-Book Loans Section (Pulled down here & styled identically to Reservations) */}
                 {(() => {
@@ -2230,11 +2309,34 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         : 'ท่านสามารถสืบค้นและกดจองหนังสือที่สนใจได้จากหน้าสืบค้น OPAC'}
                     </p>
                   </div>
-                ) : (
+                ) : (() => {
+                  const allReservations = libraryData?.reservations || [];
+                  const totalResPages = Math.max(1, Math.ceil(allReservations.length / reservationsPageSize));
+                  const safeResPage = Math.min(reservationsPage, totalResPages);
+                  const resStart = (safeResPage - 1) * reservationsPageSize;
+                  const paginatedReservations = allReservations.slice(resStart, resStart + reservationsPageSize);
+                  return (
+                  <>
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {(libraryData?.reservations || []).map((r) => renderReservationRow(r))}
+                    {paginatedReservations.map((r) => renderReservationRow(r))}
                   </div>
-                )}
+                  {allReservations.length > reservationsPageSize && (
+                    <RoundedPagination
+                      currentPage={safeResPage}
+                      totalItems={allReservations.length}
+                      pageSize={reservationsPageSize}
+                      onPageChange={setReservationsPage}
+                      onPageSizeChange={(size) => {
+                        setReservationsPageSize(size);
+                        setReservationsPage(1);
+                      }}
+                      accentColor={resolvedAccent}
+                      isEn={isEn}
+                    />
+                  )}
+                  </>
+                  );
+                })()}
               </div>
             )}
 
@@ -2313,7 +2415,13 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                   <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
                     {isEn ? 'No borrowing history records found.' : 'ไม่พบข้อมูลประวัติการยืม-คืน'}
                   </div>
-                ) : (
+                ) : (() => {
+                  const totalBorrowPages = Math.max(1, Math.ceil(filteredBorrowingHistory.length / borrowingHistoryPageSize));
+                  const safeBorrowPage = Math.min(borrowingHistoryPage, totalBorrowPages);
+                  const borrowStart = (safeBorrowPage - 1) * borrowingHistoryPageSize;
+                  const paginatedBorrowHistory = filteredBorrowingHistory.slice(borrowStart, borrowStart + borrowingHistoryPageSize);
+                  return (
+                  <>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
@@ -2329,7 +2437,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                        {filteredBorrowingHistory.map((row, idx) => {
+                        {paginatedBorrowHistory.map((row, idx) => {
                           const canOpen = Boolean(row.book_id && bookMapById.has(row.book_id));
                           const isEbook = row.item_kind === 'ebook';
                           const isActiveEbook = isEbook && row.ebook_status === 'active';
@@ -2339,7 +2447,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                               className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
                             >
                               <td className="py-3 px-3 text-xs text-center text-slate-500 dark:text-slate-400 tabular-nums">
-                                {idx + 1}
+                                {borrowStart + idx + 1}
                               </td>
                               <td className="py-3 px-3 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
                                 {row.borrowed_at ? formatDisplayDate(row.borrowed_at, isEn) : '-'}
@@ -2428,11 +2536,25 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                       </tbody>
                     </table>
                   </div>
-                )}
+                  <RoundedPagination
+                    currentPage={safeBorrowPage}
+                    totalItems={filteredBorrowingHistory.length}
+                    pageSize={borrowingHistoryPageSize}
+                    onPageChange={setBorrowingHistoryPage}
+                    onPageSizeChange={(size) => {
+                      setBorrowingHistoryPageSize(size);
+                      setBorrowingHistoryPage(1);
+                    }}
+                    accentColor={resolvedAccent}
+                    isEn={isEn}
+                  />
+                  </>
+                  );
+                })()}
               </div>
             )}
 
-            {/* TAB 3: OVERDUE & FINE HISTORY LIST (9 Requested Columns) */}
+            {/* TAB 3: OVERDUE & FINE HISTORY LIST (9 Requested Columns + Mobile Invoice/Receipt Flow) */}
             {activeTab === 'overdue_history' && (
               <div>
                 {(libraryData?.overdueHistory || []).length === 0 ? (
@@ -2444,8 +2566,25 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         : 'ยอดเยี่ยม! ไม่มีประวัติการค้างส่งหรือค่าปรับเกินกำหนด'}
                     </p>
                   </div>
-                ) : (
-                  <div className="overflow-x-auto">
+                ) : (() => {
+                  const allOverdueHistory = libraryData?.overdueHistory || [];
+                  const totalOverduePages = Math.max(1, Math.ceil(allOverdueHistory.length / overdueHistoryPageSize));
+                  const safeOverduePage = Math.min(overdueHistoryPage, totalOverduePages);
+                  const overdueStart = (safeOverduePage - 1) * overdueHistoryPageSize;
+                  const paginatedOverdueHistory = allOverdueHistory.slice(overdueStart, overdueStart + overdueHistoryPageSize);
+                  return (
+                  <>
+                  {/* Mobile Card List (Image 1 -> Image 2 Invoice -> Image 3 Receipt) */}
+                  <OpacMemberFineMobileList
+                    items={paginatedOverdueHistory}
+                    startIndex={overdueStart}
+                    resolvedAccent={resolvedAccent}
+                    isEn={isEn}
+                    onSelectFine={(item) => setSelectedFineDoc(item)}
+                  />
+
+                  {/* Desktop / Tablet Table (Column 5 changed to Book Barcode) */}
+                  <div className="hidden md:block overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/60">
@@ -2453,7 +2592,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                           <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Paid Date' : 'วันที่ชำระ'}</th>
                           <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Type' : 'ประเภท'}</th>
                           <th className="py-3 px-3 min-w-[180px]">{isEn ? 'Book Title' : 'ชื่อหนังสือ'}</th>
-                          <th className="py-3 px-3 min-w-[200px]">{isEn ? 'Book Details' : 'รายการหนังสือ'}</th>
+                          <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Book Barcode' : 'บาร์โค้ดหนังสือ'}</th>
                           <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Due Date' : 'กำหนดส่ง'}</th>
                           <th className="py-3 px-3 text-right whitespace-nowrap">{isEn ? 'Overdue (Days)' : 'เกินกำหนด (วัน)'}</th>
                           <th className="py-3 px-3 text-right whitespace-nowrap">{isEn ? 'Fine (฿)' : 'ค่าปรับ (บาท)'}</th>
@@ -2461,7 +2600,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                        {(libraryData?.overdueHistory || []).map((item, idx) => {
+                        {paginatedOverdueHistory.map((item, idx) => {
                           const canOpen = Boolean(item.book_id && bookMapById.has(item.book_id));
                           const isPaid = item.payment_status === 'ชำระแล้ว';
                           const feeTypeColor =
@@ -2473,10 +2612,12 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                           return (
                             <tr
                               key={item.id}
-                              className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                              onClick={() => setSelectedFineDoc(item)}
+                              title={isEn ? 'Click to view invoice & receipt' : 'คลิกเพื่อดูใบแจ้งหนี้ / ใบเสร็จ'}
+                              className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
                             >
                               <td className="py-3 px-3 text-xs text-center text-slate-500 dark:text-slate-400 tabular-nums">
-                                {idx + 1}
+                                {overdueStart + idx + 1}
                               </td>
                               <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
                                 {item.paid_at ? formatDisplayDate(item.paid_at, isEn) : '-'}
@@ -2488,7 +2629,10 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                                 {canOpen ? (
                                   <button
                                     type="button"
-                                    onClick={() => handleOpenBook(item.book_id)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleOpenBook(item.book_id);
+                                    }}
                                     className="text-left hover:underline cursor-pointer"
                                   >
                                     {item.book_title}
@@ -2497,8 +2641,8 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                                   <span>{item.book_title}</span>
                                 )}
                               </td>
-                              <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400">
-                                {item.book_detail || '-'}
+                              <td className="py-3 px-3 text-xs font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
+                                {item.book_barcode || '-'}
                               </td>
                               <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
                                 {item.due_date ? formatDisplayDate(item.due_date, isEn) : '-'}
@@ -2510,15 +2654,20 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                                 {item.fine_amount > 0 ? `฿${item.fine_amount.toFixed(2)}` : '-'}
                               </td>
                               <td className="py-3 px-3 text-xs text-center font-semibold whitespace-nowrap">
-                                <span
-                                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectedFineDoc(item);
+                                  }}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold cursor-pointer hover:underline ${
                                     isPaid
                                       ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
                                       : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
                                   }`}
                                 >
                                   {item.payment_status}
-                                </span>
+                                </button>
                               </td>
                             </tr>
                           );
@@ -2526,7 +2675,31 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                       </tbody>
                     </table>
                   </div>
-                )}
+                  <RoundedPagination
+                    currentPage={safeOverduePage}
+                    totalItems={allOverdueHistory.length}
+                    pageSize={overdueHistoryPageSize}
+                    onPageChange={setOverdueHistoryPage}
+                    onPageSizeChange={(size) => {
+                      setOverdueHistoryPageSize(size);
+                      setOverdueHistoryPage(1);
+                    }}
+                    accentColor={resolvedAccent}
+                    isEn={isEn}
+                  />
+                  </>
+                  );
+                })()}
+
+                {/* Full-Screen Invoice Page (Image 2) -> Receipt Popup Modal (Image 3) */}
+                <OpacMemberFineInvoicePage
+                  fine={selectedFineDoc}
+                  member={member}
+                  documentSettings={libraryData?.documentSettings}
+                  resolvedAccent={resolvedAccent}
+                  isEn={isEn}
+                  onClose={() => setSelectedFineDoc(null)}
+                />
               </div>
             )}
 
@@ -2571,7 +2744,13 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                     <Clock className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700" />
                     <p>{isEn ? 'No library usage records found yet.' : 'ยังไม่มีประวัติการเข้าใช้บริการห้องสมุด'}</p>
                   </div>
-                ) : (
+                ) : (() => {
+                  const totalUsagePages = Math.max(1, Math.ceil(filteredUsageHistory.length / usageHistoryPageSize));
+                  const safeUsagePage = Math.min(usageHistoryPage, totalUsagePages);
+                  const usageStart = (safeUsagePage - 1) * usageHistoryPageSize;
+                  const paginatedUsageHistory = filteredUsageHistory.slice(usageStart, usageStart + usageHistoryPageSize);
+                  return (
+                  <>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
@@ -2583,7 +2762,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                        {filteredUsageHistory.map((entry) => (
+                        {paginatedUsageHistory.map((entry) => (
                           <tr
                             key={entry.id}
                             className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
@@ -2623,7 +2802,21 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                       </tbody>
                     </table>
                   </div>
-                )}
+                  <RoundedPagination
+                    currentPage={safeUsagePage}
+                    totalItems={filteredUsageHistory.length}
+                    pageSize={usageHistoryPageSize}
+                    onPageChange={setUsageHistoryPage}
+                    onPageSizeChange={(size) => {
+                      setUsageHistoryPageSize(size);
+                      setUsageHistoryPage(1);
+                    }}
+                    accentColor={resolvedAccent}
+                    isEn={isEn}
+                  />
+                  </>
+                  );
+                })()}
               </div>
             )}
                 </div>

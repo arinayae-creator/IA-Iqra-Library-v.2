@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { GlobalScrollToTopButton } from './components/GlobalScrollToTopButton';
 import { 
   Book, 
   Search, 
@@ -99,6 +100,7 @@ import { OpacEbookReaderModal } from './components/OpacEbookReaderModal';
 import { OpacAnalyticsDashboard } from './components/OpacAnalyticsDashboard';
 import { OpacBookDetailPage } from './components/OpacBookDetailPage';
 import { OpacArticleDetailPage } from './components/OpacArticleDetailPage';
+import { OpacMobileBottomNav } from './components/OpacMobileBottomNav';
 import { PrivateChatWorkspace } from './components/PrivateChatWorkspace';
 import { hydrateBookWithSiblingCopies } from './utils/opacCatalogGrouping';
 import { ReportsModulePanel } from './components/ReportsModulePanel';
@@ -5549,6 +5551,13 @@ export default function App() {
         }}
         onMemberLogout={handleOpacMemberLogout}
         showMemberChatButton={isPublicOpacMode && publicChatEnabled}
+        hideBannerOnMobile={
+          isPublicOpacMode &&
+          Boolean(opacMemberSession) &&
+          (publicOpacView === 'my_library' ||
+            publicOpacView === 'member_profile' ||
+            publicOpacView === 'member_chat')
+        }
         memberChatUnreadCount={memberChatUnreadCount}
         onOpenMemberChat={() => {
           openBookDetailPage(null);
@@ -5660,12 +5669,12 @@ export default function App() {
 
       {isPublicOpacMode ? (
         <>
-          {/* PUBLIC OPAC FRONT-END NAVIGATION (No back-office tabs or menus) */}
+          {/* PUBLIC OPAC FRONT-END NAVIGATION (PC & Tablet only; Mobile uses OpacMobileBottomNav) */}
           <header
-            className="sticky top-0 z-40 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 shadow-xs print:hidden transition-colors"
+            className="hidden md:block sticky top-0 z-40 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 shadow-xs print:hidden transition-colors"
             style={{ backgroundColor: resolvedHeaderBg }}
           >
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-[58px] py-2 flex items-center justify-between gap-3">
+            <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 min-h-[58px] py-2 flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
                 <button
                   type="button"
@@ -5780,9 +5789,13 @@ export default function App() {
           {/* PUBLIC OPAC MAIN CONTAINER */}
           <main
             className={
-              selectedBookDetail || publicOpacView === 'home_overview'
-                ? 'flex-1 min-w-0 w-full print:max-w-none print:p-0 print:m-0'
-                : 'flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0'
+              publicOpacView === 'member_chat' && opacMemberSession
+                ? 'flex-1 min-w-0 w-full p-0 md:max-w-[1600px] md:mx-auto md:px-6 lg:px-8 md:py-6 lg:py-8 print:max-w-none print:p-0 print:m-0'
+                : (publicOpacView === 'my_library' || publicOpacView === 'member_profile') && opacMemberSession
+                  ? 'flex-1 min-w-0 w-full px-0 pt-0 pb-24 md:max-w-[1600px] md:mx-auto md:px-6 lg:px-8 md:py-6 lg:py-8 print:max-w-none print:p-0 print:m-0'
+                  : selectedBookDetail || publicOpacView === 'home_overview' || publicOpacView === 'article_detail'
+                    ? `flex-1 min-w-0 w-full ${!sysScreenConfig.showFooter ? 'pb-28 md:pb-0' : ''} print:max-w-none print:p-0 print:m-0`
+                    : `flex-1 min-w-0 max-w-[1600px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8 ${!sysScreenConfig.showFooter ? 'pb-28 md:pb-8' : ''} print:max-w-none print:p-0 print:m-0`
             }
           >
             {selectedBookDetail ? (
@@ -6440,7 +6453,7 @@ export default function App() {
         </div>
 
         {/* MAIN CONTAINER */}
-        <main className={selectedBookDetail ? 'flex-1 min-w-0 w-full print:max-w-none print:p-0 print:m-0' : 'flex-1 min-w-0 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 print:max-w-none print:p-0 print:m-0'}>
+        <main className={selectedBookDetail || selectedArticleId ? 'flex-1 min-w-0 w-full print:max-w-none print:p-0 print:m-0' : 'flex-1 min-w-0 w-full px-4 sm:px-6 lg:px-8 py-4 sm:py-6 print:max-w-none print:p-0 print:m-0'}>
         {selectedBookDetail ? (
           <ErrorBoundary
             fallbackTitle="เกิดข้อผิดพลาดในการโหลดรายละเอียดหนังสือ"
@@ -8095,7 +8108,7 @@ export default function App() {
           }}
           aria-label={isEn ? 'Chat with Librarian' : 'แชตสอบถามบรรณารักษ์'}
           title={isEn ? 'Chat with Librarian' : 'แชตสอบถามบรรณารักษ์'}
-          className="fixed bottom-5 right-5 z-40 print:hidden inline-flex items-center gap-2 px-4 py-3 rounded-full bg-[#4f5eff] hover:bg-[#3f4ee8] text-white shadow-xl shadow-indigo-600/30 transition-all hover:scale-[1.03] cursor-pointer"
+          className="fixed bottom-5 right-5 z-40 print:hidden hidden md:inline-flex items-center gap-2 px-4 py-3 rounded-full bg-[#4f5eff] hover:bg-[#3f4ee8] text-white shadow-xl shadow-indigo-600/30 transition-all hover:scale-[1.03] cursor-pointer"
         >
           <MessageSquare className="w-5 h-5 shrink-0" />
           <span className="hidden sm:inline text-xs font-bold whitespace-nowrap">
@@ -8109,10 +8122,46 @@ export default function App() {
         </button>
       )}
 
+      {/* MOBILE-ONLY CURVED BOTTOM NAVIGATION BAR (Public OPAC, < 768px) */}
+      {isPublicOpacMode && !activeEbookReader && (
+        <OpacMobileBottomNav
+          publicOpacView={publicOpacView}
+          selectedBookDetailOpen={Boolean(selectedBookDetail)}
+          opacMyLibraryTab={opacMyLibraryTab}
+          opacMemberProfileTab={opacMemberProfileTab}
+          opacMemberSession={opacMemberSession}
+          allowMemberLoginOnOpac={opacSettingsConfig.allowMemberLoginOnOpac !== false}
+          chatEnabled={publicChatEnabled}
+          memberChatUnreadCount={memberChatUnreadCount}
+          resolvedAccent={resolvedSystemAccent}
+          uiLang={uiLang}
+          onNavigateView={(view) => {
+            openBookDetailPage(null);
+            setSelectedArticleId(null);
+            setPublicOpacView(view);
+          }}
+          onNavigateMyLibraryTab={(tab) => setOpacMyLibraryTab(tab)}
+          onNavigateProfileTab={(tab) => setOpacMemberProfileTab(tab)}
+          onLogout={handleOpacMemberLogout}
+        />
+      )}
+
       {/* FOOTER (controlled by System Screen Settings) */}
       {sysScreenConfig.showFooter && (
-        <footer className="bg-slate-900 text-slate-400 py-8 border-t border-slate-800 text-center text-xs space-y-2 mt-auto print:hidden">
-          <div className="max-w-7xl mx-auto px-4">
+        <footer
+          className={`bg-slate-900 text-slate-400 border-t border-slate-800 text-center text-xs space-y-2 mt-auto print:hidden ${
+            isPublicOpacMode &&
+            Boolean(opacMemberSession) &&
+            (publicOpacView === 'my_library' ||
+              publicOpacView === 'member_profile' ||
+              publicOpacView === 'member_chat')
+              ? 'hidden md:block py-8'
+              : isPublicOpacMode
+                ? 'pt-8 pb-28 md:py-8'
+                : 'py-8'
+          }`}
+        >
+          <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8">
             <p>{sysScreenConfig.footerText || `© ${new Date().getFullYear()} IAB IQRA LIBRARY. All rights reserved.`}</p>
           </div>
         </footer>
@@ -8760,6 +8809,7 @@ export default function App() {
           </button>
         </div>
       )}
+      <GlobalScrollToTopButton />
     </div>
   );
 }

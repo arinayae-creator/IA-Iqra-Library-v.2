@@ -89,6 +89,7 @@ interface PageHeaderBannerProps {
   memberChatUnreadCount?: number;
   onOpenMemberChat?: () => void;
   showMemberChatButton?: boolean;
+  hideBannerOnMobile?: boolean;
 }
 
 const UkFlagIcon: React.FC<{ className?: string }> = ({ className = 'w-6 h-4' }) => (
@@ -157,7 +158,8 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
   onOpenAdminChat,
   memberChatUnreadCount = 0,
   onOpenMemberChat,
-  showMemberChatButton = false
+  showMemberChatButton = false,
+  hideBannerOnMobile = false
 }) => {
   const [openMenu, setOpenMenu] = useState<'preview' | 'profile' | null>(null);
   const [bannerImgFailed, setBannerImgFailed] = useState(false);
@@ -941,7 +943,7 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
 
       {/* ARCHITECTURAL PAGE HEADER BANNER */}
       <div
-        className="relative overflow-hidden border-b-2"
+        className={`relative overflow-hidden border-b-2 ${hideBannerOnMobile ? 'hidden md:block' : ''}`}
         style={{
           backgroundColor: bannerOverlay,
           borderBottomColor: resolvedAccent

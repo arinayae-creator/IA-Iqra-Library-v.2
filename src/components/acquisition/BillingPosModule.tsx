@@ -63,6 +63,7 @@ interface BillingPosModuleProps {
   onDeleteNotice: (noticeId: string) => void;
   onSyncBackendFines: (notices: BillingNoticeInvoice[]) => void;
   onIssueReceipt: (receipt: FinancialReceipt, noticeId?: string, backendFineId?: string) => void;
+  onUpdateReceipt?: (receipt: FinancialReceipt) => void;
   onWaiveNotice: (noticeId: string, waiveAmount: number, reason: string, approvedBy: string) => void;
   onVoidReceipt: (receiptId: string, reason: string, approvedBy: string) => void;
   onNavigateToReceipts: () => void;
@@ -136,6 +137,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   onDeleteNotice,
   onSyncBackendFines,
   onIssueReceipt,
+  onUpdateReceipt,
   onWaiveNotice,
   onVoidReceipt,
   onNavigateToReceipts,
@@ -264,6 +266,8 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
 
   // POS Checkout State
   const [selectedNoticeId, setSelectedNoticeId] = useState<string>('');
+  const [selectedPosMemberMbrid, setSelectedPosMemberMbrid] = useState<string>('');
+  const [isLoadingPosMember, setIsLoadingPosMember] = useState(false);
   const [posPayerName, setPosPayerName] = useState('');
   const [posPayerCode, setPosPayerCode] = useState('');
   const [posPayerClass, setPosPayerClass] = useState('');
@@ -271,6 +275,20 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   const [posMethod, setPosMethod] = useState<'cash' | 'transfer' | 'qr'>('cash');
   const [posFormat, setPosFormat] = useState<'paper' | 'e_receipt'>('e_receipt');
   const [posItems, setPosItems] = useState<ReceiptLineItem[]>([{ description: '', amount: 0 }]);
+
+  // Retroactive Edit Receipt Modal State
+  const [editingReceipt, setEditingReceipt] = useState<FinancialReceipt | null>(null);
+  const [editRcpNo, setEditRcpNo] = useState('');
+  const [editRcpDate, setEditRcpDate] = useState('');
+  const [editRcpPayerName, setEditRcpPayerName] = useState('');
+  const [editRcpPayerCode, setEditRcpPayerCode] = useState('');
+  const [editRcpPayerClass, setEditRcpPayerClass] = useState('');
+  const [editRcpCategory, setEditRcpCategory] = useState('');
+  const [editRcpMethod, setEditRcpMethod] = useState<'cash' | 'transfer' | 'qr'>('cash');
+  const [editRcpFormat, setEditRcpFormat] = useState<'paper' | 'e_receipt'>('e_receipt');
+  const [editRcpIssuedBy, setEditRcpIssuedBy] = useState('');
+  const [editRcpNotes, setEditRcpNotes] = useState('');
+  const [editRcpItems, setEditRcpItems] = useState<ReceiptLineItem[]>([]);
 
   // Void / Waiver Modal
   const [waiveTarget, setWaiveTarget] = useState<BillingNoticeInvoice | null>(null);
@@ -281,6 +299,8 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   const [voidTarget, setVoidTarget] = useState<FinancialReceipt | null>(null);
   const [voidReason, setVoidReason] = useState('');
   const [voidApprover, setVoidApprover] = useState('อ.ฟารีดา อับดุลเลาะ');
+
+  const autoSyncedFinesRef = React.useRef(false);
 
   const fetchMemberCandidates = useCallback(async () => {
     try {
@@ -469,11 +489,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         return;
       }
       const existingBackendIds = new Set(billing.notices.map(n => n.backendFineId).filter(Boolean));
-      const unpaidFines = data.fines.filter((f: any) => f.status === 'unpaid' && !existingBackendIds.has(f.id));
-      if (unpaidFines.length === 0) {
-        onNotify('ข้อมูลค่าปรับค้างชำระจากระบบยืม-คืนเป็นปัจจุบันครบถ้วนแล้ว');
-        return;
-      }
+      const unpaidFines = (Array.isArray(data?.fines) ? data.fines : []).filter(
+        (f: any) => f.status === 'unpaid' && !existingBackendIds.has(f.id)
+      );
       const existingNums = billing.notices.map(n => n.noticeNo);
       const today = getTodayIsoDate();
       const created: BillingNoticeInvoice[] = unpaidFines.map((f: any) => {
@@ -527,6 +545,71 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
           backendFineId: String(f.id)
         };
       });
+
+      // Also pull unpaid member_account fine balances & overdue candidates not yet represented as an unpaid notice
+      const candResp = await fetch('/api/fines/member-billing-candidates').catch(() => null);
+      const candJson = candResp && candResp.ok ? await candResp.json().catch(() => null) : null;
+      const liveCandidates: MemberBillingCandidate[] =
+        candJson?.success && Array.isArray(candJson.candidates) ? candJson.candidates : memberCandidates;
+      if (candJson?.success && Array.isArray(candJson.candidates)) {
+        setMemberCandidates(candJson.candidates);
+      }
+
+      const activeUnpaidMemberIds = new Set<number>(
+        [...billing.notices, ...created]
+          .filter(n => n.status === 'unpaid' && n.memberMbrid)
+          .map(n => Number(n.memberMbrid))
+      );
+      const activeUnpaidBarcodes = new Set<string>(
+        [...billing.notices, ...created]
+          .filter(n => n.status === 'unpaid' && n.memberBarcode)
+          .map(n => String(n.memberBarcode).trim().toLowerCase())
+      );
+
+      for (const c of liveCandidates) {
+        const dueAmt = Number((c.fine_balance > 0 ? c.fine_balance : c.overdue_estimated) || 0);
+        if (dueAmt <= 0.009) continue;
+        if (activeUnpaidMemberIds.has(c.mbrid) || (c.barcode_nmbr && activeUnpaidBarcodes.has(c.barcode_nmbr.toLowerCase()))) {
+          continue;
+        }
+        const reason: BillingReasonType = c.has_lost_or_damaged ? 'damaged_lost' : 'overdue_fine';
+        const prefix = reason === 'damaged_lost' ? financeSettings.lostNoticePrefix || 'LIB' : financeSettings.noticePrefix || 'INV';
+        const noticeNo = nextRunningNumber(prefix, existingNums, activeFiscalYear);
+        existingNums.push(noticeNo);
+        created.push({
+          id: `ntc_mbr_${c.mbrid}_${Math.round(dueAmt * 100)}`,
+          noticeNo,
+          memberBarcode: c.barcode_nmbr || '-',
+          memberName: c.full_name,
+          memberClass: c.member_class || undefined,
+          memberMbrid: c.mbrid,
+          reasonType: reason,
+          accountCategory: pickAccountCategoryForReason(reason),
+          incidentSubtype: c.incident_subtype || undefined,
+          overdueDays: c.overdue_count > 0 ? c.overdue_count : undefined,
+          overdueFineAmount: reason === 'overdue_fine' ? dueAmt : 0,
+          processingFee: 0,
+          librarianName: currentOperator || 'บรรณารักษ์ห้องสมุด',
+          description:
+            c.latest_charge_desc ||
+            (c.has_lost_or_damaged
+              ? 'ยอดค้างชำระค่าปรับหนังสือสูญหาย/ชำรุดจากระบบยืม-คืน'
+              : `ยอดค้างชำระค่าปรับเกินกำหนดจากระบบยืม-คืน`),
+          originalAmount: dueAmt,
+          waivedAmount: 0,
+          netAmount: dueAmt,
+          status: 'unpaid',
+          createdAt: today,
+          dueDate: addDaysIso(today, financeSettings.defaultDueDays || 14),
+          backendFineId: `mbr_bal_${c.mbrid}`
+        });
+        activeUnpaidMemberIds.add(c.mbrid);
+      }
+
+      if (created.length === 0) {
+        onNotify('ข้อมูลค่าปรับค้างชำระจากระบบยืม-คืนเป็นปัจจุบันครบถ้วนแล้ว');
+        return;
+      }
       onSyncBackendFines(created);
       onNotify(`ดึงรายการค่าปรับค้างชำระเพิ่ม ${created.length} รายการเรียบร้อย`);
     } catch {
@@ -535,6 +618,86 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       setIsSyncingFines(false);
     }
   };
+
+  // Automatically sync unpaid circulation/member fines on first open without needing manual click
+  useEffect(() => {
+    if (autoSyncedFinesRef.current) return;
+    if (mode !== 'pos_notices' && mode !== 'pos_receipts') return;
+    if (memberCandidates.length === 0) return;
+    autoSyncedFinesRef.current = true;
+    const unpaidCandidates = memberCandidates.filter(
+      c => Number(c.fine_balance || 0) > 0.009 || Number(c.overdue_estimated || 0) > 0.009
+    );
+    if (unpaidCandidates.length === 0) return;
+
+    const activeUnpaidMemberIds = new Set<number>(
+      billing.notices.filter(n => n.status === 'unpaid' && n.memberMbrid).map(n => Number(n.memberMbrid))
+    );
+    const activeUnpaidBarcodes = new Set<string>(
+      billing.notices
+        .filter(n => n.status === 'unpaid' && n.memberBarcode)
+        .map(n => String(n.memberBarcode).trim().toLowerCase())
+    );
+    const existingNums = billing.notices.map(n => n.noticeNo);
+    const today = getTodayIsoDate();
+    const autoCreated: BillingNoticeInvoice[] = [];
+
+    for (const c of unpaidCandidates) {
+      const dueAmt = Number((c.fine_balance > 0 ? c.fine_balance : c.overdue_estimated) || 0);
+      if (dueAmt <= 0.009) continue;
+      if (
+        activeUnpaidMemberIds.has(c.mbrid) ||
+        (c.barcode_nmbr && activeUnpaidBarcodes.has(c.barcode_nmbr.toLowerCase()))
+      ) {
+        continue;
+      }
+      const reason: BillingReasonType = c.has_lost_or_damaged ? 'damaged_lost' : 'overdue_fine';
+      const prefix = reason === 'damaged_lost' ? financeSettings.lostNoticePrefix || 'LIB' : financeSettings.noticePrefix || 'INV';
+      const noticeNo = nextRunningNumber(prefix, existingNums, activeFiscalYear);
+      existingNums.push(noticeNo);
+      autoCreated.push({
+        id: `ntc_mbr_${c.mbrid}_${Math.round(dueAmt * 100)}`,
+        noticeNo,
+        memberBarcode: c.barcode_nmbr || '-',
+        memberName: c.full_name,
+        memberClass: c.member_class || undefined,
+        memberMbrid: c.mbrid,
+        reasonType: reason,
+        accountCategory: pickAccountCategoryForReason(reason),
+        incidentSubtype: c.incident_subtype || undefined,
+        overdueDays: c.overdue_count > 0 ? c.overdue_count : undefined,
+        overdueFineAmount: reason === 'overdue_fine' ? dueAmt : 0,
+        processingFee: 0,
+        librarianName: currentOperator || 'บรรณารักษ์ห้องสมุด',
+        description:
+          c.latest_charge_desc ||
+          (c.has_lost_or_damaged
+            ? 'ยอดค้างชำระค่าปรับหนังสือสูญหาย/ชำรุดจากระบบยืม-คืน'
+            : 'ยอดค้างชำระค่าปรับเกินกำหนดจากระบบยืม-คืน'),
+        originalAmount: dueAmt,
+        waivedAmount: 0,
+        netAmount: dueAmt,
+        status: 'unpaid',
+        createdAt: today,
+        dueDate: addDaysIso(today, financeSettings.defaultDueDays || 14),
+        backendFineId: `mbr_bal_${c.mbrid}`
+      });
+    }
+    if (autoCreated.length > 0) {
+      onSyncBackendFines(autoCreated);
+    }
+  }, [
+    mode,
+    memberCandidates,
+    billing.notices,
+    activeFiscalYear,
+    currentOperator,
+    financeSettings.defaultDueDays,
+    financeSettings.lostNoticePrefix,
+    financeSettings.noticePrefix,
+    onSyncBackendFines,
+    pickAccountCategoryForReason
+  ]);
 
   const lookupBookCoverFromSystem = useCallback(
     async (book: BillingNoticeBookItem): Promise<Partial<BillingNoticeBookItem> | null> => {
@@ -909,6 +1072,126 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     [billing.receipts, activeFiscalYear, financeSettings.receiptPrefix]
   );
 
+  const handleSelectPosMemberCandidate = async (mbridStr: string) => {
+    setSelectedPosMemberMbrid(mbridStr);
+    if (!mbridStr) return;
+    setSelectedNoticeId('');
+    const cand = memberCandidates.find(c => String(c.mbrid) === mbridStr);
+    if (!cand) return;
+    setPosPayerName(cand.full_name);
+    setPosPayerCode(cand.barcode_nmbr || String(cand.mbrid));
+    setPosPayerClass(cand.member_class || '');
+    const inferredReason: BillingReasonType = cand.has_lost_or_damaged ? 'damaged_lost' : 'overdue_fine';
+    setPosAccountCategory(pickAccountCategoryForReason(inferredReason));
+    const fallbackAmt = Number((cand.fine_balance > 0 ? cand.fine_balance : cand.overdue_estimated) || 0);
+    setPosItems([
+      {
+        description:
+          cand.latest_charge_desc ||
+          (cand.has_lost_or_damaged ? 'ชำระค่าปรับหนังสือสูญหาย/ชำรุด' : 'ชำระค่าปรับค้างส่งเกินกำหนด'),
+        amount: fallbackAmt,
+        quantity: 1,
+        unitPrice: fallbackAmt,
+        unitLabel: 'รายการ',
+        categoryTag: cand.has_lost_or_damaged ? 'lost_fine' : 'overdue_fine'
+      }
+    ]);
+    setIsLoadingPosMember(true);
+    try {
+      const resp = await fetch(`/api/fines/member-billing-detail/${encodeURIComponent(mbridStr)}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data?.success && data.detail) {
+        const d = data.detail as MemberBillingDetail;
+        const amt = Number(d.fineBalance > 0 ? d.fineBalance : d.suggestedTotalAmount || fallbackAmt);
+        const books = d.lostDamagedBooks.length > 0 ? d.lostDamagedBooks : d.overdueBooks;
+        if (books.length > 0 && amt > 0) {
+          const tag: ReceiptLineItem['categoryTag'] = cand.has_lost_or_damaged ? 'lost_fine' : 'overdue_fine';
+          const perBookItems: ReceiptLineItem[] = books.map((bk, idx): ReceiptLineItem => {
+            const lineAmt =
+              books.length === 1
+                ? amt
+                : Number(bk.overdueFine || bk.price || 0) || (idx === 0 ? amt : 0);
+            return {
+              description: `${cand.has_lost_or_damaged ? 'ค่าปรับ/ชดใช้หนังสือ' : 'ค่าปรับเกินกำหนด'}: ${bk.title}${bk.barcode && bk.barcode !== '-' ? ` [${bk.barcode}]` : ''}${bk.overdueDays ? ` (${bk.overdueDays} วัน)` : ''}`,
+              amount: lineAmt,
+              quantity: 1,
+              unitPrice: lineAmt,
+              unitLabel: 'รายการ',
+              categoryTag: tag
+            };
+          }).filter(x => x.amount > 0);
+          if (perBookItems.length > 0) {
+            setPosItems(perBookItems);
+          }
+        }
+      }
+    } catch {
+    } finally {
+      setIsLoadingPosMember(false);
+    }
+  };
+
+  const openEditReceiptModal = (receipt: FinancialReceipt) => {
+    setEditingReceipt(receipt);
+    setEditRcpNo(receipt.receiptNo || '');
+    setEditRcpDate(String(receipt.issuedAt || getTodayIsoDate()).slice(0, 10));
+    setEditRcpPayerName(receipt.payerName || '');
+    setEditRcpPayerCode(receipt.payerCode || '');
+    setEditRcpPayerClass(receipt.payerClass || '');
+    setEditRcpCategory(receipt.accountCategory || incomeAccountCategories[0] || '');
+    setEditRcpMethod(receipt.paymentMethod || 'cash');
+    setEditRcpFormat(receipt.format || 'e_receipt');
+    setEditRcpIssuedBy(receipt.issuedBy || currentOperator || 'บรรณารักษ์ห้องสมุด');
+    setEditRcpNotes(receipt.notes || '');
+    setEditRcpItems(
+      Array.isArray(receipt.items) && receipt.items.length > 0
+        ? receipt.items.map(i => ({ ...i }))
+        : [{ description: 'ชำระค่าปรับห้องสมุด', amount: receipt.totalAmount }]
+    );
+  };
+
+  const handleSaveEditedReceipt = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingReceipt || !onUpdateReceipt) return;
+    const validItems = editRcpItems.filter(i => i.description.trim() !== '' && Number(i.amount) >= 0);
+    if (!editRcpNo.trim() || !editRcpPayerName.trim() || validItems.length === 0) {
+      onNotify('กรุณากรอกเลขที่ใบเสร็จ ชื่อผู้ชำระ และรายการรับเงินอย่างน้อย 1 รายการ');
+      return;
+    }
+    const newTotal = Number(validItems.reduce((s, i) => s + Number(i.amount || 0), 0).toFixed(2));
+    const methodLabel =
+      editRcpMethod === 'cash' ? 'เงินสด' : editRcpMethod === 'qr' ? 'QR Payment' : 'โอนเงินธนาคาร';
+    const existingTime = String(editingReceipt.issuedAt || '').includes('T')
+      ? String(editingReceipt.issuedAt).slice(10)
+      : 'T09:00:00.000Z';
+    const updatedReceipt: FinancialReceipt = {
+      ...editingReceipt,
+      receiptNo: editRcpNo.trim(),
+      issuedAt: `${editRcpDate || getTodayIsoDate()}${existingTime}`,
+      payerName: editRcpPayerName.trim(),
+      payerCode: editRcpPayerCode.trim() || 'WALKIN',
+      payerClass: editRcpPayerClass.trim() || undefined,
+      accountCategory: editRcpCategory.trim() || undefined,
+      paymentMethod: editRcpMethod,
+      paymentMethodLabel: methodLabel,
+      format: editRcpFormat,
+      issuedBy: editRcpIssuedBy.trim() || currentOperator || 'บรรณารักษ์ห้องสมุด',
+      notes: editRcpNotes.trim() || undefined,
+      items: validItems.map(i => ({
+        ...i,
+        description: i.description.trim(),
+        amount: Number(i.amount || 0),
+        quantity: i.quantity ?? 1,
+        unitPrice: Number(i.amount || 0)
+      })),
+      totalAmount: newTotal
+    };
+    onUpdateReceipt(updatedReceipt);
+    setEditingReceipt(null);
+    onNotify(`บันทึกการแก้ไขใบเสร็จเลขที่ ${updatedReceipt.receiptNo} เรียบร้อยแล้ว`);
+  };
+
   const handleSubmitReceipt = (e: React.FormEvent) => {
     e.preventDefault();
     const validItems = posItems.filter(i => i.description.trim() !== '' && Number(i.amount) > 0);
@@ -949,6 +1232,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     onIssueReceipt(newReceipt, linkedNotice?.id, linkedNotice?.backendFineId);
     setPrintingReceipt(newReceipt);
     setSelectedNoticeId('');
+    setSelectedPosMemberMbrid('');
     setPosPayerName('');
     setPosPayerCode('');
     setPosPayerClass('');
@@ -1277,11 +1561,12 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
 
             {unpaidNotices.length > 0 && (
               <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ดึงจากใบแจ้งหนี้ค้างชำระ (ถ้ามี)</label>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ดึงจากใบแจ้งหนี้ค้างชำระ (อัตโนมัติ)</label>
                 <select
                   value={selectedNoticeId}
                   onChange={(e) => {
                     const id = e.target.value;
+                    setSelectedPosMemberMbrid('');
                     if (!id) {
                       setSelectedNoticeId('');
                       setPosPayerClass('');
@@ -1293,7 +1578,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       populatePosFromNotice(n);
                     }
                   }}
-                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
                 >
                   <option value="">-- เลือกใบแจ้งหนี้ หรือกรอกรับชำระใหม่ด้านล่าง --</option>
                   {unpaidNotices.map(n => (
@@ -1301,6 +1586,33 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       {n.noticeNo} · {n.memberName} (฿{formatThb(n.netAmount)})
                     </option>
                   ))}
+                </select>
+              </div>
+            )}
+
+            {memberCandidates.some(c => c.fine_balance > 0.009 || c.overdue_estimated > 0.009) && (
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200">
+                    ดึงจากสมาชิกที่มียอดค่าปรับค้างชำระ (ระบบยืม-คืน / บัญชีสมาชิก)
+                  </label>
+                  {isLoadingPosMember && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />}
+                </div>
+                <select
+                  value={selectedPosMemberMbrid}
+                  onChange={(e) => handleSelectPosMemberCandidate(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                >
+                  <option value="">-- เลือกสมาชิกที่ค้างชำระค่าปรับเพื่อออกใบเสร็จทันที --</option>
+                  {memberCandidates
+                    .filter(c => c.fine_balance > 0.009 || c.overdue_estimated > 0.009)
+                    .map(c => (
+                      <option key={c.mbrid} value={String(c.mbrid)}>
+                        {c.full_name} ({c.barcode_nmbr || `#${c.mbrid}`}) · ค้างชำระ ฿
+                        {formatThb(c.fine_balance > 0 ? c.fine_balance : c.overdue_estimated)}
+                        {c.has_lost_or_damaged ? ' [หาย/ชำรุด]' : ' [ค้างส่ง]'}
+                      </option>
+                    ))}
                 </select>
               </div>
             )}
@@ -1449,6 +1761,16 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                           >
                             <Printer className="w-3 h-3" /> พิมพ์
                           </button>
+                          {onUpdateReceipt && (
+                            <button
+                              type="button"
+                              onClick={() => openEditReceiptModal(r)}
+                              className="px-2 py-1 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              title="แก้ไขข้อมูลใบเสร็จย้อนหลัง"
+                            >
+                              <Pencil className="w-3 h-3" /> แก้ไข
+                            </button>
+                          )}
                           {r.status === 'issued' && (
                             <button
                               type="button"
@@ -2699,6 +3021,216 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+      {/* MODAL: EDIT RECEIPT RETROACTIVELY */}
+      {editingReceipt && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditedReceipt}
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl text-xs"
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between bg-slate-50 dark:bg-slate-800/60 shrink-0">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  แก้ไขข้อมูลใบเสร็จรับเงินย้อนหลัง ({editingReceipt.receiptNo})
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingReceipt(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                aria-label="ปิดหน้าต่างแก้ไขใบเสร็จ"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">เลขที่ใบเสร็จ *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editRcpNo}
+                    onChange={(e) => setEditRcpNo(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono bg-white dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">วันที่ออกใบเสร็จ *</label>
+                  <input
+                    type="date"
+                    required
+                    value={editRcpDate}
+                    onChange={(e) => setEditRcpDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono bg-white dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ชื่อผู้ชำระเงิน *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editRcpPayerName}
+                    onChange={(e) => setEditRcpPayerName(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รหัสสมาชิก / อ้างอิง</label>
+                  <input
+                    type="text"
+                    value={editRcpPayerCode}
+                    onChange={(e) => setEditRcpPayerCode(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono bg-white dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ระดับชั้น / สังกัด</label>
+                  <input
+                    type="text"
+                    value={editRcpPayerClass}
+                    onChange={(e) => setEditRcpPayerClass(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">หมวดบัญชีรายรับ</label>
+                  <select
+                    value={editRcpCategory}
+                    onChange={(e) => setEditRcpCategory(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  >
+                    <option value="">-- ไม่ระบุหมวด --</option>
+                    {incomeAccountCategories.map(cat => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ช่องทางรับเงิน</label>
+                  <select
+                    value={editRcpMethod}
+                    onChange={(e) => setEditRcpMethod(e.target.value as 'cash' | 'transfer' | 'qr')}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  >
+                    <option value="cash">เงินสด</option>
+                    <option value="transfer">โอนเงินธนาคาร</option>
+                    <option value="qr">QR Payment</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">รูปแบบใบเสร็จ</label>
+                  <select
+                    value={editRcpFormat}
+                    onChange={(e) => setEditRcpFormat(e.target.value as 'paper' | 'e_receipt')}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  >
+                    <option value="e_receipt">e-Receipt (อิเล็กทรอนิกส์)</option>
+                    <option value="paper">ใบเสร็จกระดาษ (Print)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">รายการในใบเสร็จ</span>
+                  <button
+                    type="button"
+                    onClick={() => setEditRcpItems(prev => [...prev, { description: '', amount: 0 }])}
+                    className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                  >
+                    + เพิ่มรายการ
+                  </button>
+                </div>
+                {editRcpItems.map((it, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={it.description}
+                      onChange={(e) =>
+                        setEditRcpItems(prev => prev.map((row, i) => (i === idx ? { ...row, description: e.target.value } : row)))
+                      }
+                      placeholder="รายละเอียดรายการ"
+                      className="flex-1 px-2.5 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                    />
+                    <input
+                      type="number"
+                      required
+                      min={0}
+                      step="0.01"
+                      value={it.amount}
+                      onChange={(e) =>
+                        setEditRcpItems(prev => prev.map((row, i) => (i === idx ? { ...row, amount: Number(e.target.value) } : row)))
+                      }
+                      className="w-28 px-2.5 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-right font-bold bg-white dark:bg-slate-900"
+                    />
+                    {editRcpItems.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setEditRcpItems(prev => prev.filter((_, i) => i !== idx))}
+                        className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
+                        aria-label="ลบรายการ"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">ผู้รับเงิน / เจ้าหน้าที่</label>
+                  <input
+                    type="text"
+                    value={editRcpIssuedBy}
+                    onChange={(e) => setEditRcpIssuedBy(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">หมายเหตุ</label>
+                  <input
+                    type="text"
+                    value={editRcpNotes}
+                    onChange={(e) => setEditRcpNotes(e.target.value)}
+                    placeholder="เหตุผลการแก้ไขหรือหมายเหตุเพิ่มเติม"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">ยอดรวมสุทธิใหม่</span>
+                <span className="text-lg font-bold font-mono text-emerald-700 dark:text-emerald-300 tabular-nums">
+                  ฿{formatThb(editRcpItems.reduce((s, i) => s + Number(i.amount || 0), 0))}
+                </span>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setEditingReceipt(null)}
+                className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-semibold cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-lg font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <CheckCircle2 className="w-4 h-4" /> บันทึกการแก้ไขใบเสร็จ
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

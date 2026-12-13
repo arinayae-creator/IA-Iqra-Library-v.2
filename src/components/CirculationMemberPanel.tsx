@@ -1638,13 +1638,42 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           window.dispatchEvent(new CustomEvent('iab-cashflow-updated', { detail: data.cashflowEntry }));
         } catch {}
       }
+      if (isPayment && (data.issuedReceipt || (Array.isArray(data.updatedNoticeIds) && data.updatedNoticeIds.length > 0))) {
+        try {
+          const rawPos = localStorage.getItem('iab_acq_billing_pos_data');
+          const parsedPos = rawPos ? JSON.parse(rawPos) : { notices: [], receipts: [], auditLogs: [] };
+          const updatedIds = new Set<string>(Array.isArray(data.updatedNoticeIds) ? data.updatedNoticeIds : []);
+          const nextNotices = (Array.isArray(parsedPos.notices) ? parsedPos.notices : []).map((n: any) =>
+            updatedIds.has(String(n?.id || ''))
+              ? { ...n, status: 'paid', receiptNo: data.issuedReceipt?.receiptNo || n.receiptNo }
+              : n
+          );
+          const existingReceipts = Array.isArray(parsedPos.receipts) ? parsedPos.receipts : [];
+          const nextReceipts =
+            data.issuedReceipt && !existingReceipts.some((r: any) => r?.id === data.issuedReceipt.id)
+              ? [data.issuedReceipt, ...existingReceipts]
+              : existingReceipts;
+          localStorage.setItem(
+            'iab_acq_billing_pos_data',
+            JSON.stringify({ ...parsedPos, notices: nextNotices, receipts: nextReceipts })
+          );
+          window.dispatchEvent(
+            new CustomEvent('iab-billing-pos-updated', {
+              detail: { receipt: data.issuedReceipt, updatedNoticeIds: data.updatedNoticeIds }
+            })
+          );
+        } catch {}
+      }
+      window.dispatchEvent(new CustomEvent('iab-member-account-updated'));
       setMemberAccounts(data.accounts || []);
       setFineBalance(Number(data.fineBalance || 0));
       setTxDesc('');
       setTxAmount(Number(data.fineBalance || 0) > 0 ? String(Number(data.fineBalance).toFixed(2)) : '');
       showNotice(
         isPayment
-          ? 'บันทึกรับชำระค่าปรับและส่งเข้าบัญชีรายรับ (ค่าปรับหนังสือ) เรียบร้อยแล้ว'
+          ? data.issuedReceipt?.receiptNo
+            ? `บันทึกรับชำระค่าปรับ ออกใบเสร็จ ${data.issuedReceipt.receiptNo} และส่งเข้าบัญชีรายรับอัตโนมัติเรียบร้อยแล้ว`
+            : 'บันทึกรับชำระค่าปรับและส่งเข้าบัญชีรายรับ (ค่าปรับหนังสือ) เรียบร้อยแล้ว'
           : 'บันทึกรายการบัญชีค่าปรับลงฐานข้อมูลเรียบร้อยแล้ว'
       );
       await fetchMembersAndMeta();

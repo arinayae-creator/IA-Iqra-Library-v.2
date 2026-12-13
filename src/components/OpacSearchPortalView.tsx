@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUp,
   ArrowUpDown,
   Bookmark,
   BookmarkCheck,
@@ -204,6 +205,7 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
   opacConfig,
   ebookTotalCount,
   recommendedIds,
+  resolvedAccent,
   uiLang,
   publicOpacMode,
   savedMyListKeys,
@@ -250,6 +252,16 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
   const [sortBy, setSortBy] = useState<OpacSortOption>('relevance');
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [page, setPage] = useState(1);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+
+  useEffect(() => {
+    const handleScroll = () => {
+      setShowScrollTop(window.scrollY > 320);
+    };
+    handleScroll();
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
 
   // Faceted Filters (Images 1 & 3)
   const [branchFilter, setBranchFilter] = useState('');
@@ -1089,7 +1101,7 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
           className="absolute inset-0 bg-gradient-to-b from-slate-950/80 via-slate-900/75 to-slate-950/88"
         />
 
-        <div className="relative z-10 px-4 sm:px-8 py-8 sm:py-10 max-w-4xl mx-auto space-y-4">
+        <div className="relative z-10 px-4 sm:px-8 py-8 sm:py-10 max-w-5xl mx-auto space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-center sm:text-left">
             <div>
               <h2 className="text-lg sm:text-xl font-bold tracking-tight text-white">
@@ -1582,7 +1594,7 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
             /* =================================================================
                GRID VIEW (Matching Image 3: 4-col tall cards + clean covers + Reserve)
                ================================================================= */
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
+            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3 sm:gap-5">
               {paginatedBooks.map((book) => {
                 const totalCopies = Number(book.copy_count || book.copies_list?.length || 1);
                 const availCopies = Number(book.available_copy_count ?? 0);
@@ -1624,7 +1636,7 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
                   <article
                     key={book.id}
                     onClick={() => onInspectBook(book)}
-                    className="group bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs hover:shadow-md hover:border-orange-300 dark:hover:border-orange-700 transition overflow-hidden flex flex-col cursor-pointer"
+                    className="group bg-white dark:bg-slate-900 rounded-xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs hover:shadow-md hover:border-orange-300 dark:hover:border-orange-700 transition overflow-hidden flex flex-col cursor-pointer"
                   >
                     {/* Cover / Typographic Art Frame */}
                     <div className="relative aspect-[3/4] w-full overflow-hidden bg-slate-100 dark:bg-slate-800">
@@ -1637,9 +1649,9 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
                         />
                       ) : (
                         <div
-                          className={`w-full h-full ${palette} p-5 flex items-center justify-center text-center`}
+                          className={`w-full h-full ${palette} p-3 sm:p-5 flex items-center justify-center text-center`}
                         >
-                          <p className="text-sm font-semibold text-white/95 leading-relaxed line-clamp-4">
+                          <p className="text-xs sm:text-sm font-semibold text-white/95 leading-relaxed line-clamp-4">
                             {book.title}
                           </p>
                         </div>
@@ -1654,40 +1666,40 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
                         }}
                         title={isSaved ? (isEn ? 'Saved in My List' : 'บันทึกไว้แล้ว') : isEn ? 'Save to My List' : 'บันทึก'}
                         aria-label={isSaved ? 'ลบออกจากรายการบันทึก' : 'บันทึกหนังสือ'}
-                        className={`absolute top-3 right-3 w-8 h-8 rounded-full shadow-md flex items-center justify-center transition cursor-pointer ${
+                        className={`absolute top-2 right-2 sm:top-3 sm:right-3 w-7 h-7 sm:w-8 sm:h-8 rounded-full shadow-md flex items-center justify-center transition cursor-pointer ${
                           isSaved
                             ? 'bg-orange-600 text-white'
                             : 'bg-white/95 text-orange-600 hover:bg-orange-50'
                         }`}
                       >
                         {isSaved ? (
-                          <Bookmark className="w-4 h-4 fill-current" />
+                          <Bookmark className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current" />
                         ) : (
-                          <BookmarkPlus className="w-4 h-4" />
+                          <BookmarkPlus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                         )}
                       </button>
                     </div>
 
                     {/* Card Metadata Body */}
-                    <div className="p-4 flex-1 flex flex-col justify-between gap-3">
-                      <div className="space-y-1">
-                        <h3 className="text-sm font-bold text-slate-900 dark:text-white line-clamp-2 leading-snug group-hover:text-orange-600 dark:group-hover:text-orange-400 transition-colors">
+                    <div className="p-2.5 sm:p-4 flex-1 flex flex-col justify-between gap-2 sm:gap-3">
+                      <div className="space-y-0.5 sm:space-y-1">
+                        <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white line-clamp-2 leading-snug group-hover:text-orange-600 dark:group-hover:text-orange-400 transition-colors">
                           {book.title}
                         </h3>
-                        <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
+                        <p className="text-[11px] sm:text-xs text-slate-600 dark:text-slate-400 truncate">
                           {book.author || '-'}
                         </p>
-                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                        <p className="text-[10px] sm:text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate tabular-nums">
                           {formatFullCallNumber(book) || book.call_number || '-'}
                         </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        <p className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           {branches[0]}
                         </p>
                       </div>
 
-                      <div className="space-y-2 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+                      <div className="space-y-1.5 sm:space-y-2 pt-2 sm:pt-2.5 border-t border-slate-100 dark:border-slate-800">
                         {/* Clean unboxed metadata row */}
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-1 sm:gap-2 text-[10px] sm:text-[11px]">
                           <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-medium truncate">
                             <BookOpen className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
                             <span className="truncate">
@@ -1741,7 +1753,7 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
                                 );
                               }
                             }}
-                            className={`w-full py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition whitespace-nowrap ${
+                            className={`w-full py-1.5 sm:py-2 px-2 sm:px-3 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 sm:gap-1.5 transition whitespace-nowrap ${
                               ebookQuotaFull
                                 ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
                                 : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs cursor-pointer disabled:opacity-60'
@@ -1773,7 +1785,7 @@ export const OpacSearchPortalView: React.FC<OpacSearchPortalViewProps> = ({
                           type="button"
                           disabled={alreadyReserved || isReserving || holdQueueFull}
                           onClick={(e) => void handleReserveBook(e, book)}
-                          className={`w-full py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
+                          className={`w-full py-1.5 sm:py-2 px-2 sm:px-3 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 sm:gap-1.5 transition whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
                             alreadyReserved
                               ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
                               : holdQueueFull

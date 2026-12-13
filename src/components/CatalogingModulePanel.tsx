@@ -5476,7 +5476,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
               className="absolute inset-0 bg-gradient-to-b from-slate-950/80 via-slate-900/75 to-slate-950/88"
             />
 
-            <div className="relative z-10 px-4 sm:px-8 py-8 sm:py-10 max-w-4xl mx-auto space-y-4">
+            <div className="relative z-10 px-4 sm:px-8 py-8 sm:py-10 max-w-5xl mx-auto space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-center sm:text-left">
                 <div>
                   <h2 className="text-lg sm:text-xl font-bold tracking-tight text-white">
@@ -7324,7 +7324,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
             onClick={() => {
               if (openInlineSuggestionField) setOpenInlineSuggestionField(null);
             }}
-            className="space-y-4 max-w-4xl"
+            className="space-y-4 max-w-6xl"
           >
             {/* Top Core Selectors */}
             <div className="grid grid-cols-1 sm:grid-cols-12 items-center gap-3">
@@ -8984,7 +8984,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                 setIsSavingAddCopy(false);
               }
             }}
-            className="border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden max-w-4xl divide-y divide-slate-200 dark:divide-slate-700/80"
+            className="border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden max-w-6xl divide-y divide-slate-200 dark:divide-slate-700/80"
           >
             <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 font-bold text-slate-800 dark:text-slate-100 flex items-center justify-between">
               <span>เพิ่มรายการตัวเล่ม: {selectedBook.title}</span>
@@ -9131,7 +9131,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                   setIsSavingEditCopy(false);
                 }
               }}
-              className="border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden max-w-4xl divide-y divide-slate-200 dark:divide-slate-700/80"
+              className="border border-slate-200 dark:border-slate-700/80 rounded-lg overflow-hidden max-w-6xl divide-y divide-slate-200 dark:divide-slate-700/80"
             >
               <div className="bg-[#e8f4f0] dark:bg-emerald-950/35 px-4 py-2.5 font-bold text-slate-800 dark:text-slate-100">
                 แก้ไขรายการตัวเล่ม:

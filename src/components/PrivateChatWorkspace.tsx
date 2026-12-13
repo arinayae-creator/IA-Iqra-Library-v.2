@@ -65,6 +65,7 @@ interface PrivateChatWorkspaceProps {
   onOpenChatSettings?: () => void;
   onUnreadCountChange?: (count: number) => void;
   embedded?: boolean;
+  mobileFullFrame?: boolean;
 }
 
 const QUICK_EMOJIS = ['😊', '🙏', '👍', '📚', '✅', '❓', '🕒', '✨', '🎉', '❤️', '👌', '📖'];
@@ -133,6 +134,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
   onOpenChatSettings,
   onUnreadCountChange,
   embedded = false,
+  mobileFullFrame = false,
 }) => {
   const isEn = uiLang === 'en';
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -538,7 +540,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
   };
 
   return (
-    <div className={embedded ? 'w-full' : 'max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6'}>
+    <div className={embedded || mode === 'admin' ? 'w-full' : 'max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-6'}>
       {onBack && !embedded && (
         <div className="mb-4 flex items-center justify-between gap-3">
           <button
@@ -563,7 +565,9 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
       <div
         className={
           embedded
-            ? 'bg-white dark:bg-slate-900 overflow-hidden flex h-[calc(100vh-260px)] min-h-[500px] max-h-[720px]'
+            ? mobileFullFrame
+              ? 'bg-white dark:bg-slate-900 overflow-hidden flex h-[calc(100dvh-44px-68px-env(safe-area-inset-bottom,0px))] md:h-[calc(100vh-260px)] md:min-h-[500px] md:max-h-[720px]'
+              : 'bg-white dark:bg-slate-900 overflow-hidden flex h-[calc(100vh-260px)] min-h-[500px] max-h-[720px]'
             : 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-sm overflow-hidden flex h-[calc(100vh-200px)] min-h-[540px] max-h-[780px]'
         }
       >
@@ -721,12 +725,16 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
 
         {/* RIGHT THREAD AREA */}
         <section
-          className={`flex-1 flex flex-col min-w-0 bg-[#f8f9fc] dark:bg-slate-950/60 ${
+          className={`flex-1 flex flex-col min-w-0 ${
+            mobileFullFrame
+              ? 'bg-white md:bg-[#f8f9fc] dark:bg-slate-950'
+              : 'bg-[#f8f9fc] dark:bg-slate-950/60'
+          } ${
             !mobileShowThread && mode === 'admin' ? 'hidden md:flex' : 'flex'
           }`}
         >
-          {/* Thread Header (matching Image 7 with << collapse button + active participant) */}
-          <div className="px-4 sm:px-5 py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3">
+          {/* Thread Header */}
+          <div className="px-3.5 sm:px-5 py-2.5 md:py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               {mode === 'admin' && (
                 <button
@@ -901,10 +909,10 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
                         )}
                       </div>
                       <div
-                        className={`px-4 py-2.5 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                        className={`px-3.5 sm:px-4 py-2 sm:py-2.5 text-[13px] sm:text-sm leading-relaxed whitespace-pre-wrap break-words ${
                           isOwn
-                            ? 'bg-[#4f5eff] text-white rounded-2xl rounded-br-md shadow-xs'
-                            : 'bg-[#eceef5] dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-2xl rounded-bl-md'
+                            ? 'bg-[#4f5eff] text-white rounded-[20px] rounded-br-md shadow-xs'
+                            : 'bg-[#f0f2f5] dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-[20px] rounded-bl-md'
                         }`}
                       >
                         {msg.content}
@@ -938,13 +946,15 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
             </div>
           )}
 
-          {/* Bottom Message Input Composer (matching Image 7 with Emoji + Green Send Button) */}
+          {/* Bottom Message Input Composer */}
           <form
             onSubmit={handleSendMessage}
-            className="relative px-4 py-3 bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 flex items-center gap-2.5"
+            className={`relative px-3 sm:px-4 pt-2.5 bg-white dark:bg-slate-900 border-t border-slate-100 md:border-slate-200/80 dark:border-slate-800 flex items-center gap-2 sm:gap-2.5 shrink-0 ${
+              mobileFullFrame ? 'pb-8 md:pb-3' : 'pb-3'
+            }`}
           >
             {showEmojiPicker && (
-              <div className="absolute bottom-16 left-4 z-20 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-lg p-2.5 flex flex-wrap gap-1 max-w-[260px]">
+              <div className="absolute bottom-20 md:bottom-16 left-4 z-20 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-lg p-2.5 flex flex-wrap gap-1 max-w-[260px]">
                 {QUICK_EMOJIS.map((em) => (
                   <button
                     key={em}
@@ -966,7 +976,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
               onClick={() => setShowEmojiPicker((v) => !v)}
               disabled={(mode === 'member' && !chatEnabled) || (mode === 'admin' && !activeMbrid)}
               aria-label="เลือกอีโมจิ"
-              className="p-2.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-40"
+              className="p-2.5 rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-40"
             >
               <Smile className="w-5 h-5" />
             </button>
@@ -981,9 +991,11 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
                   ? 'ระบบแชตปิดให้บริการชั่วคราว'
                   : isEn
                     ? 'Write a message...'
-                    : 'พิมพ์ข้อความของคุณที่นี่...'
+                    : 'ส่งข้อความ...'
               }
-              className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-slate-100/80 dark:bg-slate-800/80 text-xs sm:text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#4f5eff]/30 disabled:opacity-50"
+              className={`flex-1 min-w-0 px-4 py-2.5 bg-slate-100/90 dark:bg-slate-800/80 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#4f5eff]/30 disabled:opacity-50 ${
+                mobileFullFrame ? 'rounded-full md:rounded-xl' : 'rounded-xl'
+              }`}
             />
 
             <button
@@ -995,7 +1007,9 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
                 (mode === 'admin' && !activeMbrid)
               }
               aria-label="ส่งข้อความ"
-              className="w-10 h-10 rounded-xl bg-emerald-500 hover:bg-emerald-600 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white flex items-center justify-center shrink-0 transition cursor-pointer shadow-xs"
+              className={`w-10 h-10 bg-emerald-500 hover:bg-emerald-600 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white flex items-center justify-center shrink-0 transition cursor-pointer shadow-xs ${
+                mobileFullFrame ? 'rounded-full md:rounded-xl' : 'rounded-xl'
+              }`}
             >
               <Send className="w-4 h-4" />
             </button>

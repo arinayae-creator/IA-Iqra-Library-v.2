@@ -9966,6 +9966,8 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
     }
 
     let syncedCashflowEntry: any = null;
+    let issuedReceipt: any = null;
+    let updatedNoticeIds: string[] = [];
     const maKey = `ma_${mbrid}_${inserted.transid}`;
     if (isPaymentTx && !skip_cashflow_sync) {
       try {
@@ -9997,9 +9999,10 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
         const memberDepartment = deptParts.length > 0 ? Array.from(new Set(deptParts)).join(', ') : '-';
 
         const memberName = memberRow
-          ? `${String(memberRow.first_name || '').trim()} ${String(memberRow.last_name || '').trim()}`.trim()
+          ? `${String(memberRow.pre_name || '').trim()}${String(memberRow.first_name || '').trim()} ${String(memberRow.last_name || '').trim()}`.trim()
           : `รหัสสมาชิก #${mbrid}`;
-        const memberCode = memberRow?.barcode_nmbr ? ` (${memberRow.barcode_nmbr})` : '';
+        const memberBarcode = String(memberRow?.barcode_nmbr || '').trim();
+        const memberCode = memberBarcode ? ` (${memberBarcode})` : '';
         const isoDate = String(inserted.create_dt || new Date().toISOString()).slice(0, 10);
         const absAmt = Number(Math.abs(Number(inserted.amount || numAmt)).toFixed(2));
 
@@ -10033,21 +10036,160 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
           }
         }
 
+        // Auto-sync POS/Billing Notices & Official Receipt (so admin doesn't have to re-collect in POS/Billing)
+        const skipBillingSync = Boolean((req.body || {}).skip_billing_sync);
+        let autoReceiptNo = `MA-${mbrid}-${inserted.transid}`;
+        if (!skipBillingSync) {
+          try {
+            const { data: posCfgRows } = await supabase
+              .from('system_admin_configs')
+              .select('config_key, config_value')
+              .in('config_key', ['acq_billing_pos_data', 'finance_report_settings']);
+            const posCfgMap: Record<string, any> = {};
+            for (const row of posCfgRows || []) {
+              posCfgMap[String(row.config_key)] = row.config_value;
+            }
+            const currentPos =
+              posCfgMap.acq_billing_pos_data && typeof posCfgMap.acq_billing_pos_data === 'object'
+                ? posCfgMap.acq_billing_pos_data
+                : { notices: [], receipts: [], auditLogs: [] };
+            const existingNotices = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
+            const existingReceipts = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
+            const receiptPrefix = String(posCfgMap.finance_report_settings?.receiptPrefix || 'RCP').trim() || 'RCP';
+            const fiscalYearTh = String(new Date().getFullYear() + 543);
+            const prefixPattern = `${receiptPrefix}-${fiscalYearTh}-`;
+            const maxSeq = existingReceipts.reduce((max: number, r: any) => {
+              const rNo = String(r?.receiptNo || '');
+              if (rNo.startsWith(prefixPattern)) {
+                const n = parseInt(rNo.slice(prefixPattern.length), 10);
+                if (!Number.isNaN(n) && n > max) return n;
+              }
+              return max;
+            }, 0);
+            autoReceiptNo = `${prefixPattern}${String(maxSeq + 1).padStart(4, '0')}`;
+
+            const memberBarLower = memberBarcode.toLowerCase();
+            const memberUnpaidIndices: number[] = [];
+            existingNotices.forEach((n: any, idx: number) => {
+              if (!n || n.status !== 'unpaid') return;
+              const matchMbrid = Number(n.memberMbrid || 0) === mbrid;
+              const matchBar = memberBarLower && String(n.memberBarcode || '').trim().toLowerCase() === memberBarLower;
+              if (matchMbrid || matchBar) memberUnpaidIndices.push(idx);
+            });
+
+            // Match exact amount first, otherwise cover oldest unpaid notices up to paid amount
+            const matchedIndices: number[] = [];
+            const exactIdx = memberUnpaidIndices.find(
+              idx => Math.abs(Number(existingNotices[idx]?.netAmount || 0) - absAmt) < 0.02
+            );
+            if (exactIdx !== undefined) {
+              matchedIndices.push(exactIdx);
+            } else {
+              let remainingPay = absAmt;
+              // Oldest first
+              for (const idx of [...memberUnpaidIndices].reverse()) {
+                const nAmt = Number(existingNotices[idx]?.netAmount || 0);
+                if (nAmt > 0 && remainingPay + 0.02 >= nAmt) {
+                  matchedIndices.push(idx);
+                  remainingPay = Number((remainingPay - nAmt).toFixed(2));
+                }
+              }
+            }
+
+            const primaryNotice = matchedIndices.length > 0 ? existingNotices[matchedIndices[0]] : null;
+            for (const idx of matchedIndices) {
+              existingNotices[idx] = {
+                ...existingNotices[idx],
+                status: 'paid',
+                receiptNo: autoReceiptNo
+              };
+              if (existingNotices[idx]?.id) updatedNoticeIds.push(String(existingNotices[idx].id));
+            }
+
+            const receiptId = `rcp_${maKey}`;
+            const alreadyHasReceipt = existingReceipts.some((r: any) => r && r.id === receiptId);
+            if (!alreadyHasReceipt) {
+              const receiptItems =
+                primaryNotice && Array.isArray(primaryNotice.books) && primaryNotice.books.length > 0
+                  ? primaryNotice.books.map((bk: any) => ({
+                      description: `${bk.title || primaryNotice.bookTitle || finalDesc}${bk.overdueDays ? ` (เกินกำหนด ${bk.overdueDays} วัน)` : ''}`,
+                      amount:
+                        primaryNotice.books.length === 1
+                          ? absAmt
+                          : Number(bk.overdueFine || bk.price || 0) || absAmt,
+                      quantity: 1,
+                      unitPrice:
+                        primaryNotice.books.length === 1
+                          ? absAmt
+                          : Number(bk.overdueFine || bk.price || 0) || absAmt,
+                      unitLabel: 'รายการ'
+                    }))
+                  : [
+                      {
+                        description: finalDesc,
+                        amount: absAmt,
+                        quantity: 1,
+                        unitPrice: absAmt,
+                        unitLabel: 'รายการ'
+                      }
+                    ];
+
+              issuedReceipt = {
+                id: receiptId,
+                receiptNo: autoReceiptNo,
+                noticeId: primaryNotice?.id,
+                noticeNo: primaryNotice?.noticeNo,
+                payerName: memberName,
+                payerCode: memberBarcode || String(mbrid),
+                payerClass: memberDepartment !== '-' ? memberDepartment : undefined,
+                accountCategory: syncedCategory,
+                items: receiptItems,
+                totalAmount: absAmt,
+                paymentMethod: validMethod,
+                paymentMethodLabel: methodLabel,
+                format: 'e_receipt',
+                issuedAt: new Date().toISOString(),
+                issuedBy: String(operator_name || 'บรรณารักษ์ห้องสมุด').trim(),
+                status: 'issued',
+                notes: `ออกใบเสร็จอัตโนมัติจากการรับชำระค่าปรับสมาชิก (${maKey})`
+              };
+              existingReceipts.unshift(issuedReceipt);
+
+              await supabase.from('system_admin_configs').upsert(
+                {
+                  config_key: 'acq_billing_pos_data',
+                  config_value: {
+                    ...currentPos,
+                    notices: existingNotices,
+                    receipts: existingReceipts,
+                    auditLogs: Array.isArray(currentPos.auditLogs) ? currentPos.auditLogs : []
+                  },
+                  updated_at: new Date().toISOString()
+                },
+                { onConflict: 'config_key' }
+              );
+            }
+          } catch (posSyncErr: any) {
+            console.warn('[member_account -> billing_pos] Auto-receipt warning:', posSyncErr?.message || posSyncErr);
+          }
+        }
+
         syncedCashflowEntry = {
           id: `cf_${maKey}`,
           type: 'income',
           date: isoDate,
           documentDate: isoDate,
-          documentNo: `MA-${mbrid}-${inserted.transid}`,
+          documentNo: issuedReceipt?.receiptNo || `MA-${mbrid}-${inserted.transid}`,
           category: syncedCategory,
           title: `รับชำระค่าปรับสมาชิก: ${memberName}${memberCode} — ${finalDesc}`,
-          referenceNo: `MA-${mbrid}-${inserted.transid}`,
+          referenceNo: issuedReceipt?.receiptNo || `MA-${mbrid}-${inserted.transid}`,
           paymentMethod: validMethod,
           paymentMethodLabel: methodLabel,
           amount: absAmt,
+          linkedReceiptId: issuedReceipt?.id,
           linkedMemberAccountKey: maKey,
           memberMbrid: mbrid,
-          memberBarcode: String(memberRow?.barcode_nmbr || ''),
+          memberBarcode,
           memberName,
           memberDepartment,
           recordedBy: String(operator_name || 'ระบบค่าปรับสมาชิก').trim(),
@@ -10060,25 +10202,26 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
           .eq('config_key', 'acq_cashflow_data')
           .maybeSingle();
 
-        if (cfgRow?.config_value && typeof cfgRow.config_value === 'object') {
-          const currentCf = cfgRow.config_value as { entries?: any[]; closings?: any[] };
-          const existingEntries = Array.isArray(currentCf.entries) ? currentCf.entries : [];
-          const alreadyExists = existingEntries.some(
-            (e: any) => e.id === syncedCashflowEntry.id || e.linkedMemberAccountKey === maKey
-          );
-          if (!alreadyExists) {
-            await supabase.from('system_admin_configs').upsert(
-              {
-                config_key: 'acq_cashflow_data',
-                config_value: {
-                  ...currentCf,
-                  entries: [syncedCashflowEntry, ...existingEntries]
-                },
-                updated_at: new Date().toISOString()
+        const currentCf =
+          cfgRow?.config_value && typeof cfgRow.config_value === 'object'
+            ? (cfgRow.config_value as { entries?: any[]; closings?: any[] })
+            : { entries: [], closings: [] };
+        const existingEntries = Array.isArray(currentCf.entries) ? currentCf.entries : [];
+        const alreadyExists = existingEntries.some(
+          (e: any) => e.id === syncedCashflowEntry.id || e.linkedMemberAccountKey === maKey
+        );
+        if (!alreadyExists) {
+          await supabase.from('system_admin_configs').upsert(
+            {
+              config_key: 'acq_cashflow_data',
+              config_value: {
+                ...currentCf,
+                entries: [syncedCashflowEntry, ...existingEntries]
               },
-              { onConflict: 'config_key' }
-            );
-          }
+              updated_at: new Date().toISOString()
+            },
+            { onConflict: 'config_key' }
+          );
         }
       } catch (syncErr: any) {
         console.warn('[member_account -> cashflow] Auto-sync warning:', syncErr?.message || syncErr);
@@ -10102,7 +10245,9 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
       linkedMemberAccountKey: maKey,
       accounts: accRows || [],
       fineBalance: balance,
-      cashflowEntry: syncedCashflowEntry
+      cashflowEntry: syncedCashflowEntry,
+      issuedReceipt,
+      updatedNoticeIds
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });

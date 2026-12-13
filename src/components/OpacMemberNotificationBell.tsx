@@ -1,9 +1,12 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  ArrowLeft,
   Bell,
   BellRing,
   BellOff,
   CheckCheck,
+  ListChecks,
   Clock,
   AlertTriangle,
   ShieldAlert,
@@ -23,6 +26,7 @@ import {
   Wallet,
   MessageSquare,
 } from 'lucide-react';
+import { RoundedPagination } from './RoundedPagination';
 
 export type MemberNotificationType =
   | 'due_soon'
@@ -113,6 +117,43 @@ function formatRelativeOrThaiDate(iso?: string, isEn?: boolean): string {
       day: 'numeric',
       month: 'short',
       year: 'numeric',
+    });
+  } catch {
+    return iso.slice(0, 10);
+  }
+}
+
+function getCalendarDayDiff(iso?: string): number {
+  if (!iso) return 0;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return 0;
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfItem = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+  return Math.max(0, Math.round((startOfToday - startOfItem) / 86_400_000));
+}
+
+function formatClockTime(iso?: string): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function formatMobileDayLabel(iso?: string, isEn?: boolean): string {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const dayDiff = getCalendarDayDiff(iso);
+  if (dayDiff === 0) return isEn ? 'Today' : 'วันนี้';
+  if (dayDiff === 1) return isEn ? 'Yesterday' : 'เมื่อวาน';
+  if (dayDiff <= 7) return isEn ? `${dayDiff}d ago` : `${dayDiff} วันที่แล้ว`;
+  try {
+    return dt.toLocaleDateString(isEn ? 'en-GB' : 'th-TH', {
+      day: 'numeric',
+      month: 'short',
     });
   } catch {
     return iso.slice(0, 10);
@@ -266,8 +307,14 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   const [markingAll, setMarkingAll] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [mobileScopeTab, setMobileScopeTab] = useState<'my' | 'system'>('my');
+  const [mobileReadFilter, setMobileReadFilter] = useState<'all' | 'read' | 'unread'>('all');
+  const [mobileNotifPage, setMobileNotifPage] = useState(1);
+  const [mobileNotifPageSize, setMobileNotifPageSize] = useState(10);
+  const [showMobilePushPanel, setShowMobilePushPanel] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const mobilePortalRef = useRef<HTMLDivElement>(null);
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
   const onOpenMyLibraryRef = useRef(onOpenMyLibrary);
   const onUnauthorizedRef = useRef(onUnauthorized);
@@ -401,18 +448,29 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   useEffect(() => {
     if (!open) return;
     const handleOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+      const target = e.target as Node;
+      if (containerRef.current?.contains(target)) return;
+      if (mobilePortalRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false);
     };
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('keydown', handleEsc);
+
+    const prevOverflow = document.body.style.overflow;
+    const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
+    if (isMobileViewport) {
+      document.body.style.overflow = 'hidden';
+    }
+
     return () => {
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleEsc);
+      if (isMobileViewport) {
+        document.body.style.overflow = prevOverflow;
+      }
     };
   }, [open]);
 
@@ -425,6 +483,67 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
     if (filterTab === 'all') return notifications;
     return notifications.filter((n) => getNotificationMeta(n.type).category === filterTab);
   }, [notifications, filterTab]);
+
+  const mobileUnreadByScope = useMemo(() => {
+    let my = 0;
+    let system = 0;
+    for (const item of notifications) {
+      if (item.read) continue;
+      if (item.type === 'admin_broadcast') system += 1;
+      else my += 1;
+    }
+    return { my, system };
+  }, [notifications]);
+
+  const mobileScopedNotifications = useMemo(() => {
+    return notifications.filter((n) => {
+      const isSystem = n.type === 'admin_broadcast';
+      if (mobileScopeTab === 'system' && !isSystem) return false;
+      if (mobileScopeTab === 'my' && isSystem) return false;
+      if (mobileReadFilter === 'read' && !n.read) return false;
+      if (mobileReadFilter === 'unread' && n.read) return false;
+      return true;
+    });
+  }, [notifications, mobileScopeTab, mobileReadFilter]);
+
+  useEffect(() => {
+    setMobileNotifPage(1);
+  }, [mobileScopeTab, mobileReadFilter]);
+
+  const mobileTotalPages = Math.max(1, Math.ceil(mobileScopedNotifications.length / mobileNotifPageSize));
+  const safeMobileNotifPage = Math.min(mobileNotifPage, mobileTotalPages);
+
+  const mobileGroupedNotifications = useMemo(() => {
+    const startIdx = (safeMobileNotifPage - 1) * mobileNotifPageSize;
+    const paged = mobileScopedNotifications.slice(startIdx, startIdx + mobileNotifPageSize);
+
+    const today: MemberNotificationItem[] = [];
+    const last7Days: MemberNotificationItem[] = [];
+    const earlier: MemberNotificationItem[] = [];
+
+    for (const item of paged) {
+      const dayDiff = getCalendarDayDiff(item.createdAt);
+      if (dayDiff === 0) today.push(item);
+      else if (dayDiff <= 7) last7Days.push(item);
+      else earlier.push(item);
+    }
+
+    const sections: Array<{ key: string; label: string; items: MemberNotificationItem[] }> = [];
+    if (today.length > 0) {
+      sections.push({ key: 'today', label: isEn ? 'Today' : 'วันนี้', items: today });
+    }
+    if (last7Days.length > 0) {
+      sections.push({
+        key: 'last7',
+        label: isEn ? 'Last 7 Days' : '7 วันย้อนหลัง',
+        items: last7Days,
+      });
+    }
+    if (earlier.length > 0) {
+      sections.push({ key: 'earlier', label: isEn ? 'Earlier' : 'ก่อนหน้านี้', items: earlier });
+    }
+    return sections;
+  }, [mobileScopedNotifications, safeMobileNotifPage, mobileNotifPageSize, isEn]);
 
   const markIdsRead = async (ids: string[]) => {
     if (!memberToken || ids.length === 0) return;
@@ -692,7 +811,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
       </button>
 
       {open && (
-        <div className="absolute right-0 mt-2.5 w-[calc(100vw-1.5rem)] sm:w-[410px] max-w-[420px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 shadow-2xl overflow-hidden z-[90] text-slate-800 dark:text-slate-100">
+        <div className="hidden md:block absolute right-0 mt-2.5 w-[410px] max-w-[420px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 shadow-2xl overflow-hidden z-[90] text-slate-800 dark:text-slate-100">
           {/* Header */}
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/80 dark:bg-slate-900">
             <div className="flex items-center gap-2 min-w-0">
@@ -978,6 +1097,390 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
           )}
         </div>
       )}
+
+      {/* Mobile Full-Screen Notification Overlay (< 768px) */}
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={mobilePortalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={isEn ? 'Notifications' : 'แจ้งเตือน'}
+            className="fixed inset-0 z-[100] md:hidden bg-[#f5f6fa] dark:bg-slate-950 flex flex-col text-slate-800 dark:text-slate-100"
+          >
+            {/* Mobile Top App Bar */}
+            <header
+              className="shrink-0 bg-white dark:bg-slate-900 border-b border-slate-100 dark:border-slate-800/90 px-3"
+              style={{ paddingTop: 'max(0.5rem, env(safe-area-inset-top))' }}
+            >
+              <div className="h-12 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmClearAll(false);
+                    setShowMobilePushPanel(false);
+                    setOpen(false);
+                  }}
+                  aria-label={isEn ? 'Back' : 'ย้อนกลับ'}
+                  className="w-10 h-10 rounded-full flex items-center justify-center active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer"
+                  style={{ color: resolvedAccent }}
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+
+                <h2
+                  className="text-[17px] font-bold tracking-tight text-center truncate"
+                  style={{ color: resolvedAccent }}
+                >
+                  {isEn ? 'Notifications' : 'แจ้งเตือน'}
+                </h2>
+
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {pushSupported && (
+                    <button
+                      type="button"
+                      onClick={() => setShowMobilePushPanel((prev) => !prev)}
+                      aria-label={isEn ? 'Push alert settings' : 'ตั้งค่าการเด้งแจ้งเตือน'}
+                      title={isEn ? 'Push alert settings' : 'ตั้งค่าการเด้งแจ้งเตือน'}
+                      className="w-9 h-9 rounded-full flex items-center justify-center active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer"
+                      style={{ color: resolvedAccent }}
+                    >
+                      {pushEnabled ? (
+                        <BellRing className="w-5 h-5" />
+                      ) : (
+                        <BellOff className="w-5 h-5 opacity-75" />
+                      )}
+                    </button>
+                  )}
+                  {notifications.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={clearingAll}
+                      onClick={() => setConfirmClearAll((prev) => !prev)}
+                      aria-label={isEn ? 'Clear all notifications' : 'ล้างการแจ้งเตือนทั้งหมด'}
+                      title={isEn ? 'Clear all' : 'ล้างทั้งหมด'}
+                      className="w-9 h-9 rounded-full flex items-center justify-center active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer disabled:opacity-40"
+                      style={{ color: resolvedAccent }}
+                    >
+                      <Trash2 className="w-[19px] h-[19px]" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={markingAll || unreadCount === 0}
+                    onClick={handleMarkAllRead}
+                    aria-label={isEn ? 'Mark all as read' : 'ทำเครื่องหมายอ่านทั้งหมด'}
+                    title={isEn ? 'Mark all as read' : 'อ่านทั้งหมด'}
+                    className="w-9 h-9 rounded-full flex items-center justify-center active:bg-slate-100 dark:active:bg-slate-800 transition-colors cursor-pointer disabled:opacity-35"
+                    style={{ color: resolvedAccent }}
+                  >
+                    <ListChecks className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+            </header>
+
+            {/* Optional Confirm Clear All Strip */}
+            {confirmClearAll && (
+              <div className="shrink-0 px-4 py-3 bg-rose-50 dark:bg-rose-950/50 border-b border-rose-200 dark:border-rose-900/60 flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-rose-800 dark:text-rose-200">
+                  {isEn ? 'Clear all notifications?' : 'ยืนยันล้างการแจ้งเตือนทั้งหมด?'}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAll(false)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                  >
+                    {isEn ? 'Cancel' : 'ยกเลิก'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clearingAll}
+                    onClick={handleClearAllNotifications}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {isEn ? 'Clear all' : 'ยืนยันล้าง'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Collapsible Mobile Web Push Settings Strip */}
+            {pushSupported && showMobilePushPanel && (
+              <div className="shrink-0 px-4 py-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                      {isEn ? 'Device Push Alerts' : 'เด้งแจ้งเตือนบนอุปกรณ์'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {pushEnabled
+                        ? isEn
+                          ? 'Active — alerts pop up outside the app'
+                          : 'เปิดใช้งานอยู่ — รับแจ้งเตือนทันทีบนมือถือ'
+                        : permission === 'denied'
+                          ? isEn
+                            ? 'Blocked in browser settings'
+                            : 'ถูกบล็อกในการตั้งค่าเบราว์เซอร์'
+                          : isEn
+                            ? 'Enable due-date and pickup notifications'
+                            : 'เปิดรับแจ้งเตือนกำหนดส่งและรับหนังสือจอง'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {pushEnabled && (
+                      <button
+                        type="button"
+                        disabled={pushBusy}
+                        onClick={handleSendTestPush}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>{isEn ? 'Test' : 'ทดสอบ'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={pushBusy}
+                      onClick={handleToggleWebPush}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                      style={{ backgroundColor: pushEnabled ? '#059669' : resolvedAccent }}
+                    >
+                      {pushBusy
+                        ? '...'
+                        : pushEnabled
+                          ? isEn
+                            ? 'On'
+                            : 'เปิดอยู่'
+                          : isEn
+                            ? 'Enable'
+                            : 'เปิดแจ้งเตือน'}
+                    </button>
+                  </div>
+                </div>
+                {pushFeedback && (
+                  <p className="text-[11px] font-medium" style={{ color: resolvedAccent }}>
+                    {pushFeedback}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Segmented Controls Container */}
+            <div className="shrink-0 px-4 pt-4 pb-3 space-y-3">
+              {/* Primary Pill Switcher: ข้อความของฉัน | ข้อความระบบ */}
+              <div className="rounded-2xl bg-white dark:bg-slate-900 p-1.5 shadow-[0_2px_10px_rgba(15,23,42,0.04)] border border-slate-100 dark:border-slate-800 grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMobileScopeTab('my')}
+                  className={`relative rounded-xl py-2.5 px-3 text-[15px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                    mobileScopeTab === 'my'
+                      ? 'text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                  style={
+                    mobileScopeTab === 'my' ? { backgroundColor: resolvedAccent } : undefined
+                  }
+                >
+                  <span>{isEn ? 'My Messages' : 'ข้อความของฉัน'}</span>
+                  {mobileUnreadByScope.my > 0 && mobileScopeTab !== 'my' && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                      {mobileUnreadByScope.my > 99 ? '99+' : mobileUnreadByScope.my}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileScopeTab('system')}
+                  className={`relative rounded-xl py-2.5 px-3 text-[15px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                    mobileScopeTab === 'system'
+                      ? 'text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                  style={
+                    mobileScopeTab === 'system' ? { backgroundColor: resolvedAccent } : undefined
+                  }
+                >
+                  <span>{isEn ? 'System Notices' : 'ข้อความระบบ'}</span>
+                  {mobileUnreadByScope.system > 0 && mobileScopeTab !== 'system' && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                      {mobileUnreadByScope.system > 99 ? '99+' : mobileUnreadByScope.system}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              {/* Secondary Read-Status Filter Pill Bar: ทั้งหมด | อ่านแล้ว | ยังไม่ได้อ่าน */}
+              <div className="rounded-xl bg-white dark:bg-slate-900 p-1 shadow-[0_2px_8px_rgba(15,23,42,0.03)] border border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'all', label: isEn ? 'All' : 'ทั้งหมด' },
+                    { id: 'read', label: isEn ? 'Read' : 'อ่านแล้ว' },
+                    { id: 'unread', label: isEn ? 'Unread' : 'ยังไม่ได้อ่าน' },
+                  ] as const
+                ).map((seg) => {
+                  const active = mobileReadFilter === seg.id;
+                  return (
+                    <button
+                      key={seg.id}
+                      type="button"
+                      onClick={() => setMobileReadFilter(seg.id)}
+                      className={`rounded-lg py-2 px-2 text-xs font-bold transition-all cursor-pointer ${
+                        active
+                          ? 'text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                      style={active ? { backgroundColor: resolvedAccent } : undefined}
+                    >
+                      {seg.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Date-Grouped Notification Cards */}
+            <div
+              className="flex-1 overflow-y-auto px-4 pt-1 space-y-5"
+              style={{ paddingBottom: 'max(2rem, env(safe-area-inset-bottom))' }}
+            >
+              {loading && notifications.length === 0 ? (
+                <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
+                  <RefreshCw className="w-6 h-6 mx-auto mb-2.5 animate-spin text-slate-400" />
+                  {isEn ? 'Loading notifications...' : 'กำลังโหลดการแจ้งเตือน...'}
+                </div>
+              ) : mobileGroupedNotifications.length === 0 ? (
+                <div className="py-16 text-center">
+                  <div className="w-14 h-14 mx-auto mb-3 rounded-full bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 shadow-2xs flex items-center justify-center">
+                    <Bell className="w-6 h-6 text-slate-300 dark:text-slate-600" />
+                  </div>
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
+                    {isEn ? 'No notifications here' : 'ไม่มีข้อความแจ้งเตือนในหมวดนี้'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void fetchNotifications(false, true)}
+                    className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                    style={{ color: resolvedAccent }}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    <span>{isEn ? 'Refresh' : 'รีเฟรช'}</span>
+                  </button>
+                </div>
+              ) : (
+                mobileGroupedNotifications.map((section) => (
+                  <section key={section.key}>
+                    <h3 className="text-[15px] font-bold text-slate-700 dark:text-slate-200 mb-3 px-0.5">
+                      {section.label}
+                    </h3>
+                    <div className="space-y-3">
+                      {section.items.map((item) => {
+                        const { Icon, iconBg, iconColor } = getNotificationMeta(item.type);
+                        const clockTime = formatClockTime(item.createdAt);
+                        const dayLabel = formatMobileDayLabel(item.createdAt, isEn);
+                        return (
+                          <div
+                            key={item.id}
+                            onClick={() => handleNotificationClick(item)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                handleNotificationClick(item);
+                              }
+                            }}
+                            className={`rounded-2xl p-4 shadow-[0_2px_10px_rgba(15,23,42,0.04)] border flex items-start gap-3.5 transition-transform active:scale-[0.99] cursor-pointer ${
+                              item.read
+                                ? 'bg-white dark:bg-slate-900 border-slate-100/90 dark:border-slate-800'
+                                : 'bg-white dark:bg-slate-900 border-slate-200/90 dark:border-slate-700 ring-1 ring-inset ring-slate-200/50 dark:ring-slate-700/50'
+                            }`}
+                          >
+                            {/* Circular Icon Medallion */}
+                            <div
+                              className={`w-12 h-12 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${iconBg} ${iconColor}`}
+                            >
+                              <Icon className="w-5 h-5" />
+                            </div>
+
+                            {/* Title & Message Body */}
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-start gap-1.5">
+                                {!item.read && (
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0 mt-1.5"
+                                    style={{ backgroundColor: resolvedAccent }}
+                                    aria-label="unread"
+                                  />
+                                )}
+                                <p
+                                  className={`text-[15px] leading-snug break-words ${
+                                    item.read
+                                      ? 'font-semibold text-slate-800 dark:text-slate-200'
+                                      : 'font-bold text-slate-900 dark:text-white'
+                                  }`}
+                                >
+                                  {item.title}
+                                </p>
+                              </div>
+                              <p className="mt-1 text-[13px] leading-relaxed text-slate-600 dark:text-slate-400 break-words">
+                                {item.message}
+                              </p>
+                            </div>
+
+                            {/* Right Timestamp & Delete Column */}
+                            <div className="shrink-0 flex flex-col items-end justify-between self-stretch min-w-[54px] text-right">
+                              <div className="leading-tight">
+                                {clockTime && (
+                                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                                    {clockTime}
+                                  </p>
+                                )}
+                                {dayLabel && (
+                                  <p className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                                    {dayLabel}
+                                  </p>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => void handleDeleteNotification(e, item.id)}
+                                aria-label={isEn ? 'Delete notification' : 'ลบการแจ้งเตือนนี้'}
+                                className="mt-2 p-1.5 -mr-1.5 rounded-lg text-slate-300 dark:text-slate-600 hover:text-rose-500 dark:hover:text-rose-400 active:bg-rose-50 dark:active:bg-rose-950/40 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))
+              )}
+              {mobileScopedNotifications.length > mobileNotifPageSize && (
+                <div className="pt-2">
+                  <RoundedPagination
+                    currentPage={safeMobileNotifPage}
+                    totalItems={mobileScopedNotifications.length}
+                    pageSize={mobileNotifPageSize}
+                    onPageChange={setMobileNotifPage}
+                    onPageSizeChange={(size) => {
+                      setMobileNotifPageSize(size);
+                      setMobileNotifPage(1);
+                    }}
+                    accentColor={resolvedAccent}
+                    isEn={isEn}
+                    className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900"
+                  />
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };
