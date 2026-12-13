@@ -1,5 +1,10 @@
 {
   "version": 2,
+  "functions": {
+    "api/**/*.ts": {
+      "maxDuration": 30
+    }
+  },
   "rewrites": [
     {
       "source": "/api/members",
@@ -106,7 +111,7 @@
       "destination": "/api/auth/admin/members-proxy?__route=/api/books/:bookId/history"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|manifest\\.json|sw\\.js|push-sw\\.js|workbox-|favicon|apple-touch-icon|pwa-|pdfjs/|assets/).*)",
       "destination": "/index.html"
     }
   ]

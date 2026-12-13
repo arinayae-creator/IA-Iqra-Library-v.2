@@ -1109,32 +1109,6 @@ export default async function handler(req: any, res: any) {
         }
 
         const nowIso = new Date().toISOString();
-
-        try {
-          if (shouldUpgradeHash) {
-            const { error: upgradeErr } = await supabase
-              .from('staff')
-              .update({
-                pwd: hashPasswordScryptString(rawPassword),
-                last_change_dt: nowIso,
-              })
-              .eq('userid', matchedStaff.userid);
-            if (upgradeErr) {
-              await supabase
-                .from('staff')
-                .update({ last_change_dt: nowIso })
-                .eq('userid', matchedStaff.userid);
-            }
-          } else {
-            await supabase
-              .from('staff')
-              .update({ last_change_dt: nowIso })
-              .eq('userid', matchedStaff.userid);
-          }
-        } catch {
-          // Non-fatal metadata update
-        }
-
         const pKey = getProfileKey(matchedStaff.username);
         const existingExtra = profilesStore[pKey] || {};
         const prevLoginHistory =
@@ -1152,19 +1126,50 @@ export default async function handler(req: any, res: any) {
           ...prevLoginHistory,
         ].slice(0, 30);
 
-        await Promise.allSettled([
-          updateStaffExtendedColumns(matchedStaff.userid, {
-            login_history: nextLoginHistory,
-          }),
-          saveStaffProfilesStore({
-            ...profilesStore,
-            [pKey]: {
-              ...existingExtra,
-              avatarUrl: matchedStaff.avatarUrl || existingExtra.avatarUrl || '',
-              address: matchedStaff.address || existingExtra.address || '',
-              loginHistory: nextLoginHistory,
-            },
-          }),
+        const updateStaffLastLogin = async () => {
+          try {
+            if (shouldUpgradeHash) {
+              const { error: upgradeErr } = await supabase
+                .from('staff')
+                .update({
+                  pwd: hashPasswordScryptString(rawPassword),
+                  last_change_dt: nowIso,
+                })
+                .eq('userid', matchedStaff.userid);
+              if (upgradeErr) {
+                await supabase
+                  .from('staff')
+                  .update({ last_change_dt: nowIso })
+                  .eq('userid', matchedStaff.userid);
+              }
+            } else {
+              await supabase
+                .from('staff')
+                .update({ last_change_dt: nowIso })
+                .eq('userid', matchedStaff.userid);
+            }
+          } catch {
+            // Non-fatal metadata update
+          }
+        };
+
+        await Promise.race([
+          Promise.allSettled([
+            updateStaffLastLogin(),
+            updateStaffExtendedColumns(matchedStaff.userid, {
+              login_history: nextLoginHistory,
+            }),
+            saveStaffProfilesStore({
+              ...profilesStore,
+              [pKey]: {
+                ...existingExtra,
+                avatarUrl: matchedStaff.avatarUrl || existingExtra.avatarUrl || '',
+                address: matchedStaff.address || existingExtra.address || '',
+                loginHistory: nextLoginHistory,
+              },
+            }),
+          ]),
+          new Promise<void>((resolve) => setTimeout(resolve, 1800)),
         ]);
 
         const { token, expiresAt } = issueSessionToken({
@@ -3192,15 +3197,18 @@ async function handleVercelOpacMemberAndAnalytics(
         ...(Array.isArray(existingExtra.loginHistory) ? existingExtra.loginHistory : []),
       ].slice(0, 40);
 
-      await Promise.allSettled([
-        supabase
-          .from('member')
-          .update({ last_activity_dt: opacDbDatetime(nowIso) })
-          .eq('mbrid', safeMember.mbrid),
-        opacSaveMemberAudit(supabase, {
-          ...auditStore,
-          [mKey]: { ...existingExtra, loginHistory: nextLoginHistory },
-        }),
+      await Promise.race([
+        Promise.allSettled([
+          supabase
+            .from('member')
+            .update({ last_activity_dt: opacDbDatetime(nowIso) })
+            .eq('mbrid', safeMember.mbrid),
+          opacSaveMemberAudit(supabase, {
+            ...auditStore,
+            [mKey]: { ...existingExtra, loginHistory: nextLoginHistory },
+          }),
+        ]),
+        new Promise<void>((resolve) => setTimeout(resolve, 1800)),
       ]);
 
       res.json({ success: true, token, expiresAt: exp * 1000, member: safeMember });

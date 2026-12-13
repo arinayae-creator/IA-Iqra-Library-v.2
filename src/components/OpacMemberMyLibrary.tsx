@@ -476,14 +476,40 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
 
     setLoginLoading(true);
     try {
-      const res = await fetch('/api/auth/admin/member-login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({ identifier: cleanId, password }),
-      });
+      let res: Response | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const candidate = await fetch('/api/auth/admin/member-login', {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({ identifier: cleanId, password }),
+          });
+          if (
+            attempt < 2 &&
+            (candidate.status === 502 || candidate.status === 503 || candidate.status === 504)
+          ) {
+            await new Promise((r) => setTimeout(r, 700));
+            continue;
+          }
+          res = candidate;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 700));
+            continue;
+          }
+        }
+      }
+      if (!res) {
+        throw lastErr || new Error('Network error');
+      }
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.success || !json.token || !json.member) {
         setLoginError(

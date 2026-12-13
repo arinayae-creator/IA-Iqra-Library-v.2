@@ -25,6 +25,7 @@ import defaultHeaderBannerImg from '../assets/images/library_header_banner_17953
 import { SystemScreenConfig } from '../types/systemAdminPortal';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import type { StaffProfileTab } from './StaffProfilePanel';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export type UiLanguage = 'th' | 'en';
 export type UiTheme = 'light' | 'dark';
@@ -252,7 +253,7 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
       <div
         ref={menuContainerRef}
         className="relative z-50 border-b border-white/15 text-white transition-colors"
-        style={{ backgroundColor: utilityBarBg }}
+        style={{ backgroundColor: utilityBarBg, paddingTop: 'env(safe-area-inset-top, 0px)' }}
       >
         <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 min-h-11 py-1 flex items-center justify-between gap-4">
           {/* Left quiet institutional caption */}
@@ -266,8 +267,9 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
             )}
           </div>
 
-          {/* Right Utility Controls: Preview ▼ | [UK][TH] | Profile Avatar */}
-          <div className="flex items-center gap-2.5 sm:gap-4 ml-auto text-xs sm:text-[13px] font-medium">
+          {/* Right Utility Controls: Install App | Staff Portal | Preview ▼ | [UK][TH] | Profile Avatar */}
+          <div className="flex items-center gap-2 sm:gap-3.5 ml-auto text-xs sm:text-[13px] font-medium">
+            <PWAInstallButton uiLang={uiLang} />
             {/* 0.5 Portal Switcher: Staff Portal (/admin) on public OPAC */}
             {publicOpacMode && onNavigateToAdmin && (
               <button

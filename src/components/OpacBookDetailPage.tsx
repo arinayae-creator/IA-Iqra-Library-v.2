@@ -7,7 +7,6 @@ import {
   Bookmark,
   BookmarkCheck,
   BookmarkPlus,
-  CalendarClock,
   Check,
   CheckCircle,
   ChevronRight,
@@ -676,13 +675,6 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
     [copies, activeCopy]
   );
 
-  const availableCopiesCount = useMemo(() => {
-    return filteredCopies.filter((c: any) => {
-      const desc = resolveBiblioStatusDescription(c.status ?? book?.status, biblioStatuses);
-      return isAvailableBiblioStatus(desc, biblioStatuses);
-    }).length;
-  }, [filteredCopies, book?.status, biblioStatuses]);
-
   const subjects = useMemo(() => getBookSubjects(book), [book, getBookSubjects]);
   const marcTags = useMemo(() => getBookMarcTags(book), [book, getBookMarcTags]);
 
@@ -959,6 +951,613 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
   const showCoverImage = hasValidCoverUrl(book?.cover_image) && !coverFailed;
   const fallbackGradient = getFallbackCoverGradient(String(book?.title || book?.id || 'book'));
   const hasEbook = Boolean(ebookMatch?.summary?.has_ebook);
+
+  const renderEbookActionBar = () => {
+    if (!ebookMatch || !ebookMatch.summary.has_ebook) return null;
+    const { ebookBookId, summary } = ebookMatch;
+    const activeEbookLoan = opacMemberSession
+      ? memberEbookLoans.find(
+          (l) => l.book_id === ebookBookId && l.status === 'active'
+        )
+      : null;
+    const isBusy = ebookActionLoadingBookId === ebookBookId;
+    const activeBorrowersCount = Number(summary.active_borrowers_count || 0);
+    const maxConcurrentBorrowers = Math.max(1, Number(summary.max_concurrent_borrowers || 10));
+    const remainingSlots = Math.max(0, maxConcurrentBorrowers - activeBorrowersCount);
+    const isQuotaFull = !activeEbookLoan && remainingSlots <= 0;
+
+    return (
+      <div className="space-y-2.5">
+        <div className="flex flex-nowrap items-center gap-2">
+          {/* Remaining Quota Button (คงเหลือ) — replaces ตัวอย่าง */}
+          <button
+            type="button"
+            onClick={() => setEbookSamplePreviewOpen(true)}
+            title={
+              isEn
+                ? `Remaining E-book slots: ${remainingSlots}/${maxConcurrentBorrowers} (tap for preview info)`
+                : `สิทธิ์ยืม E-book คงเหลือ ${remainingSlots}/${maxConcurrentBorrowers} สิทธิ์ (แตะเพื่อดูรายละเอียด)`
+            }
+            className="px-3 sm:px-4 py-2.5 rounded-full border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 transition cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+          >
+            {isEn ? `Left ${remainingSlots}/${maxConcurrentBorrowers}` : `คงเหลือ ${remainingSlots}/${maxConcurrentBorrowers}`}
+          </button>
+
+          {activeEbookLoan ? (
+            <>
+              {/* Already Borrowed -> Green Read Button (อ่าน) */}
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenEbookReader({
+                    bookId: ebookBookId,
+                    title: book.title,
+                    author: book.author,
+                    dueDate: activeEbookLoan.due_date,
+                  })
+                }
+                className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-5 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer whitespace-nowrap"
+              >
+                <BookOpen className="w-4 h-4 shrink-0" />
+                <span>{isEn ? 'Read' : 'อ่าน'}</span>
+              </button>
+
+              {/* Red Return Button (คืน) */}
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onReturnEbook(ebookBookId)}
+                className="inline-flex items-center justify-center gap-1 px-3.5 sm:px-5 py-2.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+              >
+                {isBusy ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <RotateCcw className="w-4 h-4 shrink-0" />
+                )}
+                <span>{isBusy ? (isEn ? 'Returning...' : 'กำลังคืน...') : isEn ? 'Return' : 'คืน'}</span>
+              </button>
+            </>
+          ) : isQuotaFull ? (
+            /* Quota Full -> Grey Disabled Button (รอคิวยืม) */
+            <button
+              type="button"
+              disabled
+              className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-xs sm:text-sm font-bold cursor-not-allowed whitespace-nowrap"
+            >
+              <span>{isEn ? 'Waitlist' : 'รอคิวยืม'}</span>
+            </button>
+          ) : (
+            /* Available to Borrow -> Green Button (ยืม E-book) with Confirmation Popup */
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => {
+                if (!opacMemberSession?.token) {
+                  onRequireMemberLoginForEbook();
+                  return;
+                }
+                setPendingEbookBorrow({
+                  ebookBookId,
+                  title: String(book?.title || ''),
+                  author: String(book?.author || ''),
+                  loanDays: Number(summary.loan_days || 7),
+                  coverImage:
+                    typeof book?.cover_image === 'string'
+                      ? book.cover_image
+                      : undefined,
+                });
+              }}
+              className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+            >
+              {isBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+              ) : (
+                <BookOpen className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                {isBusy
+                  ? isEn
+                    ? 'Borrowing...'
+                    : 'กำลังยืม...'
+                  : isEn
+                    ? 'Borrow E-book'
+                    : 'ยืม E-book'}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {ebookActionFeedback && (
+          <div
+            className={`flex items-center gap-2 text-xs rounded-xl px-3.5 py-2 border ${
+              ebookActionFeedback.type === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            {ebookActionFeedback.type === 'success' ? (
+              <CheckCircle className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{ebookActionFeedback.message}</span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderSummarySection = () => (
+    <section className="space-y-2">
+      <h2 className="!text-[18px] sm:!text-[19px] font-bold text-slate-900 dark:text-slate-100">
+        {isEn ? 'Summary / Abstract' : 'เรื่องย่อ / สาระสังเขป'}
+      </h2>
+      <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed max-w-prose">
+        {book?.description?.trim()
+          ? book.description
+          : isEn
+            ? 'No summary available for this bibliographic record.'
+            : 'หนังสือเล่มนี้เป็นทรัพยากรสารสนเทศในระบบห้องสมุดที่พร้อมให้บริการสำหรับการสืบค้นและเรียนรู้'}
+      </p>
+    </section>
+  );
+
+  const renderItemsCard = () => (
+    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden w-full">
+      {/* Header + Card/Table Toggle (Sized so full title fits on one line without ellipsis) */}
+      <div className="px-3.5 py-3.5 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+            <BookMarked className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="!text-[13.5px] sm:!text-[16px] font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap leading-tight">
+              {isEn ? 'Items' : 'รายการตัวเล่ม (Items)'}
+            </h2>
+            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {copies.length} {isEn ? 'copy(ies)' : 'ฉบับ'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center p-0.5 sm:p-1 rounded-lg bg-slate-100 dark:bg-slate-800 shrink-0">
+          <button
+            type="button"
+            onClick={() => setItemsViewMode('card')}
+            className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              itemsViewMode === 'card'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <LayoutGrid className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+            <span>{isEn ? 'Card' : 'การ์ด'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setItemsViewMode('table')}
+            className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              itemsViewMode === 'table'
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <Table2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+            <span>{isEn ? 'Table' : 'ตาราง'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Quota + Feedback + Branch Selector (Green availability banner removed as requested) */}
+      <div className="px-4 pt-3.5 space-y-3">
+        {opacMemberSession && (
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/70 text-[11px] text-slate-600 dark:text-slate-300">
+            <span>{isEn ? 'Your reservation quota' : 'สิทธิ์การจองของคุณ'}</span>
+            <span className="font-bold tabular-nums text-slate-900 dark:text-slate-100">
+              {holdsSummary.myHolds.length} / {getMemberMaxReservationsForBook(holdsSummary, book)}{' '}
+              {isEn ? 'items' : 'เล่ม'}
+            </span>
+          </div>
+        )}
+
+        {reserveFeedback && (
+          <div
+            className={`rounded-xl px-3 py-2.5 text-xs font-medium flex items-start justify-between gap-2 border ${
+              reserveFeedback.type === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+            }`}
+          >
+            <span className="leading-relaxed">{reserveFeedback.message}</span>
+            <button
+              type="button"
+              onClick={() => setReserveFeedback(null)}
+              className="text-current opacity-70 hover:opacity-100 shrink-0 cursor-pointer"
+              aria-label="ปิดข้อความแจ้งเตือน"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Branch Selector Dropdown (เลือกสาขา) */}
+        <div className="flex items-center gap-2">
+          <MapPin className="w-4 h-4 text-rose-500 shrink-0" />
+          <select
+            aria-label={isEn ? 'Select library branch' : 'เลือกสาขาห้องสมุด'}
+            value={selectedBranch}
+            onChange={(e) => setSelectedBranch(e.target.value)}
+            className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 cursor-pointer"
+          >
+            <option value="all">
+              {isEn ? `All Branches (${copies.length})` : `ทุกสาขา (${copies.length})`}
+            </option>
+            {branchOptions.map((br) => (
+              <option key={br.name} value={br.name}>
+                {br.name} ({br.count})
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Items List Body */}
+      <div className="p-4 space-y-4 max-h-[460px] overflow-y-auto">
+        {itemsViewMode === 'card' ? (
+          groupedCopiesByBranch.map((group) => (
+            <div key={group.branchName} className="space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 pb-1.5 border-b border-slate-100 dark:border-slate-800">
+                <MapPin className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                <span className="truncate">{group.branchName}</span>
+                <span className="text-slate-400 font-normal tabular-nums shrink-0">
+                  ({group.items.length})
+                </span>
+              </div>
+
+              {group.items.map((copy: any, idx: number) => {
+                const copyNumber = Number(copy.copy_no || idx + 1);
+                const copyStatusDesc = resolveBiblioStatusDescription(
+                  copy.status ?? book?.status,
+                  biblioStatuses
+                );
+                const isAvail = isAvailableBiblioStatus(copyStatusDesc, biblioStatuses);
+                const copyStorageLoc =
+                  String(copy.storage_location || book?.storage_location || libraryNameTh).trim();
+                const copyBarcode = formatAccessionNo(
+                  copy.barcode || copy.accession_no || book?.accession_no || book?.id
+                );
+                const spineLines = buildSpineCallLines(book, copy, copyNumber);
+                const stripeMeta = resolveStorageStripeColors(
+                  copyStorageLoc,
+                  copy.call_number || book?.call_number || '',
+                  storageLocations
+                );
+                const isSelected = String(activeCopy?.id) === String(copy.id);
+
+                const targetCopyId = String(copy.id || book?.id || '');
+                const copyMaxHolds = Math.max(0, Number(copy.max_hold_count ?? book?.max_hold_count ?? 4));
+                const copyHoldCount = getCopyActiveHoldCount(holdsSummary, copy);
+                const alreadyReservedByMe = isCopyReservedByCurrentMember(holdsSummary, copy);
+                const memberMaxRes = getMemberMaxReservationsForBook(holdsSummary, {
+                  ...book,
+                  resource_type: copy.resource_type || book?.resource_type,
+                });
+                const memberQuotaFull =
+                  Boolean(opacMemberSession) &&
+                  memberMaxRes > 0 &&
+                  holdsSummary.myHolds.length >= memberMaxRes;
+                const queueFull = copyMaxHolds > 0 && copyHoldCount >= copyMaxHolds;
+                const holdNotAllowed = copyMaxHolds <= 0 || (Boolean(opacMemberSession) && memberMaxRes <= 0);
+                const isReservingThis = reservingCopyId === targetCopyId;
+                const canClickReserve =
+                  !alreadyReservedByMe && !holdNotAllowed && !queueFull && !memberQuotaFull && !isReservingThis;
+
+                return (
+                  <div
+                    key={copy.id || `${group.branchName}_${idx}`}
+                    onClick={() => setActiveCopyId(String(copy.id || idx))}
+                    className={`rounded-xl border overflow-hidden flex transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'border-sky-400 dark:border-sky-600 bg-sky-50/30 dark:bg-sky-950/20'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    {/* Spine Call-Number Block with Storage-Location Color Stripes */}
+                    <div className="w-[84px] shrink-0 bg-slate-100 dark:bg-slate-800/90 border-r border-slate-200 dark:border-slate-700 flex flex-col items-center justify-between py-2.5 px-1.5 text-center gap-2">
+                      {!stripeMeta.noColor && stripeMeta.color1 ? (
+                        <div
+                          className="w-full space-y-1"
+                          title={`แถบสีสถานที่จัดเก็บ: ${copyStorageLoc}`}
+                        >
+                          <div
+                            className="h-2.5 w-full rounded-xs border border-black/10"
+                            style={{ backgroundColor: stripeMeta.color1 }}
+                          />
+                          {stripeMeta.hasColor2 && stripeMeta.color2 && (
+                            <div
+                              className="h-2.5 w-full rounded-xs border border-black/10"
+                              style={{ backgroundColor: stripeMeta.color2 }}
+                            />
+                          )}
+                        </div>
+                      ) : (
+                        <div className="w-full h-1.5 rounded-xs bg-slate-200 dark:bg-slate-700" />
+                      )}
+
+                      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 py-1.5 w-full space-y-0.5">
+                        {spineLines.map((line, lIdx) => (
+                          <div
+                            key={lIdx}
+                            className={`font-mono text-[10px] leading-tight break-words tabular-nums ${
+                              lIdx <= 1
+                                ? 'font-bold text-slate-900 dark:text-slate-100'
+                                : 'font-semibold text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {line}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Item Details Block */}
+                    <div className="flex-1 p-3 min-w-0 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-200 truncate tabular-nums">
+                          <span className="text-slate-400 font-sans font-normal mr-1">
+                            บาร์โค้ด:
+                          </span>
+                          {copyBarcode}
+                        </div>
+                        <span
+                          className={`text-[11px] font-semibold whitespace-nowrap shrink-0 flex items-center gap-1 ${
+                            isAvail
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-700 dark:text-rose-400'
+                          }`}
+                        >
+                          {isAvail ? (
+                            <CheckCircle className="w-3.5 h-3.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copyStatusDesc}</span>
+                        </span>
+                      </div>
+
+                      <div className="space-y-1 text-xs text-slate-600 dark:text-slate-400">
+                        <div className="flex items-center gap-1.5 truncate">
+                          <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span className="truncate">{copyStorageLoc}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800">
+                          <span className="truncate">
+                            {copy.resource_type || book?.resource_type || 'หนังสือทั่วไป'}
+                          </span>
+                          <span className="font-mono tabular-nums shrink-0 text-slate-700 dark:text-slate-300">
+                            ฉบับที่ {copyNumber}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Policy-enforced Reserve Footer */}
+                      <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                        <span
+                          className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums"
+                          title={`จำนวนที่จองได้สูงสุดสำหรับตัวเล่มนี้: ${copyMaxHolds} คิว`}
+                        >
+                          {copyMaxHolds > 0
+                            ? isEn
+                              ? `Holds: ${copyHoldCount}/${copyMaxHolds}`
+                              : `คิวจอง ${copyHoldCount}/${copyMaxHolds}`
+                            : isEn
+                              ? 'No holds'
+                              : 'ไม่เปิดจอง'}
+                        </span>
+
+                        {alreadyReservedByMe ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold whitespace-nowrap">
+                            <BookmarkCheck className="w-3.5 h-3.5" />
+                            <span>{isEn ? 'Reserved' : 'จองแล้ว'}</span>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!canClickReserve}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleReserveCopy(copy);
+                            }}
+                            title={
+                              holdNotAllowed
+                                ? 'รายการนี้ไม่เปิดให้จอง'
+                                : queueFull
+                                  ? `คิวจองเต็มแล้ว (${copyHoldCount}/${copyMaxHolds})`
+                                  : memberQuotaFull
+                                    ? `คุณจองครบสิทธิ์สูงสุดแล้ว (${holdsSummary.myHolds.length}/${memberMaxRes} เล่ม)`
+                                    : isAvail
+                                      ? 'จองฉบับนี้ (เจ้าหน้าที่จะได้รับแจ้งให้นำหนังสือออกจากชั้นมาเก็บไว้ให้)'
+                                      : 'เข้าคิวจองฉบับนี้'
+                            }
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition whitespace-nowrap ${
+                              canClickReserve
+                                ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white shadow-xs cursor-pointer'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-200 dark:border-slate-700 cursor-not-allowed'
+                            }`}
+                          >
+                            {isReservingThis ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <BookmarkPlus className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {isReservingThis
+                                ? isEn
+                                  ? 'Reserving...'
+                                  : 'กำลังจอง...'
+                                : holdNotAllowed
+                                  ? isEn
+                                    ? 'Unavailable'
+                                    : 'ไม่เปิดจอง'
+                                  : queueFull
+                                    ? isEn
+                                      ? 'Queue Full'
+                                      : 'คิวจองเต็ม'
+                                    : memberQuotaFull
+                                      ? isEn
+                                        ? 'Quota Full'
+                                        : 'ครบสิทธิ์จอง'
+                                      : isEn
+                                        ? 'Reserve'
+                                        : 'จอง'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ))
+        ) : (
+          /* Table View inside Sidebar — 6 Data Columns + Reserve Action */
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-xs text-left border-collapse min-w-[620px]">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
+                  <th className="py-2 px-2.5 font-semibold whitespace-nowrap">เลขเรียกหนังสือ</th>
+                  <th className="py-2 px-2.5 font-semibold whitespace-nowrap">สถานที่จัดเก็บ</th>
+                  <th className="py-2 px-2 font-semibold text-center whitespace-nowrap">ฉบับที่</th>
+                  <th className="py-2 px-2.5 font-semibold whitespace-nowrap">บาร์โค้ด</th>
+                  <th className="py-2 px-2.5 font-semibold whitespace-nowrap">สาขา</th>
+                  <th className="py-2 px-2.5 font-semibold whitespace-nowrap">สถานะ</th>
+                  <th className="py-2 px-2.5 font-semibold text-center whitespace-nowrap">จอง</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filteredCopies.map((copy: any, idx: number) => {
+                  const copyNumber = Number(copy.copy_no || idx + 1);
+                  const copyStatusDesc = resolveBiblioStatusDescription(
+                    copy.status ?? book?.status,
+                    biblioStatuses
+                  );
+                  const isAvail = isAvailableBiblioStatus(copyStatusDesc, biblioStatuses);
+                  const copyBarcode = formatAccessionNo(
+                    copy.barcode || copy.accession_no || book?.accession_no || book?.id
+                  );
+                  const copyCallText =
+                    buildSpineCallLines(book, copy, copyNumber).join(' ') ||
+                    copy.call_number ||
+                    book?.call_number ||
+                    '-';
+
+                  const targetCopyId = String(copy.id || book?.id || '');
+                  const copyMaxHolds = Math.max(0, Number(copy.max_hold_count ?? book?.max_hold_count ?? 4));
+                  const copyHoldCount = getCopyActiveHoldCount(holdsSummary, copy);
+                  const alreadyReservedByMe = isCopyReservedByCurrentMember(holdsSummary, copy);
+                  const memberMaxRes = getMemberMaxReservationsForBook(holdsSummary, {
+                    ...book,
+                    resource_type: copy.resource_type || book?.resource_type,
+                  });
+                  const memberQuotaFull =
+                    Boolean(opacMemberSession) &&
+                    memberMaxRes > 0 &&
+                    holdsSummary.myHolds.length >= memberMaxRes;
+                  const queueFull = copyMaxHolds > 0 && copyHoldCount >= copyMaxHolds;
+                  const holdNotAllowed = copyMaxHolds <= 0 || (Boolean(opacMemberSession) && memberMaxRes <= 0);
+                  const isReservingThis = reservingCopyId === targetCopyId;
+                  const canClickReserve =
+                    !alreadyReservedByMe && !holdNotAllowed && !queueFull && !memberQuotaFull && !isReservingThis;
+
+                  return (
+                    <tr
+                      key={copy.id || idx}
+                      onClick={() => setActiveCopyId(String(copy.id || idx))}
+                      className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
+                        String(activeCopy?.id) === String(copy.id)
+                          ? 'bg-sky-50/50 dark:bg-sky-950/30'
+                          : ''
+                      }`}
+                    >
+                      <td className="py-2.5 px-2.5 font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
+                        {copyCallText}
+                      </td>
+                      <td className="py-2.5 px-2.5 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {copy.storage_location || book?.storage_location || '-'}
+                      </td>
+                      <td className="py-2.5 px-2 text-center tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {copyNumber}
+                      </td>
+                      <td className="py-2.5 px-2.5 font-mono text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                        {copyBarcode}
+                      </td>
+                      <td className="py-2.5 px-2.5 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {copy.library_branch || defaultBranchName}
+                      </td>
+                      <td className="py-2.5 px-2.5 whitespace-nowrap">
+                        <span
+                          className={`font-semibold ${
+                            isAvail
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-700 dark:text-rose-400'
+                          }`}
+                        >
+                          {copyStatusDesc}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                        {alreadyReservedByMe ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
+                            <BookmarkCheck className="w-3 h-3" />
+                            <span>จองแล้ว</span>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!canClickReserve}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleReserveCopy(copy);
+                            }}
+                            title={
+                              copyMaxHolds > 0
+                                ? `คิวจอง ${copyHoldCount}/${copyMaxHolds} · จองได้สูงสุด ${holdsSummary.holdMaxDays} วัน`
+                                : 'ไม่เปิดจอง'
+                            }
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                              canClickReserve
+                                ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white cursor-pointer'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
+                            }`}
+                          >
+                            {isReservingThis ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <BookmarkPlus className="w-3 h-3" />
+                            )}
+                            <span>
+                              {holdNotAllowed
+                                ? 'ไม่เปิดจอง'
+                                : queueFull
+                                  ? `เต็ม (${copyHoldCount}/${copyMaxHolds})`
+                                  : memberQuotaFull
+                                    ? 'ครบสิทธิ์'
+                                    : `จอง (${copyHoldCount}/${copyMaxHolds})`}
+                            </span>
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
 
   return (
     <div className="min-h-[75vh] w-full overflow-x-clip bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -1262,6 +1861,13 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                   </div>
                 </div>
 
+                {/* MOBILE PRIORITY BLOCK (< lg): E-book 3-button bar -> รายการตัวเล่ม -> เรื่องย่อ directly below Title */}
+                <div className="lg:hidden space-y-5">
+                  {renderEbookActionBar()}
+                  {renderItemsCard()}
+                  {renderSummarySection()}
+                </div>
+
                 {/* Clean Hairline Definition Table (Matching Images 1 & 2) */}
                 <dl className="divide-y divide-slate-100 dark:divide-slate-800/80 border-t border-b border-slate-200 dark:border-slate-800 text-sm">
                   <div className="py-2.5 grid grid-cols-1 sm:grid-cols-12 gap-1 sm:gap-4">
@@ -1346,135 +1952,6 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                     </dd>
                   </div>
                 </dl>
-
-                {/* COMPACT E-BOOK ACTION BUTTONS (Directly under สถานที่จัดเก็บ, before APA/CHICAGO/MLA — Image 3 style) */}
-                {ebookMatch && ebookMatch.summary.has_ebook && (() => {
-                  const { ebookBookId, summary } = ebookMatch;
-                  const activeEbookLoan = opacMemberSession
-                    ? memberEbookLoans.find(
-                        (l) => l.book_id === ebookBookId && l.status === 'active'
-                      )
-                    : null;
-                  const isBusy = ebookActionLoadingBookId === ebookBookId;
-                  const activeBorrowersCount = Number(summary.active_borrowers_count || 0);
-                  const maxConcurrentBorrowers = Number(summary.max_concurrent_borrowers || 10);
-                  const isQuotaFull = !activeEbookLoan && activeBorrowersCount >= maxConcurrentBorrowers;
-
-                  return (
-                    <div className="pt-4 space-y-2.5">
-                      <div className="flex flex-wrap items-center gap-3">
-                        {/* Sample / Preview Button (ตัวอย่าง) */}
-                        <button
-                          type="button"
-                          onClick={() => setEbookSamplePreviewOpen(true)}
-                          className="px-7 py-2.5 rounded-full border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-100 transition cursor-pointer whitespace-nowrap"
-                        >
-                          {isEn ? 'Preview' : 'ตัวอย่าง'}
-                        </button>
-
-                        {activeEbookLoan ? (
-                          <>
-                            {/* Already Borrowed -> Green Read Button (อ่าน) */}
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onOpenEbookReader({
-                                  bookId: ebookBookId,
-                                  title: book.title,
-                                  author: book.author,
-                                  dueDate: activeEbookLoan.due_date,
-                                })
-                              }
-                              className="flex-1 min-w-[160px] inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-xs transition cursor-pointer whitespace-nowrap"
-                            >
-                              <BookOpen className="w-4 h-4" />
-                              <span>{isEn ? 'Read' : 'อ่าน'}</span>
-                            </button>
-
-                            {/* Red Return Button (คืน) */}
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => onReturnEbook(ebookBookId)}
-                              className="inline-flex items-center justify-center gap-1.5 px-6 py-2.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
-                            >
-                              {isBusy ? (
-                                <Loader2 className="w-4 h-4 animate-spin" />
-                              ) : (
-                                <RotateCcw className="w-4 h-4" />
-                              )}
-                              <span>{isBusy ? (isEn ? 'Returning...' : 'กำลังคืน...') : isEn ? 'Return' : 'คืน'}</span>
-                            </button>
-                          </>
-                        ) : isQuotaFull ? (
-                          /* Quota Full -> Grey Disabled Button (รอคิวยืม) */
-                          <button
-                            type="button"
-                            disabled
-                            className="flex-1 min-w-[180px] inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-sm font-bold cursor-not-allowed whitespace-nowrap"
-                          >
-                            <span>{isEn ? 'Waitlist' : 'รอคิวยืม'}</span>
-                          </button>
-                        ) : (
-                          /* Available to Borrow -> Green Button (ยืม E-book) with Confirmation Popup */
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => {
-                              if (!opacMemberSession?.token) {
-                                onRequireMemberLoginForEbook();
-                                return;
-                              }
-                              setPendingEbookBorrow({
-                                ebookBookId,
-                                title: String(book?.title || ''),
-                                author: String(book?.author || ''),
-                                loanDays: Number(summary.loan_days || 7),
-                                coverImage:
-                                  typeof book?.cover_image === 'string'
-                                    ? book.cover_image
-                                    : undefined,
-                              });
-                            }}
-                            className="flex-1 min-w-[180px] inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
-                          >
-                            {isBusy ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <BookOpen className="w-4 h-4" />
-                            )}
-                            <span>
-                              {isBusy
-                                ? isEn
-                                  ? 'Borrowing...'
-                                  : 'กำลังยืม...'
-                                : isEn
-                                  ? 'Borrow E-book'
-                                  : 'ยืม E-book'}
-                            </span>
-                          </button>
-                        )}
-                      </div>
-
-                      {ebookActionFeedback && (
-                        <div
-                          className={`flex items-center gap-2 text-xs rounded-xl px-3.5 py-2 border ${
-                            ebookActionFeedback.type === 'success'
-                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                              : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
-                          }`}
-                        >
-                          {ebookActionFeedback.type === 'success' ? (
-                            <CheckCircle className="w-3.5 h-3.5 shrink-0" />
-                          ) : (
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                          )}
-                          <span>{ebookActionFeedback.message}</span>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
               </div>
             </div>
 
@@ -1534,19 +2011,8 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
               </div>
             </div>
 
-            {/* ABSTRACT / SUMMARY (เรื่องย่อ) */}
-            <section className="space-y-2">
-              <h2 className="!text-[19px] font-bold text-slate-900 dark:text-slate-100">
-                {isEn ? 'Summary / Abstract' : 'เรื่องย่อ / สาระสังเขป'}
-              </h2>
-              <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed max-w-prose">
-                {book?.description?.trim()
-                  ? book.description
-                  : isEn
-                    ? 'No summary available for this bibliographic record.'
-                    : 'หนังสือเล่มนี้เป็นทรัพยากรสารสนเทศในระบบห้องสมุดที่พร้อมให้บริการสำหรับการสืบค้นและเรียนรู้'}
-              </p>
-            </section>
+            {/* ABSTRACT / SUMMARY (เรื่องย่อ — Desktop placement; on mobile shown directly after รายการตัวเล่ม) */}
+            <div className="hidden lg:block">{renderSummarySection()}</div>
 
             {/* TAG 505 CONTENTS NOTE (สารบัญเนื้อหาในเล่ม) */}
             {contents505 && (
@@ -2135,496 +2601,12 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
           </div>
 
           {/* =================================================================
-              RIGHT STICKY SIDEBAR COLUMN (4 cols): รายการตัวเล่ม (Items)
-              Matching Images 1 & 2 (Card Spine View + Table View Switcher)
+              RIGHT STICKY SIDEBAR COLUMN (4 cols, Desktop >= lg):
+              E-book 3-button row directly above รายการตัวเล่ม (Items)
              ================================================================= */}
-          <aside className="lg:col-span-4 lg:sticky lg:top-20 space-y-4 min-w-0">
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden w-full">
-              {/* Header + Card/Table Toggle (Matching Image 2) */}
-              <div className="p-4 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
-                    <BookMarked className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <h2 className="!text-[18px] font-bold text-slate-900 dark:text-slate-100 truncate">
-                      {isEn ? 'Items' : 'รายการตัวเล่ม (Items)'}
-                    </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                      {copies.length} {isEn ? 'copy(ies)' : 'ฉบับ'}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setItemsViewMode('card')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      itemsViewMode === 'card'
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    <LayoutGrid className="w-3.5 h-3.5" />
-                    <span>{isEn ? 'Card' : 'การ์ด'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setItemsViewMode('table')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      itemsViewMode === 'table'
-                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    <Table2 className="w-3.5 h-3.5" />
-                    <span>{isEn ? 'Table' : 'ตาราง'}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Availability Status Summary Banner + Policy + Branch Selector */}
-              <div className="px-4 pt-4 space-y-3">
-                <div
-                  className={`rounded-xl px-3.5 py-2.5 text-xs font-semibold flex items-center justify-between gap-2 ${
-                    availableCopiesCount > 0
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/70'
-                      : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    {availableCopiesCount > 0 ? (
-                      <CheckCircle className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    ) : (
-                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                    )}
-                    <span className="tabular-nums truncate">
-                      {availableCopiesCount > 0
-                        ? isEn
-                          ? `${availableCopiesCount} of ${filteredCopies.length} available on shelf`
-                          : `พร้อมให้บริการ ${availableCopiesCount} ฉบับ`
-                        : isEn
-                          ? 'All copies are currently checked out'
-                          : 'ขณะนี้ตัวเล่มทั้งหมดกำลังถูกยืม'}
-                    </span>
-                  </div>
-                  <span
-                    className="inline-flex items-center gap-1 text-[11px] font-medium opacity-90 shrink-0 tabular-nums"
-                    title="ระยะเวลาสูงสุดในการจอง (ตั้งค่าจากงานดูแลระบบ)"
-                  >
-                    <CalendarClock className="w-3.5 h-3.5" />
-                    <span>{isEn ? `Max ${holdsSummary.holdMaxDays}d` : `จองสูงสุด ${holdsSummary.holdMaxDays} วัน`}</span>
-                  </span>
-                </div>
-
-                {opacMemberSession && (
-                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/70 text-[11px] text-slate-600 dark:text-slate-300">
-                    <span>{isEn ? 'Your reservation quota' : 'สิทธิ์การจองของคุณ'}</span>
-                    <span className="font-bold tabular-nums text-slate-900 dark:text-slate-100">
-                      {holdsSummary.myHolds.length} / {getMemberMaxReservationsForBook(holdsSummary, book)}{' '}
-                      {isEn ? 'items' : 'เล่ม'}
-                    </span>
-                  </div>
-                )}
-
-                {reserveFeedback && (
-                  <div
-                    className={`rounded-xl px-3 py-2.5 text-xs font-medium flex items-start justify-between gap-2 border ${
-                      reserveFeedback.type === 'success'
-                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                        : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                    }`}
-                  >
-                    <span className="leading-relaxed">{reserveFeedback.message}</span>
-                    <button
-                      type="button"
-                      onClick={() => setReserveFeedback(null)}
-                      className="text-current opacity-70 hover:opacity-100 shrink-0 cursor-pointer"
-                      aria-label="ปิดข้อความแจ้งเตือน"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {/* Branch Selector Dropdown (เลือกสาขา) */}
-                <div className="flex items-center gap-2">
-                  <MapPin className="w-4 h-4 text-rose-500 shrink-0" />
-                  <select
-                    aria-label={isEn ? 'Select library branch' : 'เลือกสาขาห้องสมุด'}
-                    value={selectedBranch}
-                    onChange={(e) => setSelectedBranch(e.target.value)}
-                    className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 cursor-pointer"
-                  >
-                    <option value="all">
-                      {isEn ? `All Branches (${copies.length})` : `ทุกสาขา (${copies.length})`}
-                    </option>
-                    {branchOptions.map((br) => (
-                      <option key={br.name} value={br.name}>
-                        {br.name} ({br.count})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {/* Items List Body */}
-              <div className="p-4 space-y-4 max-h-[460px] overflow-y-auto">
-                {itemsViewMode === 'card' ? (
-                  groupedCopiesByBranch.map((group) => (
-                    <div key={group.branchName} className="space-y-2.5">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 pb-1.5 border-b border-slate-100 dark:border-slate-800">
-                        <MapPin className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                        <span className="truncate">{group.branchName}</span>
-                        <span className="text-slate-400 font-normal tabular-nums shrink-0">
-                          ({group.items.length})
-                        </span>
-                      </div>
-
-                      {group.items.map((copy: any, idx: number) => {
-                        const copyNumber = Number(copy.copy_no || idx + 1);
-                        const copyStatusDesc = resolveBiblioStatusDescription(
-                          copy.status ?? book?.status,
-                          biblioStatuses
-                        );
-                        const isAvail = isAvailableBiblioStatus(copyStatusDesc, biblioStatuses);
-                        const copyStorageLoc =
-                          String(copy.storage_location || book?.storage_location || libraryNameTh).trim();
-                        const copyBarcode = formatAccessionNo(
-                          copy.barcode || copy.accession_no || book?.accession_no || book?.id
-                        );
-                        const spineLines = buildSpineCallLines(book, copy, copyNumber);
-                        const stripeMeta = resolveStorageStripeColors(
-                          copyStorageLoc,
-                          copy.call_number || book?.call_number || '',
-                          storageLocations
-                        );
-                        const isSelected = String(activeCopy?.id) === String(copy.id);
-
-                        const targetCopyId = String(copy.id || book?.id || '');
-                        const copyMaxHolds = Math.max(0, Number(copy.max_hold_count ?? book?.max_hold_count ?? 4));
-                        const copyHoldCount = getCopyActiveHoldCount(holdsSummary, copy);
-                        const alreadyReservedByMe = isCopyReservedByCurrentMember(holdsSummary, copy);
-                        const memberMaxRes = getMemberMaxReservationsForBook(holdsSummary, {
-                          ...book,
-                          resource_type: copy.resource_type || book?.resource_type,
-                        });
-                        const memberQuotaFull =
-                          Boolean(opacMemberSession) &&
-                          memberMaxRes > 0 &&
-                          holdsSummary.myHolds.length >= memberMaxRes;
-                        const queueFull = copyMaxHolds > 0 && copyHoldCount >= copyMaxHolds;
-                        const holdNotAllowed = copyMaxHolds <= 0 || (Boolean(opacMemberSession) && memberMaxRes <= 0);
-                        const isReservingThis = reservingCopyId === targetCopyId;
-                        const canClickReserve =
-                          !alreadyReservedByMe && !holdNotAllowed && !queueFull && !memberQuotaFull && !isReservingThis;
-
-                        return (
-                          <div
-                            key={copy.id || `${group.branchName}_${idx}`}
-                            onClick={() => setActiveCopyId(String(copy.id || idx))}
-                            className={`rounded-xl border overflow-hidden flex transition-colors cursor-pointer ${
-                              isSelected
-                                ? 'border-sky-400 dark:border-sky-600 bg-sky-50/30 dark:bg-sky-950/20'
-                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
-                            }`}
-                          >
-                            {/* Spine Call-Number Block with Storage-Location Color Stripes */}
-                            <div className="w-[84px] shrink-0 bg-slate-100 dark:bg-slate-800/90 border-r border-slate-200 dark:border-slate-700 flex flex-col items-center justify-between py-2.5 px-1.5 text-center gap-2">
-                              {!stripeMeta.noColor && stripeMeta.color1 ? (
-                                <div
-                                  className="w-full space-y-1"
-                                  title={`แถบสีสถานที่จัดเก็บ: ${copyStorageLoc}`}
-                                >
-                                  <div
-                                    className="h-2.5 w-full rounded-xs border border-black/10"
-                                    style={{ backgroundColor: stripeMeta.color1 }}
-                                  />
-                                  {stripeMeta.hasColor2 && stripeMeta.color2 && (
-                                    <div
-                                      className="h-2.5 w-full rounded-xs border border-black/10"
-                                      style={{ backgroundColor: stripeMeta.color2 }}
-                                    />
-                                  )}
-                                </div>
-                              ) : (
-                                <div className="w-full h-1.5 rounded-xs bg-slate-200 dark:bg-slate-700" />
-                              )}
-
-                              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 py-1.5 w-full space-y-0.5">
-                                {spineLines.map((line, lIdx) => (
-                                  <div
-                                    key={lIdx}
-                                    className={`font-mono text-[10px] leading-tight break-words tabular-nums ${
-                                      lIdx <= 1
-                                        ? 'font-bold text-slate-900 dark:text-slate-100'
-                                        : 'font-semibold text-slate-700 dark:text-slate-300'
-                                    }`}
-                                  >
-                                    {line}
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-
-                            {/* Item Details Block */}
-                            <div className="flex-1 p-3 min-w-0 space-y-2">
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-200 truncate tabular-nums">
-                                  <span className="text-slate-400 font-sans font-normal mr-1">
-                                    บาร์โค้ด:
-                                  </span>
-                                  {copyBarcode}
-                                </div>
-                                <span
-                                  className={`text-[11px] font-semibold whitespace-nowrap shrink-0 flex items-center gap-1 ${
-                                    isAvail
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : 'text-rose-700 dark:text-rose-400'
-                                  }`}
-                                >
-                                  {isAvail ? (
-                                    <CheckCircle className="w-3.5 h-3.5" />
-                                  ) : (
-                                    <AlertTriangle className="w-3.5 h-3.5" />
-                                  )}
-                                  <span>{copyStatusDesc}</span>
-                                </span>
-                              </div>
-
-                              <div className="space-y-1 text-xs text-slate-600 dark:text-slate-400">
-                                <div className="flex items-center gap-1.5 truncate">
-                                  <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                                  <span className="truncate">{copyStorageLoc}</span>
-                                </div>
-                                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800">
-                                  <span className="truncate">
-                                    {copy.resource_type || book?.resource_type || 'หนังสือทั่วไป'}
-                                  </span>
-                                  <span className="font-mono tabular-nums shrink-0 text-slate-700 dark:text-slate-300">
-                                    ฉบับที่ {copyNumber}
-                                  </span>
-                                </div>
-                              </div>
-
-                              {/* Policy-enforced Reserve Footer */}
-                              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
-                                <span
-                                  className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums"
-                                  title={`จำนวนที่จองได้สูงสุดสำหรับตัวเล่มนี้: ${copyMaxHolds} คิว`}
-                                >
-                                  {copyMaxHolds > 0
-                                    ? isEn
-                                      ? `Holds: ${copyHoldCount}/${copyMaxHolds}`
-                                      : `คิวจอง ${copyHoldCount}/${copyMaxHolds}`
-                                    : isEn
-                                      ? 'No holds'
-                                      : 'ไม่เปิดจอง'}
-                                </span>
-
-                                {alreadyReservedByMe ? (
-                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold whitespace-nowrap">
-                                    <BookmarkCheck className="w-3.5 h-3.5" />
-                                    <span>{isEn ? 'Reserved' : 'จองแล้ว'}</span>
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={!canClickReserve}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleReserveCopy(copy);
-                                    }}
-                                    title={
-                                      holdNotAllowed
-                                        ? 'รายการนี้ไม่เปิดให้จอง'
-                                        : queueFull
-                                          ? `คิวจองเต็มแล้ว (${copyHoldCount}/${copyMaxHolds})`
-                                          : memberQuotaFull
-                                            ? `คุณจองครบสิทธิ์สูงสุดแล้ว (${holdsSummary.myHolds.length}/${memberMaxRes} เล่ม)`
-                                            : isAvail
-                                              ? 'จองฉบับนี้ (เจ้าหน้าที่จะได้รับแจ้งให้นำหนังสือออกจากชั้นมาเก็บไว้ให้)'
-                                              : 'เข้าคิวจองฉบับนี้'
-                                    }
-                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition whitespace-nowrap ${
-                                      canClickReserve
-                                        ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white shadow-xs cursor-pointer'
-                                        : 'bg-slate-100 dark:bg-slate-800 text-slate-400 dark:text-slate-500 border border-slate-200 dark:border-slate-700 cursor-not-allowed'
-                                    }`}
-                                  >
-                                    {isReservingThis ? (
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                    ) : (
-                                      <BookmarkPlus className="w-3.5 h-3.5" />
-                                    )}
-                                    <span>
-                                      {isReservingThis
-                                        ? isEn
-                                          ? 'Reserving...'
-                                          : 'กำลังจอง...'
-                                        : holdNotAllowed
-                                          ? isEn
-                                            ? 'Unavailable'
-                                            : 'ไม่เปิดจอง'
-                                          : queueFull
-                                            ? isEn
-                                              ? 'Queue Full'
-                                              : 'คิวจองเต็ม'
-                                            : memberQuotaFull
-                                              ? isEn
-                                                ? 'Quota Full'
-                                                : 'ครบสิทธิ์จอง'
-                                              : isEn
-                                                ? 'Reserve'
-                                                : 'จอง'}
-                                    </span>
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ))
-                ) : (
-                  /* Table View inside Sidebar — 6 Data Columns + Reserve Action */
-                  <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
-                    <table className="w-full text-xs text-left border-collapse min-w-[620px]">
-                      <thead>
-                        <tr className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
-                          <th className="py-2 px-2.5 font-semibold whitespace-nowrap">เลขเรียกหนังสือ</th>
-                          <th className="py-2 px-2.5 font-semibold whitespace-nowrap">สถานที่จัดเก็บ</th>
-                          <th className="py-2 px-2 font-semibold text-center whitespace-nowrap">ฉบับที่</th>
-                          <th className="py-2 px-2.5 font-semibold whitespace-nowrap">บาร์โค้ด</th>
-                          <th className="py-2 px-2.5 font-semibold whitespace-nowrap">สาขา</th>
-                          <th className="py-2 px-2.5 font-semibold whitespace-nowrap">สถานะ</th>
-                          <th className="py-2 px-2.5 font-semibold text-center whitespace-nowrap">จอง</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                        {filteredCopies.map((copy: any, idx: number) => {
-                          const copyNumber = Number(copy.copy_no || idx + 1);
-                          const copyStatusDesc = resolveBiblioStatusDescription(
-                            copy.status ?? book?.status,
-                            biblioStatuses
-                          );
-                          const isAvail = isAvailableBiblioStatus(copyStatusDesc, biblioStatuses);
-                          const copyBarcode = formatAccessionNo(
-                            copy.barcode || copy.accession_no || book?.accession_no || book?.id
-                          );
-                          const copyCallText =
-                            buildSpineCallLines(book, copy, copyNumber).join(' ') ||
-                            copy.call_number ||
-                            book?.call_number ||
-                            '-';
-
-                          const targetCopyId = String(copy.id || book?.id || '');
-                          const copyMaxHolds = Math.max(0, Number(copy.max_hold_count ?? book?.max_hold_count ?? 4));
-                          const copyHoldCount = getCopyActiveHoldCount(holdsSummary, copy);
-                          const alreadyReservedByMe = isCopyReservedByCurrentMember(holdsSummary, copy);
-                          const memberMaxRes = getMemberMaxReservationsForBook(holdsSummary, {
-                            ...book,
-                            resource_type: copy.resource_type || book?.resource_type,
-                          });
-                          const memberQuotaFull =
-                            Boolean(opacMemberSession) &&
-                            memberMaxRes > 0 &&
-                            holdsSummary.myHolds.length >= memberMaxRes;
-                          const queueFull = copyMaxHolds > 0 && copyHoldCount >= copyMaxHolds;
-                          const holdNotAllowed = copyMaxHolds <= 0 || (Boolean(opacMemberSession) && memberMaxRes <= 0);
-                          const isReservingThis = reservingCopyId === targetCopyId;
-                          const canClickReserve =
-                            !alreadyReservedByMe && !holdNotAllowed && !queueFull && !memberQuotaFull && !isReservingThis;
-
-                          return (
-                            <tr
-                              key={copy.id || idx}
-                              onClick={() => setActiveCopyId(String(copy.id || idx))}
-                              className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
-                                String(activeCopy?.id) === String(copy.id)
-                                  ? 'bg-sky-50/50 dark:bg-sky-950/30'
-                                  : ''
-                              }`}
-                            >
-                              <td className="py-2.5 px-2.5 font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
-                                {copyCallText}
-                              </td>
-                              <td className="py-2.5 px-2.5 text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                                {copy.storage_location || book?.storage_location || '-'}
-                              </td>
-                              <td className="py-2.5 px-2 text-center tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                                {copyNumber}
-                              </td>
-                              <td className="py-2.5 px-2.5 font-mono text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                                {copyBarcode}
-                              </td>
-                              <td className="py-2.5 px-2.5 text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                                {copy.library_branch || defaultBranchName}
-                              </td>
-                              <td className="py-2.5 px-2.5 whitespace-nowrap">
-                                <span
-                                  className={`font-semibold ${
-                                    isAvail
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : 'text-rose-700 dark:text-rose-400'
-                                  }`}
-                                >
-                                  {copyStatusDesc}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
-                                {alreadyReservedByMe ? (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
-                                    <BookmarkCheck className="w-3 h-3" />
-                                    <span>จองแล้ว</span>
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={!canClickReserve}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void handleReserveCopy(copy);
-                                    }}
-                                    title={
-                                      copyMaxHolds > 0
-                                        ? `คิวจอง ${copyHoldCount}/${copyMaxHolds} · จองได้สูงสุด ${holdsSummary.holdMaxDays} วัน`
-                                        : 'ไม่เปิดจอง'
-                                    }
-                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
-                                      canClickReserve
-                                        ? 'bg-[#EA580C] hover:bg-[#C2410C] text-white cursor-pointer'
-                                        : 'bg-slate-100 dark:bg-slate-800 text-slate-400 cursor-not-allowed'
-                                    }`}
-                                  >
-                                    {isReservingThis ? (
-                                      <Loader2 className="w-3 h-3 animate-spin" />
-                                    ) : (
-                                      <BookmarkPlus className="w-3 h-3" />
-                                    )}
-                                    <span>
-                                      {holdNotAllowed
-                                        ? 'ไม่เปิดจอง'
-                                        : queueFull
-                                          ? `เต็ม (${copyHoldCount}/${copyMaxHolds})`
-                                          : memberQuotaFull
-                                            ? 'ครบสิทธิ์'
-                                            : `จอง (${copyHoldCount}/${copyMaxHolds})`}
-                                    </span>
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            </div>
+          <aside className="hidden lg:block lg:col-span-4 lg:sticky lg:top-20 space-y-4 min-w-0">
+            {renderEbookActionBar()}
+            {renderItemsCard()}
           </aside>
         </div>
       </div>

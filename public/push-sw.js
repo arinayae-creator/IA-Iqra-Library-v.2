@@ -1,13 +1,4 @@
-// Service Worker for Library Web Push & Browser/Mobile Notifications
-self.addEventListener('install', (event) => {
-  self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
-});
-
-// Handle incoming background Web Push messages (VAPID PushManager)
+// Background Web Push & Notification Click handlers imported by the PWA Service Worker
 self.addEventListener('push', (event) => {
   let payload = {
     title: 'แจ้งเตือนห้องสมุด IAB IQRA LIBRARY',
@@ -41,13 +32,14 @@ self.addEventListener('push', (event) => {
     self.registration.showNotification(payload.title, {
       body: payload.body,
       tag: payload.tag,
+      icon: '/pwa-192x192.png',
+      badge: '/favicon-32x32.png',
       renotify: true,
       data: { url: payload.url },
     })
   );
 });
 
-// Focus or open the OPAC library portal when the user taps a notification
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const rawUrl = (event.notification.data && event.notification.data.url) || '/opac';

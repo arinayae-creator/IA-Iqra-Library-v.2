@@ -25,11 +25,19 @@
 @layer base {
   html {
     font-size: var(--iab-font-size);
+    min-height: 100%;
   }
   body, html {
     font-family: var(--iab-font-family);
     background-color: var(--iab-page-bg);
     color: var(--iab-text-primary);
+    -webkit-tap-highlight-color: transparent;
+  }
+  @media (display-mode: standalone) {
+    html, body {
+      overscroll-behavior-y: none;
+      min-height: 100dvh;
+    }
   }
   .dark input,
   .dark select,

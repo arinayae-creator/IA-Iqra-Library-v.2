@@ -1211,6 +1211,54 @@ export default function App() {
     };
   }, []);
 
+  // Sync browser favicon, iOS apple-touch-icon, and theme-color with System Admin logo & colors
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const defaultLogo = 'https://i.postimg.cc/rwpf96n1/loko-h-xngsm-d-2.png';
+    const configuredLogo = String(
+      sysScreenConfig.bannerLogoUrl || sysLibrarySettings.headerLogoUrl || ''
+    ).trim();
+    const isCustomLogo =
+      Boolean(configuredLogo) &&
+      configuredLogo !== defaultLogo &&
+      (configuredLogo.startsWith('https://') ||
+        configuredLogo.startsWith('http://') ||
+        configuredLogo.startsWith('data:image/') ||
+        configuredLogo.startsWith('/'));
+
+    const faviconHref = isCustomLogo ? configuredLogo : '/pwa-192x192.png';
+    const appleIconHref = isCustomLogo ? configuredLogo : '/apple-touch-icon.png';
+
+    const upsertLink = (rel: string, href: string) => {
+      let el = document.querySelector<HTMLLinkElement>(`link[rel="${rel}"]`);
+      if (!el) {
+        el = document.createElement('link');
+        el.rel = rel;
+        document.head.appendChild(el);
+      }
+      if (el.getAttribute('href') !== href) {
+        el.setAttribute('href', href);
+      }
+    };
+
+    upsertLink('icon', faviconHref);
+    upsertLink('shortcut icon', isCustomLogo ? configuredLogo : '/favicon.ico');
+    upsertLink('apple-touch-icon', appleIconHref);
+
+    const themeColor = String(sysScreenConfig.utilityBarBgColor || '#2b52a7').trim() || '#2b52a7';
+    let themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!themeMeta) {
+      themeMeta = document.createElement('meta');
+      themeMeta.name = 'theme-color';
+      document.head.appendChild(themeMeta);
+    }
+    themeMeta.setAttribute('content', themeColor);
+  }, [
+    sysScreenConfig.bannerLogoUrl,
+    sysScreenConfig.utilityBarBgColor,
+    sysLibrarySettings.headerLogoUrl,
+  ]);
+
   // Search/Filter states for Catalog
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('');
@@ -1770,13 +1818,18 @@ export default function App() {
     }
   };
 
-  // Fetch initial catalog data (public OPAC + back-office)
+  // Fetch initial catalog data only when viewing OPAC or authenticated in back-office
+  // (Prevents large catalog downloads from saturating mobile connections on the /admin login gate)
+  const initialCatalogLoadedRef = useRef(false);
   useEffect(() => {
+    if (!isPublicOpacMode && !isAuthenticatedBackOffice) return;
+    if (initialCatalogLoadedRef.current) return;
+    initialCatalogLoadedRef.current = true;
     fetchBooks(1);
     fetchAllLibraryBooks(false);
     fetchCategories();
     fetchPublishers();
-  }, []);
+  }, [isPublicOpacMode, isAuthenticatedBackOffice]);
 
   // Fetch back-office-only history & sync metadata only after authenticated staff sign-in
   useEffect(() => {

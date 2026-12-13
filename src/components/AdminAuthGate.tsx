@@ -82,9 +82,41 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
   const resolvedLogo =
     headerLogoUrl?.trim() || 'https://i.postimg.cc/rwpf96n1/loko-h-xngsm-d-2.png';
 
+  const fetchAuthWithRetry = async (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+    maxAttempts = 2
+  ): Promise<Response> => {
+    let lastError: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(input, {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          ...init,
+        });
+        if (
+          attempt < maxAttempts &&
+          (res.status === 502 || res.status === 503 || res.status === 504)
+        ) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+      }
+    }
+    throw lastError || new Error('Network error');
+  };
+
   useEffect(() => {
     let active = true;
-    fetch('/api/auth/admin/status', { cache: 'no-store' })
+    fetchAuthWithRetry('/api/auth/admin/status', { cache: 'no-store' })
       .then(async (res) => {
         const rawText = await res.text();
         let data: AuthStatusResponse | null = null;
@@ -160,9 +192,12 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
     setSubmitting(true);
     try {
       const endpoint = needsFirstRunSetup ? '/api/auth/admin/claim' : '/api/auth/admin/login';
-      const res = await fetch(endpoint, {
+      const res = await fetchAuthWithRetry(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
         body: JSON.stringify({
           username: cleanUser,
           password,
@@ -227,7 +262,10 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center px-4 py-10">
+    <div
+      className="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center px-4 py-10"
+      style={{ paddingTop: 'calc(2.5rem + env(safe-area-inset-top, 0px))' }}
+    >
       <div className="w-full max-w-md space-y-5">
         {/* Back to Public OPAC Link */}
         <div className="flex items-center justify-between">
