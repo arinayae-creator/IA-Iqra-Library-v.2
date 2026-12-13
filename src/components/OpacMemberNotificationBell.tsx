@@ -325,12 +325,15 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [mobileScopeTab, setMobileScopeTab] = useState<'my' | 'system'>('my');
   const [mobileReadFilter, setMobileReadFilter] = useState<'all' | 'read' | 'unread'>('all');
+  const [mobileSystemCategory, setMobileSystemCategory] = useState<'due' | 'loan' | 'reserve'>('due');
+  const [selectedNotification, setSelectedNotification] = useState<MemberNotificationItem | null>(null);
   const [mobileNotifPage, setMobileNotifPage] = useState(1);
   const [mobileNotifPageSize, setMobileNotifPageSize] = useState(10);
   const [showMobilePushPanel, setShowMobilePushPanel] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const mobilePortalRef = useRef<HTMLDivElement>(null);
+  const detailModalRef = useRef<HTMLDivElement>(null);
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
   const onOpenMyLibraryRef = useRef(onOpenMyLibrary);
   const onUnauthorizedRef = useRef(onUnauthorized);
@@ -459,22 +462,33 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   }, [memberToken, fetchNotifications, refreshNonce]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open && !selectedNotification) return;
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
+      if (detailModalRef.current?.contains(target)) return;
       if (containerRef.current?.contains(target)) return;
       if (mobilePortalRef.current?.contains(target)) return;
+      if (selectedNotification) {
+        setSelectedNotification(null);
+        return;
+      }
       setOpen(false);
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        if (selectedNotification) {
+          setSelectedNotification(null);
+        } else {
+          setOpen(false);
+        }
+      }
     };
     document.addEventListener('mousedown', handleOutside);
     document.addEventListener('keydown', handleEsc);
 
     const prevOverflow = document.body.style.overflow;
     const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
-    if (isMobileViewport) {
+    if (isMobileViewport && (open || selectedNotification)) {
       document.body.style.overflow = 'hidden';
     }
 
@@ -485,7 +499,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         document.body.style.overflow = prevOverflow;
       }
     };
-  }, [open]);
+  }, [open, selectedNotification]);
 
   const unreadCount = useMemo(
     () => notifications.filter((n) => !n.read).length,
@@ -500,28 +514,34 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   const mobileUnreadByScope = useMemo(() => {
     let my = 0;
     let system = 0;
+    const systemByCat = { due: 0, loan: 0, reserve: 0 };
     for (const item of notifications) {
       if (item.read) continue;
-      if (item.type === 'admin_broadcast') system += 1;
-      else my += 1;
+      my += 1;
+      if (item.type !== 'chat_reply') {
+        system += 1;
+        const cat = getNotificationMeta(item.type).category;
+        systemByCat[cat] += 1;
+      }
     }
-    return { my, system };
+    return { my, system, systemByCat };
   }, [notifications]);
 
   const mobileScopedNotifications = useMemo(() => {
     return notifications.filter((n) => {
-      const isSystem = n.type === 'admin_broadcast';
-      if (mobileScopeTab === 'system' && !isSystem) return false;
-      if (mobileScopeTab === 'my' && isSystem) return false;
+      if (mobileScopeTab === 'system') {
+        if (n.type === 'chat_reply') return false;
+        return getNotificationMeta(n.type).category === mobileSystemCategory;
+      }
       if (mobileReadFilter === 'read' && !n.read) return false;
       if (mobileReadFilter === 'unread' && n.read) return false;
       return true;
     });
-  }, [notifications, mobileScopeTab, mobileReadFilter]);
+  }, [notifications, mobileScopeTab, mobileReadFilter, mobileSystemCategory]);
 
   useEffect(() => {
     setMobileNotifPage(1);
-  }, [mobileScopeTab, mobileReadFilter]);
+  }, [mobileScopeTab, mobileReadFilter, mobileSystemCategory]);
 
   const mobileTotalPages = Math.max(1, Math.ceil(mobileScopedNotifications.length / mobileNotifPageSize));
   const safeMobileNotifPage = Math.min(mobileNotifPage, mobileTotalPages);
@@ -634,12 +654,33 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
     if (!item.read) {
       void markIdsRead([item.id]);
     }
-    setOpen(false);
-    if (item.type === 'chat_reply' && onOpenMemberChat) {
-      onOpenMemberChat();
-      return;
+    setSelectedNotification({ ...item, read: true });
+  };
+
+  const getCategoryDisplayLabel = (type: MemberNotificationType): string => {
+    if (type === 'chat_reply') return isEn ? 'Librarian Chat' : 'ข้อความแชตจากบรรณารักษ์';
+    if (type === 'admin_broadcast') return isEn ? 'Library Announcement' : 'ประกาศจากห้องสมุด';
+    const cat = getNotificationMeta(type).category;
+    if (cat === 'due') return isEn ? 'Due / Overdue' : 'ครบ/เกินกำหนด';
+    if (cat === 'reserve') return isEn ? 'Holds & Pickup' : 'จอง/รับหนังสือ';
+    return isEn ? 'Loans & Renew' : 'ยืม-คืน/ต่ออายุ';
+  };
+
+  const formatFullNotificationDateTime = (iso?: string): string => {
+    if (!iso) return '';
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return iso;
+    try {
+      const datePart = dt.toLocaleDateString(isEn ? 'en-GB' : 'th-TH', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      });
+      const timePart = formatClockTime(iso);
+      return isEn ? `${datePart} · ${timePart}` : `${datePart} เวลา ${timePart} น.`;
+    } catch {
+      return iso.slice(0, 16);
     }
-    onOpenMyLibrary?.();
   };
 
   const handleToggleWebPush = async () => {
@@ -1330,33 +1371,68 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
                 </button>
               </div>
 
-              {/* Secondary Read-Status Filter Pill Bar: ทั้งหมด | อ่านแล้ว | ยังไม่ได้อ่าน */}
-              <div className="rounded-xl bg-white dark:bg-slate-900 p-1 shadow-[0_2px_8px_rgba(15,23,42,0.03)] border border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1">
-                {(
-                  [
-                    { id: 'all', label: isEn ? 'All' : 'ทั้งหมด' },
-                    { id: 'read', label: isEn ? 'Read' : 'อ่านแล้ว' },
-                    { id: 'unread', label: isEn ? 'Unread' : 'ยังไม่ได้อ่าน' },
-                  ] as const
-                ).map((seg) => {
-                  const active = mobileReadFilter === seg.id;
-                  return (
-                    <button
-                      key={seg.id}
-                      type="button"
-                      onClick={() => setMobileReadFilter(seg.id)}
-                      className={`rounded-lg py-2 px-2 text-xs font-bold transition-all cursor-pointer ${
-                        active
-                          ? 'text-white shadow-xs'
-                          : 'text-slate-600 dark:text-slate-400'
-                      }`}
-                      style={active ? { backgroundColor: resolvedAccent } : undefined}
-                    >
-                      {seg.label}
-                    </button>
-                  );
-                })}
-              </div>
+              {/* Secondary Sub-Tabs:
+                  - ข้อความของฉัน: ทั้งหมด | อ่านแล้ว | ยังไม่ได้อ่าน
+                  - ข้อความระบบ: ครบ/เกินกำหนด | ยืม-คืน/ต่ออายุ | จอง/รับหนังสือ */}
+              {mobileScopeTab === 'my' ? (
+                <div className="rounded-xl bg-white dark:bg-slate-900 p-1 shadow-[0_2px_8px_rgba(15,23,42,0.03)] border border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'all', label: isEn ? 'All' : 'ทั้งหมด' },
+                      { id: 'read', label: isEn ? 'Read' : 'อ่านแล้ว' },
+                      { id: 'unread', label: isEn ? 'Unread' : 'ยังไม่ได้อ่าน' },
+                    ] as const
+                  ).map((seg) => {
+                    const active = mobileReadFilter === seg.id;
+                    return (
+                      <button
+                        key={seg.id}
+                        type="button"
+                        onClick={() => setMobileReadFilter(seg.id)}
+                        className={`rounded-lg py-2 px-2 text-xs font-bold transition-all cursor-pointer ${
+                          active
+                            ? 'text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                        style={active ? { backgroundColor: resolvedAccent } : undefined}
+                      >
+                        {seg.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-xl bg-white dark:bg-slate-900 p-1 shadow-[0_2px_8px_rgba(15,23,42,0.03)] border border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'due', label: isEn ? 'Due / Overdue' : 'ครบ/เกินกำหนด' },
+                      { id: 'loan', label: isEn ? 'Loans & Renew' : 'ยืม-คืน/ต่ออายุ' },
+                      { id: 'reserve', label: isEn ? 'Holds & Pickup' : 'จอง/รับหนังสือ' },
+                    ] as const
+                  ).map((seg) => {
+                    const active = mobileSystemCategory === seg.id;
+                    const catUnread = mobileUnreadByScope.systemByCat[seg.id];
+                    return (
+                      <button
+                        key={seg.id}
+                        type="button"
+                        onClick={() => setMobileSystemCategory(seg.id)}
+                        className={`relative rounded-lg py-2 px-1.5 text-[11px] sm:text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+                          active
+                            ? 'text-white shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                        style={active ? { backgroundColor: resolvedAccent } : undefined}
+                      >
+                        <span className="truncate">{seg.label}</span>
+                        {catUnread > 0 && !active && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Date-Grouped Notification Cards */}
@@ -1497,6 +1573,125 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
               )}
             </div>
           </div>,
+          document.body
+        )}
+
+      {/* Notification Detail Popup Modal */}
+      {selectedNotification &&
+        typeof document !== 'undefined' &&
+        Boolean(document.body) &&
+        createPortal(
+          (() => {
+            const { Icon, iconBg, iconColor } = getNotificationMeta(selectedNotification.type);
+            const categoryLabel = getCategoryDisplayLabel(selectedNotification.type);
+            const fullDateTime = formatFullNotificationDateTime(selectedNotification.createdAt);
+            return (
+              <div
+                className="fixed inset-0 z-[140] bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-label={isEn ? 'Notification Details' : 'รายละเอียดการแจ้งเตือน'}
+                onClick={() => setSelectedNotification(null)}
+              >
+                <div
+                  ref={detailModalRef}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 shadow-2xl overflow-hidden text-slate-800 dark:text-slate-100"
+                >
+                  {/* Modal Header */}
+                  <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/80 dark:bg-slate-900">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${iconBg} ${iconColor}`}
+                      >
+                        <Icon className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <span className="inline-block text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                          {categoryLabel}
+                        </span>
+                        {fullDateTime && (
+                          <p className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums truncate">
+                            {fullDateTime}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedNotification(null)}
+                      aria-label={isEn ? 'Close' : 'ปิด'}
+                      className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Modal Body */}
+                  <div className="p-5 space-y-3.5 max-h-[65vh] overflow-y-auto">
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug break-words">
+                      {selectedNotification.title}
+                    </h3>
+
+                    {selectedNotification.bookTitle && (
+                      <div className="flex items-start gap-2 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70 text-xs">
+                        <BookOpen className="w-4 h-4 shrink-0 mt-0.5 text-slate-500 dark:text-slate-400" />
+                        <div className="min-w-0">
+                          <span className="block text-[10px] font-semibold text-slate-400 dark:text-slate-500">
+                            {isEn ? 'Resource Title' : 'ชื่อเรื่องหนังสือ'}
+                          </span>
+                          <span className="font-semibold text-slate-800 dark:text-slate-100 break-words">
+                            {selectedNotification.bookTitle}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300 whitespace-pre-line break-words">
+                      {selectedNotification.message}
+                    </p>
+                  </div>
+
+                  {/* Modal Footer */}
+                  <div className="px-5 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900 flex items-center justify-end gap-2">
+                    {selectedNotification.type === 'chat_reply' && onOpenMemberChat ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedNotification(null);
+                          setOpen(false);
+                          onOpenMemberChat();
+                        }}
+                        className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                      >
+                        {isEn ? 'Open Chat' : 'เปิดหน้าแชต'}
+                      </button>
+                    ) : onOpenMyLibrary ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedNotification(null);
+                          setOpen(false);
+                          onOpenMyLibrary();
+                        }}
+                        className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                      >
+                        {isEn ? 'Go to My Library' : 'ไปยังห้องสมุดของฉัน'}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedNotification(null)}
+                      className="px-5 py-2 rounded-xl text-white text-xs font-bold shadow-xs transition-opacity hover:opacity-90 cursor-pointer"
+                      style={{ backgroundColor: resolvedAccent }}
+                    >
+                      {isEn ? 'Close' : 'ปิด'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })(),
           document.body
         )}
     </div>

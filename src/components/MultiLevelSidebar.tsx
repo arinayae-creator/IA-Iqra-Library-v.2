@@ -63,6 +63,7 @@ import {
   Receipt,
   Ban,
   Home,
+  MessageSquare,
   QrCode
 } from 'lucide-react';
 import { SystemAdminSubTab } from './SystemAdminPanel';
@@ -133,6 +134,7 @@ export const MEMBER_DETAIL_SUB_IDS = [
   'mbr_delete',
   'mbr_account',
   'mbr_history',
+  'mbr_private_chat',
   'mbr_back'
 ];
 
@@ -355,6 +357,14 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
             actionType: 'circulation_action',
             payload: 'MEMBER_HISTORY',
             iconName: 'history'
+          },
+          {
+            id: 'mbr_private_chat',
+            label: 'ห้องแชทส่วนตัว',
+            mainTab: 'circulation',
+            actionType: 'circulation_action',
+            payload: 'MEMBER_PRIVATE_CHAT',
+            iconName: 'message_square'
           },
           {
             id: 'mbr_back',
@@ -1451,6 +1461,7 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
       case 'calculator': return <Calculator className={className} />;
       case 'receipt': return <Receipt className={className} />;
       case 'ban': return <Ban className={className} />;
+      case 'message_square': return <MessageSquare className={className} />;
       default: return <BookOpen className={className} />;
     }
   };

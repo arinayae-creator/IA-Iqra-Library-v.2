@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Award,
   Bookmark,
-  BookOpen,
   ChevronDown,
   Clock,
   CreditCard,
@@ -25,7 +24,6 @@ import defaultHeaderBannerImg from '../assets/images/library_header_banner_17953
 import { SystemScreenConfig } from '../types/systemAdminPortal';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import type { StaffProfileTab } from './StaffProfilePanel';
-import { PWAInstallButton } from './PWAInstallButton';
 
 export type UiLanguage = 'th' | 'en';
 export type UiTheme = 'light' | 'dark';
@@ -267,9 +265,8 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
             )}
           </div>
 
-          {/* Right Utility Controls: Install App | Staff Portal | Preview ▼ | [UK][TH] | Profile Avatar */}
+          {/* Right Utility Controls: Staff Portal | Preview ▼ | [UK][TH] | Profile Avatar */}
           <div className="flex items-center gap-2 sm:gap-3.5 ml-auto text-xs sm:text-[13px] font-medium">
-            <PWAInstallButton uiLang={uiLang} />
             {/* 0.5 Portal Switcher: Staff Portal (/admin) on public OPAC */}
             {publicOpacMode && onNavigateToAdmin && (
               <button
@@ -1034,54 +1031,48 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
               </div>
             </div>
 
-            <div className="h-7 w-px bg-white/20 hidden sm:block" aria-hidden="true" />
+            {!publicOpacMode && (onNavigateToPublicOpac || loginButtonEnabled) && (
+              <>
+                <div className="h-7 w-px bg-white/20 hidden sm:block" aria-hidden="true" />
 
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={onNavigateCatalog}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-white font-bold text-xs shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90"
-                style={{ backgroundColor: resolvedAccent }}
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>{isEn ? 'Search Catalog' : 'สืบค้นหนังสือ'}</span>
-              </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onNavigateToPublicOpac && (
+                    <button
+                      type="button"
+                      onClick={onNavigateToPublicOpac}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-300/40 text-emerald-100 font-semibold text-xs shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                    >
+                      <Globe className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                      <span>{isEn ? 'Public OPAC' : 'หน้าบ้าน OPAC'}</span>
+                    </button>
+                  )}
 
-              {!publicOpacMode && onNavigateToPublicOpac && (
-                <button
-                  type="button"
-                  onClick={onNavigateToPublicOpac}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-300/40 text-emerald-100 font-semibold text-xs shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
-                >
-                  <Globe className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                  <span>{isEn ? 'Public OPAC' : 'หน้าบ้าน OPAC'}</span>
-                </button>
-              )}
+                  {loginButtonEnabled && !loggedInUser && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenLoginModal('student_staff')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/12 hover:bg-white/20 text-white border border-white/25 font-semibold text-xs transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <LogIn className="w-3.5 h-3.5 text-amber-300" />
+                      <span>{isEn ? 'Sign In' : 'เข้าสู่ระบบ'}</span>
+                    </button>
+                  )}
 
-              {!publicOpacMode && loginButtonEnabled && !loggedInUser && (
-                <button
-                  type="button"
-                  onClick={() => onOpenLoginModal('student_staff')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/12 hover:bg-white/20 text-white border border-white/25 font-semibold text-xs transition whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <LogIn className="w-3.5 h-3.5 text-amber-300" />
-                  <span>{isEn ? 'Sign In' : 'เข้าสู่ระบบ'}</span>
-                </button>
-              )}
-
-              {!publicOpacMode && loginButtonEnabled && loggedInUser && !userProfile && (
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  title={isEn ? 'Click to sign out' : 'คลิกเพื่อออกจากระบบ'}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-500/20 hover:bg-rose-500/25 text-emerald-100 hover:text-rose-100 border border-emerald-400/35 hover:border-rose-400/45 font-semibold text-xs transition whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <UserCheck className="w-3.5 h-3.5 text-emerald-300" />
-                  <span className="max-w-[120px] truncate">{loggedInUser}</span>
-                  <LogOut className="w-3 h-3 opacity-80" />
-                </button>
-              )}
-            </div>
+                  {loginButtonEnabled && loggedInUser && !userProfile && (
+                    <button
+                      type="button"
+                      onClick={onLogout}
+                      title={isEn ? 'Click to sign out' : 'คลิกเพื่อออกจากระบบ'}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-500/20 hover:bg-rose-500/25 text-emerald-100 hover:text-rose-100 border border-emerald-400/35 hover:border-rose-400/45 font-semibold text-xs transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <UserCheck className="w-3.5 h-3.5 text-emerald-300" />
+                      <span className="max-w-[120px] truncate">{loggedInUser}</span>
+                      <LogOut className="w-3 h-3 opacity-80" />
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>

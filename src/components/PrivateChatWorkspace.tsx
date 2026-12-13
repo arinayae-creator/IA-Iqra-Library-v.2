@@ -52,6 +52,13 @@ interface MemberSearchRow {
   avatar?: string;
 }
 
+interface LockedChatMemberInfo {
+  mbrid: number;
+  fullName: string;
+  barcode?: string;
+  avatar?: string;
+}
+
 interface PrivateChatWorkspaceProps {
   mode: 'admin' | 'member';
   authToken: string;
@@ -59,6 +66,7 @@ interface PrivateChatWorkspaceProps {
   currentUserSubtitle?: string;
   currentUserAvatar?: string;
   initialTargetMbrid?: number | null;
+  lockedMember?: LockedChatMemberInfo | null;
   libraryName?: string;
   uiLang?: 'th' | 'en';
   onBack?: () => void;
@@ -128,6 +136,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
   currentUserSubtitle,
   currentUserAvatar,
   initialTargetMbrid = null,
+  lockedMember = null,
   libraryName = 'ห้องสมุดสถาบันการศึกษาอิบนุอับบาส',
   uiLang = 'th',
   onBack,
@@ -137,11 +146,13 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
   mobileFullFrame = false,
 }) => {
   const isEn = uiLang === 'en';
+  const isLockedSingleMember = mode === 'admin' && Boolean(lockedMember?.mbrid);
+  const effectiveTargetMbrid = isLockedSingleMember ? lockedMember!.mbrid : initialTargetMbrid;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [mobileShowThread, setMobileShowThread] = useState(mode === 'member');
+  const [mobileShowThread, setMobileShowThread] = useState(mode === 'member' || isLockedSingleMember);
   const [searchQuery, setSearchQuery] = useState('');
   const [conversations, setConversations] = useState<ChatConversationItem[]>([]);
-  const [activeMbrid, setActiveMbrid] = useState<number | null>(initialTargetMbrid);
+  const [activeMbrid, setActiveMbrid] = useState<number | null>(effectiveTargetMbrid);
   const [activeConversation, setActiveConversation] = useState<ChatConversationItem | null>(null);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [draftText, setDraftText] = useState('');
@@ -268,6 +279,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
   const loadAdminThread = useCallback(
     async (mbrid: number, silent = false) => {
       if (!authToken || !mbrid) return;
+      if (isLockedSingleMember && !silent) setIsLoading(true);
       try {
         const res = await fetch(`/api/auth/admin/chat-admin-thread?mbrid=${encodeURIComponent(String(mbrid))}`, {
           headers: { Authorization: `Bearer ${authToken}` },
@@ -287,46 +299,67 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
           }
           prevMsgCountRef.current = list.length;
           setMessages(list);
-          setConversations((prev) => {
-            const exists = prev.some((c) => c.mbrid === mbrid);
-            if (exists) {
-              return prev.map((c) => (c.mbrid === mbrid ? { ...c, unreadForAdmin: 0 } : c));
-            }
-            return json.conversation ? [json.conversation, ...prev] : prev;
-          });
+          setErrorMsg(null);
+          if (!isLockedSingleMember) {
+            setConversations((prev) => {
+              const exists = prev.some((c) => c.mbrid === mbrid);
+              if (exists) {
+                return prev.map((c) => (c.mbrid === mbrid ? { ...c, unreadForAdmin: 0 } : c));
+              }
+              return json.conversation ? [json.conversation, ...prev] : prev;
+            });
+          }
+        } else if (isLockedSingleMember && !silent) {
+          setErrorMsg(json?.error || 'ไม่สามารถโหลดห้องสนทนาของสมาชิกนี้ได้');
         }
-      } catch {}
+      } catch {
+        if (isLockedSingleMember && !silent) {
+          setErrorMsg('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์แชตได้');
+        }
+      } finally {
+        if (isLockedSingleMember && !silent) setIsLoading(false);
+      }
     },
-    [authToken, soundEnabled]
+    [authToken, isLockedSingleMember, soundEnabled]
   );
 
   useEffect(() => {
+    if (isLockedSingleMember && lockedMember?.mbrid) {
+      setActiveMbrid(lockedMember.mbrid);
+      setActiveConversation(null);
+      setMessages([]);
+      setMobileShowThread(true);
+      return;
+    }
     if (initialTargetMbrid && mode === 'admin') {
       setActiveMbrid(initialTargetMbrid);
       setMobileShowThread(true);
     }
-  }, [initialTargetMbrid, mode]);
+  }, [initialTargetMbrid, isLockedSingleMember, lockedMember?.mbrid, mode]);
 
   useEffect(() => {
     if (mode === 'member') {
       loadMemberThread(false);
-    } else {
+    } else if (!isLockedSingleMember) {
       loadAdminConversations(false);
     }
-  }, [mode, loadMemberThread, loadAdminConversations]);
+  }, [mode, isLockedSingleMember, loadMemberThread, loadAdminConversations]);
 
   useEffect(() => {
-    if (mode === 'admin' && activeMbrid) {
+    const targetMbrid = isLockedSingleMember ? lockedMember?.mbrid || null : activeMbrid;
+    if (mode === 'admin' && targetMbrid) {
       prevMsgCountRef.current = 0;
-      loadAdminThread(activeMbrid, false);
+      loadAdminThread(targetMbrid, false);
     }
-  }, [mode, activeMbrid, loadAdminThread]);
+  }, [mode, activeMbrid, isLockedSingleMember, lockedMember?.mbrid, loadAdminThread]);
 
   // Real-time WebSocket signal listener (`iab_chat_updated`) + fallback sync
   useEffect(() => {
     const onRealtimeChat = () => {
       if (mode === 'member') {
         loadMemberThread(true);
+      } else if (isLockedSingleMember && lockedMember?.mbrid) {
+        loadAdminThread(lockedMember.mbrid, true);
       } else {
         loadAdminConversations(true);
         if (activeMbrid) loadAdminThread(activeMbrid, true);
@@ -342,7 +375,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
       window.removeEventListener('iab_chat_updated', onRealtimeChat);
       window.clearInterval(timer);
     };
-  }, [mode, activeMbrid, loadMemberThread, loadAdminConversations, loadAdminThread]);
+  }, [mode, activeMbrid, isLockedSingleMember, lockedMember?.mbrid, loadMemberThread, loadAdminConversations, loadAdminThread]);
 
   // Member search for Admin "New Chat" modal
   useEffect(() => {
@@ -370,11 +403,13 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
     };
   }, [showNewChatModal, memberPickerQuery, mode, authToken]);
 
+  const resolvedAdminMbrid = isLockedSingleMember ? lockedMember?.mbrid || null : activeMbrid;
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = draftText.trim();
     if (!text || isSending) return;
-    if (mode === 'admin' && !activeMbrid) return;
+    if (mode === 'admin' && !resolvedAdminMbrid) return;
 
     setIsSending(true);
     setShowEmojiPicker(false);
@@ -386,9 +421,9 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
         mode === 'member'
           ? { content: text }
           : {
-              mbrid: activeMbrid,
-              memberName: activeConversation?.memberName,
-              memberBarcode: activeConversation?.memberBarcode,
+              mbrid: resolvedAdminMbrid,
+              memberName: activeConversation?.memberName || lockedMember?.fullName,
+              memberBarcode: activeConversation?.memberBarcode || lockedMember?.barcode,
               content: text,
             };
 
@@ -575,8 +610,8 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
             : 'bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-sm overflow-hidden flex h-[calc(100vh-200px)] min-h-[540px] max-h-[780px]'
         }
       >
-        {/* LEFT SIDEBAR */}
-        {!sidebarCollapsed && (
+        {/* LEFT SIDEBAR (Hidden completely in locked single-member view) */}
+        {!isLockedSingleMember && !sidebarCollapsed && (
           <aside
             className={`w-full md:w-[320px] lg:w-[350px] border-r border-slate-200/80 dark:border-slate-800 flex flex-col bg-white dark:bg-slate-900 shrink-0 ${
               mobileShowThread ? 'hidden md:flex' : 'flex'
@@ -734,13 +769,13 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
               ? 'bg-white md:bg-[#f8f9fc] dark:bg-slate-950'
               : 'bg-[#f8f9fc] dark:bg-slate-950/60'
           } ${
-            !mobileShowThread && mode === 'admin' ? 'hidden md:flex' : 'flex'
+            !mobileShowThread && mode === 'admin' && !isLockedSingleMember ? 'hidden md:flex' : 'flex'
           }`}
         >
           {/* Thread Header */}
           <div className="px-3.5 sm:px-5 py-2.5 md:py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-3 min-w-0">
-              {mode === 'admin' && (
+              {mode === 'admin' && !isLockedSingleMember && (
                 <button
                   type="button"
                   onClick={() => setMobileShowThread(false)}
@@ -750,18 +785,20 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
                   <ArrowLeft className="w-4 h-4" />
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => setSidebarCollapsed((v) => !v)}
-                title={sidebarCollapsed ? 'แสดงแถบรายชื่อ' : 'ซ่อนแถบรายชื่อ'}
-                className="hidden md:flex p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-300 cursor-pointer transition"
-              >
-                {sidebarCollapsed ? (
-                  <ChevronsRight className="w-4 h-4" />
-                ) : (
-                  <ChevronsLeft className="w-4 h-4" />
-                )}
-              </button>
+              {!isLockedSingleMember && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarCollapsed((v) => !v)}
+                  title={sidebarCollapsed ? 'แสดงแถบรายชื่อ' : 'ซ่อนแถบรายชื่อ'}
+                  className="hidden md:flex p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-300 cursor-pointer transition"
+                >
+                  {sidebarCollapsed ? (
+                    <ChevronsRight className="w-4 h-4" />
+                  ) : (
+                    <ChevronsLeft className="w-4 h-4" />
+                  )}
+                </button>
+              )}
 
               {mode === 'member' ? (
                 <div className="flex items-center gap-3 min-w-0">
@@ -778,36 +815,51 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
                     </div>
                   </div>
                 </div>
-              ) : activeConversation ? (
-                <div className="flex items-center gap-3 min-w-0">
-                  {activeConversation.memberAvatar ? (
-                    <img
-                      src={activeConversation.memberAvatar}
-                      alt={activeConversation.memberName}
-                      referrerPolicy="no-referrer"
-                      className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                    />
-                  ) : (
-                    <div className="w-10 h-10 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-bold text-xs flex items-center justify-center shrink-0">
-                      {getInitials(activeConversation.memberName)}
+              ) : activeConversation || lockedMember ? (
+                (() => {
+                  const displayName = activeConversation?.memberName || lockedMember?.fullName || '';
+                  const displayBarcode =
+                    activeConversation?.memberBarcode ||
+                    lockedMember?.barcode ||
+                    `#${activeConversation?.mbrid || lockedMember?.mbrid || ''}`;
+                  const displayAvatar = activeConversation?.memberAvatar || lockedMember?.avatar;
+                  return (
+                    <div className="flex items-center gap-3 min-w-0">
+                      {displayAvatar ? (
+                        <img
+                          src={displayAvatar}
+                          alt={displayName}
+                          referrerPolicy="no-referrer"
+                          className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 font-bold text-xs flex items-center justify-center shrink-0">
+                          {getInitials(displayName)}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
+                          {displayName}
+                        </h2>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-2">
+                          <span>รหัสสมาชิก: {displayBarcode}</span>
+                          {isLockedSingleMember && (
+                            <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                              · แชทส่วนตัวเฉพาะสมาชิกรายนี้
+                            </span>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  )}
-                  <div className="min-w-0">
-                    <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
-                      {activeConversation.memberName}
-                    </h2>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-2">
-                      <span>รหัสสมาชิก: {activeConversation.memberBarcode || `#${activeConversation.mbrid}`}</span>
-                    </div>
-                  </div>
-                </div>
+                  );
+                })()
               ) : (
                 <div className="text-sm font-semibold text-slate-400">เลือกสมาชิกจากด้านซ้ายเพื่อเริ่มสนทนา</div>
               )}
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {mode === 'admin' && activeConversation && (
+              {mode === 'admin' && !isLockedSingleMember && activeConversation && (
                 <button
                   type="button"
                   onClick={() => handleTogglePin(activeConversation)}
@@ -825,7 +877,9 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
                 type="button"
                 onClick={() => {
                   if (mode === 'member') loadMemberThread(false);
-                  else {
+                  else if (isLockedSingleMember && lockedMember?.mbrid) {
+                    loadAdminThread(lockedMember.mbrid, false);
+                  } else {
                     loadAdminConversations(true);
                     if (activeMbrid) loadAdminThread(activeMbrid, false);
                   }
@@ -862,7 +916,14 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
               </div>
             )}
 
-            {mode === 'admin' && !activeConversation ? (
+            {isLockedSingleMember && isLoading && messages.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 space-y-2 py-16">
+                <RefreshCw className="w-7 h-7 text-slate-300 dark:text-slate-600 animate-spin" />
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  กำลังโหลดประวัติการสนทนาส่วนตัว...
+                </p>
+              </div>
+            ) : mode === 'admin' && !isLockedSingleMember && !activeConversation ? (
               <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 space-y-2 py-16">
                 <MessageSquare className="w-10 h-10 text-slate-300 dark:text-slate-600" />
                 <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
@@ -978,7 +1039,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => setShowEmojiPicker((v) => !v)}
-              disabled={(mode === 'member' && !chatEnabled) || (mode === 'admin' && !activeMbrid)}
+              disabled={(mode === 'member' && !chatEnabled) || (mode === 'admin' && !resolvedAdminMbrid)}
               aria-label="เลือกอีโมจิ"
               className="p-2.5 rounded-full text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer disabled:opacity-40"
             >
@@ -989,7 +1050,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
               type="text"
               value={draftText}
               onChange={(e) => setDraftText(e.target.value)}
-              disabled={(mode === 'member' && !chatEnabled) || (mode === 'admin' && !activeMbrid)}
+              disabled={(mode === 'member' && !chatEnabled) || (mode === 'admin' && !resolvedAdminMbrid)}
               placeholder={
                 mode === 'member' && !chatEnabled
                   ? 'ระบบแชตปิดให้บริการชั่วคราว'
@@ -1008,7 +1069,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
                 !draftText.trim() ||
                 isSending ||
                 (mode === 'member' && !chatEnabled) ||
-                (mode === 'admin' && !activeMbrid)
+                (mode === 'admin' && !resolvedAdminMbrid)
               }
               aria-label="ส่งข้อความ"
               className={`w-10 h-10 bg-emerald-500 hover:bg-emerald-600 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white flex items-center justify-center shrink-0 transition cursor-pointer shadow-xs ${
@@ -1022,7 +1083,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
       </div>
 
       {/* Admin New Chat Member Picker Modal */}
-      {showNewChatModal && mode === 'admin' && (
+      {showNewChatModal && mode === 'admin' && !isLockedSingleMember && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-2xs flex items-center justify-center p-4"
           onClick={() => setShowNewChatModal(false)}

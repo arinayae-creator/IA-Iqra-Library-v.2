@@ -38,6 +38,7 @@ import {
 import { MEMBER_DETAIL_SUB_IDS } from './MultiLevelSidebar';
 import { isCheckedOutStatus, resolveBiblioStatusDescription, isAvailableBiblioStatus, BiblioStatusItem } from '../utils/systemAdminSqlGenerator';
 import { ReturnBookScanView } from './ReturnBookScanView';
+import { PrivateChatWorkspace } from './PrivateChatWorkspace';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import {
   buildLibraryContactLine,
@@ -189,6 +190,11 @@ interface CirculationMemberPanelProps {
   }) => Promise<{ success: boolean; book?: any; error?: string }>;
   onOpenBookDetail?: (book: any) => void;
   onBookDataChanged?: () => void;
+  adminAuthToken?: string;
+  adminDisplayName?: string;
+  adminSubtitle?: string;
+  adminAvatarUrl?: string;
+  uiLang?: 'th' | 'en';
 }
 
 function getMemberFullName(m: Partial<MemberRecord> | null | undefined): string {
@@ -338,7 +344,12 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   onShelveReturnBooks,
   onQuickCheckoutBook,
   onOpenBookDetail,
-  onBookDataChanged
+  onBookDataChanged,
+  adminAuthToken = '',
+  adminDisplayName,
+  adminSubtitle,
+  adminAvatarUrl,
+  uiLang = 'th'
 }) => {
   // Core server data states
   const [members, setMembers] = useState<MemberRecord[]>([]);
@@ -4783,6 +4794,37 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           </div>
         );
       })()}
+
+      {/* ====================================================================
+          VIEW 6B: ห้องแชทส่วนตัวเฉพาะสมาชิกรายนี้ (mbr_private_chat)
+         ==================================================================== */}
+      {activeSubItemId === 'mbr_private_chat' && selectedMember && (
+        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden shadow-xs">
+          {adminAuthToken ? (
+            <PrivateChatWorkspace
+              key={`member-private-chat-${selectedMember.mbrid}`}
+              mode="admin"
+              authToken={adminAuthToken}
+              currentUserName={adminDisplayName || currentOperatorUsername || 'เจ้าหน้าที่ห้องสมุด'}
+              currentUserSubtitle={adminSubtitle || 'เจ้าหน้าที่ห้องสมุด'}
+              currentUserAvatar={adminAvatarUrl}
+              libraryName={libraryName}
+              uiLang={uiLang}
+              embedded
+              lockedMember={{
+                mbrid: selectedMember.mbrid,
+                fullName: getMemberFullName(selectedMember),
+                barcode: selectedMember.barcode_nmbr,
+                avatar: isRenderableImageUrl(selectedMember.image_url) ? selectedMember.image_url : undefined,
+              }}
+            />
+          ) : (
+            <div className="p-10 text-center text-xs text-slate-500 dark:text-slate-400">
+              กรุณาเข้าสู่ระบบเจ้าหน้าที่เพื่อใช้งานห้องแชทส่วนตัวกับสมาชิก
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ====================================================================
           VIEW 7: เพิ่มสมาชิกใหม่ (mbr_add)

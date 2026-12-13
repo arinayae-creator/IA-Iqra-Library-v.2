@@ -952,7 +952,7 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
   const fallbackGradient = getFallbackCoverGradient(String(book?.title || book?.id || 'book'));
   const hasEbook = Boolean(ebookMatch?.summary?.has_ebook);
 
-  const renderEbookActionBar = () => {
+  const renderEbookActionBar = (variant: 'default' | 'tablet' = 'default') => {
     if (!ebookMatch || !ebookMatch.summary.has_ebook) return null;
     const { ebookBookId, summary } = ebookMatch;
     const activeEbookLoan = opacMemberSession
@@ -965,11 +965,12 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
     const maxConcurrentBorrowers = Math.max(1, Number(summary.max_concurrent_borrowers || 10));
     const remainingSlots = Math.max(0, maxConcurrentBorrowers - activeBorrowersCount);
     const isQuotaFull = !activeEbookLoan && remainingSlots <= 0;
+    const isTablet = variant === 'tablet';
 
     return (
       <div className="space-y-2.5">
-        <div className="flex flex-nowrap items-center gap-2">
-          {/* Remaining Quota Button (คงเหลือ) — replaces ตัวอย่าง */}
+        <div className={`flex flex-nowrap items-center ${isTablet ? 'gap-1.5' : 'gap-2'}`}>
+          {/* Remaining Quota Button (คงเหลือ) */}
           <button
             type="button"
             onClick={() => setEbookSamplePreviewOpen(true)}
@@ -978,7 +979,9 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                 ? `Remaining E-book slots: ${remainingSlots}/${maxConcurrentBorrowers} (tap for preview info)`
                 : `สิทธิ์ยืม E-book คงเหลือ ${remainingSlots}/${maxConcurrentBorrowers} สิทธิ์ (แตะเพื่อดูรายละเอียด)`
             }
-            className="px-3 sm:px-4 py-2.5 rounded-full border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 transition cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+            className={`rounded-full border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold text-slate-800 dark:text-slate-100 transition cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+              isTablet ? 'px-2.5 py-2 text-[11px]' : 'px-3 sm:px-4 py-2.5 text-xs sm:text-sm'
+            }`}
           >
             {isEn ? `Left ${remainingSlots}/${maxConcurrentBorrowers}` : `คงเหลือ ${remainingSlots}/${maxConcurrentBorrowers}`}
           </button>
@@ -996,9 +999,11 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                     dueDate: activeEbookLoan.due_date,
                   })
                 }
-                className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-5 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer whitespace-nowrap"
+                className={`flex-1 min-w-0 inline-flex items-center justify-center rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-xs transition cursor-pointer whitespace-nowrap ${
+                  isTablet ? 'gap-1 px-2.5 py-2 text-[11.5px]' : 'gap-1.5 px-3 sm:px-5 py-2.5 text-xs sm:text-sm'
+                }`}
               >
-                <BookOpen className="w-4 h-4 shrink-0" />
+                <BookOpen className={isTablet ? 'w-3.5 h-3.5 shrink-0' : 'w-4 h-4 shrink-0'} />
                 <span>{isEn ? 'Read' : 'อ่าน'}</span>
               </button>
 
@@ -1007,12 +1012,14 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                 type="button"
                 disabled={isBusy}
                 onClick={() => onReturnEbook(ebookBookId)}
-                className="inline-flex items-center justify-center gap-1 px-3.5 sm:px-5 py-2.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                className={`inline-flex items-center justify-center rounded-full bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 ${
+                  isTablet ? 'gap-1 px-2.5 py-2 text-[11.5px]' : 'gap-1 px-3.5 sm:px-5 py-2.5 text-xs sm:text-sm'
+                }`}
               >
                 {isBusy ? (
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <Loader2 className={isTablet ? 'w-3.5 h-3.5 animate-spin shrink-0' : 'w-4 h-4 animate-spin shrink-0'} />
                 ) : (
-                  <RotateCcw className="w-4 h-4 shrink-0" />
+                  <RotateCcw className={isTablet ? 'w-3.5 h-3.5 shrink-0' : 'w-4 h-4 shrink-0'} />
                 )}
                 <span>{isBusy ? (isEn ? 'Returning...' : 'กำลังคืน...') : isEn ? 'Return' : 'คืน'}</span>
               </button>
@@ -1022,7 +1029,9 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
             <button
               type="button"
               disabled
-              className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-xs sm:text-sm font-bold cursor-not-allowed whitespace-nowrap"
+              className={`flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-bold cursor-not-allowed whitespace-nowrap ${
+                isTablet ? 'px-2.5 py-2 text-[11.5px]' : 'px-4 py-2.5 text-xs sm:text-sm'
+              }`}
             >
               <span>{isEn ? 'Waitlist' : 'รอคิวยืม'}</span>
             </button>
@@ -1047,12 +1056,14 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                       : undefined,
                 });
               }}
-              className="flex-1 min-w-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              className={`flex-1 min-w-0 inline-flex items-center justify-center rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-xs transition cursor-pointer disabled:opacity-60 whitespace-nowrap ${
+                isTablet ? 'gap-1 px-3 py-2 text-[11.5px]' : 'gap-1.5 px-4 py-2.5 text-xs sm:text-sm'
+              }`}
             >
               {isBusy ? (
-                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <Loader2 className={isTablet ? 'w-3.5 h-3.5 animate-spin shrink-0' : 'w-4 h-4 animate-spin shrink-0'} />
               ) : (
-                <BookOpen className="w-4 h-4 shrink-0" />
+                <BookOpen className={isTablet ? 'w-3.5 h-3.5 shrink-0' : 'w-4 h-4 shrink-0'} />
               )}
               <span>
                 {isBusy
@@ -1104,15 +1115,22 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
 
   const renderItemsCard = () => (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden w-full">
-      {/* Header + Card/Table Toggle (Sized so full title fits on one line without ellipsis) */}
-      <div className="px-3.5 py-3.5 sm:p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
+      {/* Header + Card/Table Toggle (Sized cleanly across Mobile, Tablet, and PC sidebars) */}
+      <div className="px-3.5 py-3.5 xl:p-5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0 overflow-hidden">
+          <div className="w-8 h-8 xl:w-9 xl:h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center shrink-0">
             <BookMarked className="w-4 h-4" />
           </div>
           <div className="min-w-0">
-            <h2 className="!text-[13.5px] sm:!text-[16px] font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap leading-tight">
-              {isEn ? 'Items' : 'รายการตัวเล่ม (Items)'}
+            <h2 className="!text-[13.5px] sm:!text-[15px] lg:!text-[14px] xl:!text-[16px] font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap leading-tight">
+              {isEn ? (
+                'Items'
+              ) : (
+                <>
+                  <span>รายการตัวเล่ม</span>
+                  <span className="inline lg:hidden xl:inline"> (Items)</span>
+                </>
+              )}
             </h2>
             <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {copies.length} {isEn ? 'copy(ies)' : 'ฉบับ'}
@@ -1617,7 +1635,7 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
             {/* TOP HERO: Book Cover + Core Bibliographic Definition List */}
             <div className="flex flex-col sm:flex-row gap-6 sm:gap-8 items-start">
               {/* Cover Column (Full-bleed cover with zero white border) */}
-              <div className="w-full sm:w-52 shrink-0 space-y-3">
+              <div className="w-full sm:w-60 lg:w-52 shrink-0 space-y-3">
                 <div className="relative aspect-[3/4] w-full rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800 shadow-sm flex items-center justify-center">
                   {showCoverImage ? (
                     <img
@@ -1771,6 +1789,11 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                   </div>
                 </div>
 
+                {/* TABLET PLACEMENT (sm..lg): E-book buttons directly under Share / Save icon bar */}
+                <div className="hidden sm:block lg:hidden pt-1">
+                  {renderEbookActionBar('tablet')}
+                </div>
+
                 {/* PRESERVED: 🌐 AI ดึงปกจริงจากเน็ต + วางลิงก์ภาพหน้าปกเอง */}
                 {canManageCover && (
                   <div className="space-y-2 pt-1">
@@ -1861,9 +1884,9 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                   </div>
                 </div>
 
-                {/* MOBILE PRIORITY BLOCK (< lg): E-book 3-button bar -> รายการตัวเล่ม -> เรื่องย่อ directly below Title */}
+                {/* MOBILE & TABLET PRIORITY BLOCK (< lg): E-book bar on Mobile only -> รายการตัวเล่ม -> เรื่องย่อ */}
                 <div className="lg:hidden space-y-5">
-                  {renderEbookActionBar()}
+                  <div className="sm:hidden">{renderEbookActionBar()}</div>
                   {renderItemsCard()}
                   {renderSummarySection()}
                 </div>
@@ -1952,6 +1975,9 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
                     </dd>
                   </div>
                 </dl>
+
+                {/* PC / DESKTOP PLACEMENT (>= lg): E-book buttons directly under สถานที่จัดเก็บ */}
+                <div className="hidden lg:block pt-1">{renderEbookActionBar()}</div>
               </div>
             </div>
 
@@ -2602,10 +2628,9 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
 
           {/* =================================================================
               RIGHT STICKY SIDEBAR COLUMN (4 cols, Desktop >= lg):
-              E-book 3-button row directly above รายการตัวเล่ม (Items)
+              รายการตัวเล่ม (Items)
              ================================================================= */}
           <aside className="hidden lg:block lg:col-span-4 lg:sticky lg:top-20 space-y-4 min-w-0">
-            {renderEbookActionBar()}
             {renderItemsCard()}
           </aside>
         </div>

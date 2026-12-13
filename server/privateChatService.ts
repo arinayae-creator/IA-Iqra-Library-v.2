@@ -128,34 +128,277 @@ async function loadChatRuntimeSettings(supabase: SupabaseClient | null): Promise
   return DEFAULT_CHAT_RUNTIME_SETTINGS;
 }
 
-async function loadChatStore(supabase: SupabaseClient | null): Promise<ChatStorePayload> {
-  if (!supabase) return inMemoryChatStore;
-  try {
-    const { data, error } = await supabase
-      .from('system_admin_configs')
-      .select('config_value, updated_at')
-      .eq('config_key', CHAT_STORE_KEY)
-      .maybeSingle();
-    if (!error && data?.config_value && typeof data.config_value === 'object') {
-      const val = data.config_value as Partial<ChatStorePayload>;
-      const store: ChatStorePayload = {
-        conversations: Array.isArray(val.conversations) ? val.conversations : [],
-        messages: Array.isArray(val.messages) ? val.messages : [],
-        updatedAt: String(data.updated_at || val.updatedAt || new Date().toISOString()),
-      };
-      inMemoryChatStore = store;
-      return store;
+interface LoadedChatStore extends ChatStorePayload {
+  loadedFromDb: boolean;
+}
+
+function mapDbConversationRow(row: any): ChatConversationRecord {
+  const mbrid = Number(row.mbrid || 0);
+  return {
+    id: String(row.id || `chat_${mbrid}`),
+    mbrid,
+    memberBarcode: String(row.member_barcode || '').trim(),
+    memberName: String(row.member_name || '').trim() || `สมาชิก #${mbrid}`,
+    memberAvatar: row.member_avatar ? String(row.member_avatar).trim() : undefined,
+    isPinned: Boolean(row.is_pinned),
+    unreadForAdmin: Number(row.unread_for_admin || 0),
+    unreadForMember: Number(row.unread_for_member || 0),
+    lastMessageText: String(row.last_message_text || ''),
+    lastMessageSender:
+      row.last_message_sender === 'member' || row.last_message_sender === 'admin'
+        ? row.last_message_sender
+        : null,
+    lastMessageAt: row.last_message_at ? String(row.last_message_at) : null,
+    updatedAt: String(row.updated_at || row.last_message_at || new Date().toISOString()),
+  };
+}
+
+function mapDbMessageRow(row: any): ChatMessageRecord {
+  const mbrid = Number(row.mbrid || 0);
+  return {
+    id: String(row.id || ''),
+    conversationId: String(row.conversation_id || `chat_${mbrid}`),
+    mbrid,
+    senderRole: row.sender_role === 'admin' ? 'admin' : 'member',
+    senderName: String(row.sender_name || ''),
+    senderAvatar: row.sender_avatar ? String(row.sender_avatar).trim() : undefined,
+    content: String(row.content || ''),
+    isRead: Boolean(row.is_read),
+    isAutoReply: Boolean(row.is_auto_reply),
+    createdAt: String(row.created_at || new Date().toISOString()),
+  };
+}
+
+function mergeChatStores(sources: ChatStorePayload[]): ChatStorePayload {
+  const convByMbrid = new Map<number, ChatConversationRecord>();
+  const msgById = new Map<string, ChatMessageRecord>();
+  let latestUpdated = new Date(0).toISOString();
+
+  for (const src of sources) {
+    if (src.updatedAt && src.updatedAt > latestUpdated) {
+      latestUpdated = src.updatedAt;
     }
-  } catch {}
-  return inMemoryChatStore;
+    for (const c of src.conversations || []) {
+      const mbrid = Number(c?.mbrid || 0);
+      if (!Number.isInteger(mbrid) || mbrid <= 0) continue;
+      const existing = convByMbrid.get(mbrid);
+      if (!existing) {
+        convByMbrid.set(mbrid, { ...c, id: c.id || `chat_${mbrid}`, mbrid });
+      } else {
+        const curTs = String(c.updatedAt || c.lastMessageAt || '');
+        const prevTs = String(existing.updatedAt || existing.lastMessageAt || '');
+        if (curTs >= prevTs) {
+          convByMbrid.set(mbrid, {
+            ...existing,
+            ...c,
+            id: c.id || existing.id || `chat_${mbrid}`,
+            mbrid,
+            memberBarcode: c.memberBarcode || existing.memberBarcode,
+            memberName: c.memberName || existing.memberName,
+            memberAvatar: c.memberAvatar || existing.memberAvatar,
+          });
+        }
+      }
+    }
+    for (const m of src.messages || []) {
+      if (!m?.id) continue;
+      const existing = msgById.get(m.id);
+      if (!existing) {
+        msgById.set(m.id, { ...m });
+      } else {
+        msgById.set(m.id, {
+          ...existing,
+          ...m,
+          isRead: Boolean(existing.isRead || m.isRead),
+        });
+      }
+    }
+  }
+
+  // Ensure every message has a corresponding conversation and accurate lastMessage metadata
+  const mergedMessages = Array.from(msgById.values()).sort((a, b) =>
+    String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+  );
+  for (const m of mergedMessages) {
+    const mbrid = Number(m.mbrid || 0);
+    if (!Number.isInteger(mbrid) || mbrid <= 0) continue;
+    let conv = convByMbrid.get(mbrid);
+    if (!conv) {
+      conv = {
+        id: m.conversationId || `chat_${mbrid}`,
+        mbrid,
+        memberBarcode: '',
+        memberName: m.senderRole === 'member' ? m.senderName || `สมาชิก #${mbrid}` : `สมาชิก #${mbrid}`,
+        memberAvatar: m.senderRole === 'member' ? m.senderAvatar : undefined,
+        isPinned: false,
+        unreadForAdmin: 0,
+        unreadForMember: 0,
+        lastMessageText: m.content,
+        lastMessageSender: m.senderRole,
+        lastMessageAt: m.createdAt,
+        updatedAt: m.createdAt,
+      };
+      convByMbrid.set(mbrid, conv);
+    } else if (!conv.lastMessageAt || m.createdAt > conv.lastMessageAt) {
+      conv.lastMessageText = m.content;
+      conv.lastMessageSender = m.senderRole;
+      conv.lastMessageAt = m.createdAt;
+      if (!conv.updatedAt || m.createdAt > conv.updatedAt) {
+        conv.updatedAt = m.createdAt;
+      }
+    }
+  }
+
+  return {
+    conversations: Array.from(convByMbrid.values()),
+    messages: mergedMessages,
+    updatedAt: latestUpdated === new Date(0).toISOString() ? new Date().toISOString() : latestUpdated,
+  };
+}
+
+let backfilledNormalizedTables = false;
+
+async function backfillNormalizedTablesIfNeeded(
+  supabase: SupabaseClient,
+  merged: ChatStorePayload,
+  dbConvIds: Set<string>,
+  dbMsgIds: Set<string>
+): Promise<void> {
+  if (backfilledNormalizedTables) return;
+  const missingConvs = merged.conversations.filter((c) => !dbConvIds.has(c.id));
+  const missingMsgs = merged.messages.filter((m) => !dbMsgIds.has(m.id));
+  if (missingConvs.length === 0 && missingMsgs.length === 0) {
+    backfilledNormalizedTables = true;
+    return;
+  }
+  try {
+    if (missingConvs.length > 0) {
+      await supabase.from('chat_conversations').upsert(
+        missingConvs.map((c) => ({
+          id: c.id,
+          mbrid: c.mbrid,
+          member_barcode: c.memberBarcode || '',
+          member_name: c.memberName || `สมาชิก #${c.mbrid}`,
+          member_avatar: c.memberAvatar || null,
+          is_pinned: Boolean(c.isPinned),
+          unread_for_admin: Number(c.unreadForAdmin || 0),
+          unread_for_member: Number(c.unreadForMember || 0),
+          last_message_text: c.lastMessageText || '',
+          last_message_sender: c.lastMessageSender,
+          last_message_at: c.lastMessageAt,
+          updated_at: c.updatedAt || new Date().toISOString(),
+        })),
+        { onConflict: 'id' }
+      );
+    }
+    if (missingMsgs.length > 0) {
+      await supabase.from('chat_messages').upsert(
+        missingMsgs.map((m) => ({
+          id: m.id,
+          conversation_id: m.conversationId,
+          mbrid: m.mbrid,
+          sender_role: m.senderRole,
+          sender_name: m.senderName,
+          sender_avatar: m.senderAvatar || null,
+          content: m.content,
+          is_read: Boolean(m.isRead),
+          created_at: m.createdAt,
+        })),
+        { onConflict: 'id' }
+      );
+    }
+    backfilledNormalizedTables = true;
+  } catch {
+    // Non-fatal; will retry on next request
+  }
+}
+
+async function loadChatStore(supabase: SupabaseClient | null): Promise<LoadedChatStore> {
+  if (!supabase) {
+    return {
+      conversations: [...inMemoryChatStore.conversations],
+      messages: [...inMemoryChatStore.messages],
+      updatedAt: inMemoryChatStore.updatedAt,
+      loadedFromDb: true,
+    };
+  }
+
+  const sources: ChatStorePayload[] = [];
+  let anyDbReadSucceeded = false;
+  let normalizedTablesAvailable = false;
+  const dbConvIds = new Set<string>();
+  const dbMsgIds = new Set<string>();
+
+  try {
+    const [convRes, msgRes, cfgRes] = await Promise.all([
+      supabase.from('chat_conversations').select('*').limit(1000),
+      supabase
+        .from('chat_messages')
+        .select('*')
+        .order('created_at', { ascending: true })
+        .limit(5000),
+      supabase
+        .from('system_admin_configs')
+        .select('config_value, updated_at')
+        .eq('config_key', CHAT_STORE_KEY)
+        .maybeSingle(),
+    ]);
+
+    if (!convRes.error && !msgRes.error) {
+      anyDbReadSucceeded = true;
+      normalizedTablesAvailable = true;
+      const convs = Array.isArray(convRes.data) ? convRes.data.map(mapDbConversationRow) : [];
+      const msgs = Array.isArray(msgRes.data) ? msgRes.data.map(mapDbMessageRow) : [];
+      for (const c of convs) dbConvIds.add(c.id);
+      for (const m of msgs) dbMsgIds.add(m.id);
+      sources.push({
+        conversations: convs,
+        messages: msgs,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    if (!cfgRes.error) {
+      anyDbReadSucceeded = true;
+      if (cfgRes.data?.config_value && typeof cfgRes.data.config_value === 'object') {
+        const val = cfgRes.data.config_value as Partial<ChatStorePayload>;
+        sources.push({
+          conversations: Array.isArray(val.conversations) ? val.conversations : [],
+          messages: Array.isArray(val.messages) ? val.messages : [],
+          updatedAt: String(cfgRes.data.updated_at || val.updatedAt || new Date().toISOString()),
+        });
+      }
+    }
+  } catch {
+    // Handled below via anyDbReadSucceeded flag
+  }
+
+  if (!anyDbReadSucceeded) {
+    return {
+      conversations: [...inMemoryChatStore.conversations],
+      messages: [...inMemoryChatStore.messages],
+      updatedAt: inMemoryChatStore.updatedAt,
+      loadedFromDb: false,
+    };
+  }
+
+  const merged = mergeChatStores(sources);
+  inMemoryChatStore = merged;
+
+  if (normalizedTablesAvailable && (merged.conversations.length > 0 || merged.messages.length > 0)) {
+    void backfillNormalizedTablesIfNeeded(supabase, merged, dbConvIds, dbMsgIds);
+  }
+
+  return { ...merged, loadedFromDb: true };
 }
 
 async function saveChatStore(
   supabase: SupabaseClient | null,
-  store: ChatStorePayload,
+  store: LoadedChatStore,
   touchedConversation?: ChatConversationRecord,
-  newMessages?: ChatMessageRecord[]
-): Promise<void> {
+  newMessages?: ChatMessageRecord[],
+  markReadTarget?: { conversationId: string; senderRole: 'member' | 'admin' }
+): Promise<{ persisted: boolean }> {
   const nowIso = new Date().toISOString();
   const nextStore: ChatStorePayload = {
     conversations: store.conversations,
@@ -163,36 +406,26 @@ async function saveChatStore(
     updatedAt: nowIso,
   };
   inMemoryChatStore = nextStore;
-  if (!supabase) return;
+  if (!supabase) return { persisted: true };
 
-  try {
-    await supabase.from('system_admin_configs').upsert(
-      [
-        {
-          config_key: CHAT_STORE_KEY,
-          config_value: nextStore,
-          updated_at: nowIso,
-        },
-      ],
-      { onConflict: 'config_key' }
-    );
-  } catch {}
+  let rowLevelPersisted = false;
+  let configBlobPersisted = false;
 
-  // Best-effort mirror to normalized chat tables if the admin ran the SQL schema
+  // 1. Primary row-level persistence into chat_conversations & chat_messages (immune to race/cold-start wipes)
   if (touchedConversation) {
     try {
-      await supabase.from('chat_conversations').upsert(
+      const { error: convErr } = await supabase.from('chat_conversations').upsert(
         [
           {
             id: touchedConversation.id,
             mbrid: touchedConversation.mbrid,
-            member_barcode: touchedConversation.memberBarcode,
-            member_name: touchedConversation.memberName,
+            member_barcode: touchedConversation.memberBarcode || '',
+            member_name: touchedConversation.memberName || `สมาชิก #${touchedConversation.mbrid}`,
             member_avatar: touchedConversation.memberAvatar || null,
-            is_pinned: touchedConversation.isPinned,
-            unread_for_admin: touchedConversation.unreadForAdmin,
-            unread_for_member: touchedConversation.unreadForMember,
-            last_message_text: touchedConversation.lastMessageText,
+            is_pinned: Boolean(touchedConversation.isPinned),
+            unread_for_admin: Number(touchedConversation.unreadForAdmin || 0),
+            unread_for_member: Number(touchedConversation.unreadForMember || 0),
+            last_message_text: touchedConversation.lastMessageText || '',
             last_message_sender: touchedConversation.lastMessageSender,
             last_message_at: touchedConversation.lastMessageAt,
             updated_at: nowIso,
@@ -200,12 +433,15 @@ async function saveChatStore(
         ],
         { onConflict: 'id' }
       );
+      if (!convErr) {
+        rowLevelPersisted = true;
+      }
     } catch {}
   }
 
   if (Array.isArray(newMessages) && newMessages.length > 0) {
     try {
-      await supabase.from('chat_messages').upsert(
+      const { error: msgErr } = await supabase.from('chat_messages').upsert(
         newMessages.map((m) => ({
           id: m.id,
           conversation_id: m.conversationId,
@@ -214,13 +450,100 @@ async function saveChatStore(
           sender_name: m.senderName,
           sender_avatar: m.senderAvatar || null,
           content: m.content,
-          is_read: m.isRead,
+          is_read: Boolean(m.isRead),
           created_at: m.createdAt,
         })),
         { onConflict: 'id' }
       );
+      if (!msgErr) {
+        rowLevelPersisted = true;
+      }
     } catch {}
   }
+
+  if (markReadTarget) {
+    try {
+      await supabase
+        .from('chat_messages')
+        .update({ is_read: true })
+        .eq('conversation_id', markReadTarget.conversationId)
+        .eq('sender_role', markReadTarget.senderRole)
+        .eq('is_read', false);
+    } catch {}
+  }
+
+  // 2. Safe merge-before-write mirror to system_admin_configs.private_chat_store
+  // NEVER overwrite the JSON blob unless we verified the current DB state first.
+  try {
+    const { data: latestCfg, error: readErr } = await supabase
+      .from('system_admin_configs')
+      .select('config_value, updated_at')
+      .eq('config_key', CHAT_STORE_KEY)
+      .maybeSingle();
+
+    if (!readErr) {
+      const existingBlob: ChatStorePayload =
+        latestCfg?.config_value && typeof latestCfg.config_value === 'object'
+          ? {
+              conversations: Array.isArray((latestCfg.config_value as any).conversations)
+                ? (latestCfg.config_value as any).conversations
+                : [],
+              messages: Array.isArray((latestCfg.config_value as any).messages)
+                ? (latestCfg.config_value as any).messages
+                : [],
+              updatedAt: String(latestCfg.updated_at || nowIso),
+            }
+          : { conversations: [], messages: [], updatedAt: new Date(0).toISOString() };
+
+      const deltaSource: ChatStorePayload = {
+        conversations: store.loadedFromDb
+          ? store.conversations
+          : touchedConversation
+            ? [touchedConversation]
+            : [],
+        messages: store.loadedFromDb ? store.messages : newMessages || [],
+        updatedAt: nowIso,
+      };
+
+      const safeMerged = mergeChatStores([existingBlob, deltaSource]);
+      if (markReadTarget) {
+        for (const m of safeMerged.messages) {
+          if (
+            m.conversationId === markReadTarget.conversationId &&
+            m.senderRole === markReadTarget.senderRole &&
+            !m.isRead
+          ) {
+            m.isRead = true;
+          }
+        }
+        const targetConv = safeMerged.conversations.find(
+          (c) => c.id === markReadTarget.conversationId
+        );
+        if (targetConv) {
+          if (markReadTarget.senderRole === 'admin') targetConv.unreadForMember = 0;
+          else targetConv.unreadForAdmin = 0;
+        }
+      }
+      safeMerged.updatedAt = nowIso;
+
+      const { error: upsertErr } = await supabase.from('system_admin_configs').upsert(
+        [
+          {
+            config_key: CHAT_STORE_KEY,
+            config_value: safeMerged,
+            updated_at: nowIso,
+          },
+        ],
+        { onConflict: 'config_key' }
+      );
+      if (!upsertErr) {
+        configBlobPersisted = true;
+        inMemoryChatStore = safeMerged;
+      }
+    }
+  } catch {}
+
+  return { persisted: rowLevelPersisted || configBlobPersisted };
 }
 
 async function lookupMemberInfo(
@@ -409,7 +732,10 @@ export async function handlePrivateChatAction(
       }
     }
     if (changed) {
-      await saveChatStore(deps.supabase, store, conv);
+      await saveChatStore(deps.supabase, store, conv, undefined, {
+        conversationId: conv.id,
+        senderRole: 'admin',
+      });
     }
 
     res.json({
@@ -503,7 +829,14 @@ export async function handlePrivateChatAction(
     }
 
     trimConversationMessages(store, conv.id);
-    await saveChatStore(deps.supabase, store, conv, appended);
+    const saveResult = await saveChatStore(deps.supabase, store, conv, appended);
+    if (!saveResult.persisted) {
+      res.status(503).json({
+        success: false,
+        error: 'ไม่สามารถบันทึกข้อความแชตลงฐานข้อมูลได้ชั่วคราว กรุณาลองส่งใหม่อีกครั้ง',
+      });
+      return true;
+    }
 
     deps.onChatUpdated?.({
       conversationId: conv.id,
@@ -602,7 +935,10 @@ export async function handlePrivateChatAction(
       }
     }
     if (changed) {
-      await saveChatStore(deps.supabase, store, conv);
+      await saveChatStore(deps.supabase, store, conv, undefined, {
+        conversationId: conv.id,
+        senderRole: 'member',
+      });
     }
 
     res.json({
@@ -662,7 +998,14 @@ export async function handlePrivateChatAction(
     conv.unreadForMember = Number(conv.unreadForMember || 0) + 1;
 
     trimConversationMessages(store, conv.id);
-    await saveChatStore(deps.supabase, store, conv, [newMsg]);
+    const saveResult = await saveChatStore(deps.supabase, store, conv, [newMsg]);
+    if (!saveResult.persisted) {
+      res.status(503).json({
+        success: false,
+        error: 'ไม่สามารถบันทึกข้อความตอบกลับลงฐานข้อมูลได้ชั่วคราว กรุณาลองส่งใหม่อีกครั้ง',
+      });
+      return true;
+    }
 
     // Trigger OPAC bell notification for the member if enabled in Notification Manager
     if (settings.chatNotifyMemberOnReply) {

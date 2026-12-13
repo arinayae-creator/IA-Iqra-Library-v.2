@@ -12,6 +12,7 @@ import {
   Trash2, 
   Edit3, 
   CheckCircle, 
+  X,
   XCircle, 
   BookOpen, 
   FileSpreadsheet, 
@@ -608,6 +609,35 @@ export default function App() {
     initialParsedRoute.isAdminChatOpen
   );
   const [adminChatTargetMbrid, setAdminChatTargetMbrid] = useState<number | null>(null);
+  const [isSystemAdminDropdownOpen, setIsSystemAdminDropdownOpen] = useState<boolean>(false);
+  const desktopSystemAdminMenuRef = useRef<HTMLDivElement | null>(null);
+  const mobileSystemAdminMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isSystemAdminDropdownOpen) return;
+    const handlePointerDownOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      const inDesktop = desktopSystemAdminMenuRef.current?.contains(target);
+      const inMobile = mobileSystemAdminMenuRef.current?.contains(target);
+      if (!inDesktop && !inMobile) {
+        setIsSystemAdminDropdownOpen(false);
+      }
+    };
+    const handleEscapeKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsSystemAdminDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDownOutside);
+    document.addEventListener('touchstart', handlePointerDownOutside, { passive: true });
+    document.addEventListener('keydown', handleEscapeKey);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDownOutside);
+      document.removeEventListener('touchstart', handlePointerDownOutside);
+      document.removeEventListener('keydown', handleEscapeKey);
+    };
+  }, [isSystemAdminDropdownOpen]);
   const [opacSettingsConfig, setOpacSettingsConfig] = useState<OpacSettingsConfig>(() => {
     try {
       const saved = localStorage.getItem('iab_opac_settings');
@@ -6241,19 +6271,15 @@ export default function App() {
             </button>
             )}
 
-            {/* 6. งานดูแลระบบ พร้อมเมนูย่อย Dropdown (ตามสิทธิ์กลุ่มผู้ใช้) */}
+            {/* 6. งานดูแลระบบ พร้อมเมนูย่อย Dropdown (ตามสิทธิ์กลุ่มผู้ใช้ — รองรับทั้ง Hover และ Click/Tap บนแท็บเล็ต) */}
             {allowedMenuKeys.has('system_admin') && (
-            <div className="relative group">
+            <div ref={desktopSystemAdminMenuRef} className="relative group">
               <button
                 type="button"
+                aria-expanded={isSystemAdminDropdownOpen}
+                aria-haspopup="menu"
                 onClick={() => {
-                  hasUserNavigatedRef.current = true;
-                  setIsProfileViewOpen(false);
-                  setIsAdminChatOpen(false);
-                  setSelectedArticleId(null);
-                  stopCamera();
-                  setActiveTab('system_admin');
-                  setActiveSubItemId(getDefaultSubItemIdForAdminSubTab(activeSystemAdminSubTab));
+                  setIsSystemAdminDropdownOpen((prev) => !prev);
                 }}
                 className={`px-3.5 xl:px-4 py-2.5 text-[14px] xl:text-[15px] rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                   !isProfileViewOpen && activeTab === 'system_admin'
@@ -6266,11 +6292,21 @@ export default function App() {
                   style={{ color: !isProfileViewOpen && activeTab === 'system_admin' ? resolvedSystemAccent : '#64748b' }}
                 />
                 <span>{isEn ? 'System Admin' : 'งานดูแลระบบ'}</span>
-                <ChevronDown className="h-4 w-4 opacity-70" />
+                <ChevronDown
+                  className={`h-4 w-4 opacity-70 transition-transform duration-150 ${
+                    isSystemAdminDropdownOpen ? 'rotate-180' : ''
+                  }`}
+                />
               </button>
 
-              {/* Top Menu Hover Dropdown for งานดูแลระบบ Sub-tabs (6 เมนู) */}
-              <div className="invisible opacity-0 group-hover:visible group-hover:opacity-100 transition-all duration-150 absolute left-0 top-full pt-1.5 w-64 z-50">
+              {/* Top Menu Hover & Click/Tap Dropdown for งานดูแลระบบ Sub-tabs (6 เมนู) */}
+              <div
+                className={`transition-all duration-150 absolute left-0 top-full pt-1.5 w-64 z-50 ${
+                  isSystemAdminDropdownOpen
+                    ? 'visible opacity-100 pointer-events-auto'
+                    : 'invisible opacity-0 pointer-events-none group-hover:visible group-hover:opacity-100 group-hover:pointer-events-auto'
+                }`}
+              >
                 <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xl p-2 space-y-0.5">
                   <div className="px-3 py-1.5 text-[11px] font-bold text-slate-400 border-b border-slate-100 dark:border-slate-800 mb-1">
                     {isEn
@@ -6304,6 +6340,7 @@ export default function App() {
                             item.id === 'core_admin' ? lastCoreSystemAdminSubTab : item.targetSubTab;
                           setActiveSystemAdminSubTab(nextTab);
                           setActiveSubItemId(getDefaultSubItemIdForAdminSubTab(nextTab));
+                          setIsSystemAdminDropdownOpen(false);
                         }}
                         className={`w-full text-left px-3 py-2 rounded-xl text-xs transition flex items-center justify-between cursor-pointer ${
                           isSubActive
@@ -6394,85 +6431,173 @@ export default function App() {
         </div>
       </header>
 
-      {/* MOBILE BAR MENU (Enforced by Group Permissions) */}
-      <div
-        className="lg:hidden border-b border-slate-200 dark:border-slate-700/80 flex justify-around py-2.5 shadow-sm overflow-x-auto print:hidden"
-        style={{ backgroundColor: resolvedHeaderBg }}
-      >
-        {allowedMenuKeys.has('home') && (
-        <button
-          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('home'); setActiveSubItemId('home_overview'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'home' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={!isProfileViewOpen && activeTab === 'home' ? { color: resolvedSystemAccent } : undefined}
+      {/* MOBILE & TABLET BAR MENU (Enforced by Group Permissions) */}
+      <div ref={mobileSystemAdminMenuRef} className="lg:hidden relative print:hidden">
+        <div
+          className="border-b border-slate-200 dark:border-slate-700/80 flex justify-around py-2.5 shadow-sm overflow-x-auto"
+          style={{ backgroundColor: resolvedHeaderBg }}
         >
-          <Home className="h-5 w-5 mb-0.5" />
-          <span>{isEn ? 'Home' : 'หน้าแรก'}</span>
-        </button>
-        )}
-        {allowedMenuKeys.has('circulation') && (
-        <button
-          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_search'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? { color: resolvedSystemAccent } : undefined}
-        >
-          <ArrowLeftRight className="h-5 w-5 mb-0.5" />
-          <span>{isEn ? 'Circulate' : 'ยืม-คืน'}</span>
-        </button>
-        )}
-        {allowedMenuKeys.has('members') && (
-        <button
-          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_list'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? { color: resolvedSystemAccent } : undefined}
-        >
-          <Users className="h-5 w-5 mb-0.5" />
-          <span>{isEn ? 'Members' : 'สมาชิก'}</span>
-        </button>
-        )}
-        {allowedMenuKeys.has('cataloging') && (
-        <button
-          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); openBookDetailPage(null); stopCamera(); setActiveTab('admin'); setActiveSubItemId('adm_search'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'admin' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={!isProfileViewOpen && activeTab === 'admin' ? { color: resolvedSystemAccent } : undefined}
-        >
-          <Settings className="h-5 w-5 mb-0.5" />
-          <span>{isEn ? 'Cataloging' : 'จัดการหนังสือ'}</span>
-        </button>
-        )}
-        {allowedMenuKeys.has('acquisition') && (
-        <button
-          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('acquisition'); setActiveSubItemId('fin_budgets'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'acquisition' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={!isProfileViewOpen && activeTab === 'acquisition' ? { color: resolvedSystemAccent } : undefined}
-        >
-          <Wallet className="h-5 w-5 mb-0.5" />
-          <span>{isEn ? 'Acquisitions' : 'งานจัดหาฯ'}</span>
-        </button>
-        )}
-        {allowedMenuKeys.has('system_admin') && (
-        <button
-          onClick={() => {
-            hasUserNavigatedRef.current = true;
-            setIsProfileViewOpen(false);
-            stopCamera();
-            setActiveTab('system_admin');
-            setActiveSubItemId(getDefaultSubItemIdForAdminSubTab(activeSystemAdminSubTab));
-          }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'system_admin' ? 'text-slate-900 dark:text-slate-100 font-bold' : 'text-slate-500 dark:text-slate-400'}`}
-        >
-          <Sliders className="h-5 w-5 mb-0.5" style={{ color: resolvedSystemAccent }} />
-          <span>{isEn ? 'Admin' : 'งานดูแลระบบ'}</span>
-        </button>
-        )}
-        {allowedMenuKeys.has('reports') && (
-        <button
-          onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); stopCamera(); setActiveTab('reports'); setActiveSubItemId('rpt_overview'); }}
-          className={`flex flex-col items-center text-xs px-2 whitespace-nowrap ${!isProfileViewOpen && activeTab === 'reports' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-          style={!isProfileViewOpen && activeTab === 'reports' ? { color: resolvedSystemAccent } : undefined}
-        >
-          <BarChart3 className="h-5 w-5 mb-0.5" />
-          <span>{isEn ? 'Reports' : 'รายงาน'}</span>
-        </button>
+          {allowedMenuKeys.has('home') && (
+          <button
+            type="button"
+            onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); setIsAdminChatOpen(false); setIsSystemAdminDropdownOpen(false); stopCamera(); setActiveTab('home'); setActiveSubItemId('home_overview'); }}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && activeTab === 'home' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={!isProfileViewOpen && activeTab === 'home' ? { color: resolvedSystemAccent } : undefined}
+          >
+            <Home className="h-5 w-5 mb-0.5" />
+            <span>{isEn ? 'Home' : 'หน้าแรก'}</span>
+          </button>
+          )}
+          {allowedMenuKeys.has('circulation') && (
+          <button
+            type="button"
+            onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); setIsAdminChatOpen(false); setIsSystemAdminDropdownOpen(false); stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_search'); }}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_search' ? { color: resolvedSystemAccent } : undefined}
+          >
+            <ArrowLeftRight className="h-5 w-5 mb-0.5" />
+            <span>{isEn ? 'Circulate' : 'ยืม-คืน'}</span>
+          </button>
+          )}
+          {allowedMenuKeys.has('members') && (
+          <button
+            type="button"
+            onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); setIsAdminChatOpen(false); setIsSystemAdminDropdownOpen(false); stopCamera(); setActiveTab('circulation'); setSelectedCirculationMember(null); setActiveSubItemId('mbr_list'); }}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={!isProfileViewOpen && activeTab === 'circulation' && activeSubItemId === 'mbr_list' ? { color: resolvedSystemAccent } : undefined}
+          >
+            <Users className="h-5 w-5 mb-0.5" />
+            <span>{isEn ? 'Members' : 'สมาชิก'}</span>
+          </button>
+          )}
+          {allowedMenuKeys.has('cataloging') && (
+          <button
+            type="button"
+            onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); setIsAdminChatOpen(false); setIsSystemAdminDropdownOpen(false); openBookDetailPage(null); stopCamera(); setActiveTab('admin'); setActiveSubItemId('adm_search'); }}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && activeTab === 'admin' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={!isProfileViewOpen && activeTab === 'admin' ? { color: resolvedSystemAccent } : undefined}
+          >
+            <Settings className="h-5 w-5 mb-0.5" />
+            <span>{isEn ? 'Cataloging' : 'จัดการหนังสือ'}</span>
+          </button>
+          )}
+          {allowedMenuKeys.has('acquisition') && (
+          <button
+            type="button"
+            onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); setIsAdminChatOpen(false); setIsSystemAdminDropdownOpen(false); stopCamera(); setActiveTab('acquisition'); setActiveSubItemId('fin_budgets'); }}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && activeTab === 'acquisition' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={!isProfileViewOpen && activeTab === 'acquisition' ? { color: resolvedSystemAccent } : undefined}
+          >
+            <Wallet className="h-5 w-5 mb-0.5" />
+            <span>{isEn ? 'Acquisitions' : 'งานจัดหาฯ'}</span>
+          </button>
+          )}
+          {allowedMenuKeys.has('system_admin') && (
+          <button
+            type="button"
+            aria-expanded={isSystemAdminDropdownOpen}
+            aria-haspopup="menu"
+            onClick={() => {
+              setIsSystemAdminDropdownOpen((prev) => !prev);
+            }}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${
+              (!isProfileViewOpen && activeTab === 'system_admin') || isSystemAdminDropdownOpen
+                ? 'text-slate-900 dark:text-slate-100 font-bold'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Sliders className="h-5 w-5 mb-0.5" style={{ color: resolvedSystemAccent }} />
+            <span className="inline-flex items-center gap-0.5">
+              <span>{isEn ? 'Admin' : 'งานดูแลระบบ'}</span>
+              <ChevronDown
+                className={`h-3.5 w-3.5 opacity-80 transition-transform duration-150 ${
+                  isSystemAdminDropdownOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </span>
+          </button>
+          )}
+          {allowedMenuKeys.has('reports') && (
+          <button
+            type="button"
+            onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); setIsAdminChatOpen(false); setIsSystemAdminDropdownOpen(false); stopCamera(); setActiveTab('reports'); setActiveSubItemId('rpt_overview'); }}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && activeTab === 'reports' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={!isProfileViewOpen && activeTab === 'reports' ? { color: resolvedSystemAccent } : undefined}
+          >
+            <BarChart3 className="h-5 w-5 mb-0.5" />
+            <span>{isEn ? 'Reports' : 'รายงาน'}</span>
+          </button>
+          )}
+        </div>
+
+        {/* Mobile & Tablet Dropdown Panel for งานดูแลระบบ Sub-tabs (Rendered outside overflow-x-auto so never clipped) */}
+        {allowedMenuKeys.has('system_admin') && isSystemAdminDropdownOpen && (
+          <div className="absolute left-0 right-0 top-full z-50 px-3 pt-2">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xl p-2 space-y-1 max-w-md mx-auto">
+              <div className="px-3 py-1.5 text-[11px] font-bold text-slate-400 border-b border-slate-100 dark:border-slate-800 mb-1 flex items-center justify-between">
+                <span>
+                  {isEn
+                    ? `Admin Modules (${SYSTEM_ADMIN_TOP_MENU_ITEMS.length})`
+                    : `แท็บย่อยงานดูแลระบบ (${SYSTEM_ADMIN_TOP_MENU_ITEMS.length} เมนู)`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsSystemAdminDropdownOpen(false)}
+                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5 cursor-pointer"
+                  aria-label={isEn ? 'Close menu' : 'ปิดเมนู'}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                {SYSTEM_ADMIN_TOP_MENU_ITEMS.map((item) => {
+                  const isPortalActive =
+                    activeSystemAdminSubTab === 'articles_news' ||
+                    activeSystemAdminSubTab === 'opac_settings' ||
+                    activeSystemAdminSubTab === 'system_screen' ||
+                    activeSystemAdminSubTab === 'notifications' ||
+                    activeSystemAdminSubTab === 'manage_reports';
+                  const isSubActive =
+                    !isProfileViewOpen &&
+                    activeTab === 'system_admin' &&
+                    (item.id === 'core_admin' ? !isPortalActive : activeSystemAdminSubTab === item.id);
+
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        hasUserNavigatedRef.current = true;
+                        setIsProfileViewOpen(false);
+                        setIsAdminChatOpen(false);
+                        setSelectedArticleId(null);
+                        stopCamera();
+                        setActiveTab('system_admin');
+                        const nextTab =
+                          item.id === 'core_admin' ? lastCoreSystemAdminSubTab : item.targetSubTab;
+                        setActiveSystemAdminSubTab(nextTab);
+                        setActiveSubItemId(getDefaultSubItemIdForAdminSubTab(nextTab));
+                        setIsSystemAdminDropdownOpen(false);
+                      }}
+                      className={`w-full text-left px-3 py-2.5 rounded-xl text-xs transition flex items-center justify-between cursor-pointer ${
+                        isSubActive
+                          ? 'font-bold text-slate-900 dark:text-slate-100'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 font-medium'
+                      }`}
+                      style={isSubActive ? { backgroundColor: `${resolvedSystemAccent}18` } : undefined}
+                    >
+                      <span className="truncate">
+                        {item.id === 'manage_reports' && isEn ? 'Manage Reports' : item.label}
+                      </span>
+                      {isSubActive && (
+                        <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: resolvedSystemAccent }} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         )}
       </div>
 
@@ -7033,6 +7158,11 @@ export default function App() {
               fetchBooks(currentPage);
               fetchAllLibraryBooks(true);
             }}
+            adminAuthToken={adminSession?.token || ''}
+            adminDisplayName={adminSession?.fullName || adminSession?.username || loggedInUser || 'เจ้าหน้าที่ห้องสมุด'}
+            adminSubtitle={adminSession?.groupName || (adminSession?.role === 'admin' ? 'ผู้ดูแลระบบ' : 'บรรณารักษ์')}
+            adminAvatarUrl={adminSession?.avatarUrl}
+            uiLang={uiLang}
           />
         )}
 
