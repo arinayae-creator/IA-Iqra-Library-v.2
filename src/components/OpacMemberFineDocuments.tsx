@@ -387,7 +387,7 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
     return () => document.removeEventListener('keydown', handleEsc);
   }, [receipt, onClose]);
 
-  if (!receipt || typeof document === 'undefined') return null;
+  if (!receipt || typeof document === 'undefined' || !document.body) return null;
 
   const lineItems =
     Array.isArray(receipt.items) && receipt.items.length > 0
@@ -640,7 +640,7 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
         : netTotal;
   const dueDateDisplay = invoice?.dueDate || fine.due_date || fine.created_at;
   const memberClassDisplay =
-    member.class_name || member.degree || member.classifyDescription || '-';
+    member?.class_name || member?.degree || member?.classifyDescription || '-';
 
   // Strict rule: Only show "ใบเสร็จ" in payment history when the user has actually paid
   const rawPaidEntries = isPaid
@@ -661,10 +661,10 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
             const fallbackReceiptNo =
               invoice?.noticeNo && /^RCP|^RE-/i.test(invoice.noticeNo)
                 ? invoice.noticeNo
-                : `RE-${ymdClean}-${String(fine.transid || fine.id.replace(/\D/g, '').slice(-4) || '0001').padStart(4, '0')}`;
+                : `RE-${ymdClean}-${String(fine.transid || String(fine.id || '').replace(/\D/g, '').slice(-4) || '0001').padStart(4, '0')}`;
             return [
               {
-                id: `pay_fallback_${fine.id}`,
+                id: `pay_fallback_${String(fine.id || '')}`,
                 paid_at: paidDateRaw,
                 amount: effectiveAmt,
                 payment_method: 'cash',
@@ -672,11 +672,11 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
                 receipt_no: fallbackReceiptNo,
                 can_view_receipt: true,
                 receipt: {
-                  id: `rcp_fallback_${fine.id}`,
+                  id: `rcp_fallback_${String(fine.id || '')}`,
                   receiptNo: fallbackReceiptNo,
                   noticeNo: invoice?.noticeNo || '',
-                  payerName: member.fullName || '-',
-                  payerCode: member.barcode_nmbr || '-',
+                  payerName: member?.fullName || '-',
+                  payerCode: member?.barcode_nmbr || '-',
                   payerClass: memberClassDisplay,
                   accountCategory: invoice?.accountCategory || fine.fee_type || 'ค่าปรับห้องสมุด',
                   items: lineItems.map((ln) => ({
@@ -695,6 +695,8 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
             ];
           })()
         : [];
+
+  if (typeof document === 'undefined' || !document.body) return null;
 
   return createPortal(
     <>

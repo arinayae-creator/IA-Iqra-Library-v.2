@@ -988,14 +988,19 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   // LOGGED-IN VIEW: My Library Dashboard
   // =========================================================================
   const member = libraryData?.member || memberSession.member;
-  const summary = libraryData?.summary || {
-    activeLoansCount: 0,
-    overdueActiveCount: 0,
-    totalBorrowingsCount: 0,
-    totalOverdueHistoryCount: 0,
-    totalUsageCount: 0,
-    reservationsCount: 0,
-    fineBalance: 0,
+  const rawSummary = libraryData?.summary;
+  const toSafeNum = (val: unknown): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const summary = {
+    activeLoansCount: toSafeNum(rawSummary?.activeLoansCount),
+    overdueActiveCount: toSafeNum(rawSummary?.overdueActiveCount),
+    totalBorrowingsCount: toSafeNum(rawSummary?.totalBorrowingsCount),
+    totalOverdueHistoryCount: toSafeNum(rawSummary?.totalOverdueHistoryCount),
+    totalUsageCount: toSafeNum(rawSummary?.totalUsageCount),
+    reservationsCount: toSafeNum(rawSummary?.reservationsCount),
+    fineBalance: toSafeNum(rawSummary?.fineBalance),
   };
 
   const activeEbookCount = (ebookLoans || []).filter((l) => l.status === 'active').length;
@@ -1327,7 +1332,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {summary.fineBalance > 0
-              ? `${isEn ? 'Account balance' : 'ยอดค่าปรับค้างชำระ'} ฿${summary.fineBalance.toFixed(2)}`
+              ? `${isEn ? 'Account balance' : 'ยอดค่าปรับค้างชำระ'} ฿${Number(summary.fineBalance || 0).toFixed(2)}`
               : isEn
                 ? 'No outstanding fine balance'
                 : 'ไม่มียอดค่าปรับค้างชำระ'}
@@ -1983,8 +1988,8 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                                 {isOverdue ? (
                                   <span className="font-semibold text-rose-600 dark:text-rose-400">
                                     {isEn
-                                      ? `Overdue ${loan.overdue_days}d (Est. ฿${loan.estimated_fine.toFixed(2)})`
-                                      : `เกินกำหนด ${loan.overdue_days} วัน (ประมาณการค่าปรับ ฿${loan.estimated_fine.toFixed(2)})`}
+                                      ? `Overdue ${Number(loan.overdue_days || 0)}d (Est. ฿${Number(loan.estimated_fine || 0).toFixed(2)})`
+                                      : `เกินกำหนด ${Number(loan.overdue_days || 0)} วัน (ประมาณการค่าปรับ ฿${Number(loan.estimated_fine || 0).toFixed(2)})`}
                                   </span>
                                 ) : loan.days_remaining === 0 ? (
                                   <span className="font-semibold text-amber-700 dark:text-amber-400">
@@ -2651,7 +2656,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                                 {item.overdue_days > 0 ? item.overdue_days : '-'}
                               </td>
                               <td className="py-3 px-3 text-xs text-right font-semibold tabular-nums text-slate-800 dark:text-slate-200">
-                                {item.fine_amount > 0 ? `฿${item.fine_amount.toFixed(2)}` : '-'}
+                                {Number(item.fine_amount || 0) > 0 ? `฿${Number(item.fine_amount || 0).toFixed(2)}` : '-'}
                               </td>
                               <td className="py-3 px-3 text-xs text-center font-semibold whitespace-nowrap">
                                 <button

@@ -21,9 +21,9 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import * as pdfjsLib from 'pdfjs-dist';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 
-// Resolve bundled self-hosted PDF.js v6 assets (worker, WASM decoders for JPX/JBIG2/ICC, CMaps, Standard Fonts)
+// Resolve bundled self-hosted PDF.js v6 legacy assets (iOS Safari compatible worker, WASM decoders, CMaps, Standard Fonts)
 function getPdfjsAssetBaseUrl(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
     return `${window.location.origin}/pdfjs/`;
@@ -31,7 +31,7 @@ function getPdfjsAssetBaseUrl(): string {
   return '/pdfjs/';
 }
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = `${getPdfjsAssetBaseUrl()}pdf.worker.min.mjs`;
+pdfjsLib.GlobalWorkerOptions.workerSrc = `${getPdfjsAssetBaseUrl()}pdf.worker.legacy.min.mjs`;
 
 function buildPdfDocumentParams(data: Uint8Array) {
   const base = getPdfjsAssetBaseUrl();

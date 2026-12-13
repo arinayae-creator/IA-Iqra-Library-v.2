@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { generateThaiCutter } from './generate-marc21';
+import { generateThaiCutter } from './generate-marc21.js';
 
 export const config = {
   api: {

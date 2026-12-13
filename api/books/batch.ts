@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { supabase } from '../../supabaseClient';
+import { supabase } from '../../supabaseClient.js';
 
 export const config = {
   api: {

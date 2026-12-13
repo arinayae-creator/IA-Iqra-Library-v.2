@@ -176,7 +176,11 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
 
   // Scroll to bottom when messages change
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    try {
+      messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
+    } catch {
+      // Ignore WebView scrollIntoView quirks
+    }
   }, [messages.length, activeMbrid]);
 
   // Load Member Thread (Member mode)

@@ -284,18 +284,34 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   const [loading, setLoading] = useState(false);
   const [filterTab, setFilterTab] = useState<'all' | 'due' | 'loan' | 'reserve'>('all');
   const [vapidPublicKey, setVapidPublicKey] = useState<string | null>(null);
-  const [pushSupported] = useState<boolean>(
-    () => typeof window !== 'undefined' && 'Notification' in window
-  );
-  const [permission, setPermission] = useState<NotificationPermission>(() =>
-    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'default'
-  );
-  const [pushEnabled, setPushEnabled] = useState<boolean>(() => {
+  const isBrowserNotificationSupported = (): boolean => {
     try {
       return (
         typeof window !== 'undefined' &&
         'Notification' in window &&
-        Notification.permission === 'granted' &&
+        typeof window.Notification !== 'undefined'
+      );
+    } catch {
+      return false;
+    }
+  };
+  const getNotificationPermissionSafe = (): NotificationPermission => {
+    try {
+      if (!isBrowserNotificationSupported()) return 'default';
+      return window.Notification.permission || 'default';
+    } catch {
+      return 'default';
+    }
+  };
+
+  const [pushSupported] = useState<boolean>(() => isBrowserNotificationSupported());
+  const [permission, setPermission] = useState<NotificationPermission>(() =>
+    getNotificationPermissionSafe()
+  );
+  const [pushEnabled, setPushEnabled] = useState<boolean>(() => {
+    try {
+      return (
+        getNotificationPermissionSafe() === 'granted' &&
         localStorage.getItem(PUSH_PREF_STORAGE_KEY) !== 'off'
       );
     } catch {
@@ -342,8 +358,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
 
   const showBrowserNotification = useCallback(
     async (title: string, body: string, tag: string) => {
-      if (typeof window === 'undefined' || !('Notification' in window)) return false;
-      if (Notification.permission !== 'granted') return false;
+      if (getNotificationPermissionSafe() !== 'granted') return false;
       try {
         const reg = await ensureServiceWorker();
         if (reg && typeof reg.showNotification === 'function') {
@@ -410,9 +425,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         if (
           allowBrowserAlert &&
           pushEnabledRef.current &&
-          typeof window !== 'undefined' &&
-          'Notification' in window &&
-          Notification.permission === 'granted'
+          getNotificationPermissionSafe() === 'granted'
         ) {
           const seen = readSeenPushIds();
           const newUnread = list.filter((item) => !item.read && !seen.has(item.id));
@@ -667,7 +680,11 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         return;
       }
 
-      const perm = await Notification.requestPermission();
+      if (!isBrowserNotificationSupported() || typeof window.Notification.requestPermission !== 'function') {
+        setPushEnabled(false);
+        return;
+      }
+      const perm = await window.Notification.requestPermission();
       setPermission(perm);
       if (perm !== 'granted') {
         setPushEnabled(false);
@@ -1101,6 +1118,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
       {/* Mobile Full-Screen Notification Overlay (< 768px) */}
       {open &&
         typeof document !== 'undefined' &&
+        Boolean(document.body) &&
         createPortal(
           <div
             ref={mobilePortalRef}

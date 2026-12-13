@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as webpushModule from 'web-push';
-import { handlePrivateChatAction } from '../../../server/privateChatService';
+import { handlePrivateChatAction } from '../../../server/privateChatService.js';
 
 const webpush: typeof webpushModule = (webpushModule as any).default || webpushModule;
 

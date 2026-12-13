@@ -96,7 +96,9 @@ import { OpacMemberMyLibrary, type OpacMemberProfile, type OpacMemberSession } f
 import { OpacMemberProfilePanel } from './components/OpacMemberProfilePanel';
 import { OpacMemberNotificationBell } from './components/OpacMemberNotificationBell';
 import { AdminNotificationBell } from './components/AdminNotificationBell';
-import { OpacEbookReaderModal } from './components/OpacEbookReaderModal';
+const OpacEbookReaderModal = React.lazy(() =>
+  import('./components/OpacEbookReaderModal').then((m) => ({ default: m.OpacEbookReaderModal }))
+);
 import { OpacAnalyticsDashboard } from './components/OpacAnalyticsDashboard';
 import { OpacBookDetailPage } from './components/OpacBookDetailPage';
 import { OpacArticleDetailPage } from './components/OpacArticleDetailPage';
@@ -5904,54 +5906,56 @@ export default function App() {
             ) : publicOpacView === 'my_library' ||
               publicOpacView === 'member_profile' ||
               publicOpacView === 'member_chat' ? (
-              <OpacMemberMyLibrary
-                memberSession={opacMemberSession}
-                onLoginSuccess={(session) => setOpacMemberSession(session)}
-                onLogout={handleOpacMemberLogout}
-                books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
-                resolvedAccent={resolvedSystemAccent}
-                uiLang={uiLang}
-                onOpenBookDetail={(b) => openBookDetailPage(b)}
-                onOpenMemberProfile={handleOpenOpacMemberProfile}
-                onRenewSuccess={() => {
-                  fetchBooks();
-                  setOpacNotifRefreshNonce((n) => n + 1);
-                }}
-                ebookLoans={memberEbookLoans}
-                onOpenEbookReader={(item) => setActiveEbookReader(item)}
-                onReturnEbook={handleReturnEbook}
-                activeSubTab={opacMyLibraryTab}
-                onChangeSubTab={setOpacMyLibraryTab}
-                activePrimarySection={
-                  publicOpacView === 'member_profile'
-                    ? 'profile'
-                    : publicOpacView === 'member_chat'
-                      ? 'chat'
-                      : opacMyLibraryTab === 'my_list'
-                        ? 'my_list'
-                        : 'bookshelf'
-                }
-                onChangePrimarySection={(section) => {
-                  if (section === 'profile') {
-                    setPublicOpacView('member_profile');
-                  } else if (section === 'chat') {
-                    setPublicOpacView('member_chat');
-                  } else if (section === 'my_list') {
-                    setOpacMyLibraryTab('my_list');
-                    setPublicOpacView('my_library');
-                  } else {
-                    setOpacMyLibraryTab((prev) => (prev === 'my_list' ? 'active_loans' : prev));
-                    setPublicOpacView('my_library');
+              <ErrorBoundary fallbackTitle={isEn ? 'Unable to load My Library' : 'เกิดข้อผิดพลาดในการโหลดหน้าห้องสมุดของฉัน'}>
+                <OpacMemberMyLibrary
+                  memberSession={opacMemberSession}
+                  onLoginSuccess={(session) => setOpacMemberSession(session)}
+                  onLogout={handleOpacMemberLogout}
+                  books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+                  resolvedAccent={resolvedSystemAccent}
+                  uiLang={uiLang}
+                  onOpenBookDetail={(b) => openBookDetailPage(b)}
+                  onOpenMemberProfile={handleOpenOpacMemberProfile}
+                  onRenewSuccess={() => {
+                    fetchBooks();
+                    setOpacNotifRefreshNonce((n) => n + 1);
+                  }}
+                  ebookLoans={memberEbookLoans}
+                  onOpenEbookReader={(item) => setActiveEbookReader(item)}
+                  onReturnEbook={handleReturnEbook}
+                  activeSubTab={opacMyLibraryTab}
+                  onChangeSubTab={setOpacMyLibraryTab}
+                  activePrimarySection={
+                    publicOpacView === 'member_profile'
+                      ? 'profile'
+                      : publicOpacView === 'member_chat'
+                        ? 'chat'
+                        : opacMyLibraryTab === 'my_list'
+                          ? 'my_list'
+                          : 'bookshelf'
                   }
-                }}
-                memberProfileTab={opacMemberProfileTab}
-                onMemberProfileTabChange={setOpacMemberProfileTab}
-                onMemberProfileUpdated={handleOpacMemberProfileUpdated}
-                libraryNameTh={sysLibrarySettings.libraryNameTh || 'ห้องสมุด IAB IQRA'}
-                chatEnabled={publicChatEnabled}
-                memberChatUnreadCount={memberChatUnreadCount}
-                onMemberChatUnreadCountChange={setMemberChatUnreadCount}
-              />
+                  onChangePrimarySection={(section) => {
+                    if (section === 'profile') {
+                      setPublicOpacView('member_profile');
+                    } else if (section === 'chat') {
+                      setPublicOpacView('member_chat');
+                    } else if (section === 'my_list') {
+                      setOpacMyLibraryTab('my_list');
+                      setPublicOpacView('my_library');
+                    } else {
+                      setOpacMyLibraryTab((prev) => (prev === 'my_list' ? 'active_loans' : prev));
+                      setPublicOpacView('my_library');
+                    }
+                  }}
+                  memberProfileTab={opacMemberProfileTab}
+                  onMemberProfileTabChange={setOpacMemberProfileTab}
+                  onMemberProfileUpdated={handleOpacMemberProfileUpdated}
+                  libraryNameTh={sysLibrarySettings.libraryNameTh || 'ห้องสมุด IAB IQRA'}
+                  chatEnabled={publicChatEnabled}
+                  memberChatUnreadCount={memberChatUnreadCount}
+                  onMemberChatUnreadCountChange={setMemberChatUnreadCount}
+                />
+              </ErrorBoundary>
             ) : publicOpacView === 'opac_analytics' ? (
               <OpacAnalyticsDashboard
                 books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
@@ -8171,18 +8175,20 @@ export default function App() {
 
       {/* PROTECTED E-BOOK READER MODAL (Members with active E-book loan only) */}
       {activeEbookReader && opacMemberSession && (
-        <OpacEbookReaderModal
-          isOpen={true}
-          onClose={() => setActiveEbookReader(null)}
-          bookId={activeEbookReader.bookId}
-          bookTitle={activeEbookReader.title}
-          bookAuthor={activeEbookReader.author}
-          memberToken={opacMemberSession.token}
-          memberName={opacMemberSession.member.fullName}
-          memberBarcode={opacMemberSession.member.barcode_nmbr}
-          dueDate={activeEbookReader.dueDate}
-          onReturnEbook={handleReturnEbook}
-        />
+        <React.Suspense fallback={null}>
+          <OpacEbookReaderModal
+            isOpen={true}
+            onClose={() => setActiveEbookReader(null)}
+            bookId={activeEbookReader.bookId}
+            bookTitle={activeEbookReader.title}
+            bookAuthor={activeEbookReader.author}
+            memberToken={opacMemberSession.token}
+            memberName={opacMemberSession.member.fullName}
+            memberBarcode={opacMemberSession.member.barcode_nmbr}
+            dueDate={activeEbookReader.dueDate}
+            onReturnEbook={handleReturnEbook}
+          />
+        </React.Suspense>
       )}
 
       {/* EDIT MODAL FOR ADMIN */}

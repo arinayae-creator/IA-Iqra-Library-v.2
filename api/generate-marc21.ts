@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { supabase } from '../supabaseClient';
+import { supabase } from '../supabaseClient.js';
 
 export const config = {
   api: {

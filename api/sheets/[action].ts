@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { supabase } from '../../supabaseClient';
+import { supabase } from '../../supabaseClient.js';
 import fs from 'fs';
 import path from 'path';
 import * as XLSX from 'xlsx';
