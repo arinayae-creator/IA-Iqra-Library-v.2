@@ -403,8 +403,9 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                   >
                     <MessageSquare className="w-4 h-4" />
                     {adminChatUnreadCount > 0 && (
-                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-indigo-500 text-white text-[10px] font-bold flex items-center justify-center leading-none tabular-nums shadow-sm ring-1 ring-white/80">
-                        {adminChatUnreadCount > 99 ? '99+' : adminChatUnreadCount}
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center leading-none tabular-nums shadow-sm ring-1 ring-white/90">
+                        <span className="absolute inset-0 rounded-full bg-rose-500 animate-ping opacity-45 pointer-events-none" />
+                        <span className="relative">{adminChatUnreadCount > 99 ? '99+' : adminChatUnreadCount}</span>
                       </span>
                     )}
                   </button>
@@ -624,8 +625,9 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
                   >
                     <MessageSquare className="w-4 h-4" />
                     {memberChatUnreadCount > 0 && (
-                      <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-emerald-500 text-white text-[10px] font-bold leading-none flex items-center justify-center border border-white shadow-sm tabular-nums">
-                        {memberChatUnreadCount > 99 ? '99+' : memberChatUnreadCount}
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-none flex items-center justify-center border border-white shadow-sm tabular-nums">
+                        <span className="absolute inset-0 rounded-full bg-rose-400 animate-ping opacity-50 pointer-events-none" />
+                        <span className="relative">{memberChatUnreadCount > 99 ? '99+' : memberChatUnreadCount}</span>
                       </span>
                     )}
                   </button>

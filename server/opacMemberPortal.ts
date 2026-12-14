@@ -3247,22 +3247,21 @@ export async function handleOpacMemberAndAnalyticsAction(
       const unreadOverdueCount = overdueItems.filter((x) => !x.read).length;
       const unreadReserveCount = selfReserveItems.filter((x) => !x.read).length;
       const onShelfReserveCount = selfReserveItems.filter((x) => x.is_on_shelf && !x.acknowledged).length;
-      const chatSummary = await getAdminUnreadChatSummary(supabase);
 
       res.json({
         success: true,
         overdueItems,
         selfReserveItems,
-        chatItems: chatSummary.items,
+        chatItems: [],
         counts: {
-          total: overdueItems.length + selfReserveItems.length + chatSummary.items.length,
-          unread: unreadOverdueCount + unreadReserveCount + chatSummary.totalUnread,
+          total: overdueItems.length + selfReserveItems.length,
+          unread: unreadOverdueCount + unreadReserveCount,
           overdue14: overdueItems.length,
           unreadOverdue14: unreadOverdueCount,
           selfReserve: selfReserveItems.length,
           unreadSelfReserve: unreadReserveCount,
           onShelfPending: onShelfReserveCount,
-          unreadChat: chatSummary.totalUnread,
+          unreadChat: 0,
         },
         generatedAt: new Date().toISOString(),
       });
@@ -3784,6 +3783,7 @@ export async function handleOpacMemberAndAnalyticsAction(
 
       const severityOrder = { urgent: 0, warning: 1, success: 2, info: 3 };
       const notifications = Array.from(notifById.values())
+        .filter((n) => n.type !== 'chat_reply')
         .sort((a, b) => {
           if (a.read !== b.read) return a.read ? 1 : -1;
           const timeCmp = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));

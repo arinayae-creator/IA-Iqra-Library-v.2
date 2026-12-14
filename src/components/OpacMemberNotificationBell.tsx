@@ -417,7 +417,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         if (!res.ok || !json.success) return;
 
         const list: MemberNotificationItem[] = Array.isArray(json.notifications)
-          ? json.notifications
+          ? json.notifications.filter((n: MemberNotificationItem) => n?.type !== 'chat_reply')
           : [];
         setNotifications(list);
         if (typeof json.vapidPublicKey === 'string' && json.vapidPublicKey) {

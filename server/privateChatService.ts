@@ -612,6 +612,7 @@ function trimConversationMessages(store: ChatStorePayload, conversationId: strin
 export async function getAdminUnreadChatSummary(supabase: SupabaseClient | null): Promise<{
   totalUnread: number;
   notifyAdminEnabled: boolean;
+  soundEnabled: boolean;
   items: Array<{
     id: string;
     mbrid: number;
@@ -627,8 +628,13 @@ export async function getAdminUnreadChatSummary(supabase: SupabaseClient | null)
     loadChatRuntimeSettings(supabase),
     loadChatStore(supabase),
   ]);
-  if (!settings.chatEnabled || !settings.chatNotifyAdminOnMessage) {
-    return { totalUnread: 0, notifyAdminEnabled: false, items: [] };
+  if (!settings.chatEnabled) {
+    return {
+      totalUnread: 0,
+      notifyAdminEnabled: false,
+      soundEnabled: settings.chatSoundEnabled !== false,
+      items: [],
+    };
   }
   const unreadConvs = store.conversations
     .filter((c) => (c.unreadForAdmin || 0) > 0)
@@ -636,7 +642,8 @@ export async function getAdminUnreadChatSummary(supabase: SupabaseClient | null)
   const totalUnread = unreadConvs.reduce((sum, c) => sum + Number(c.unreadForAdmin || 0), 0);
   return {
     totalUnread,
-    notifyAdminEnabled: true,
+    notifyAdminEnabled: settings.chatNotifyAdminOnMessage !== false,
+    soundEnabled: settings.chatSoundEnabled !== false,
     items: unreadConvs.slice(0, 20).map((c) => ({
       id: `chat_unread_${c.mbrid}`,
       mbrid: c.mbrid,
@@ -687,10 +694,19 @@ export async function handlePrivateChatAction(
       loadChatStore(deps.supabase),
     ]);
     const conv = store.conversations.find((c) => Number(c.mbrid) === Number(memberSession.mbrid));
+    const latestAdminMsg = conv
+      ? store.messages
+          .filter((m) => m.conversationId === conv.id && m.senderRole === 'admin')
+          .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null
+      : null;
     res.json({
       success: true,
       chatEnabled: settings.chatEnabled,
+      soundEnabled: settings.chatSoundEnabled !== false,
       unreadCount: Number(conv?.unreadForMember || 0),
+      lastMessageAt: latestAdminMsg?.createdAt || conv?.lastMessageAt || null,
+      lastMessageText: latestAdminMsg?.content || (conv?.lastMessageSender === 'admin' ? conv.lastMessageText : ''),
+      lastSenderName: latestAdminMsg?.senderName || '',
     });
     return true;
   }
@@ -866,10 +882,21 @@ export async function handlePrivateChatAction(
   // 5. GET /api/auth/admin/chat-admin-unread — Admin unread badge count
   if (cleanAction === 'chat-admin-unread' && method === 'GET') {
     const summary = await getAdminUnreadChatSummary(deps.supabase);
+    const latest = summary.items[0] || null;
     res.json({
       success: true,
+      unreadCount: summary.totalUnread,
       totalUnread: summary.totalUnread,
       notifyAdminEnabled: summary.notifyAdminEnabled,
+      soundEnabled: summary.soundEnabled,
+      latestMessage: latest
+        ? {
+            mbrid: latest.mbrid,
+            memberName: latest.memberName,
+            lastMessageText: latest.lastMessageText,
+            lastMessageAt: latest.lastMessageAt,
+          }
+        : null,
     });
     return true;
   }
@@ -1007,16 +1034,7 @@ export async function handlePrivateChatAction(
       return true;
     }
 
-    // Trigger OPAC bell notification for the member if enabled in Notification Manager
-    if (settings.chatNotifyMemberOnReply) {
-      await deps
-        .recordMemberNotification(deps.supabase, conv.mbrid, {
-          type: 'chat_reply',
-          title: `ข้อความใหม่จาก ${adminDisplayName}`,
-          body: content.length > 140 ? `${content.slice(0, 140)}...` : content,
-        })
-        .catch(() => {});
-    }
+    // Chat notifications are delivered exclusively to the OPAC chat icon & real-time chat channel (not the bell).
 
     deps.onChatUpdated?.({
       conversationId: conv.id,

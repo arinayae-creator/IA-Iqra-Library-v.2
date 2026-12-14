@@ -115,13 +115,12 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
 }) => {
   const isEn = uiLang === 'en';
   const [open, setOpen] = useState(false);
-  const [activeFilter, setActiveFilter] = useState<'all' | 'chat' | 'self_reserve' | 'overdue_14plus'>('all');
+  const [activeFilter, setActiveFilter] = useState<'all' | 'self_reserve' | 'overdue_14plus'>('all');
   const [loading, setLoading] = useState(false);
   const [markingId, setMarkingId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
   const [overdueItems, setOverdueItems] = useState<AdminOverdue14Alert[]>([]);
   const [selfReserveItems, setSelfReserveItems] = useState<AdminSelfReserveAlert[]>([]);
-  const [chatItems, setChatItems] = useState<AdminChatAlert[]>([]);
   const [counts, setCounts] = useState<AdminNotificationCounts>({
     total: 0,
     unread: 0,
@@ -143,14 +142,30 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
         headers: {
           Authorization: `Bearer ${adminToken}`,
         },
+        cache: 'no-store',
       });
       if (!res.ok) return;
       const json = await res.json();
       if (json?.success) {
-        setOverdueItems(Array.isArray(json.overdueItems) ? json.overdueItems : []);
-        setSelfReserveItems(Array.isArray(json.selfReserveItems) ? json.selfReserveItems : []);
-        setChatItems(Array.isArray(json.chatItems) ? json.chatItems : []);
-        if (json.counts) setCounts(json.counts);
+        const nextOverdue = Array.isArray(json.overdueItems) ? json.overdueItems : [];
+        const nextReserves = Array.isArray(json.selfReserveItems) ? json.selfReserveItems : [];
+        setOverdueItems(nextOverdue);
+        setSelfReserveItems(nextReserves);
+        const unreadOverdue14 = nextOverdue.filter((x: AdminOverdue14Alert) => !x.read).length;
+        const unreadSelfReserve = nextReserves.filter((x: AdminSelfReserveAlert) => !x.read).length;
+        const onShelfPending = nextReserves.filter(
+          (x: AdminSelfReserveAlert) => x.is_on_shelf && !x.acknowledged
+        ).length;
+        setCounts({
+          total: nextOverdue.length + nextReserves.length,
+          unread: unreadOverdue14 + unreadSelfReserve,
+          overdue14: nextOverdue.length,
+          unreadOverdue14,
+          selfReserve: nextReserves.length,
+          unreadSelfReserve,
+          onShelfPending,
+          unreadChat: 0,
+        });
       }
     } catch {
       // Ignore transient network errors
@@ -159,17 +174,15 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
     }
   }, [adminToken]);
 
-  // Fetch once on mount + on explicit refresh or live chat event (zero aggressive polling to conserve Supabase Egress)
+  // Fetch once on mount + on explicit refresh (chat alerts are handled exclusively by the chat icon)
   useEffect(() => {
     fetchAdminNotifications();
     const onRefresh = () => {
       void fetchAdminNotifications();
     };
     window.addEventListener('iab_admin_notifications_refresh', onRefresh);
-    window.addEventListener('iab_chat_updated', onRefresh);
     return () => {
       window.removeEventListener('iab_admin_notifications_refresh', onRefresh);
-      window.removeEventListener('iab_chat_updated', onRefresh);
     };
   }, [fetchAdminNotifications]);
 
@@ -202,22 +215,20 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
 
   const recomputeCounts = (
     nextOverdue: AdminOverdue14Alert[],
-    nextReserves: AdminSelfReserveAlert[],
-    nextChats: AdminChatAlert[] = chatItems
+    nextReserves: AdminSelfReserveAlert[]
   ): AdminNotificationCounts => {
     const unreadOverdue14 = nextOverdue.filter((x) => !x.read).length;
     const unreadSelfReserve = nextReserves.filter((x) => !x.read).length;
     const onShelfPending = nextReserves.filter((x) => x.is_on_shelf && !x.acknowledged).length;
-    const unreadChat = nextChats.reduce((sum, x) => sum + Number(x.unreadCount || 0), 0);
     return {
-      total: nextOverdue.length + nextReserves.length + nextChats.length,
-      unread: unreadOverdue14 + unreadSelfReserve + unreadChat,
+      total: nextOverdue.length + nextReserves.length,
+      unread: unreadOverdue14 + unreadSelfReserve,
       overdue14: nextOverdue.length,
       unreadOverdue14,
       selfReserve: nextReserves.length,
       unreadSelfReserve,
       onShelfPending,
-      unreadChat,
+      unreadChat: 0,
     };
   };
 
@@ -314,7 +325,7 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
   };
 
   const handleClearNotifications = async () => {
-    if (!adminToken || clearing || activeFilter === 'chat') return;
+    if (!adminToken || clearing) return;
     const targetOverdue = activeFilter === 'self_reserve' ? [] : overdueItems;
     const targetReserves = activeFilter === 'overdue_14plus' ? [] : selfReserveItems;
     const ids = [...targetOverdue.map((x) => x.id), ...targetReserves.map((x) => x.id)];
@@ -342,7 +353,7 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
         const nextReserves = activeFilter === 'overdue_14plus' ? selfReserveItems : [];
         setOverdueItems(nextOverdue);
         setSelfReserveItems(nextReserves);
-        setCounts(recomputeCounts(nextOverdue, nextReserves, chatItems));
+        setCounts(recomputeCounts(nextOverdue, nextReserves));
       }
     } finally {
       setClearing(false);
@@ -355,14 +366,9 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
     | AdminOverdue14Alert;
 
   const visibleItems = useMemo<CombinedAdminAlert[]>(() => {
-    const normalizedChats: Array<AdminChatAlert & { category: 'chat_message' }> = chatItems.map(
-      (c) => ({ ...c, category: 'chat_message' as const })
-    );
-    if (activeFilter === 'chat') return normalizedChats;
     if (activeFilter === 'self_reserve') return selfReserveItems;
     if (activeFilter === 'overdue_14plus') return overdueItems;
     const combined: CombinedAdminAlert[] = [
-      ...normalizedChats,
       ...selfReserveItems,
       ...overdueItems,
     ];
@@ -370,15 +376,13 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
       const aUnread = a.category === 'chat_message' ? true : !a.read;
       const bUnread = b.category === 'chat_message' ? true : !b.read;
       if (aUnread !== bUnread) return aUnread ? -1 : 1;
-      if (a.category === 'chat_message' && b.category !== 'chat_message') return -1;
-      if (b.category === 'chat_message' && a.category !== 'chat_message') return 1;
       if (a.category === 'self_reserve' && a.is_on_shelf && !a.acknowledged) return -1;
       if (b.category === 'self_reserve' && b.is_on_shelf && !b.acknowledged) return 1;
       const aTime = a.category === 'chat_message' ? a.lastMessageAt : a.created_at;
       const bTime = b.category === 'chat_message' ? b.lastMessageAt : b.created_at;
       return String(bTime || '').localeCompare(String(aTime || ''));
     });
-  }, [activeFilter, chatItems, overdueItems, selfReserveItems]);
+  }, [activeFilter, overdueItems, selfReserveItems]);
 
   const badgeCount = counts.unread;
 
@@ -439,7 +443,7 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
 
           {/* Filter Tabs */}
           <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
-            <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 text-[11px] font-semibold">
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/90 text-[11px] font-semibold">
               <button
                 type="button"
                 onClick={() => setActiveFilter('all')}
@@ -450,17 +454,6 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
                 }`}
               >
                 {isEn ? 'All' : 'ทั้งหมด'} ({counts.total})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveFilter('chat')}
-                className={`py-1.5 px-1.5 rounded-lg transition cursor-pointer tabular-nums whitespace-nowrap ${
-                  activeFilter === 'chat'
-                    ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-2xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                {isEn ? 'Chat' : 'แชต'} ({counts.unreadChat || 0})
               </button>
               <button
                 type="button"
@@ -486,7 +479,7 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
               </button>
             </div>
 
-            {visibleItems.length > 0 && activeFilter !== 'chat' && (
+            {visibleItems.length > 0 && (
               <div className="flex items-center justify-between gap-2 px-0.5 text-[11px]">
                 <span className="text-slate-500 dark:text-slate-400 tabular-nums">
                   {badgeCount > 0

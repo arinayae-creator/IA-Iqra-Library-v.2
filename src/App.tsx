@@ -105,6 +105,7 @@ import { OpacBookDetailPage } from './components/OpacBookDetailPage';
 import { OpacArticleDetailPage } from './components/OpacArticleDetailPage';
 import { OpacMobileBottomNav } from './components/OpacMobileBottomNav';
 import { PrivateChatWorkspace } from './components/PrivateChatWorkspace';
+import { initChatSoundUnlock, playChatNotificationSound } from './utils/chatSound';
 import { hydrateBookWithSiblingCopies } from './utils/opacCatalogGrouping';
 import { ReportsModulePanel } from './components/ReportsModulePanel';
 import { AdminAuthGate, AdminAuthSession } from './components/AdminAuthGate';
@@ -708,62 +709,220 @@ export default function App() {
     };
   }, []);
 
+  const [incomingChatToast, setIncomingChatToast] = useState<{
+    id: string;
+    title: string;
+    message: string;
+    target: 'admin' | 'member';
+    mbrid?: number | null;
+  } | null>(null);
+  const incomingChatToastTimerRef = useRef<number | null>(null);
+  const adminUnreadBaselineRef = useRef<{ initialized: boolean; count: number; lastKey: string }>({
+    initialized: false,
+    count: 0,
+    lastKey: '',
+  });
+  const memberUnreadBaselineRef = useRef<{ initialized: boolean; count: number; lastKey: string }>({
+    initialized: false,
+    count: 0,
+    lastKey: '',
+  });
+  const isAdminChatOpenRef = useRef(isAdminChatOpen);
+  const publicOpacViewRef = useRef(publicOpacView);
+  const activeTabRef = useRef<MainTabType>('home');
+  const activeSubItemIdRef = useRef<string>('');
+
+  useEffect(() => {
+    isAdminChatOpenRef.current = isAdminChatOpen;
+  }, [isAdminChatOpen]);
+  useEffect(() => {
+    publicOpacViewRef.current = publicOpacView;
+  }, [publicOpacView]);
+
+  useEffect(() => {
+    initChatSoundUnlock();
+    return () => {
+      if (incomingChatToastTimerRef.current) {
+        window.clearTimeout(incomingChatToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showIncomingChatToast = React.useCallback(
+    (payload: { title: string; message: string; target: 'admin' | 'member'; mbrid?: number | null }) => {
+      if (incomingChatToastTimerRef.current) {
+        window.clearTimeout(incomingChatToastTimerRef.current);
+      }
+      setIncomingChatToast({ id: `${Date.now()}`, ...payload });
+      incomingChatToastTimerRef.current = window.setTimeout(() => {
+        setIncomingChatToast(null);
+      }, 6500);
+    },
+    []
+  );
+
   useEffect(() => {
     let active = true;
+    adminUnreadBaselineRef.current = { initialized: false, count: 0, lastKey: '' };
     if (!adminSession?.token) {
       setAdminChatUnreadCount(0);
       return;
     }
+    let inFlight = false;
     const fetchAdminUnread = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch('/api/auth/admin/chat-admin-unread', {
           headers: { Authorization: `Bearer ${adminSession.token}` },
+          cache: 'no-store',
         });
         const json = await res.json().catch(() => ({}));
         if (active && json?.success) {
-          setAdminChatUnreadCount(Number(json.unreadCount || 0));
+          const nextCount = Number(json.unreadCount ?? json.totalUnread ?? 0);
+          const latest = json.latestMessage || null;
+          const nextKey = latest
+            ? `${latest.mbrid || ''}|${latest.lastMessageAt || ''}|${latest.lastMessageText || ''}`
+            : '';
+          const prev = adminUnreadBaselineRef.current;
+          setAdminChatUnreadCount(nextCount);
+
+          const hasNewIncoming =
+            prev.initialized &&
+            nextCount > 0 &&
+            (nextCount > prev.count || (Boolean(nextKey) && nextKey !== prev.lastKey));
+
+          adminUnreadBaselineRef.current = {
+            initialized: true,
+            count: nextCount,
+            lastKey: nextKey || prev.lastKey,
+          };
+
+          const alreadyViewingAdminChat =
+            isAdminChatOpenRef.current ||
+            (activeTabRef.current === 'circulation' && activeSubItemIdRef.current === 'mbr_private_chat');
+
+          if (hasNewIncoming && !alreadyViewingAdminChat) {
+            if (json.soundEnabled !== false) {
+              playChatNotificationSound();
+            }
+            showIncomingChatToast({
+              target: 'admin',
+              mbrid: latest?.mbrid ?? null,
+              title: latest?.memberName ? `ข้อความใหม่จาก ${latest.memberName}` : 'มีข้อความแชทใหม่จากสมาชิก',
+              message: latest?.lastMessageText || `มีข้อความยังไม่อ่าน ${nextCount} รายการ`,
+            });
+          }
         }
-      } catch {}
+      } catch {
+        // ignore transient network error
+      } finally {
+        inFlight = false;
+      }
     };
     void fetchAdminUnread();
     const onRefresh = () => void fetchAdminUnread();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void fetchAdminUnread();
+    };
     window.addEventListener('iab_chat_updated', onRefresh);
-    window.addEventListener('iab_admin_notifications_refresh', onRefresh);
+    window.addEventListener('iab_chat_read_sync', onRefresh);
+    window.addEventListener('focus', onRefresh);
+    document.addEventListener('visibilitychange', onVisibility);
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchAdminUnread();
+      }
+    }, 3000);
     return () => {
       active = false;
       window.removeEventListener('iab_chat_updated', onRefresh);
-      window.removeEventListener('iab_admin_notifications_refresh', onRefresh);
+      window.removeEventListener('iab_chat_read_sync', onRefresh);
+      window.removeEventListener('focus', onRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(pollTimer);
     };
-  }, [adminSession?.token]);
+  }, [adminSession?.token, showIncomingChatToast]);
 
   useEffect(() => {
     let active = true;
+    memberUnreadBaselineRef.current = { initialized: false, count: 0, lastKey: '' };
     if (!opacMemberSession?.token) {
       setMemberChatUnreadCount(0);
       return;
     }
+    let inFlight = false;
     const fetchMemberUnread = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch('/api/auth/admin/chat-member-unread', {
           headers: { Authorization: `Bearer ${opacMemberSession.token}` },
+          cache: 'no-store',
         });
         const json = await res.json().catch(() => ({}));
         if (active && json?.success) {
-          setMemberChatUnreadCount(Number(json.unreadCount || 0));
+          const nextCount = Number(json.unreadCount || 0);
+          const nextKey = `${json.lastMessageAt || ''}|${json.lastMessageText || ''}`;
+          const prev = memberUnreadBaselineRef.current;
+          setMemberChatUnreadCount(nextCount);
           if (typeof json.chatEnabled === 'boolean') {
             setPublicChatEnabled(json.chatEnabled);
           }
+
+          const hasNewIncoming =
+            prev.initialized &&
+            nextCount > 0 &&
+            (nextCount > prev.count || (Boolean(json.lastMessageAt) && nextKey !== prev.lastKey));
+
+          memberUnreadBaselineRef.current = {
+            initialized: true,
+            count: nextCount,
+            lastKey: json.lastMessageAt ? nextKey : prev.lastKey,
+          };
+
+          if (hasNewIncoming && publicOpacViewRef.current !== 'member_chat') {
+            if (json.soundEnabled !== false) {
+              playChatNotificationSound();
+            }
+            showIncomingChatToast({
+              target: 'member',
+              title: json.lastSenderName
+                ? `ข้อความใหม่จาก ${json.lastSenderName}`
+                : 'ข้อความใหม่จากบรรณารักษ์',
+              message: json.lastMessageText || `มีข้อความยังไม่อ่าน ${nextCount} รายการ`,
+            });
+          }
         }
-      } catch {}
+      } catch {
+        // ignore transient network error
+      } finally {
+        inFlight = false;
+      }
     };
     void fetchMemberUnread();
     const onRefresh = () => void fetchMemberUnread();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void fetchMemberUnread();
+    };
     window.addEventListener('iab_chat_updated', onRefresh);
+    window.addEventListener('iab_chat_read_sync', onRefresh);
+    window.addEventListener('focus', onRefresh);
+    document.addEventListener('visibilitychange', onVisibility);
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchMemberUnread();
+      }
+    }, 3000);
     return () => {
       active = false;
       window.removeEventListener('iab_chat_updated', onRefresh);
+      window.removeEventListener('iab_chat_read_sync', onRefresh);
+      window.removeEventListener('focus', onRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(pollTimer);
     };
-  }, [opacMemberSession?.token]);
+  }, [opacMemberSession?.token, showIncomingChatToast]);
 
   const isPublicOpacMode = routeMode === 'opac';
   const isAuthenticatedBackOffice = routeMode === 'admin' && Boolean(adminSession);
@@ -792,6 +951,10 @@ export default function App() {
       ? initialParsedRoute.activeSubItemId
       : initialLandingTarget.subId
   );
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+    activeSubItemIdRef.current = activeSubItemId;
+  }, [activeTab, activeSubItemId]);
   const [selectedCirculationMember, setSelectedCirculationMember] = useState<MemberRecord | null>(null);
   const [activeSystemAdminSubTab, setActiveSystemAdminSubTab] = useState<SystemAdminSubTab>(
     initialParsedRoute.hasExplicitAdminSubRoute
@@ -2655,8 +2818,6 @@ export default function App() {
               }
             } else if (data.type === 'CHAT_UPDATED') {
               window.dispatchEvent(new CustomEvent('iab_chat_updated', { detail: data.payload }));
-              window.dispatchEvent(new CustomEvent('iab_admin_notifications_refresh'));
-              setOpacNotifRefreshNonce((n) => n + 1);
             }
           } catch (err) {
             console.error('[WebSocket] parse error:', err);
@@ -8281,6 +8442,58 @@ export default function App() {
         </main>
       </div>
       </>
+      )}
+
+      {/* REAL-TIME INCOMING CHAT NOTIFICATION TOAST (Front-End OPAC & Back-Office Admin) */}
+      {incomingChatToast && (
+        <div className="fixed top-16 md:top-auto md:bottom-20 left-3 right-3 md:left-auto md:right-5 md:w-[340px] z-[70] print:hidden">
+          <div className="bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/80 shadow-2xl rounded-2xl p-3.5 flex items-start gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                const target = incomingChatToast;
+                setIncomingChatToast(null);
+                if (target.target === 'member') {
+                  openBookDetailPage(null);
+                  setSelectedArticleId(null);
+                  setPublicOpacView('member_chat');
+                } else {
+                  hasUserNavigatedRef.current = true;
+                  stopCamera();
+                  openBookDetailPage(null);
+                  setSelectedArticleId(null);
+                  setIsProfileViewOpen(false);
+                  setAdminChatTargetMbrid(typeof target.mbrid === 'number' ? target.mbrid : null);
+                  setIsAdminChatOpen(true);
+                }
+              }}
+              className="flex-1 min-w-0 flex items-start gap-3 text-left cursor-pointer"
+            >
+              <div className="w-9 h-9 rounded-full bg-[#4f5eff] text-white flex items-center justify-center shrink-0 shadow-xs">
+                <MessageSquare className="w-4 h-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                  {incomingChatToast.title}
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-0.5 leading-snug">
+                  {incomingChatToast.message}
+                </p>
+                <span className="inline-block text-[11px] font-semibold text-[#4f5eff] dark:text-indigo-300 mt-1">
+                  {isEn ? 'Tap to open chat' : 'แตะเพื่อเปิดแชททันที'}
+                </span>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIncomingChatToast(null)}
+              aria-label={isEn ? 'Close notification' : 'ปิดการแจ้งเตือน'}
+              className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
       )}
 
       {/* FLOATING QUICK CHAT BUTTON ON PUBLIC OPAC */}

@@ -16,6 +16,7 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { initChatSoundUnlock, playChatNotificationSound } from '../utils/chatSound';
 
 export interface ChatMessageItem {
   id: string;
@@ -111,22 +112,7 @@ function getInitials(name: string): string {
 }
 
 function playSoftChatChime() {
-  try {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(784, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(1046, ctx.currentTime + 0.12);
-    gain.gain.setValueAtTime(0.06, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.24);
-  } catch {}
+  playChatNotificationSound();
 }
 
 export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
@@ -185,6 +171,10 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
     [authToken]
   );
 
+  useEffect(() => {
+    initChatSoundUnlock();
+  }, []);
+
   // Scroll to bottom when messages change
   useEffect(() => {
     try {
@@ -224,6 +214,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
           prevMsgCountRef.current = list.length;
           setMessages(list);
           onUnreadCountChange?.(0);
+          window.dispatchEvent(new CustomEvent('iab_chat_read_sync'));
           setErrorMsg(null);
         } else if (!silent) {
           setErrorMsg(json?.error || 'ไม่สามารถโหลดห้องสนทนาได้');
@@ -300,6 +291,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
           prevMsgCountRef.current = list.length;
           setMessages(list);
           setErrorMsg(null);
+          window.dispatchEvent(new CustomEvent('iab_chat_read_sync'));
           if (!isLockedSingleMember) {
             setConversations((prev) => {
               const exists = prev.some((c) => c.mbrid === mbrid);
@@ -370,7 +362,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
       if (document.visibilityState === 'visible') {
         onRealtimeChat();
       }
-    }, 15000);
+    }, 2500);
     return () => {
       window.removeEventListener('iab_chat_updated', onRealtimeChat);
       window.clearInterval(timer);
