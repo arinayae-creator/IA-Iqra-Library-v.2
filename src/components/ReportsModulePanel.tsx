@@ -649,9 +649,9 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
     setIsLoading(true);
     try {
       const [circRes, attRes, pcRes, cfData, posData] = await Promise.all([
-        fetch('/api/reports/circulation-data').then(r => r.json()).catch(() => null),
-        fetch('/api/attendance').then(r => r.json()).catch(() => null),
-        fetch('/api/computer-usage').then(r => r.json()).catch(() => null),
+        fetch(`/api/reports/circulation-data?_t=${Date.now()}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
+        fetch('/api/attendance', { cache: 'no-store' }).then(r => r.json()).catch(() => null),
+        fetch('/api/computer-usage', { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         loadCashFlowData().catch(() => DEFAULT_CASHFLOW_STATE),
         loadBillingPosData().catch(() => DEFAULT_BILLING_POS_STATE)
       ]);

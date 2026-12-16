@@ -2062,7 +2062,10 @@ export default function App() {
     try {
       let loaded = false;
       try {
-        const res = await fetch(`/api/books?limit=0&group=false${force ? '&refresh=true' : ''}`);
+        const res = await fetch(
+          `/api/books?limit=0&group=false${force ? `&refresh=true&_t=${Date.now()}` : ''}`,
+          force ? { cache: 'no-store' } : undefined
+        );
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();

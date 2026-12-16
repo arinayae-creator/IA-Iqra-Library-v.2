@@ -239,9 +239,86 @@ async function fetchAllBooksPaged(): Promise<any[]> {
   return all;
 }
 
+async function fetchAllCustomizationsPaged(): Promise<any[]> {
+  const all: any[] = [];
+  const pageSize = 1000;
+  for (let from = 0; from < 25000; from += pageSize) {
+    const { data, error } = await supabase
+      .from('book_customizations')
+      .select('*')
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error || !Array.isArray(data) || data.length === 0) break;
+    all.push(...data);
+    if (data.length < pageSize) break;
+  }
+  return all;
+}
+
 async function getCachedBooksSnapshot(forceRefresh = false) {
   const now = Date.now();
   if (!forceRefresh && booksSnapshotCache && now - booksSnapshotCache.ts < BOOKS_CACHE_TTL_MS) {
+    // Delta-refresh mutated books/customizations + fresh copy_metadata so status changes appear immediately
+    const sinceIso = new Date(Math.max(0, booksSnapshotCache.ts - 5000)).toISOString();
+    try {
+      const [deltaBooksRes, deltaCustomRes, freshCfgRes] = await Promise.all([
+        supabase.from('books').select('*').gte('updated_at', sinceIso).limit(500),
+        supabase.from('book_customizations').select('*').gte('updated_at', sinceIso).limit(500),
+        supabase
+          .from('system_admin_configs')
+          .select('config_key, config_value')
+          .in('config_key', ['copy_metadata', 'book_copy_metadata', 'recommended_book_ids']),
+      ]);
+      let nextBooks = booksSnapshotCache.supaBooks;
+      const deltaBooks = Array.isArray(deltaBooksRes.data) ? deltaBooksRes.data : [];
+      if (deltaBooks.length > 0) {
+        const idxMap = new Map<string, number>();
+        for (let i = 0; i < nextBooks.length; i++) {
+          if (nextBooks[i]?.id) idxMap.set(String(nextBooks[i].id), i);
+        }
+        nextBooks = [...nextBooks];
+        for (const row of deltaBooks) {
+          const id = String((row as any)?.id || '');
+          if (!id) continue;
+          const idx = idxMap.get(id);
+          if (idx !== undefined) nextBooks[idx] = row;
+          else {
+            idxMap.set(id, nextBooks.length);
+            nextBooks.push(row);
+          }
+        }
+      }
+      let nextCustom = booksSnapshotCache.customData;
+      const deltaCustom = Array.isArray(deltaCustomRes.data) ? deltaCustomRes.data : [];
+      if (deltaCustom.length > 0) {
+        const cIdxMap = new Map<string, number>();
+        for (let i = 0; i < nextCustom.length; i++) {
+          if (nextCustom[i]?.id) cIdxMap.set(String(nextCustom[i].id), i);
+        }
+        nextCustom = [...nextCustom];
+        for (const row of deltaCustom) {
+          const id = String((row as any)?.id || '');
+          if (!id) continue;
+          const idx = cIdxMap.get(id);
+          if (idx !== undefined) nextCustom[idx] = row;
+          else {
+            cIdxMap.set(id, nextCustom.length);
+            nextCustom.push(row);
+          }
+        }
+      }
+      const nextCfg = Array.isArray(freshCfgRes.data) && freshCfgRes.data.length > 0
+        ? freshCfgRes.data
+        : booksSnapshotCache.cfgRows;
+      booksSnapshotCache = {
+        ts: now,
+        supaBooks: nextBooks,
+        customData: nextCustom,
+        cfgRows: nextCfg,
+      };
+    } catch {
+      // Non-fatal fallback to existing snapshot
+    }
     return booksSnapshotCache;
   }
   if (!forceRefresh && booksSnapshotInFlight) {
@@ -249,18 +326,18 @@ async function getCachedBooksSnapshot(forceRefresh = false) {
   }
   const promise = Promise.all([
     fetchAllBooksPaged().catch(() => [] as any[]),
-    supabase.from('book_customizations').select('*').then((r) => r, () => ({ data: [] })),
+    fetchAllCustomizationsPaged().catch(() => [] as any[]),
     supabase
       .from('system_admin_configs')
       .select('config_key, config_value')
       .in('config_key', ['copy_metadata', 'book_copy_metadata', 'recommended_book_ids'])
       .then((r) => r, () => ({ data: [] })),
   ])
-    .then(([supaBooks, customRes, cfgRes]) => {
+    .then(([supaBooks, customData, cfgRes]) => {
       const snap = {
         ts: Date.now(),
         supaBooks,
-        customData: Array.isArray((customRes as any)?.data) ? (customRes as any).data : [],
+        customData: Array.isArray(customData) ? customData : [],
         cfgRows: Array.isArray((cfgRes as any)?.data) ? (cfgRes as any).data : [],
       };
       booksSnapshotCache = snap;
@@ -523,11 +600,11 @@ export default async function handler(req: any, res: any) {
       const limitNum = parseInt(req.query.limit as string) || 0;
       const total = books.length;
 
-      // Enable Vercel Edge CDN caching for public GET requests to prevent repetitive Supabase Egress
+      // Enable Vercel Edge CDN caching ONLY for public non-refresh GET requests; never cache admin/refresh responses
       if (!isAdmin && !forceRefresh) {
-        res.setHeader('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=300');
+        res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=120');
       } else {
-        res.setHeader('Cache-Control', 'private, max-age=15');
+        res.setHeader('Cache-Control', 'no-store');
       }
 
       if (limitNum > 0) {

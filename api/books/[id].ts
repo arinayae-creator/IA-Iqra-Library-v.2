@@ -131,13 +131,123 @@ function hashPosInt(str: string): number {
   return 100000000 + (Math.abs(h) % 1900000000);
 }
 
+function bangkokDbDatetime(isoOrDate?: string | null): string {
+  const dt = isoOrDate ? new Date(isoOrDate) : new Date();
+  const safe = Number.isNaN(dt.getTime()) ? new Date() : dt;
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(safe);
+  const pick = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+  const hh = pick('hour') === '24' ? '00' : pick('hour');
+  return `${pick('year')}-${pick('month')}-${pick('day')} ${hh}:${pick('minute')}:${pick('second')}`;
+}
+
+function parseBookPriceNumber(raw: unknown): number {
+  if (raw === null || raw === undefined) return 0;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, raw);
+  const m = String(raw).replace(/,/g, '').match(/(\d+(?:\.\d+)?)/);
+  if (!m) return 0;
+  const n = parseFloat(m[1]);
+  return Number.isNaN(n) ? 0 : Math.max(0, n);
+}
+
+function countOverdueFineDaysWithCalendar(
+  dueYmd: string,
+  todayYmd: string,
+  calendarCfg: any,
+  libraryBranch?: string
+): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dueYmd) || !/^\d{4}-\d{2}-\d{2}$/.test(todayYmd) || todayYmd <= dueYmd) {
+    return 0;
+  }
+  const holidays = new Set<string>();
+  const closedWeekdays = new Set<number>();
+  if (calendarCfg && typeof calendarCfg === 'object') {
+    const branchKey = String(libraryBranch || '').trim();
+    const rawHols = Array.isArray(calendarCfg.holidays)
+      ? calendarCfg.holidays
+      : Array.isArray(calendarCfg.closedDates)
+        ? calendarCfg.closedDates
+        : [];
+    for (const h of rawHols) {
+      if (typeof h === 'string') {
+        const ymd = h.slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(ymd)) holidays.add(ymd);
+      } else if (h && typeof h === 'object') {
+        const hb = String(h.branch || h.library_branch || '').trim();
+        if (!hb || !branchKey || hb === 'ทุกสาขา' || hb === branchKey) {
+          const ymd = String(h.date || h.ymd || '').slice(0, 10);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(ymd)) holidays.add(ymd);
+        }
+      }
+    }
+    const rawClosedDays = Array.isArray(calendarCfg.closedDays)
+      ? calendarCfg.closedDays
+      : Array.isArray(calendarCfg.weeklyClosedDays)
+        ? calendarCfg.weeklyClosedDays
+        : [];
+    for (const d of rawClosedDays) {
+      const n = Number(d);
+      if (Number.isInteger(n) && n >= 0 && n <= 6) closedWeekdays.add(n);
+    }
+  }
+  let count = 0;
+  const cursor = new Date(`${dueYmd}T00:00:00Z`);
+  const end = new Date(`${todayYmd}T00:00:00Z`);
+  let guard = 0;
+  while (cursor < end && guard < 3650) {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    guard++;
+    const ymd = cursor.toISOString().slice(0, 10);
+    const dow = cursor.getUTCDay();
+    if (holidays.has(ymd) || closedWeekdays.has(dow)) continue;
+    count++;
+  }
+  return count;
+}
+
+async function resolveStaffInfo(
+  operatorUsername?: string,
+  operatorName?: string
+): Promise<{ userid: number | null; fullName: string }> {
+  const u = String(operatorUsername || '').trim();
+  const n = String(operatorName || '').trim();
+  const uLow = u.toLowerCase();
+  const nLow = n.toLowerCase();
+  if (uLow || nLow) {
+    try {
+      const { data } = await supabase.from('staff').select('userid, username, first_name, last_name');
+      for (const s of data || []) {
+        const su = String(s.username || '').trim().toLowerCase();
+        const sfull = `${s.first_name || ''} ${s.last_name || ''}`.trim();
+        const sfullLow = sfull.toLowerCase();
+        if ((uLow && su === uLow) || (nLow && (sfullLow === nLow || su === nLow))) {
+          return { userid: Number(s.userid) || null, fullName: sfull || u || n || 'เจ้าหน้าที่ห้องสมุด' };
+        }
+      }
+    } catch {}
+  }
+  return { userid: null, fullName: n || u || 'เจ้าหน้าที่ห้องสมุด' };
+}
+
+async function resolveStaffUserId(operatorUsername?: string, operatorName?: string): Promise<number | null> {
+  const info = await resolveStaffInfo(operatorUsername, operatorName);
+  return info.userid;
+}
+
 function resolveBookIds(book: any): { bibid: number; copyid: number } {
   const accRaw = formatAcc(book?.accession_no) || String(book?.barcode || '').trim();
   const digits = accRaw.replace(/\D/g, '');
   let copyid = digits.length > 0 && digits.length <= 8 ? parseInt(digits, 10) : 0;
   if (!copyid || Number.isNaN(copyid) || copyid <= 0) {
-    const regMatch = String(book?.id || '').match(/^book_reg_(\d+)$/);
-    copyid = regMatch ? Number(regMatch[1]) : hashPosInt(String(book?.id || accRaw || Date.now()));
+    copyid = hashPosInt(String(book?.id || accRaw || Date.now()));
   }
   const bibKey = String(book?.isbn || book?.title || book?.id || copyid).trim().toLowerCase();
   const bibid = book?.isbn || book?.title ? hashPosInt(bibKey) : copyid;
@@ -470,14 +580,20 @@ export default async function handler(req: any, res: any) {
       ]);
 
       const { bibid, copyid } = resolveBookIds(matchedBook);
-      await supabase.from('biblio_status_hist').insert({
+      const returnStaffId = await resolveStaffUserId((req.body || {}).operatorUsername, operatorName);
+      const { error: returnHistErr } = await supabase.from('biblio_status_hist').insert({
         bibid,
         copyid,
         status_cd: 'crt',
-        status_begin_dt: nowIso.replace('T', ' ').slice(0, 19),
+        status_begin_dt: bangkokDbDatetime(nowIso),
         due_back_dt: dueDateStr ? `${dueDateStr} 00:00:00` : null,
         mbrid: resolvedMbrid,
+        renewal_count: 0,
+        user_id: returnStaffId,
       });
+      if (returnHistErr) {
+        console.warn('[POST /api/books/return] biblio_status_hist insert warning:', returnHistErr.message);
+      }
 
       if (fineAmount > 0 && resolvedMbrid) {
         const { data: maxTx } = await supabase
@@ -568,7 +684,8 @@ export default async function handler(req: any, res: any) {
 
       const { bibid, copyid } = resolveBookIds(targetBook);
       const mbridNum = /^\d+$/.test(String(borrowerId || '').trim()) ? Number(borrowerId) : null;
-      await Promise.all([
+      const checkoutStaffId = await resolveStaffUserId((req.body || {}).operatorUsername, operatorName);
+      const [, , , checkoutHistRes] = await Promise.all([
         supabase.from('books').update({ status: outStatus, updated_at: nowIso }).eq('id', targetBook.id),
         supabase.from('book_customizations').upsert({ id: targetBook.id, status: outStatus, updated_at: nowIso }, { onConflict: 'id' }),
         supabase.from('system_admin_configs').upsert({ config_key: 'copy_metadata', config_value: copyMeta, updated_at: nowIso }, { onConflict: 'config_key' }),
@@ -576,11 +693,16 @@ export default async function handler(req: any, res: any) {
           bibid,
           copyid,
           status_cd: 'out',
-          status_begin_dt: nowIso.replace('T', ' ').slice(0, 19),
+          status_begin_dt: bangkokDbDatetime(nowIso),
           due_back_dt: `${finalDue} 00:00:00`,
           mbrid: mbridNum,
+          renewal_count: 0,
+          user_id: checkoutStaffId,
         }),
       ]);
+      if (checkoutHistRes?.error) {
+        console.warn('[POST /api/books/checkout] biblio_status_hist insert warning:', checkoutHistRes.error.message);
+      }
 
       return res.status(200).json({
         success: true,
@@ -611,17 +733,22 @@ export default async function handler(req: any, res: any) {
         const bk = await findBookByCodeOrId(rawTarget, rawTarget);
         if (!bk) continue;
         const { bibid, copyid } = resolveBookIds(bk);
-        await Promise.all([
+        const [, , shelveHistRes] = await Promise.all([
           supabase.from('books').update({ status: inStatus, updated_at: nowIso }).eq('id', bk.id),
           supabase.from('book_customizations').upsert({ id: bk.id, status: inStatus, updated_at: nowIso }, { onConflict: 'id' }),
           supabase.from('biblio_status_hist').insert({
             bibid,
             copyid,
             status_cd: 'in',
-            status_begin_dt: nowIso.replace('T', ' ').slice(0, 19),
+            status_begin_dt: bangkokDbDatetime(nowIso),
             mbrid: null,
+            renewal_count: 0,
+            user_id: null,
           }),
         ]);
+        if (shelveHistRes?.error) {
+          console.warn('[POST /api/books/shelve] biblio_status_hist insert warning:', shelveHistRes.error.message);
+        }
         shelved.push({ ...bk, status: inStatus, updated_at: nowIso });
       }
 
@@ -634,7 +761,18 @@ export default async function handler(req: any, res: any) {
   // 5. POST /api/books/report-lost
   if (req.method === 'POST' && actionKey === 'report-lost') {
     try {
-      const { bookId, code, type, mbrid, fineAmount, note, operatorName } = req.body || {};
+      const {
+        bookId,
+        code,
+        type,
+        targetStatus,
+        mbrid,
+        bookPrice,
+        fineAmount,
+        note,
+        operatorUsername,
+        operatorName: explicitOperatorName,
+      } = req.body || {};
       const rawCode = String(code || bookId || '').trim();
       if (!rawCode) {
         return res.status(400).json({ success: false, error: 'กรุณาระบุหนังสือที่ต้องการแจ้งชำรุด/สูญหาย' });
@@ -643,16 +781,277 @@ export default async function handler(req: any, res: any) {
       if (!bk) {
         return res.status(404).json({ success: false, error: 'ไม่พบหนังสือรายการนี้ในฐานข้อมูล' });
       }
-      const isLost = String(type || 'lost').toLowerCase().includes('lost') || String(type || '').includes('หาย');
-      const statusCd = isLost ? 'lst' : 'mnd';
-      const newStatus = isLost ? 'สูญหาย' : 'ชำรุด/ซ่อมแซม';
-      const nowIso = new Date().toISOString();
-      const { copyMeta, cfgMap } = await loadCopyMetaAndConfigs(['member_damage_lost']);
-      const accFmt = formatAcc(bk.accession_no || bk.barcode);
-      const prevMeta = copyMeta[bk.id] || (accFmt ? copyMeta[`acc_${accFmt}`] : {}) || {};
-      const resolvedMbrid = mbrid ? Number(mbrid) : /^\d+$/.test(String(prevMeta.borrower_id || '')) ? Number(prevMeta.borrower_id) : null;
 
-      let resolvedReporterName = String(prevMeta.borrower_name || '').trim();
+      const [statusRes, customRes, { copyMeta, cfgMap }, staffInfo] = await Promise.all([
+        supabase.from('biblio_status_dm').select('code, description'),
+        supabase.from('book_customizations').select('*').eq('id', bk.id).maybeSingle(),
+        loadCopyMetaAndConfigs(['member_damage_lost', 'member_fines', 'library_calendar']),
+        resolveStaffInfo(operatorUsername, explicitOperatorName),
+      ]);
+
+      const statuses = statusRes.data || [];
+      const customData = (customRes?.data as any) || {};
+      const accFmt = formatAcc(customData.accession_no || bk.accession_no || customData.barcode || bk.barcode);
+      const prevMeta = copyMeta[bk.id] || (accFmt ? copyMeta[`acc_${accFmt}`] : {}) || {};
+      const mergedBook: any = { ...bk };
+      for (const [k, v] of Object.entries(customData)) {
+        if (v !== null && v !== undefined && v !== '') mergedBook[k] = v;
+      }
+      const existingBook: any = { ...mergedBook, ...prevMeta };
+      const previousStatus = String(existingBook.status || '').trim();
+      const isCheckedOut = isCheckedOutStatus(previousStatus, statuses);
+
+      const isLost =
+        type !== undefined && type !== null && String(type).trim() !== ''
+          ? String(type).toLowerCase().includes('lost') || String(type).includes('หาย')
+          : !String(targetStatus || '').includes('ชำรุด') && !String(targetStatus || '').includes('ซ่อม');
+      const statusCd = isLost ? 'lst' : 'mnd';
+      const lstRow = statuses.find(
+        (st: any) =>
+          String(st.code || '').trim().toLowerCase() === statusCd ||
+          (isLost && String(st.description || '').includes('สูญหาย'))
+      );
+      const newStatus =
+        (targetStatus && String(targetStatus).trim()) ||
+        String(lstRow?.description || (isLost ? 'สูญหาย' : 'ชำรุด/ซ่อมแซม')).trim();
+
+      const accDisplay = accFmt || String(existingBook.barcode || rawCode).trim();
+      const borrowerName = String(existingBook.borrower_name || '').trim();
+      const borrowerGrade = String(existingBook.borrower_grade || '').trim();
+      const borrowerId = String(existingBook.borrower_id || '').trim();
+      const dueDateStr = String(existingBook.due_date || '').trim().slice(0, 10);
+      const todayYmd = getBangkokTodayYmd();
+
+      const dailyRate =
+        existingBook.fine_per_day !== null &&
+        existingBook.fine_per_day !== undefined &&
+        !Number.isNaN(Number(existingBook.fine_per_day))
+          ? Number(existingBook.fine_per_day)
+          : 1;
+      let overdueDays = 0;
+      let overdueFine = 0;
+      if (isCheckedOut && dueDateStr && todayYmd > dueDateStr) {
+        overdueDays = countOverdueFineDaysWithCalendar(
+          dueDateStr,
+          todayYmd,
+          cfgMap.library_calendar,
+          existingBook.library_branch
+        );
+        overdueFine = Number((overdueDays * dailyRate).toFixed(2));
+      }
+
+      const existingPriceNum = parseBookPriceNumber(existingBook.price ?? customData.price ?? bk.price);
+      const suppliedPriceNum = parseBookPriceNumber(
+        bookPrice !== undefined && bookPrice !== null && String(bookPrice).trim() !== ''
+          ? bookPrice
+          : fineAmount
+      );
+      const finalPrice = suppliedPriceNum > 0 ? suppliedPriceNum : existingPriceNum;
+
+      if (isLost && finalPrice <= 0) {
+        return res.status(200).json({
+          success: false,
+          requirePrice: true,
+          code: 'PRICE_REQUIRED',
+          book: existingBook,
+          isCheckedOut,
+          borrowerName,
+          borrowerGrade,
+          borrowerId,
+          dueDate: dueDateStr,
+          overdueDays,
+          overdueFine,
+          error: `หนังสือ "${existingBook.title}" ยังไม่ได้ระบุราคาในระบบ กรุณาระบุราคาหนังสือก่อนส่งข้อมูลแจ้งหาย`,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const nowBangkokDt = bangkokDbDatetime(nowIso);
+      const noteStr = String(note || '').trim();
+      const finalPriceStr = finalPrice > 0 ? String(finalPrice) : String(existingBook.price || '');
+
+      // Resolve borrower mbrid (explicit mbrid, or borrowerId by mbrid / barcode_nmbr, or borrowerName)
+      let resolvedMbrid: number | null = mbrid && Number(mbrid) > 0 ? Number(mbrid) : null;
+      if (!resolvedMbrid && isCheckedOut && (borrowerId || borrowerName)) {
+        if (borrowerId) {
+          if (/^\d+$/.test(borrowerId)) {
+            const { data: mRow } = await supabase
+              .from('member')
+              .select('mbrid')
+              .eq('mbrid', Number(borrowerId))
+              .limit(1);
+            if (mRow && mRow.length > 0) resolvedMbrid = Number(mRow[0].mbrid);
+          }
+          if (!resolvedMbrid) {
+            const { data: mBar } = await supabase
+              .from('member')
+              .select('mbrid')
+              .eq('barcode_nmbr', borrowerId)
+              .limit(1);
+            if (mBar && mBar.length > 0) resolvedMbrid = Number(mBar[0].mbrid);
+          }
+        }
+        if (!resolvedMbrid && borrowerName) {
+          const parts = borrowerName
+            .replace(/^(เด็กชาย|เด็กหญิง|นาย|นางสาว|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '')
+            .trim()
+            .split(/\s+/);
+          if (parts[0]) {
+            const { data: mNameRows } = await supabase
+              .from('member')
+              .select('mbrid, first_name, last_name')
+              .ilike('first_name', `%${parts[0]}%`)
+              .limit(10);
+            const matched = (mNameRows || []).find((r: any) => {
+              const full = `${r.first_name || ''} ${r.last_name || ''}`.trim();
+              return borrowerName.includes(full) || full.includes(parts.join(' '));
+            });
+            if (matched) resolvedMbrid = Number(matched.mbrid);
+          }
+        }
+      }
+
+      const lostIncidentId = `lost_${bk.id}_${Date.now()}`;
+      const recordedTransactions: any[] = [];
+      let processingFeeAdded = 0;
+      let syncedBillingNotice: any = null;
+
+      // Record lost-book fine, overdue fine, 50 THB processing fee, and consolidated billing notice
+      if (resolvedMbrid && (isCheckedOut || Number(mbrid || 0) > 0)) {
+        let lostChargeCode = '+n';
+        let overdueChargeCode = '+c';
+        try {
+          const { data: txTypes } = await supabase.from('transaction_type_dm').select('code, description');
+          const plusTypes = (txTypes || []).filter((t: any) => String(t.code || '').trim().startsWith('+'));
+          const lostType = plusTypes.find((t: any) => /หาย|สูญหาย|ชำรุด|lost/i.test(String(t.description || '')));
+          if (lostType?.code) lostChargeCode = String(lostType.code).trim();
+          const overType = plusTypes.find((t: any) => /เกินกำหนด|ค่าปรับ|charge/i.test(String(t.description || '')));
+          if (overType?.code) overdueChargeCode = String(overType.code).trim();
+        } catch {}
+
+        const { data: maxTx } = await supabase
+          .from('member_account')
+          .select('transid')
+          .eq('mbrid', resolvedMbrid)
+          .order('transid', { ascending: false })
+          .limit(1);
+        let nextTransId = maxTx && maxTx.length > 0 ? Number(maxTx[0].transid) + 1 : 1;
+
+        if (finalPrice > 0) {
+          const txBookRow = {
+            mbrid: resolvedMbrid,
+            transid: nextTransId++,
+            create_dt: nowBangkokDt,
+            create_userid: staffInfo.userid || 1,
+            transaction_type_cd: lostChargeCode,
+            amount: finalPrice,
+            description: `${isLost ? 'แจ้งหนังสือหาย' : 'ค่าซ่อมหนังสือชำรุด'}: ${existingBook.title || accDisplay} (barcode=${accDisplay})${noteStr ? ` - ${noteStr}` : ''}`,
+          };
+          const { data: insertedBookTx } = await supabase
+            .from('member_account')
+            .insert(txBookRow)
+            .select('*')
+            .maybeSingle();
+          if (insertedBookTx) recordedTransactions.push(insertedBookTx);
+        }
+
+        if (overdueFine > 0) {
+          const txOverRow = {
+            mbrid: resolvedMbrid,
+            transid: nextTransId++,
+            create_dt: nowBangkokDt,
+            create_userid: staffInfo.userid || 1,
+            transaction_type_cd: overdueChargeCode,
+            amount: overdueFine,
+            description: `ค่าปรับเกินกำหนด ${overdueDays} วัน (แจ้งหนังสือหาย): ${existingBook.title || accDisplay} (barcode=${accDisplay})`,
+          };
+          const { data: insertedOverTx } = await supabase
+            .from('member_account')
+            .insert(txOverRow)
+            .select('*')
+            .maybeSingle();
+          if (insertedOverTx) recordedTransactions.push(insertedOverTx);
+
+          const prevFines = Array.isArray(cfgMap.member_fines) ? cfgMap.member_fines : [];
+          const fineEntry = {
+            id: `fine_lost_${bk.id}_${Date.now()}`,
+            member_key: (borrowerId || `${borrowerName}_${borrowerGrade}`.trim() || bk.id).toLowerCase(),
+            borrower_name: borrowerName || 'ไม่ระบุชื่อผู้ยืม',
+            borrower_grade: borrowerGrade,
+            borrower_id: borrowerId,
+            book_id: bk.id,
+            barcode: accDisplay,
+            title: existingBook.title || '',
+            due_date: dueDateStr,
+            returned_at: nowIso,
+            overdue_days: overdueDays,
+            daily_rate: dailyRate,
+            amount: overdueFine,
+            status: 'unpaid',
+            operator_name: staffInfo.fullName,
+            note: `ค่าปรับเกินกำหนด ${overdueDays} วัน (แจ้งหนังสือหาย)`,
+          };
+          await supabase.from('system_admin_configs').upsert(
+            { config_key: 'member_fines', config_value: [fineEntry, ...prevFines], updated_at: nowIso },
+            { onConflict: 'config_key' }
+          );
+        }
+
+        if (isLost) {
+          try {
+            const procRes = await ensureLostBookProcessingFeeForMember({
+              supabase,
+              mbrid: resolvedMbrid,
+              targetRoundDate: todayYmd,
+              createUserId: staffInfo.userid || 1,
+              forceForTargetDate: true,
+            });
+            for (const pr of procRes.insertedRows || []) {
+              recordedTransactions.push(pr);
+              processingFeeAdded = Number((processingFeeAdded + Math.abs(Number(pr.amount || 0))).toFixed(2));
+            }
+          } catch (procErr) {
+            console.warn('[POST /api/books/report-lost] processing fee sync warning:', procErr);
+          }
+
+          try {
+            const ntcRes = await upsertLostBookBillingNotice({
+              supabase,
+              mbrid: resolvedMbrid,
+              roundDate: todayYmd,
+              incidentId: lostIncidentId,
+              book: {
+                bookId: bk.id,
+                barcode: accDisplay,
+                coverImage: existingBook.cover_image || '',
+                title: existingBook.title || '-',
+                author: existingBook.author || '',
+                isbn: existingBook.isbn || '',
+                publisher: existingBook.publisher || '',
+                publicationYear: existingBook.publication_year || '',
+                price: finalPrice,
+                incidentId: lostIncidentId,
+                dueDate: dueDateStr,
+                overdueDays,
+                overdueFine,
+              },
+              overdueDays,
+              overdueFine,
+              operatorName: staffInfo.fullName,
+            });
+            syncedBillingNotice = ntcRes;
+          } catch (ntcErr) {
+            console.warn('[POST /api/books/report-lost] billing notice sync warning:', ntcErr);
+          }
+        }
+
+        await supabase
+          .from('member')
+          .update({ last_activity_dt: nowBangkokDt })
+          .eq('mbrid', resolvedMbrid);
+      }
+
+      let resolvedReporterName = borrowerName;
       if (!resolvedReporterName && resolvedMbrid) {
         try {
           const { data: mInfo } = await supabase
@@ -666,13 +1065,13 @@ export default async function handler(req: any, res: any) {
         } catch {}
       }
       if (!resolvedReporterName) {
-        resolvedReporterName = String(operatorName || '').trim();
+        resolvedReporterName = staffInfo.fullName;
       }
       const cleanReporterName = resolvedReporterName
         .replace(/^(เด็กชาย|เด็กหญิง|นาย|นางสาว|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '')
         .replace(/\s+/g, ' ')
         .trim();
-      const prevDetailRaw = String(prevMeta.copy_detail || bk.copy_detail || '').trim();
+      const prevDetailRaw = String(prevMeta.copy_detail || existingBook.copy_detail || '').trim();
       const prevDetailClean = prevDetailRaw === '-' ? '' : prevDetailRaw;
       const lostDetailTag = isLost && cleanReporterName ? `แจ้งหายโดย ${cleanReporterName}` : '';
       const nextCopyDetail = lostDetailTag
@@ -691,36 +1090,64 @@ export default async function handler(req: any, res: any) {
         borrower_id: '',
         due_date: '',
         checkout_date: '',
+        fine_per_day: null,
+        checked_out_by: '',
         renewal_count: 0,
+        returned_at: isCheckedOut ? nowIso : prevMeta.returned_at || '',
         updated_at: nowIso,
       };
       copyMeta[bk.id] = clearedMeta;
       if (accFmt) copyMeta[`acc_${accFmt}`] = clearedMeta;
 
-      const dmgList = Array.isArray(cfgMap.member_damage_lost) ? [...cfgMap.member_damage_lost] : [];
-      const lostIncidentId = `lost_${bk.id}_${Date.now()}`;
+      const totalRecordedFine = Number((finalPrice + overdueFine + processingFeeAdded).toFixed(2));
+      const dmgList = Array.isArray(cfgMap.member_damage_lost)
+        ? [...cfgMap.member_damage_lost]
+        : Array.isArray((cfgMap.member_damage_lost as any)?.records)
+          ? [...(cfgMap.member_damage_lost as any).records]
+          : [];
       const dmgRecord = {
         id: lostIncidentId,
         book_id: bk.id,
-        barcode: accFmt || bk.barcode || bk.id,
-        title: bk.title || '',
+        barcode: accDisplay,
+        title: existingBook.title || '-',
+        author: existingBook.author || '',
+        isbn: existingBook.isbn || '',
+        publisher: existingBook.publisher || '',
+        publication_year: existingBook.publication_year || '',
+        cover_image: existingBook.cover_image || '',
         type: isLost ? 'แจ้งหาย' : 'แจ้งชำรุด',
         status: newStatus,
         mbrid: resolvedMbrid,
-        borrower_name: prevMeta.borrower_name || resolvedReporterName || '',
-        price: Number(fineAmount || 0),
-        fine_amount: Number(fineAmount || 0),
-        round_date: nowIso.slice(0, 10),
-        note: String(note || '').trim(),
-        operator_name: String(operatorName || 'เจ้าหน้าที่ห้องสมุด').trim(),
+        borrower_name: borrowerName || resolvedReporterName || '',
+        price: finalPrice,
+        due_date: dueDateStr,
+        overdue_days: overdueDays,
+        overdue_fine: overdueFine,
+        processing_fee: processingFeeAdded,
+        fine_amount: totalRecordedFine,
+        paid_amount: 0,
+        unpaid_amount: totalRecordedFine,
+        notice_id: syncedBillingNotice?.id || '',
+        notice_no: syncedBillingNotice?.noticeNo || '',
+        round_date: todayYmd,
+        note:
+          noteStr ||
+          `แจ้งหนังสือหาย (ราคาหนังสือ ${finalPrice} บาท${processingFeeAdded > 0 ? ` + ค่าดำเนินการ ${processingFeeAdded} บาท` : ''}${overdueFine > 0 ? ` + ค่าปรับเกินกำหนด ${overdueFine} บาท` : ''})`,
+        operator_name: staffInfo.fullName,
         reported_at: nowIso,
       };
       const nextDmg = [dmgRecord, ...dmgList].slice(0, 500);
-      const { bibid, copyid } = resolveBookIds(bk);
+      const { bibid, copyid } = resolveBookIds(existingBook);
 
-      await Promise.all([
-        supabase.from('books').update({ status: newStatus, updated_at: nowIso }).eq('id', bk.id),
-        supabase.from('book_customizations').upsert({ id: bk.id, status: newStatus, updated_at: nowIso }, { onConflict: 'id' }),
+      const [, , , lostHistRes] = await Promise.all([
+        supabase
+          .from('books')
+          .update({ status: newStatus, ...(finalPriceStr ? { price: finalPriceStr } : {}), updated_at: nowIso })
+          .eq('id', bk.id),
+        supabase.from('book_customizations').upsert(
+          { id: bk.id, status: newStatus, ...(finalPriceStr ? { price: finalPriceStr } : {}), updated_at: nowIso },
+          { onConflict: 'id' }
+        ),
         supabase.from('system_admin_configs').upsert(
           [
             { config_key: 'copy_metadata', config_value: copyMeta, updated_at: nowIso },
@@ -732,79 +1159,41 @@ export default async function handler(req: any, res: any) {
           bibid,
           copyid,
           status_cd: statusCd,
-          status_begin_dt: nowIso.replace('T', ' ').slice(0, 19),
+          status_begin_dt: nowBangkokDt,
+          due_back_dt: dueDateStr ? `${dueDateStr} 00:00:00` : null,
           mbrid: resolvedMbrid,
+          renewal_count: Number(prevMeta?.renewal_count || 0),
+          user_id: staffInfo.userid,
         }),
       ]);
-
-      let processingFeeAdded = 0;
-      let syncedBillingNotice: any = null;
-      if (resolvedMbrid && Number(fineAmount || 0) > 0) {
-        const { data: maxTx } = await supabase
-          .from('member_account')
-          .select('transid')
-          .eq('mbrid', resolvedMbrid)
-          .order('transid', { ascending: false })
-          .limit(1);
-        const nextTransId = maxTx && maxTx.length > 0 ? Number(maxTx[0].transid) + 1 : 1;
-        await supabase.from('member_account').insert({
-          mbrid: resolvedMbrid,
-          transid: nextTransId,
-          create_dt: nowIso.replace('T', ' ').slice(0, 19),
-          create_userid: 1,
-          transaction_type_cd: '+c',
-          amount: Number(fineAmount),
-          description: `${isLost ? 'แจ้งหนังสือหาย' : 'ค่าซ่อมหนังสือชำรุด'}: ${bk.title || accFmt} (barcode=${accFmt || bk.barcode || bk.id})`,
-        });
-
-        if (isLost) {
-          const todayYmd = getBangkokTodayYmd();
-          try {
-            const procRes = await ensureLostBookProcessingFeeForMember({
-              supabase,
-              mbrid: resolvedMbrid,
-              targetRoundDate: todayYmd,
-              createUserId: 1,
-              forceForTargetDate: true,
-            });
-            processingFeeAdded = procRes.insertedRows.reduce(
-              (sum, row) => Number((sum + Math.abs(Number(row.amount || 0))).toFixed(2)),
-              0
-            );
-          } catch {}
-          try {
-            const ntcRes = await upsertLostBookBillingNotice({
-              supabase,
-              mbrid: resolvedMbrid,
-              roundDate: todayYmd,
-              book: {
-                bookId: bk.id,
-                barcode: accFmt || bk.barcode || bk.id,
-                coverImage: bk.cover_image || '',
-                title: bk.title || '-',
-                author: bk.author || '',
-                isbn: bk.isbn || '',
-                publisher: bk.publisher || '',
-                publicationYear: bk.publication_year || '',
-                price: Number(fineAmount || 0),
-                dueDate: String(prevMeta.due_date || ''),
-                overdueDays: 0,
-                overdueFine: 0,
-              },
-              overdueDays: 0,
-              overdueFine: 0,
-              operatorName: String(operatorName || 'เจ้าหน้าที่ห้องสมุด').trim(),
-            });
-            syncedBillingNotice = ntcRes;
-          } catch {}
-        }
+      if (lostHistRes?.error) {
+        console.warn('[POST /api/books/report-lost] biblio_status_hist insert warning:', lostHistRes.error.message);
       }
+
+      const updatedBook = {
+        ...existingBook,
+        ...clearedMeta,
+        status: newStatus,
+        price: finalPriceStr,
+        copy_detail: nextCopyDetail,
+        updated_at: nowIso,
+      };
 
       return res.status(200).json({
         success: true,
-        book: { ...bk, status: newStatus, copy_detail: nextCopyDetail, updated_at: nowIso },
-        record: dmgRecord,
+        book: updatedBook,
+        previousStatus,
+        newStatus,
+        wasCheckedOut: isCheckedOut,
+        borrowerName,
+        resolvedMbrid,
+        bookPrice: finalPrice,
+        overdueDays,
+        overdueFine,
         processingFeeAdded,
+        totalRecordedFine,
+        recordedTransactions,
+        record: dmgRecord,
         billingNotice: syncedBillingNotice,
       });
     } catch (err: any) {

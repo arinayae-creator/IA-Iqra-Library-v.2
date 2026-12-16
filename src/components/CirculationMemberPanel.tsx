@@ -82,6 +82,7 @@ export interface MemberRecord {
   create_dt?: string;
   last_change_dt?: string;
   last_activity_dt?: string;
+  active_reservations_count?: number;
   pre_name: string;
   first_name: string;
   last_name: string;
@@ -486,6 +487,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   const [operatorRefreshTick, setOperatorRefreshTick] = useState(0);
   const checkoutBarcodeInputRef = useRef<HTMLInputElement>(null);
   const loadedMemberIdRef = useRef<number | null>(null);
+  const memberDetailReqSeqRef = useRef<number>(0);
   const [printSheetType, setPrintSheetType] = useState<'none' | 'active_loans' | 'reservations'>('none');
 
   // Book reservation inside Member Info (mbr_info)
@@ -983,8 +985,8 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     setLoadError('');
     try {
       const [mRes, metaRes] = await Promise.all([
-        fetch('/api/members'),
-        fetch('/api/members/meta')
+        fetch('/api/members', { cache: 'no-store' }),
+        fetch('/api/members/meta', { cache: 'no-store' })
       ]);
       const mData = await mRes.json();
       const metaData = await metaRes.json();
@@ -1013,7 +1015,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
   const fetchReturnCartLogs = useCallback(async () => {
     try {
-      const res = await fetch('/api/return-cart');
+      const res = await fetch('/api/return-cart', { cache: 'no-store' });
       const data = await res.json();
       if (data.success && Array.isArray(data.logs)) {
         setReturnCartLogs(data.logs);
@@ -1254,19 +1256,27 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     }
   }, []);
 
-  const loadMemberDetail = useCallback(async (mbrid: number) => {
+  const loadMemberDetail = useCallback(async (mbrid: number, options?: { silent?: boolean }) => {
+    const reqSeq = ++memberDetailReqSeqRef.current;
+    const isSilent = Boolean(options?.silent);
     loadedMemberIdRef.current = mbrid;
-    setMemberDetailLoading(true);
-    void loadMemberEbookLoans(mbrid);
+    if (!isSilent) {
+      setMemberDetailLoading(true);
+      void loadMemberEbookLoans(mbrid);
+    }
     try {
-      const res = await fetch(`/api/members/${mbrid}`);
+      const res = await fetch(`/api/members/${mbrid}?_t=${Date.now()}`, { cache: 'no-store' });
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'ไม่สามารถโหลดรายละเอียดสมาชิกได้');
       }
+      // Ignore stale out-of-order responses if a newer load or mutation already superseded this request
+      if (reqSeq !== memberDetailReqSeqRef.current) return;
       onSelectMember(data.member);
-      setEditForm(toEditFormState(data.member));
-      setShowEditPassword(false);
+      if (!isSilent) {
+        setEditForm(toEditFormState(data.member));
+        setShowEditPassword(false);
+      }
       setActiveLoans(data.activeLoans || []);
       setMemberHistory(data.history || []);
       setMemberAccounts(data.accounts || []);
@@ -1277,20 +1287,26 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       setMemberLostItems(Array.isArray(data.lostItems) ? data.lostItems : []);
       setMemberBillingNotices(Array.isArray(data.billingNotices) ? data.billingNotices : []);
       setMemberBillingReceipts(Array.isArray(data.billingReceipts) ? data.billingReceipts : []);
-      setCheckoutDueDateManual(false);
-      if (data.privileges?.loanDays !== undefined) {
-        const initialDays = Math.max(0, Number(data.privileges.loanDays || 7));
-        setCheckoutDueDate(addDaysYmd(initialDays > 0 ? initialDays : 7));
-      }
-      if (Number(data.fineBalance || 0) > 0) {
-        setTxAmount(String(Number(data.fineBalance).toFixed(2)));
-      } else {
-        setTxAmount('');
+      if (!isSilent) {
+        setCheckoutDueDateManual(false);
+        if (data.privileges?.loanDays !== undefined) {
+          const initialDays = Math.max(0, Number(data.privileges.loanDays || 7));
+          setCheckoutDueDate(addDaysYmd(initialDays > 0 ? initialDays : 7));
+        }
+        if (Number(data.fineBalance || 0) > 0) {
+          setTxAmount(String(Number(data.fineBalance).toFixed(2)));
+        } else {
+          setTxAmount('');
+        }
       }
     } catch (err: any) {
-      showNotice(err?.message || 'โหลดข้อมูลสมาชิกไม่สำเร็จ', 'error');
+      if (!isSilent) {
+        showNotice(err?.message || 'โหลดข้อมูลสมาชิกไม่สำเร็จ', 'error');
+      }
     } finally {
-      setMemberDetailLoading(false);
+      if (!isSilent && reqSeq === memberDetailReqSeqRef.current) {
+        setMemberDetailLoading(false);
+      }
     }
   }, [onSelectMember, showNotice, toEditFormState, loadMemberEbookLoans]);
 
@@ -1714,9 +1730,10 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
   const executeCheckoutToMember = async (code: string) => {
     if (!selectedMember) return;
+    const targetMbrid = selectedMember.mbrid;
     setIsCheckingOut(true);
     try {
-      const res = await fetch(`/api/members/${selectedMember.mbrid}/checkout`, {
+      const res = await fetch(`/api/members/${targetMbrid}/checkout`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1731,13 +1748,59 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         showNotice(data.error || 'ไม่สามารถยืมหนังสือได้', 'error');
         return;
       }
+      // Immediately reflect the newly checked-out book in UI without waiting for full refetches
+      memberDetailReqSeqRef.current += 1;
+      const checkedOutBook = data.book;
+      if (checkedOutBook) {
+        const normalizedLoan = {
+          ...checkedOutBook,
+          barcode: checkedOutBook.barcode || checkedOutBook.accession_no || checkedOutBook.id,
+          storage_location: checkedOutBook.storage_location || checkedOutBook.category || '-',
+          checked_out_by: checkedOutBook.checked_out_by || currentOperatorDisplayName || '-',
+          overdue_days: Number(checkedOutBook.overdue_days || 0),
+          estimated_fine: Number(checkedOutBook.estimated_fine || 0),
+          daily_rate: Number(checkedOutBook.daily_rate ?? checkedOutBook.fine_per_day ?? 1),
+        };
+        setActiveLoans(prev => {
+          const next = [normalizedLoan, ...prev.filter(x => String(x.id) !== String(normalizedLoan.id))];
+          onSelectMember({ ...selectedMember, active_loans_count: next.length });
+          setMembers(ms =>
+            ms.map(m => (m.mbrid === targetMbrid ? { ...m, active_loans_count: next.length } : m))
+          );
+          return next;
+        });
+        const histEntry = data.historyEntry || {
+          bibid: 0,
+          copyid: 0,
+          status_cd: 'out',
+          status_description: checkedOutBook.status || 'ถูกยืมออก',
+          status_begin_dt: new Date().toISOString(),
+          due_back_dt: checkedOutBook.due_date ? `${String(checkedOutBook.due_date).slice(0, 10)} 00:00:00` : null,
+          mbrid: targetMbrid,
+          renewal_count: 0,
+          book_id: checkedOutBook.id || '',
+          book_title: checkedOutBook.title || '',
+          book_author: checkedOutBook.author || '',
+          book_barcode: normalizedLoan.barcode,
+          call_number: checkedOutBook.call_number || '',
+          storage_location: normalizedLoan.storage_location,
+          resource_type: checkedOutBook.resource_type || '-',
+          operator_name: normalizedLoan.checked_out_by,
+        };
+        setMemberHistory(prev => [histEntry, ...prev]);
+        setMemberReservations(prev =>
+          prev.filter(r => String(r.book_id || '') !== String(checkedOutBook.id || ''))
+        );
+      }
       showNotice(`บันทึกการยืม "${data.book?.title}" ให้ ${getMemberFullName(selectedMember)} เรียบร้อยแล้ว`);
       setCheckoutBookCode('');
       setBookSearchPick('');
       setCheckoutDueDateManual(false);
-      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta()]);
+      setTimeout(() => checkoutBarcodeInputRef.current?.focus(), 40);
+      // Silent background sync to reconcile full server state without blocking the next scan
+      void loadMemberDetail(targetMbrid, { silent: true });
+      void fetchMembersAndMeta();
       onBookDataChanged?.();
-      setTimeout(() => checkoutBarcodeInputRef.current?.focus(), 60);
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการยืมหนังสือ', 'error');
     } finally {
@@ -1779,6 +1842,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   const handleReserveBook = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedMember) return;
+    const targetMbrid = selectedMember.mbrid;
     const code = reserveBookCode.trim();
     if (!code) {
       showNotice('กรุณาสแกนหรือระบุรหัสหนังสือที่ต้องการจอง', 'error');
@@ -1786,12 +1850,13 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     }
     setIsReservingBook(true);
     try {
-      const res = await fetch(`/api/members/${selectedMember.mbrid}/reserve`, {
+      const res = await fetch(`/api/members/${targetMbrid}/reserve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           code,
-          operatorUsername: currentOperatorUsername
+          operatorUsername: currentOperatorUsername,
+          operatorName: currentOperatorDisplayName
         })
       });
       const data = await res.json();
@@ -1799,10 +1864,19 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         showNotice(data.error || 'ไม่สามารถจองหนังสือได้', 'error');
         return;
       }
+      memberDetailReqSeqRef.current += 1;
+      if (data.reservation) {
+        setMemberReservations(prev => {
+          const next = [data.reservation, ...prev.filter(r => r.id !== data.reservation.id)];
+          onSelectMember({ ...selectedMember, active_reservations_count: next.length });
+          return next;
+        });
+      }
       showNotice(`จองหนังสือ "${data.reservation?.title}" สำเร็จ (รับหนังสือภายใน ${formatThaiDate(data.reservation?.expires_at)})`);
       setReserveBookCode('');
       setReserveBookSearchPick('');
-      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta()]);
+      void loadMemberDetail(targetMbrid, { silent: true });
+      void fetchMembersAndMeta();
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการจองหนังสือ', 'error');
     } finally {
@@ -1812,6 +1886,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
   const handleCancelReservation = async (reservationId: string, title?: string) => {
     if (!selectedMember) return;
+    const targetMbrid = selectedMember.mbrid;
     try {
       const res = await fetch(`/api/reservations/${encodeURIComponent(reservationId)}`, {
         method: 'DELETE'
@@ -1821,8 +1896,15 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         showNotice(data.error || 'ไม่สามารถยกเลิกการจองได้', 'error');
         return;
       }
+      memberDetailReqSeqRef.current += 1;
+      setMemberReservations(prev => {
+        const next = prev.filter(r => r.id !== reservationId);
+        onSelectMember({ ...selectedMember, active_reservations_count: next.length });
+        return next;
+      });
       showNotice(`ยกเลิกการจอง "${title || reservationId}" เรียบร้อยแล้ว`);
-      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta()]);
+      void loadMemberDetail(targetMbrid, { silent: true });
+      void fetchMembersAndMeta();
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการยกเลิกการจอง', 'error');
     }
@@ -1831,13 +1913,15 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   // Renew book for member
   const handleRenewBook = async (book: any) => {
     if (!selectedMember) return;
+    const targetMbrid = selectedMember.mbrid;
     try {
-      const res = await fetch(`/api/members/${selectedMember.mbrid}/renew`, {
+      const res = await fetch(`/api/members/${targetMbrid}/renew`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           bookId: book.id,
-          operatorUsername: currentOperatorUsername
+          operatorUsername: currentOperatorUsername,
+          operatorName: currentOperatorDisplayName
         })
       });
       const data = await res.json();
@@ -1845,8 +1929,43 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         showNotice(data.error || 'ไม่สามารถยืมต่อได้', 'error');
         return;
       }
+      memberDetailReqSeqRef.current += 1;
+      setActiveLoans(prev =>
+        prev.map(item =>
+          String(item.id) === String(book.id)
+            ? {
+                ...item,
+                due_date: data.dueDate || item.due_date,
+                renewal_count: Number(data.renewalCount ?? Number(item.renewal_count || 0) + 1),
+                overdue_days: 0,
+                estimated_fine: 0,
+              }
+            : item
+        )
+      );
+      setMemberHistory(prev => [
+        {
+          bibid: 0,
+          copyid: 0,
+          status_cd: 'rnw',
+          status_description: 'ยืมต่อ',
+          status_begin_dt: new Date().toISOString(),
+          due_back_dt: data.dueDate ? `${String(data.dueDate).slice(0, 10)} 00:00:00` : null,
+          mbrid: targetMbrid,
+          renewal_count: Number(data.renewalCount ?? Number(book.renewal_count || 0) + 1),
+          book_id: book.id || '',
+          book_title: book.title || '',
+          book_author: book.author || '',
+          book_barcode: book.barcode || book.accession_no || book.id,
+          call_number: book.call_number || '',
+          storage_location: book.storage_location || book.category || '-',
+          resource_type: book.resource_type || '-',
+          operator_name: currentOperatorDisplayName || '-',
+        },
+        ...prev,
+      ]);
       showNotice(`ต่ออายุการยืม "${book.title}" ถึงวันที่ ${formatThaiDate(data.dueDate)} เรียบร้อยแล้ว`);
-      await loadMemberDetail(selectedMember.mbrid);
+      void loadMemberDetail(targetMbrid, { silent: true });
       onBookDataChanged?.();
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการยืมต่อ', 'error');
@@ -1856,6 +1975,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   // Return book from member profile
   const handleReturnFromMemberProfile = async (book: any) => {
     if (!selectedMember) return;
+    const targetMbrid = selectedMember.mbrid;
     const code = book.accession_no || book.barcode || book.id;
     try {
       let result: any;
@@ -1865,7 +1985,11 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         const resp = await fetch('/api/books/return', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code, operatorUsername: currentOperatorUsername })
+          body: JSON.stringify({
+            code,
+            operatorUsername: currentOperatorUsername,
+            operatorName: currentOperatorDisplayName
+          })
         });
         result = await resp.json();
       }
@@ -1873,9 +1997,41 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         showNotice(result?.error || 'ไม่สามารถรับคืนหนังสือได้', 'error');
         return;
       }
+      memberDetailReqSeqRef.current += 1;
+      setActiveLoans(prev => {
+        const next = prev.filter(item => String(item.id) !== String(book.id));
+        onSelectMember({ ...selectedMember, active_loans_count: next.length });
+        setMembers(ms =>
+          ms.map(m => (m.mbrid === targetMbrid ? { ...m, active_loans_count: next.length } : m))
+        );
+        return next;
+      });
+      setMemberHistory(prev => [
+        {
+          bibid: 0,
+          copyid: 0,
+          status_cd: 'crt',
+          status_description: result.book?.status || 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ',
+          status_begin_dt: new Date().toISOString(),
+          due_back_dt: book.due_date ? `${String(book.due_date).slice(0, 10)} 00:00:00` : null,
+          mbrid: targetMbrid,
+          renewal_count: Number(book.renewal_count || 0),
+          book_id: book.id || '',
+          book_title: book.title || '',
+          book_author: book.author || '',
+          book_barcode: book.barcode || book.accession_no || book.id,
+          call_number: book.call_number || '',
+          storage_location: book.storage_location || book.category || '-',
+          resource_type: book.resource_type || '-',
+          operator_name: currentOperatorDisplayName || '-',
+        },
+        ...prev,
+      ]);
       const fineMsg = result.fineAmount > 0 ? ` (บันทึกค่าปรับ ${Number(result.fineAmount).toFixed(2)} บาท)` : '';
       showNotice(`รับคืนหนังสือ "${book.title}" สำเร็จ${fineMsg}`);
-      await Promise.all([loadMemberDetail(selectedMember.mbrid), fetchMembersAndMeta(), fetchReturnCartLogs()]);
+      void loadMemberDetail(targetMbrid, { silent: true });
+      void fetchMembersAndMeta();
+      void fetchReturnCartLogs();
       onBookDataChanged?.();
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการคืนหนังสือ', 'error');

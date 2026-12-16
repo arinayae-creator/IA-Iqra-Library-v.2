@@ -3062,14 +3062,17 @@ export async function handleOpacMemberAndAnalyticsAction(
       cachedHoldsSummary = null;
 
       try {
-        await supabase.from('biblio_status_hist').insert({
+        const { error: histErr } = await supabase.from('biblio_status_hist').insert({
           bibid,
           copyid,
           status_cd: 'hld',
           status_begin_dt: holdBeginDt,
           due_back_dt: `${expiresAt} 00:00:00`,
           mbrid: session.mbrid,
+          renewal_count: 0,
+          user_id: null,
         });
+        if (histErr) console.warn('[opacMemberPortal reserve] biblio_status_hist insert warning:', histErr.message);
       } catch {
         // Non-fatal history log
       }

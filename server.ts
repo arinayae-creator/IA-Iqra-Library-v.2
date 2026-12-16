@@ -5839,7 +5839,7 @@ app.post('/api/books/report-lost', async (req, res) => {
 
       await supabase
         .from('member')
-        .update({ last_activity_dt: nowIso.slice(0, 19).replace('T', ' ') })
+        .update({ last_activity_dt: toDbDatetimeString(nowIso) })
         .eq('mbrid', resolvedMbrid);
     }
 
@@ -9091,6 +9091,7 @@ app.post('/api/members/print-report', async (req, res) => {
 // 3. Get single member detail + current loans + biblio_status_hist + member_account + privileges
 app.get('/api/members/:mbrid', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     await ensureCacheLoaded();
     await loadCopyMetadataFromSupabase();
     const mbrid = parseInt(req.params.mbrid, 10);
@@ -9147,15 +9148,34 @@ app.get('/api/members/:mbrid', async (req, res) => {
     }
 
     const staffNameById = new Map<number, string>();
+    const staffIdByName = new Map<string, number>();
     for (const s of staffRowsRes.data || []) {
       const full = `${s.first_name || ''} ${s.last_name || ''}`.trim() || String(s.username || '').trim();
-      if (full) staffNameById.set(Number(s.userid), full);
+      if (full) {
+        staffNameById.set(Number(s.userid), full);
+        staffIdByName.set(full.toLowerCase(), Number(s.userid));
+      }
+      if (s.username) {
+        staffIdByName.set(String(s.username).trim().toLowerCase(), Number(s.userid));
+      }
     }
 
     const copyIdBookMap = new Map<number, any>();
     for (const b of cachedBooks) {
-      const { copyid } = resolveBookNumericIds(b);
-      if (!copyIdBookMap.has(copyid)) copyIdBookMap.set(copyid, applyCopyMetadataToBook(b));
+      const enriched = applyCopyMetadataToBook(b);
+      const { copyid } = resolveBookNumericIds(enriched);
+      if (!copyIdBookMap.has(copyid)) copyIdBookMap.set(copyid, enriched);
+      const rawAccDigits = String(enriched.accession_no || enriched.barcode || '').replace(/\D/g, '');
+      if (rawAccDigits.length > 0 && rawAccDigits.length <= 10) {
+        const parsedNum = parseInt(rawAccDigits, 10);
+        if (parsedNum > 0 && !Number.isNaN(parsedNum) && !copyIdBookMap.has(parsedNum)) {
+          copyIdBookMap.set(parsedNum, enriched);
+        }
+      }
+      if (enriched.id) {
+        const idHash = hashStringToPositiveInt(String(enriched.id));
+        if (!copyIdBookMap.has(idHash)) copyIdBookMap.set(idHash, enriched);
+      }
     }
 
     // Active loans + automatic self-healing from biblio_status_hist if copy_metadata ever dropped a borrower_id
@@ -9202,7 +9222,7 @@ app.get('/api/members/:mbrid', async (req, res) => {
       void upsertCopyMetadataBatch(healedBatch).catch(() => {});
     }
 
-    const history = (histRes.data || []).map((h: any) => {
+    const history: any[] = (histRes.data || []).map((h: any) => {
       const matchedBook = copyIdBookMap.get(Number(h.copyid));
       const statusCd = String(h.status_cd || '').trim().toLowerCase();
       const statusDescription =
@@ -9239,6 +9259,55 @@ app.get('/api/members/:mbrid', async (req, res) => {
         operator_name: operatorName
       };
     });
+
+    // Self-heal any currently active loan missing its 'out' record in biblio_status_hist
+    const existingOutBookIds = new Set<string>();
+    const existingOutCopyIds = new Set<number>();
+    for (const h of history) {
+      if (h.status_cd === 'out' || h.status_cd === 'rnw') {
+        if (h.book_id) existingOutBookIds.add(String(h.book_id));
+        if (h.copyid) existingOutCopyIds.add(Number(h.copyid));
+      }
+    }
+    const missingOutRows: any[] = [];
+    for (const loan of activeLoans) {
+      const { bibid, copyid } = resolveBookNumericIds(loan);
+      if (existingOutBookIds.has(String(loan.id)) || existingOutCopyIds.has(copyid)) continue;
+      const checkoutDt = loan.updated_at
+        ? toDbDatetimeString(loan.updated_at)
+        : `${normalizeDateToYmd(loan.checkout_date) || getBangkokTodayYmd()} 09:00:00`;
+      const dueYmd = normalizeDateToYmd(loan.due_date) || '';
+      const dueBackDt = dueYmd ? `${dueYmd} 00:00:00` : null;
+      const opName = String(loan.checked_out_by || '').trim();
+      const opUserId = opName && opName !== '-' ? staffIdByName.get(opName.toLowerCase()) ?? null : null;
+      const synthRow = {
+        bibid,
+        copyid,
+        status_cd: 'out',
+        status_begin_dt: checkoutDt,
+        due_back_dt: dueBackDt,
+        mbrid,
+        renewal_count: Number(loan.renewal_count || 0),
+        user_id: opUserId
+      };
+      missingOutRows.push(synthRow);
+      history.push({
+        ...synthRow,
+        status_description: normalizeServerBookStatus('out', statuses),
+        book_id: loan.id || '',
+        book_title: loan.title || `รายการทรัพยากร #${copyid}`,
+        book_author: loan.author || '',
+        book_barcode: loan.accession_no || loan.barcode || String(copyid),
+        call_number: loan.call_number || '',
+        storage_location: loan.storage_location || loan.category || '-',
+        resource_type: loan.resource_type || '-',
+        operator_name: (opUserId ? staffNameById.get(opUserId) : '') || opName || '-'
+      });
+    }
+    if (missingOutRows.length > 0) {
+      history.sort((a, b) => String(b.status_begin_dt || '').localeCompare(String(a.status_begin_dt || '')));
+      void supabase.from('biblio_status_hist').insert(missingOutRows).then(() => {}, () => {});
+    }
 
     const fineBalance = Number(
       accounts.reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0).toFixed(2)
@@ -9931,33 +10000,44 @@ app.post('/api/members/:mbrid/checkout', async (req, res) => {
     };
     cachedBooks[idx] = updatedBook;
 
-    await upsertCopyMetadataEntry(updatedBook.id, updatedBook.accession_no || updatedBook.barcode, {
-      borrower_name: fullName,
-      borrower_grade: borrowerGrade,
-      borrower_id: String(member.mbrid),
-      checkout_date: updatedBook.checkout_date,
-      due_date: normalizedDue,
-      fine_per_day: rate,
-      fine_per_day_custom: hasCustomRate,
-      checked_out_by: operatorName,
-      renewal_count: 0
+    const statusBeginDt = toDbDatetimeString(nowIso);
+    const { bibid, copyid } = resolveBookNumericIds(updatedBook);
+
+    // Run critical DB writes in parallel for fast response (~150-300ms instead of sequential waits)
+    await Promise.all([
+      upsertCopyMetadataEntry(updatedBook.id, updatedBook.accession_no || updatedBook.barcode, {
+        borrower_name: fullName,
+        borrower_grade: borrowerGrade,
+        borrower_id: String(member.mbrid),
+        checkout_date: updatedBook.checkout_date,
+        due_date: normalizedDue,
+        fine_per_day: rate,
+        fine_per_day_custom: hasCustomRate,
+        checked_out_by: operatorName,
+        renewal_count: 0
+      }),
+      fulfillBiblioHoldOnCheckout(updatedBook, member.mbrid),
+      recordBiblioStatusHistory({
+        book: updatedBook,
+        mbrid: member.mbrid,
+        statusCd: 'out',
+        statusBeginDt: nowIso,
+        dueBackDt: `${normalizedDue}T00:00:00`,
+        renewalCount: 0,
+        userId: staffInfo.userid
+      }),
+      supabase.from('member').update({ last_activity_dt: statusBeginDt }).eq('mbrid', member.mbrid),
+      supabase.from('books').update({ status: outStatus, updated_at: nowIso }).eq('id', updatedBook.id),
+      supabase.from('book_customizations').upsert({ id: updatedBook.id, status: outStatus, updated_at: nowIso }, { onConflict: 'id' })
+    ]);
+
+    // Non-critical background tasks (disk cache, MARC21 sync, member notification)
+    setImmediate(() => {
+      try { saveCacheToDisk(); } catch {}
     });
-
-    // Fulfill active reservation in biblio_hold for this member & book
-    await fulfillBiblioHoldOnCheckout(updatedBook, member.mbrid);
-
-    saveCacheToDisk();
-
-    await recordBiblioStatusHistory({
-      book: updatedBook,
-      mbrid: member.mbrid,
-      statusCd: 'out',
-      statusBeginDt: nowIso,
-      dueBackDt: `${normalizedDue}T00:00:00`,
-      renewalCount: 0,
-      userId: staffInfo.userid
+    void syncBookToMarc21Supabase(updatedBook).catch(sbErr => {
+      console.warn('[Member Checkout] MARC21 sync warning:', sbErr);
     });
-    await supabase.from('member').update({ last_activity_dt: toDbDatetimeString(nowIso) }).eq('mbrid', member.mbrid);
     void recordMemberNotification(supabase, {
       mbrid: member.mbrid,
       type: 'checkout',
@@ -9968,16 +10048,36 @@ app.post('/api/members/:mbrid/checkout', async (req, res) => {
       bookTitle: updatedBook.title || '',
     }).catch(() => {});
 
-    try {
-      await supabase.from('books').update({ status: outStatus, updated_at: nowIso }).eq('id', updatedBook.id);
-      await supabase.from('book_customizations').upsert({ id: updatedBook.id, status: outStatus, updated_at: nowIso }, { onConflict: 'id' });
-      await syncBookToMarc21Supabase(updatedBook);
-    } catch (sbErr) {
-      console.warn('[Member Checkout] Supabase sync warning:', sbErr);
-    }
-
     broadcastRealtime({ type: 'BOOK_UPDATED', payload: updatedBook });
-    res.json({ success: true, book: updatedBook, appliedPrivilege: priv });
+    res.json({
+      success: true,
+      book: {
+        ...updatedBook,
+        overdue_days: 0,
+        estimated_fine: 0,
+        daily_rate: rate
+      },
+      historyEntry: {
+        bibid,
+        copyid,
+        status_cd: 'out',
+        status_description: outStatus,
+        status_begin_dt: statusBeginDt,
+        due_back_dt: `${normalizedDue} 00:00:00`,
+        mbrid: member.mbrid,
+        renewal_count: 0,
+        user_id: staffInfo.userid,
+        book_id: updatedBook.id,
+        book_title: updatedBook.title || '',
+        book_author: updatedBook.author || '',
+        book_barcode: updatedBook.accession_no || updatedBook.barcode || updatedBook.id,
+        call_number: updatedBook.call_number || '',
+        storage_location: updatedBook.storage_location || updatedBook.category || '-',
+        resource_type: updatedBook.resource_type || '-',
+        operator_name: operatorName
+      },
+      appliedPrivilege: priv
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -12159,6 +12259,7 @@ app.get('/api/client-ip', (req, res) => {
 // ---------------------------------------------------------------------------
 app.get('/api/reports/circulation-data', async (_req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     await ensureCacheLoaded();
     await loadCopyMetadataFromSupabase();
     const statuses = await fetchServerBiblioStatusesCached();
@@ -12397,6 +12498,92 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
         member_class: mbr?.class || '-'
       };
     });
+
+    // Supplement & self-heal any currently checked-out active loans missing their 'out' row in biblio_status_hist
+    const existingOutKeys = new Set<string>();
+    for (const h of enrichedHistory) {
+      if (h.status_cd === 'out' || h.status_cd === 'rnw') {
+        if (h.book_id && h.mbrid) existingOutKeys.add(`${h.book_id}_${h.mbrid}`);
+        if (h.copyid && h.mbrid) existingOutKeys.add(`c_${h.copyid}_${h.mbrid}`);
+      }
+    }
+    const memberByBarcode = new Map<string, any>();
+    for (const m of normalizedMembers) {
+      if (m.barcode_nmbr) memberByBarcode.set(String(m.barcode_nmbr).trim().toLowerCase(), m);
+    }
+    const staffIdByName = new Map<string, number>();
+    for (const s of staffRowsRes.data || []) {
+      const full = `${s.first_name || ''} ${s.last_name || ''}`.trim().toLowerCase();
+      if (full) staffIdByName.set(full, Number(s.userid));
+      if (s.username) staffIdByName.set(String(s.username).trim().toLowerCase(), Number(s.userid));
+    }
+    const missingOutInserts: any[] = [];
+    for (const rawB of cachedBooks) {
+      const b = applyCopyMetadataToBook(rawB);
+      if (!isServerCheckedOutStatus(b.status, statuses)) continue;
+      const bidRaw = String(b.borrower_id || '').trim();
+      const m =
+        (/^\d+$/.test(bidRaw) ? memberById.get(Number(bidRaw)) : null) ||
+        (bidRaw ? memberByBarcode.get(bidRaw.toLowerCase()) : null) ||
+        null;
+      const mbridNum = m ? Number(m.mbrid) : (/^\d+$/.test(bidRaw) ? Number(bidRaw) : 0);
+      if (!mbridNum) continue;
+      const { bibid, copyid } = resolveBookNumericIds(b);
+      if (existingOutKeys.has(`${b.id}_${mbridNum}`) || existingOutKeys.has(`c_${copyid}_${mbridNum}`)) continue;
+      const checkoutDt = b.updated_at
+        ? toDbDatetimeString(b.updated_at)
+        : `${normalizeDateToYmd(b.checkout_date) || getBangkokTodayYmd()} 09:00:00`;
+      const dueYmd = normalizeDateToYmd(b.due_date) || '';
+      const dueBackDt = dueYmd ? `${dueYmd} 00:00:00` : null;
+      const opName = String(b.checked_out_by || '').trim();
+      const opUserId = opName && opName !== '-' ? staffIdByName.get(opName.toLowerCase()) ?? null : null;
+      const synthRow = {
+        bibid,
+        copyid,
+        status_cd: 'out',
+        status_begin_dt: checkoutDt,
+        due_back_dt: dueBackDt,
+        mbrid: mbridNum,
+        renewal_count: Number(b.renewal_count || 0),
+        user_id: opUserId
+      };
+      missingOutInserts.push(synthRow);
+      existingOutKeys.add(`${b.id}_${mbridNum}`);
+      enrichedHistory.push({
+        bibid,
+        copyid,
+        status_cd: 'out',
+        status_description: normalizeServerBookStatus('out', statuses),
+        status_begin_dt: checkoutDt,
+        checkout_dt: checkoutDt,
+        return_dt: null,
+        due_back_dt: dueBackDt,
+        is_returned: false,
+        operator_name: (opUserId ? staffNameById.get(opUserId) : '') || opName || '-',
+        mbrid: mbridNum,
+        renewal_count: Number(b.renewal_count || 0),
+        book_id: b.id || '',
+        book_title: b.title || `รายการ #${bibid || copyid}`,
+        book_author: b.author || '-',
+        book_barcode: b.accession_no || b.barcode || (copyid > 0 ? String(copyid).padStart(10, '0') : '-'),
+        call_number: b.call_number || '-',
+        storage_location: b.storage_location || b.category || '-',
+        resource_type: b.resource_type || '-',
+        library_branch: b.library_branch || '',
+        book_status: normalizeServerBookStatus(b.status, statuses),
+        is_recommended: Boolean(b.is_recommended),
+        member_name: m
+          ? `${m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : ''}${m.first_name || ''} ${m.last_name || ''}`.trim()
+          : String(b.borrower_name || `สมาชิก #${mbridNum}`),
+        member_barcode: m?.barcode_nmbr || bidRaw,
+        member_degree: m?.degree || m?.academy || m?.workplace || '-',
+        member_class: m?.class || '-'
+      });
+    }
+    if (missingOutInserts.length > 0) {
+      enrichedHistory.sort((a: any, b: any) => String(b.status_begin_dt || '').localeCompare(String(a.status_begin_dt || '')));
+      void supabase.from('biblio_status_hist').insert(missingOutInserts).then(() => {}, () => {});
+    }
 
     // Group positive charges per member for accurate category inference on payments
     const chargesByMbrid = new Map<number, any[]>();

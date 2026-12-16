@@ -13,6 +13,7 @@ import {
   syncMemberPaymentToBillingAndCashflow,
 } from '../../../server/fineBillingSyncService.js';
 import {
+  analyzeMemberLostBookRounds,
   buildAutoFinePaymentSuggestion,
   formatBangkokDbDatetime,
   getBangkokTodayYmd,
@@ -3350,10 +3351,94 @@ const OPAC_ANALYTICS_CACHE_TTL_MS = 300_000;
 let opacAnalyticsRawCache: { ts: number; data: any } | null = null;
 let opacAnalyticsRawInFlight: Promise<any> | null = null;
 
+function vercelPatchOpacBooksCache(bookId: string, patch: Record<string, any>) {
+  if (!bookId) return;
+  for (const entry of opacPagedBooksCache.values()) {
+    const idx = entry.rows.findIndex((r: any) => String(r?.id || '') === String(bookId));
+    if (idx !== -1) {
+      entry.rows[idx] = { ...entry.rows[idx], ...patch };
+    }
+  }
+}
+
+async function vercelResolveStaffUserId(
+  supabase: SupabaseClient,
+  operatorUsername?: string,
+  operatorName?: string
+): Promise<number | null> {
+  const u = String(operatorUsername || '').trim().toLowerCase();
+  const n = String(operatorName || '').trim().toLowerCase();
+  if (!u && !n) return null;
+  try {
+    const { data } = await supabase.from('staff').select('userid, username, first_name, last_name');
+    for (const s of data || []) {
+      const su = String(s.username || '').trim().toLowerCase();
+      const sfull = `${s.first_name || ''} ${s.last_name || ''}`.trim().toLowerCase();
+      if ((u && su === u) || (n && (sfull === n || su === n))) {
+        return Number(s.userid) || null;
+      }
+    }
+  } catch {}
+  return null;
+}
+
 async function opacFetchPagedBooks(supabase: SupabaseClient, selectCols: string): Promise<any[]> {
   const now = Date.now();
   const cached = opacPagedBooksCache.get(selectCols);
+  const includesCover = selectCols.includes('cover_image');
+  const customSelect = includesCover
+    ? 'id, status, title, author, cover_image, call_number, category, resource_type, storage_location, accession_no, barcode, updated_at'
+    : 'id, status, title, author, call_number, category, resource_type, storage_location, accession_no, barcode, updated_at';
+
   if (cached && now - cached.ts < OPAC_BOOKS_CACHE_TTL_MS) {
+    // Delta-refresh rows mutated in ANY serverless instance since cache timestamp (~15ms)
+    const sinceIso = new Date(Math.max(0, cached.ts - 5000)).toISOString();
+    try {
+      const [deltaBooksRes, deltaCustomRes] = await Promise.all([
+        supabase.from('books').select(selectCols).gte('updated_at', sinceIso).limit(500),
+        supabase.from('book_customizations').select(customSelect).gte('updated_at', sinceIso).limit(500),
+      ]);
+      const deltaBooks = Array.isArray(deltaBooksRes.data) ? deltaBooksRes.data : [];
+      const deltaCustom = Array.isArray(deltaCustomRes.data) ? deltaCustomRes.data : [];
+      if (deltaBooks.length > 0 || deltaCustom.length > 0) {
+        const indexById = new Map<string, number>();
+        for (let i = 0; i < cached.rows.length; i++) {
+          const rid = String(cached.rows[i]?.id || '');
+          if (rid) indexById.set(rid, i);
+        }
+        const nextRows = [...cached.rows];
+        for (const dbRow of deltaBooks) {
+          const rid = String((dbRow as any)?.id || '');
+          if (!rid) continue;
+          const idx = indexById.get(rid);
+          if (idx !== undefined) {
+            nextRows[idx] = { ...nextRows[idx], ...(dbRow as any) };
+          } else {
+            indexById.set(rid, nextRows.length);
+            nextRows.push(dbRow);
+          }
+        }
+        for (const cRow of deltaCustom) {
+          const rid = String((cRow as any)?.id || '');
+          if (!rid) continue;
+          const idx = indexById.get(rid);
+          if (idx !== undefined) {
+            const merged: Record<string, any> = { ...nextRows[idx] };
+            for (const [k, v] of Object.entries(cRow as any)) {
+              if (k !== 'updated_at' && v !== null && v !== undefined && v !== '') {
+                merged[k] = v;
+              }
+            }
+            nextRows[idx] = merged;
+          }
+        }
+        opacPagedBooksCache.set(selectCols, { ts: now, rows: nextRows });
+        return nextRows;
+      }
+      cached.ts = now;
+    } catch {
+      // Non-fatal fallback to cached rows
+    }
     return cached.rows;
   }
   const existingPromise = opacPagedBooksInFlight.get(selectCols);
@@ -3361,19 +3446,23 @@ async function opacFetchPagedBooks(supabase: SupabaseClient, selectCols: string)
     return existingPromise;
   }
 
-  const includesCover = selectCols.includes('cover_image');
-  const customSelect = includesCover
-    ? 'id, status, title, author, cover_image, call_number, category, resource_type, storage_location, accession_no, barcode'
-    : 'id, status, title, author, call_number, category, resource_type, storage_location, accession_no, barcode';
-
   const task = (async () => {
     const all: any[] = [];
+    const customRows: any[] = [];
     const pageSize = 1000;
-    const [customRes] = await Promise.all([
-      supabase
-        .from('book_customizations')
-        .select(customSelect)
-        .then((r) => r, () => ({ data: [], error: null })),
+    await Promise.all([
+      (async () => {
+        for (let from = 0; from < 25000; from += pageSize) {
+          const { data, error } = await supabase
+            .from('book_customizations')
+            .select(customSelect)
+            .order('id', { ascending: true })
+            .range(from, from + pageSize - 1);
+          if (error || !Array.isArray(data) || data.length === 0) break;
+          customRows.push(...data);
+          if (data.length < pageSize) break;
+        }
+      })().catch(() => {}),
       (async () => {
         for (let from = 0; from < 25000; from += pageSize) {
           const { data, error } = await supabase
@@ -3388,7 +3477,6 @@ async function opacFetchPagedBooks(supabase: SupabaseClient, selectCols: string)
       })(),
     ]);
 
-    const customRows = Array.isArray((customRes as any)?.data) ? (customRes as any).data : [];
     let mergedList = all;
     if (customRows.length > 0) {
       const customMap = new Map<string, any>();
@@ -3400,7 +3488,7 @@ async function opacFetchPagedBooks(supabase: SupabaseClient, selectCols: string)
         if (!custom) return b;
         const merged: Record<string, any> = { ...b };
         for (const [k, v] of Object.entries(custom)) {
-          if (v !== null && v !== undefined && v !== '') {
+          if (k !== 'updated_at' && v !== null && v !== undefined && v !== '') {
             merged[k] = v;
           }
         }
@@ -4892,14 +4980,17 @@ async function handleVercelOpacMemberAndAnalytics(
       }
 
       try {
-        await supabase.from('biblio_status_hist').insert({
+        const { error: hldHistErr } = await supabase.from('biblio_status_hist').insert({
           bibid,
           copyid,
           status_cd: 'hld',
           status_begin_dt: holdBeginDt,
           due_back_dt: `${expiresAt} 00:00:00`,
           mbrid: session.mbrid,
+          renewal_count: 0,
+          user_id: null,
         });
+        if (hldHistErr) console.warn('[member-reserve] biblio_status_hist insert warning:', hldHistErr.message);
       } catch {}
 
       try {
@@ -8124,8 +8215,9 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         const lower = raw.toLowerCase();
         return stMap.get(lower) || raw;
       };
+      res.setHeader('Cache-Control', 'no-store');
       const rawHistoryList = histRes.data || [];
-      const history = rawHistoryList.map((h: any) => {
+      const history: any[] = rawHistoryList.map((h: any) => {
         const b = resolveMatchedBook(h.bibid, h.copyid);
         const m = h.mbrid ? memberById.get(Number(h.mbrid)) : null;
         const cd = String(h.status_cd || '').trim().toLowerCase();
@@ -8150,6 +8242,82 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           operator_name: (h.user_id ? staffMap.get(Number(h.user_id)) : '') || b?.checked_out_by || '-',
         };
       });
+      // Supplement & self-heal any currently checked-out active loans missing their 'out' row in biblio_status_hist
+      const existingOutKeys = new Set<string>();
+      for (const h of history) {
+        if (h.status_cd === 'out' || h.status_cd === 'rnw') {
+          if (h.book_id && h.mbrid) existingOutKeys.add(`${h.book_id}_${h.mbrid}`);
+          if (h.copyid && h.mbrid) existingOutKeys.add(`c_${h.copyid}_${h.mbrid}`);
+        }
+      }
+      const memberByBarcode = new Map<string, any>();
+      for (const m of enrichedMembers) {
+        if (m.barcode_nmbr) memberByBarcode.set(String(m.barcode_nmbr).trim().toLowerCase(), m);
+      }
+      const staffIdByName = new Map<string, number>();
+      for (const s of staffRes.data || []) {
+        const full = `${s.first_name || ''} ${s.last_name || ''}`.trim().toLowerCase();
+        if (full) staffIdByName.set(full, Number(s.userid));
+        if (s.username) staffIdByName.set(String(s.username).trim().toLowerCase(), Number(s.userid));
+      }
+      const missingOutInserts: any[] = [];
+      for (const rawB of booksRaw) {
+        const b = opacApplyCopyMeta(rawB, copyMeta);
+        if (!opacIsCheckedOut(b.status, statuses)) continue;
+        const bidRaw = String(b.borrower_id || '').trim();
+        const m =
+          (/^\d+$/.test(bidRaw) ? memberById.get(Number(bidRaw)) : null) ||
+          (bidRaw ? memberByBarcode.get(bidRaw.toLowerCase()) : null) ||
+          null;
+        const mbridNum = m ? Number(m.mbrid) : (/^\d+$/.test(bidRaw) ? Number(bidRaw) : 0);
+        if (!mbridNum) continue;
+        const { bibid, copyid } = opacResolveBookIds(b);
+        if (existingOutKeys.has(`${b.id}_${mbridNum}`) || existingOutKeys.has(`c_${copyid}_${mbridNum}`)) continue;
+        const checkoutDt = b.updated_at
+          ? opacDbDatetime(b.updated_at)
+          : `${opacNormalizeYmd(b.checkout_date) || opacBangkokTodayYmd()} 09:00:00`;
+        const dueYmd = opacNormalizeYmd(b.due_date) || '';
+        const dueBackDt = dueYmd ? `${dueYmd} 00:00:00` : null;
+        const opName = String(b.checked_out_by || '').trim();
+        const opUserId = opName ? staffIdByName.get(opName.toLowerCase()) ?? null : null;
+        const synthRow = {
+          bibid,
+          copyid,
+          status_cd: 'out',
+          status_begin_dt: checkoutDt,
+          due_back_dt: dueBackDt,
+          mbrid: mbridNum,
+          renewal_count: Number(b.renewal_count || 0),
+          user_id: opUserId,
+        };
+        missingOutInserts.push(synthRow);
+        existingOutKeys.add(`${b.id}_${mbridNum}`);
+        history.push({
+          ...synthRow,
+          status_description: stMap.get('out') || 'ถูกยืมออก',
+          book_id: b.id || '',
+          book_title: b.title || `รายการทรัพยากร #${copyid}`,
+          book_author: b.author || '-',
+          book_barcode: opacFormatAcc(b.accession_no || b.barcode) || b.id,
+          call_number: b.call_number || '-',
+          storage_location: b.storage_location || b.category || '-',
+          resource_type: b.resource_type || '-',
+          category: b.category || '-',
+          library_branch: b.library_branch || '',
+          book_status: resolveStatusDesc(b.status),
+          member_name: m
+            ? `${m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : ''}${m.first_name} ${m.last_name}`.trim()
+            : String(b.borrower_name || '-'),
+          member_barcode: m?.barcode_nmbr || bidRaw,
+          member_class: m?.class || '',
+          member_degree: m?.degree || '',
+          operator_name: (opUserId ? staffMap.get(opUserId) : '') || opName || '-',
+        });
+      }
+      if (missingOutInserts.length > 0) {
+        history.sort((a, b) => String(b.status_begin_dt || '').localeCompare(String(a.status_begin_dt || '')));
+        void supabase.from('biblio_status_hist').insert(missingOutInserts).then(() => {}, () => {});
+      }
       const hldHistRows = rawHistoryList.filter((h: any) => String(h.status_cd || '').trim().toLowerCase() === 'hld');
       const reservations = (holdsRes.data || []).map((h: any) => {
         const bibid = Number(h.bibid || 0);
@@ -8430,6 +8598,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             .includes(q)
         );
       }
+      res.setHeader('Cache-Control', 'no-store');
       res.status(200).json({ success: true, total: members.length, members });
       return;
     }
@@ -8635,6 +8804,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
 
       // 11a. GET /api/members/:mbrid
       if (!subAction && method === 'GET') {
+        res.setHeader('Cache-Control', 'no-store');
         const { data: mData, error: mErr } = await supabase.from('member').select('*').eq('mbrid', mbrid).single();
         if (mErr || !mData) {
           res.status(404).json({ success: false, error: 'ไม่พบข้อมูลสมาชิกนี้ในระบบ' });
@@ -8642,7 +8812,6 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         }
         const member = vercelNormalizeMemberRecord(mData);
         const safeMem = opacSafeMember(mData);
-        await ensureLostBookProcessingFeeForMember({ supabase, mbrid }).catch(() => {});
         const [booksRaw, copyMeta, statusRes, histRes, accRes, holdsRes, staffRes, privConfig, memberLibCal] = await Promise.all([
           opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, storage_location, cover_image'),
           vercelLoadCopyMetadata(supabase),
@@ -8654,6 +8823,18 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           vercelResolvePrivilege(supabase, member),
           opacFetchLibraryCalendar(supabase),
         ]);
+        let accounts = accRes.data || [];
+        const lostRoundsCheck = analyzeMemberLostBookRounds(accounts as any[]);
+        const needsLostProcessingFee = lostRoundsCheck.rounds.some(
+          (r) => !r.isFullyPaid && r.books.length > 0 && !r.hasRecordedProcessingFee
+        );
+        if (needsLostProcessingFee) {
+          const feeSyncRes = await ensureLostBookProcessingFeeForMember({ supabase, mbrid }).catch(() => null);
+          if (feeSyncRes && (feeSyncRes as any).insertedCount > 0) {
+            const refreshedAcc = await supabase.from('member_account').select('*').eq('mbrid', mbrid).order('transid', { ascending: false });
+            if (Array.isArray(refreshedAcc.data)) accounts = refreshedAcc.data;
+          }
+        }
         const statuses = statusRes.data || [];
         const todayYmd = opacBangkokTodayYmd();
         const latestHistByCopyId = new Map<number, any>();
@@ -8681,6 +8862,17 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             }
           }
           if (!copyIdBookMap.has(copyid)) copyIdBookMap.set(copyid, b);
+          const rawAccDigits = String(b.accession_no || b.barcode || '').replace(/\D/g, '');
+          if (rawAccDigits.length > 0 && rawAccDigits.length <= 10) {
+            const parsedNum = parseInt(rawAccDigits, 10);
+            if (parsedNum > 0 && !Number.isNaN(parsedNum) && !copyIdBookMap.has(parsedNum)) {
+              copyIdBookMap.set(parsedNum, b);
+            }
+          }
+          if (b.id) {
+            const idHash = opacHashPositiveInt(String(b.id));
+            if (!copyIdBookMap.has(idHash)) copyIdBookMap.set(idHash, b);
+          }
           if (opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem)) {
             const dueYmd = opacNormalizeYmd(b.due_date) || '';
             const overdueDays =
@@ -8705,14 +8897,18 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           }
         }
         const staffMap = new Map<number, string>();
+        const staffIdByName = new Map<string, number>();
         for (const s of staffRes.data || []) {
-          staffMap.set(Number(s.userid), `${s.first_name || ''} ${s.last_name || ''}`.trim() || String(s.username || ''));
+          const full = `${s.first_name || ''} ${s.last_name || ''}`.trim() || String(s.username || '');
+          staffMap.set(Number(s.userid), full);
+          if (full) staffIdByName.set(full.toLowerCase(), Number(s.userid));
+          if (s.username) staffIdByName.set(String(s.username).trim().toLowerCase(), Number(s.userid));
         }
         const statusDescMap = new Map<string, string>();
         for (const st of statuses) {
           statusDescMap.set(String(st.code || '').trim().toLowerCase(), String(st.description || '').trim());
         }
-        const history = (histRes.data || []).map((h: any) => {
+        const history: any[] = (histRes.data || []).map((h: any) => {
           const b = copyIdBookMap.get(Number(h.copyid));
           const cd = String(h.status_cd || '').trim().toLowerCase();
           return {
@@ -8729,7 +8925,54 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             operator_name: (h.user_id ? staffMap.get(Number(h.user_id)) : '') || b?.checked_out_by || '-',
           };
         });
-        const accounts = accRes.data || [];
+        // Self-heal any currently active loan missing its 'out' record in biblio_status_hist
+        const existingOutBookIds = new Set<string>();
+        const existingOutCopyIds = new Set<number>();
+        for (const h of history) {
+          if (h.status_cd === 'out' || h.status_cd === 'rnw') {
+            if (h.book_id) existingOutBookIds.add(String(h.book_id));
+            if (h.copyid) existingOutCopyIds.add(Number(h.copyid));
+          }
+        }
+        const missingOutRows: any[] = [];
+        for (const loan of activeLoans) {
+          const { bibid, copyid } = opacResolveBookIds(loan);
+          if (existingOutBookIds.has(String(loan.id)) || existingOutCopyIds.has(copyid)) continue;
+          const checkoutDt = loan.updated_at
+            ? opacDbDatetime(loan.updated_at)
+            : `${opacNormalizeYmd(loan.checkout_date) || todayYmd} 09:00:00`;
+          const dueYmd = opacNormalizeYmd(loan.due_date) || '';
+          const dueBackDt = dueYmd ? `${dueYmd} 00:00:00` : null;
+          const opName = String(loan.checked_out_by || '').trim();
+          const opUserId = opName && opName !== '-' ? staffIdByName.get(opName.toLowerCase()) ?? null : null;
+          const synthRow = {
+            bibid,
+            copyid,
+            status_cd: 'out',
+            status_begin_dt: checkoutDt,
+            due_back_dt: dueBackDt,
+            mbrid,
+            renewal_count: Number(loan.renewal_count || 0),
+            user_id: opUserId,
+          };
+          missingOutRows.push(synthRow);
+          history.push({
+            ...synthRow,
+            status_description: statusDescMap.get('out') || 'ถูกยืมออก',
+            book_id: loan.id || '',
+            book_title: loan.title || `รายการทรัพยากร #${copyid}`,
+            book_author: loan.author || '',
+            book_barcode: loan.barcode || loan.accession_no || String(copyid),
+            call_number: loan.call_number || '',
+            storage_location: loan.storage_location || loan.category || '-',
+            resource_type: loan.resource_type || '-',
+            operator_name: (opUserId ? staffMap.get(opUserId) : '') || opName || '-',
+          });
+        }
+        if (missingOutRows.length > 0) {
+          history.sort((a, b) => String(b.status_begin_dt || '').localeCompare(String(a.status_begin_dt || '')));
+          void supabase.from('biblio_status_hist').insert(missingOutRows).then(() => {}, () => {});
+        }
         const fineBalance = Number(accounts.reduce((s: number, r: any) => s + Number(r.amount || 0), 0).toFixed(2));
         const reservations = (holdsRes.data || []).map((h: any) => {
           const b = copyIdBookMap.get(Number(h.copyid));
@@ -8920,7 +9163,9 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         copyMeta[targetBook.id] = metaEntry;
         if (accKey) copyMeta[`acc_${accKey}`] = metaEntry;
         const { bibid, copyid } = opacResolveBookIds(targetBook);
-        await Promise.all([
+        const staffUserId = await vercelResolveStaffUserId(supabase, operatorUsername, opName);
+        const statusBeginDt = opacDbDatetime(nowIso);
+        const [, , , , histInsertRes] = await Promise.all([
           vercelSaveCopyMetadata(supabase, copyMeta),
           supabase.from('books').update({ status: outStatus, updated_at: nowIso }).eq('id', targetBook.id),
           supabase.from('book_customizations').upsert({ id: targetBook.id, status: outStatus, updated_at: nowIso }, { onConflict: 'id' }),
@@ -8929,12 +9174,18 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             bibid,
             copyid,
             status_cd: 'out',
-            status_begin_dt: opacDbDatetime(nowIso),
+            status_begin_dt: statusBeginDt,
             due_back_dt: `${normalizedDue} 00:00:00`,
             mbrid,
+            renewal_count: 0,
+            user_id: staffUserId,
           }),
-          supabase.from('member').update({ last_activity_dt: opacDbDatetime(nowIso) }).eq('mbrid', mbrid),
+          supabase.from('member').update({ last_activity_dt: statusBeginDt }).eq('mbrid', mbrid),
         ]);
+        if (histInsertRes?.error) {
+          console.warn('[POST /api/members/:mbrid/checkout] biblio_status_hist insert warning:', histInsertRes.error.message);
+        }
+        vercelPatchOpacBooksCache(targetBook.id, { status: outStatus, updated_at: nowIso });
         void opacRecordMemberNotification(supabase, {
           mbrid,
           type: 'checkout',
@@ -8944,9 +9195,39 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           bookId: targetBook.id,
           bookTitle: targetBook.title || '',
         }).catch(() => {});
+        const formattedBookAcc = accKey || targetBook.accession_no || targetBook.barcode || targetBook.id;
         res.status(200).json({
           success: true,
-          book: { ...targetBook, status: outStatus, ...metaEntry, updated_at: nowIso },
+          book: {
+            ...targetBook,
+            accession_no: formattedBookAcc,
+            barcode: formattedBookAcc,
+            status: outStatus,
+            ...metaEntry,
+            overdue_days: 0,
+            estimated_fine: 0,
+            daily_rate: rate,
+            updated_at: nowIso,
+          },
+          historyEntry: {
+            bibid,
+            copyid,
+            status_cd: 'out',
+            status_description: outStatus,
+            status_begin_dt: statusBeginDt,
+            due_back_dt: `${normalizedDue} 00:00:00`,
+            mbrid,
+            renewal_count: 0,
+            user_id: staffUserId,
+            book_id: targetBook.id,
+            book_title: targetBook.title || '',
+            book_author: targetBook.author || '',
+            book_barcode: formattedBookAcc,
+            call_number: targetBook.call_number || '',
+            storage_location: targetBook.storage_location || targetBook.category || '-',
+            resource_type: targetBook.resource_type || '-',
+            operator_name: opName,
+          },
           appliedPrivilege: priv,
         });
         return;
@@ -8986,17 +9267,24 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         copyMeta[existingBook.id] = updatedMeta;
         if (accKey) copyMeta[`acc_${accKey}`] = updatedMeta;
         const { bibid, copyid } = opacResolveBookIds(existingBook);
-        await Promise.all([
+        const renewStaffId = await vercelResolveStaffUserId(supabase, req.body?.operatorUsername, req.body?.operatorName);
+        const renewDt = opacDbDatetime(nowIso);
+        const [, renewHistRes] = await Promise.all([
           vercelSaveCopyMetadata(supabase, copyMeta),
           supabase.from('biblio_status_hist').insert({
             bibid,
             copyid,
             status_cd: 'rnw',
-            status_begin_dt: opacDbDatetime(nowIso),
+            status_begin_dt: renewDt,
             due_back_dt: `${nextDue} 00:00:00`,
             mbrid,
+            renewal_count: nextRenewalCount,
+            user_id: renewStaffId,
           }),
         ]);
+        if (renewHistRes?.error) {
+          console.warn('[POST /api/members/:mbrid/renew] biblio_status_hist insert warning:', renewHistRes.error.message);
+        }
         res.status(200).json({
           success: true,
           book: { ...existingBook, due_date: nextDue, renewal_count: nextRenewalCount },
@@ -9042,14 +9330,20 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           res.status(500).json({ success: false, error: holdErr?.message || 'ไม่สามารถบันทึกการจองได้' });
           return;
         }
-        await supabase.from('biblio_status_hist').insert({
+        const reserveStaffId = await vercelResolveStaffUserId(supabase, req.body?.operatorUsername, req.body?.operatorName);
+        const { error: resHistErr } = await supabase.from('biblio_status_hist').insert({
           bibid,
           copyid,
           status_cd: 'hld',
           status_begin_dt: holdBeginDt,
           due_back_dt: `${expiresAt} 00:00:00`,
           mbrid,
+          renewal_count: 0,
+          user_id: reserveStaffId,
         });
+        if (resHistErr) {
+          console.warn('[POST /api/members/:mbrid/reserve] biblio_status_hist insert warning:', resHistErr.message);
+        }
         res.status(200).json({
           success: true,
           reservation: {

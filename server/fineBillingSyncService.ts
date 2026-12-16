@@ -4417,15 +4417,26 @@ export async function resolveLostBookCase(params: {
             { onConflict: 'id' }
           ),
         ]);
-        const numericId = parseInt(String(bId).replace(/\D/g, ''), 10) || 1;
-        await supabase.from('biblio_status_hist').insert({
-          bibid: numericId,
-          copyid: numericId,
+        let hash = 2166136261;
+        const idStr = String(bId);
+        for (let hi = 0; hi < idStr.length; hi++) {
+          hash ^= idStr.charCodeAt(hi);
+          hash = Math.imul(hash, 16777619);
+        }
+        const hashedId = 100000000 + (Math.abs(hash) % 1900000000);
+        const { error: histErr } = await supabase.from('biblio_status_hist').insert({
+          bibid: hashedId,
+          copyid: hashedId,
           status_cd: targetStatusCd,
           status_begin_dt: getBangkokDbDatetime(),
           due_back_dt: null,
           mbrid: resolvedMbrid || 0,
+          renewal_count: 0,
+          user_id: null,
         });
+        if (histErr) {
+          console.warn('[resolveLostBookCase] biblio_status_hist insert warning:', histErr.message);
+        }
       } catch (bkErr) {
         console.warn('[resolveLostBookCase] Book status update note:', bkErr);
       }
@@ -4712,7 +4723,12 @@ export async function buildMemberLostItemsData(params: {
       (matchedRound && matchedRound.paidAmount > 0.009)
     ) {
       status = 'ชำระบางส่วน';
-    } else if (rec.fine_deleted || (!matchedNotice && !matchedRoundBook)) {
+    } else if (
+      rec.fine_deleted ||
+      (!matchedNotice &&
+        !matchedRoundBook &&
+        (Number(rec.fine_amount || 0) > 0 || Boolean(rec.notice_no || rec.notice_id)))
+    ) {
       status = 'ลบค่าปรับแล้ว';
     }
 
