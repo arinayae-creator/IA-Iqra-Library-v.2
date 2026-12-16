@@ -522,6 +522,7 @@ async function saveChatStore(
         if (targetConv) {
           if (markReadTarget.senderRole === 'admin') targetConv.unreadForMember = 0;
           else targetConv.unreadForAdmin = 0;
+          targetConv.updatedAt = nowIso;
         }
       }
       safeMerged.updatedAt = nowIso;
@@ -694,16 +695,20 @@ export async function handlePrivateChatAction(
       loadChatStore(deps.supabase),
     ]);
     const conv = store.conversations.find((c) => Number(c.mbrid) === Number(memberSession.mbrid));
-    const latestAdminMsg = conv
-      ? store.messages
-          .filter((m) => m.conversationId === conv.id && m.senderRole === 'admin')
-          .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null
-      : null;
+    const adminMsgs = conv
+      ? store.messages.filter((m) => m.conversationId === conv.id && m.senderRole === 'admin')
+      : [];
+    const latestAdminMsg =
+      adminMsgs
+        .slice()
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null;
+    const unreadAdminMsgCount = adminMsgs.filter((m) => !m.isRead && !m.isAutoReply).length;
+    const effectiveUnreadCount = Math.max(Number(conv?.unreadForMember || 0), unreadAdminMsgCount);
     res.json({
       success: true,
       chatEnabled: settings.chatEnabled,
       soundEnabled: settings.chatSoundEnabled !== false,
-      unreadCount: Number(conv?.unreadForMember || 0),
+      unreadCount: effectiveUnreadCount,
       lastMessageAt: latestAdminMsg?.createdAt || conv?.lastMessageAt || null,
       lastMessageText: latestAdminMsg?.content || (conv?.lastMessageSender === 'admin' ? conv.lastMessageText : ''),
       lastSenderName: latestAdminMsg?.senderName || '',
@@ -748,6 +753,7 @@ export async function handlePrivateChatAction(
       }
     }
     if (changed) {
+      conv.updatedAt = new Date().toISOString();
       await saveChatStore(deps.supabase, store, conv, undefined, {
         conversationId: conv.id,
         senderRole: 'admin',
@@ -962,6 +968,7 @@ export async function handlePrivateChatAction(
       }
     }
     if (changed) {
+      conv.updatedAt = new Date().toISOString();
       await saveChatStore(deps.supabase, store, conv, undefined, {
         conversationId: conv.id,
         senderRole: 'member',

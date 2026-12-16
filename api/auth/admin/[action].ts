@@ -2,6 +2,20 @@ import crypto from 'crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as webpushModule from 'web-push';
 import { handlePrivateChatAction } from '../../../server/privateChatService.js';
+import {
+  buildNormalizedMemberAccountPaymentEntries,
+  buildUnifiedMemberOverdueHistory,
+  cascadeDeleteMemberAccountTransaction,
+  ensureLostBookProcessingFeeForMember,
+  reconcileAllBillingNoticesWithMemberAccounts,
+  syncMemberPaymentToBillingAndCashflow,
+} from '../../../server/fineBillingSyncService.js';
+import {
+  buildAutoFinePaymentSuggestion,
+  formatBangkokDbDatetime,
+  getBangkokTodayYmd,
+  isPaymentTransactionCodeOrDesc,
+} from '../../../src/utils/lostBookBillingRules.js';
 
 const webpush: typeof webpushModule = (webpushModule as any).default || webpushModule;
 
@@ -1928,10 +1942,7 @@ function opacShiftDays(baseYmd: string, days: number): string {
 }
 
 function opacDbDatetime(isoOrDate?: string | null): string {
-  if (!isoOrDate) return new Date().toISOString().slice(0, 19).replace('T', ' ');
-  const s = String(isoOrDate).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s} 00:00:00`;
-  return s.slice(0, 19).replace('T', ' ');
+  return formatBangkokDbDatetime(isoOrDate);
 }
 
 function opacFormatAcc(val: unknown): string {
@@ -2227,6 +2238,215 @@ function opacSafeMember(row: any, classifyMap?: Map<number, string>) {
     last_activity_dt: String(row?.last_activity_dt || '').trim(),
     expdate: expRaw,
     expired_dt: expRaw,
+  };
+}
+
+function opacClassifyReaderGroup(rawDegree?: string | null, rawClass?: string | null): string {
+  const deg = String(rawDegree || '').trim();
+  const cls = String(rawClass || '').trim();
+  const combined = `${deg} ${cls}`.trim();
+  if (!deg || deg === '-') {
+    if (/ศิษย์เก่า|ลาออก/.test(cls)) return cls;
+    if (/นักศึกษา/.test(cls)) return 'นักศึกษา';
+    if (/จบการศึกษา/.test(cls)) return 'จบการศึกษา';
+    return 'บุคลากร';
+  }
+
+  if (/ศิษย์เก่า|ลาออก/.test(deg)) return deg;
+  if (/นักศึกษา/.test(deg)) return deg;
+  if (/จบการศึกษา/.test(deg)) return deg;
+
+  const primaryMatch = deg.match(/ประถม(?:ศึกษา)?(?:ปีที่)?\s*(\d+)/);
+  if (primaryMatch) return `ประถมศึกษาปีที่ ${primaryMatch[1]}`;
+  const shortPrimaryMatch = deg.match(/^ป\.?\s*(\d+)/);
+  if (shortPrimaryMatch) return `ประถมศึกษาปีที่ ${shortPrimaryMatch[1]}`;
+
+  const secondaryMatch = deg.match(/มัธยม(?:ศึกษา)?(?:ปีที่)?\s*(\d+)/);
+  if (secondaryMatch) return `มัธยมศึกษาปีที่ ${secondaryMatch[1]}`;
+  const shortSecondaryMatch = deg.match(/^ม\.?\s*(\d+)/);
+  if (shortSecondaryMatch) return `มัธยมศึกษาปีที่ ${shortSecondaryMatch[1]}`;
+
+  const kinderMatch = deg.match(/อนุบาล(?:ปีที่)?\s*(\d+)/);
+  if (kinderMatch) return `อนุบาลปีที่ ${kinderMatch[1]}`;
+  const shortKinderMatch = deg.match(/^อ\.?\s*(\d+)/);
+  if (shortKinderMatch) return `อนุบาลปีที่ ${shortKinderMatch[1]}`;
+  if (/เตรียมอนุบาล/.test(deg)) return 'เตรียมอนุบาล';
+
+  const vocMatch = deg.match(/(ปวช\.?|ปวส\.?)\s*(\d+)/);
+  if (vocMatch) return `${vocMatch[1].replace(/\.?$/, '.')} ${vocMatch[2]}`;
+
+  if (/ศิษย์เก่า|ลาออก/.test(combined)) return deg;
+  if (/นักศึกษา/.test(combined)) return 'นักศึกษา';
+  if (/จบการศึกษา/.test(combined)) return 'จบการศึกษา';
+
+  return 'บุคลากร';
+}
+
+async function opacFetchPagedTableLite(
+  supabase: any,
+  table: string,
+  selectCols: string,
+  applyFilter?: (q: any) => any,
+  maxPages = 10
+): Promise<any[]> {
+  const pageSize = 1000;
+  const rows: any[] = [];
+  for (let page = 0; page < maxPages; page++) {
+    try {
+      let query: any = supabase.from(table).select(selectCols).range(page * pageSize, (page + 1) * pageSize - 1);
+      if (applyFilter) query = applyFilter(query);
+      const { data, error } = await query;
+      if (error || !Array.isArray(data) || data.length === 0) break;
+      rows.push(...data);
+      if (data.length < pageSize) break;
+    } catch {
+      break;
+    }
+  }
+  return rows;
+}
+
+async function opacComputeMemberReaderStats(params: {
+  supabase: any;
+  memberRow: any;
+  memberBarcode: string;
+  currentPhysicalBorrowsFloor: number;
+  classifyMap: Map<number, string>;
+  ebookRegistryFallback?: any[];
+  readingLogsConfigFallback?: any[];
+}): Promise<{
+  overallReaderRank: number | null;
+  overallReadersTotal: number;
+  gradeReaderRank: number | null;
+  gradeReadersTotal: number;
+  readerGradeGroup: string;
+  readingLogsCount: number;
+}> {
+  const {
+    supabase,
+    memberRow,
+    memberBarcode,
+    currentPhysicalBorrowsFloor,
+    classifyMap,
+    ebookRegistryFallback = [],
+    readingLogsConfigFallback = [],
+  } = params;
+
+  const currentMbrid = Number(memberRow?.mbrid || 0);
+  const currentGradeGroup = opacClassifyReaderGroup(
+    memberRow?.degree || memberRow?.academy || memberRow?.workplace,
+    memberRow?.class || classifyMap.get(Number(memberRow?.classification || 1))
+  );
+
+  const [allMembers, allBorrowHist, dbEbookLoans, dbReadingLogsRes] = await Promise.all([
+    opacFetchPagedTableLite(supabase, 'member', 'mbrid, degree, academy, workplace, class, classification', undefined, 10),
+    opacFetchPagedTableLite(
+      supabase,
+      'biblio_status_hist',
+      'mbrid, status_cd',
+      (q) => q.in('status_cd', ['out', 'rnw', 'OUT', 'RNW']),
+      12
+    ),
+    opacFetchPagedTableLite(supabase, 'ebook_loans', 'id, mbrid', undefined, 6),
+    supabase
+      .from('reading_logs')
+      .select('id, mbrid')
+      .eq('mbrid', currentMbrid)
+      .limit(500)
+      .then((r: any) => (Array.isArray(r?.data) ? r.data : []), () => [] as any[]),
+  ]);
+
+  const groupByMbrid = new Map<number, string>();
+  for (const m of allMembers) {
+    const id = Number(m?.mbrid || 0);
+    if (!id) continue;
+    groupByMbrid.set(
+      id,
+      opacClassifyReaderGroup(
+        m?.degree || m?.academy || m?.workplace,
+        m?.class || classifyMap.get(Number(m?.classification || 1))
+      )
+    );
+  }
+  if (currentMbrid > 0) {
+    groupByMbrid.set(currentMbrid, currentGradeGroup);
+  }
+
+  const borrowCountByMbrid = new Map<number, number>();
+  for (const h of allBorrowHist) {
+    const id = Number(h?.mbrid || 0);
+    if (!id) continue;
+    borrowCountByMbrid.set(id, (borrowCountByMbrid.get(id) || 0) + 1);
+  }
+
+  const seenEbookLoanIds = new Set<string>();
+  let currentMemberEbookCount = 0;
+  const countEbookRow = (row: any) => {
+    const id = Number(row?.mbrid || 0);
+    if (!id) return;
+    const loanKey = String(row?.id || '').trim();
+    if (loanKey) {
+      if (seenEbookLoanIds.has(loanKey)) return;
+      seenEbookLoanIds.add(loanKey);
+    }
+    borrowCountByMbrid.set(id, (borrowCountByMbrid.get(id) || 0) + 1);
+    if (id === currentMbrid) currentMemberEbookCount += 1;
+  };
+  for (const row of dbEbookLoans) countEbookRow(row);
+  if (Array.isArray(ebookRegistryFallback)) {
+    for (const row of ebookRegistryFallback) countEbookRow(row);
+  }
+
+  if (currentMbrid > 0) {
+    const floorTotal = Math.max(0, currentPhysicalBorrowsFloor) + currentMemberEbookCount;
+    if (floorTotal > (borrowCountByMbrid.get(currentMbrid) || 0)) {
+      borrowCountByMbrid.set(currentMbrid, floorTotal);
+    }
+  }
+
+  const allScores: Array<{ mbrid: number; count: number; group: string }> = [];
+  for (const [mbrid, count] of borrowCountByMbrid.entries()) {
+    if (count <= 0) continue;
+    allScores.push({
+      mbrid,
+      count,
+      group: groupByMbrid.get(mbrid) || 'บุคลากร',
+    });
+  }
+
+  const myCount = borrowCountByMbrid.get(currentMbrid) || 0;
+  const overallReadersTotal = allScores.length;
+  const overallReaderRank =
+    myCount > 0 ? 1 + allScores.filter((s) => s.count > myCount).length : null;
+
+  const sameGradeScores = allScores.filter((s) => s.group === currentGradeGroup);
+  const gradeReadersTotal = sameGradeScores.length;
+  const gradeReaderRank =
+    myCount > 0 ? 1 + sameGradeScores.filter((s) => s.count > myCount).length : null;
+
+  const seenReadingIds = new Set<string>();
+  const barLower = String(memberBarcode || '').trim().toLowerCase();
+  for (const r of dbReadingLogsRes) {
+    seenReadingIds.add(String(r?.id || `db_${seenReadingIds.size}`));
+  }
+  if (Array.isArray(readingLogsConfigFallback)) {
+    for (const r of readingLogsConfigFallback) {
+      if (!r) continue;
+      const matches =
+        Number(r.mbrid || 0) === currentMbrid ||
+        (Boolean(barLower) && String(r.barcode || r.member_barcode || '').trim().toLowerCase() === barLower);
+      if (!matches) continue;
+      seenReadingIds.add(String(r.id || `cfg_${seenReadingIds.size}`));
+    }
+  }
+
+  return {
+    overallReaderRank,
+    overallReadersTotal,
+    gradeReaderRank,
+    gradeReadersTotal,
+    readerGradeGroup: currentGradeGroup,
+    readingLogsCount: seenReadingIds.size,
   };
 }
 
@@ -2540,6 +2760,26 @@ async function opacRecordAdminSelfReserveAlert(supabase: SupabaseClient, alert: 
       ].slice(0, 200);
       await opacSaveAdminNotificationStore(supabase, store);
     }
+    const adminSubs = await opacLoadAdminPushSubscriptions(supabase);
+    if (adminSubs.length > 0) {
+      const expired = await opacDispatchWebPush(
+        adminSubs,
+        {
+          title: 'สมาชิกจองหนังสือใหม่จากหน้าบ้าน OPAC',
+          body: `${String(alert.member_name || 'สมาชิก')} จอง "${String(alert.book_title || 'ทรัพยากร')}" (${alert.is_on_shelf ? 'หนังสืออยู่บนชั้น - รอหยิบเก็บ' : 'จองคิวรอส่งคืน'})`,
+          tag: id,
+          url: '/',
+        },
+        supabase
+      );
+      if (expired.length > 0) {
+        const expSet = new Set(expired);
+        await opacSaveAdminPushSubscriptions(
+          supabase,
+          adminSubs.filter((s: any) => !expSet.has(s.endpoint))
+        );
+      }
+    }
   } catch {
     // Non-fatal
   }
@@ -2569,12 +2809,85 @@ function opacInterpolateBackOfficeTemplate(templateText: string, vars: Record<st
   return out.replace(/\s*\n\s*/g, ' · ').trim().slice(0, 420);
 }
 
+let opacCachedDbVapidConfig: { publicKey: string; privateKey: string; subject: string } | null = null;
+const OPAC_WEB_PUSH_VAPID_KEY = 'web_push_vapid_keys';
+const OPAC_ADMIN_PUSH_SUBS_KEY = 'admin_push_subscriptions';
+
 function opacGetServerVapidConfig(): { publicKey: string; privateKey: string; subject: string } | null {
   const publicKey = String(process.env.VAPID_PUBLIC_KEY || '').trim();
   const privateKey = String(process.env.VAPID_PRIVATE_KEY || '').trim();
   const subject = String(process.env.VAPID_SUBJECT || 'mailto:library@iabs.ac.th').trim();
-  if (!publicKey || !privateKey) return null;
-  return { publicKey, privateKey, subject };
+  if (publicKey && privateKey) return { publicKey, privateKey, subject };
+  return opacCachedDbVapidConfig;
+}
+
+async function opacGetOrCreateServerVapidConfig(
+  supabase: SupabaseClient
+): Promise<{ publicKey: string; privateKey: string; subject: string } | null> {
+  const existing = opacGetServerVapidConfig();
+  if (existing) return existing;
+  try {
+    const { data } = await supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', OPAC_WEB_PUSH_VAPID_KEY)
+      .maybeSingle();
+    const val = data?.config_value as any;
+    if (val && typeof val.publicKey === 'string' && typeof val.privateKey === 'string' && val.publicKey && val.privateKey) {
+      opacCachedDbVapidConfig = {
+        publicKey: val.publicKey.trim(),
+        privateKey: val.privateKey.trim(),
+        subject: String(val.subject || process.env.VAPID_SUBJECT || 'mailto:library@iabs.ac.th').trim(),
+      };
+      return opacCachedDbVapidConfig;
+    }
+    if (typeof webpush.generateVAPIDKeys === 'function') {
+      const keys = webpush.generateVAPIDKeys();
+      const generated = {
+        publicKey: String(keys.publicKey || '').trim(),
+        privateKey: String(keys.privateKey || '').trim(),
+        subject: String(process.env.VAPID_SUBJECT || 'mailto:library@iabs.ac.th').trim(),
+      };
+      if (generated.publicKey && generated.privateKey) {
+        opacCachedDbVapidConfig = generated;
+        await supabase.from('system_admin_configs').upsert(
+          [{ config_key: OPAC_WEB_PUSH_VAPID_KEY, config_value: generated, updated_at: new Date().toISOString() }],
+          { onConflict: 'config_key' }
+        );
+        return opacCachedDbVapidConfig;
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+  return null;
+}
+
+async function opacLoadAdminPushSubscriptions(supabase: SupabaseClient): Promise<any[]> {
+  try {
+    const { data } = await supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', OPAC_ADMIN_PUSH_SUBS_KEY)
+      .maybeSingle();
+    if (Array.isArray(data?.config_value)) {
+      return data.config_value.filter((s: any) => s && typeof s.endpoint === 'string' && s.keys?.p256dh && s.keys?.auth);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+async function opacSaveAdminPushSubscriptions(supabase: SupabaseClient, subs: any[]): Promise<void> {
+  try {
+    await supabase.from('system_admin_configs').upsert(
+      [{ config_key: OPAC_ADMIN_PUSH_SUBS_KEY, config_value: subs.slice(0, 30), updated_at: new Date().toISOString() }],
+      { onConflict: 'config_key' }
+    );
+  } catch {
+    // ignore
+  }
 }
 
 function opacIsSafePushEndpointUrl(rawUrl: unknown): string | null {
@@ -2634,9 +2947,10 @@ async function opacSaveMemberNotificationStore(supabase: SupabaseClient, store: 
 
 async function opacDispatchWebPush(
   subscriptions: Array<{ endpoint: string; keys: { p256dh: string; auth: string } }>,
-  payload: { title: string; body: string; tag: string; url?: string }
+  payload: { title: string; body: string; tag: string; url?: string },
+  supabase?: SupabaseClient
 ): Promise<string[]> {
-  const vapid = opacGetServerVapidConfig();
+  const vapid = supabase ? await opacGetOrCreateServerVapidConfig(supabase) : opacGetServerVapidConfig();
   if (!vapid || !Array.isArray(subscriptions) || subscriptions.length === 0) return [];
   const expiredEndpoints: string[] = [];
   try {
@@ -2843,12 +3157,16 @@ async function opacRecordMemberNotification(
       const nextEvents = [entry, ...(Array.isArray(bucket.events) ? bucket.events : [])].slice(0, 60);
       let nextSubs = Array.isArray(bucket.pushSubscriptions) ? bucket.pushSubscriptions : [];
       if (nextSubs.length > 0) {
-        const expired = await opacDispatchWebPush(nextSubs, {
-          title: entry.title,
-          body: entry.message,
-          tag: id,
-          url: '/opac',
-        });
+        const expired = await opacDispatchWebPush(
+          nextSubs,
+          {
+            title: entry.title,
+            body: entry.message,
+            tag: id,
+            url: '/opac',
+          },
+          supabase
+        );
         if (expired.length > 0) {
           nextSubs = nextSubs.filter((s: any) => !expired.includes(s.endpoint));
         }
@@ -2867,12 +3185,16 @@ async function opacRecordMemberNotification(
       .maybeSingle();
     if (!stateErr && Array.isArray(stateRow?.push_subscriptions_json) && stateRow.push_subscriptions_json.length > 0) {
       const subs = stateRow.push_subscriptions_json;
-      const expired = await opacDispatchWebPush(subs, {
-        title: entry.title,
-        body: entry.message,
-        tag: id,
-        url: '/opac',
-      });
+      const expired = await opacDispatchWebPush(
+        subs,
+        {
+          title: entry.title,
+          body: entry.message,
+          tag: id,
+          url: '/opac',
+        },
+        supabase
+      );
       if (expired.length > 0) {
         await supabase
           .from('member_notification_states')
@@ -3432,7 +3754,7 @@ async function handleVercelOpacMemberAndAnalytics(
           supabase
             .from('system_admin_configs')
             .select('config_key, config_value')
-            .in('config_key', ['copy_metadata', 'library_attendance_logs', 'computer_usage_logs', 'biblio_statuses', 'library_settings', 'acq_billing_pos_data']),
+            .in('config_key', ['copy_metadata', 'library_attendance_logs', 'computer_usage_logs', 'biblio_statuses', 'library_settings', 'acq_billing_pos_data', 'ebook_loans_registry', 'member_reading_logs']),
           supabase
             .from('biblio_hold')
             .select('bibid, copyid, holdid, hold_begin_dt, mbrid')
@@ -3528,7 +3850,32 @@ async function handleVercelOpacMemberAndAnalytics(
       const allHolds = Array.isArray(holdsRes.data) ? holdsRes.data : [];
       const todayYmd = opacBangkokTodayYmd();
 
+      const latestHistByCopyId = new Map<number, any>();
+      for (const h of histRes.data || []) {
+        const cid = Number(h.copyid);
+        if (cid && !latestHistByCopyId.has(cid)) latestHistByCopyId.set(cid, h);
+      }
       const activeLoans = enrichedBooks
+        .map(({ book, ids }) => {
+          if (opacIsCheckedOut(book.status, biblioStatuses) && !opacLoanMatchesMember(book, member)) {
+            const hasBorrowerMeta = Boolean(String(book.borrower_id || '').trim() || String(book.borrower_name || '').trim());
+            const latestHist = !hasBorrowerMeta ? latestHistByCopyId.get(ids.copyid) : null;
+            const scd = String(latestHist?.status_cd || '').trim().toLowerCase();
+            if (latestHist && (scd === 'out' || scd === 'rnw')) {
+              return {
+                book: {
+                  ...book,
+                  borrower_id: String(member.mbrid),
+                  due_date: opacNormalizeYmd(latestHist.due_back_dt) || book.due_date || '',
+                  checkout_date: opacNormalizeYmd(latestHist.status_begin_dt) || book.checkout_date || '',
+                  renewal_count: Number(latestHist.renewal_count ?? book.renewal_count ?? 0),
+                },
+                ids,
+              };
+            }
+          }
+          return { book, ids };
+        })
         .filter(({ book }) => opacIsCheckedOut(book.status, biblioStatuses) && opacLoanMatchesMember(book, member))
         .map(({ book, ids }) => {
           const priv = opacResolvePriv(member.classification, book, privRes.data || [], matRes.data || [], colRes.data || []);
@@ -3809,913 +4156,48 @@ async function handleVercelOpacMemberAndAnalytics(
         email: String(libCfg.email || libCfg.centralEmail || settingsRow.email_settings || '').trim(),
       };
 
-      // Load member-scoped POS/Billing Notices & Receipts (from system_admin_configs.acq_billing_pos_data & optional fin_* tables)
-      const memberBarNorm = String(member.barcode_nmbr || '').trim().toLowerCase();
-      const memberNameNorm = String(member.fullName || '').trim().toLowerCase();
-      const memberClassDisplay = String(
-        member.class_name || member.degree || member.classifyDescription || ''
-      ).trim();
-
-      const normalizePosNotice = (raw: any) => {
-        if (!raw || typeof raw !== 'object') return null;
-        const payload = raw.payload_json && typeof raw.payload_json === 'object' ? raw.payload_json : {};
-        const books = Array.isArray(raw.books)
-          ? raw.books
-          : Array.isArray(raw.books_json)
-            ? raw.books_json
-            : Array.isArray(payload.books)
-              ? payload.books
-              : [];
-        return {
-          id: String(raw.id || ''),
-          noticeNo: String(raw.noticeNo || raw.notice_no || ''),
-          memberMbrid: raw.memberMbrid !== undefined ? Number(raw.memberMbrid) : raw.member_mbrid !== undefined ? Number(raw.member_mbrid) : undefined,
-          memberBarcode: String(raw.memberBarcode || raw.member_barcode || '').trim(),
-          memberName: String(raw.memberName || raw.member_name || '').trim(),
-          memberClass: String(raw.memberClass || raw.member_class || '').trim(),
-          reasonType: String(raw.reasonType || raw.reason_type || 'overdue_fine'),
-          accountCategory: String(raw.accountCategory || raw.account_category || '').trim(),
-          incidentSubtype: raw.incidentSubtype || raw.incident_subtype || undefined,
-          bookTitle: String(raw.bookTitle || raw.book_title || '').trim(),
-          books,
-          overdueDays: Number(raw.overdueDays ?? raw.overdue_days ?? 0),
-          overdueFineAmount: Number(raw.overdueFineAmount ?? raw.overdue_fine_amount ?? 0),
-          bookReplacementAmount: Number(raw.bookReplacementAmount ?? raw.book_replacement_amount ?? 0),
-          processingFee: Number(raw.processingFee ?? raw.processing_fee ?? 0),
-          librarianName: String(raw.librarianName || raw.librarian_name || '').trim(),
-          description: String(raw.description || '').trim(),
-          originalAmount: Number(raw.originalAmount ?? raw.original_amount ?? 0),
-          waivedAmount: Number(raw.waivedAmount ?? raw.waived_amount ?? 0),
-          netAmount: Number(raw.netAmount ?? raw.net_amount ?? 0),
-          status: String(raw.status || 'unpaid'),
-          createdAt: String(raw.createdAt || raw.created_at || ''),
-          dueDate: String(raw.dueDate || raw.due_date || ''),
-          receiptNo: String(raw.receiptNo || raw.receipt_no || '').trim(),
-          backendFineId: String(raw.backendFineId || raw.backend_fine_id || '').trim(),
-          waiverReason: String(raw.waiverReason || raw.waiver_reason || '').trim(),
-        };
-      };
-
-      const normalizePosReceipt = (raw: any) => {
-        if (!raw || typeof raw !== 'object') return null;
-        const items = Array.isArray(raw.items)
-          ? raw.items
-          : Array.isArray(raw.items_json)
-            ? raw.items_json
-            : [];
-        const method = String(raw.paymentMethod || raw.payment_method || 'cash');
-        const methodLabel =
-          String(raw.paymentMethodLabel || raw.payment_method_label || '').trim() ||
-          (method === 'qr' ? 'QR Payment' : method === 'transfer' ? 'โอนเงินธนาคาร' : 'เงินสด');
-        return {
-          id: String(raw.id || ''),
-          receiptNo: String(raw.receiptNo || raw.receipt_no || ''),
-          noticeId: String(raw.noticeId || raw.notice_id || ''),
-          noticeNo: String(raw.noticeNo || raw.notice_no || ''),
-          payerName: String(raw.payerName || raw.payer_name || '').trim(),
-          payerCode: String(raw.payerCode || raw.payer_code || '').trim(),
-          payerClass: String(raw.payerClass || raw.payer_class || '').trim(),
-          accountCategory: String(raw.accountCategory || raw.account_category || '').trim(),
-          items: items.map((it: any) => ({
-            description: String(it?.description || '').trim(),
-            amount: Number(it?.amount || 0),
-            quantity: it?.quantity !== undefined ? Number(it.quantity) : undefined,
-            unitPrice: it?.unitPrice !== undefined ? Number(it.unitPrice) : undefined,
-            unitLabel: it?.unitLabel ? String(it.unitLabel) : undefined,
-          })),
-          totalAmount: Number(raw.totalAmount ?? raw.total_amount ?? 0),
-          paymentMethod: method,
-          paymentMethodLabel: methodLabel,
-          format: String(raw.format || raw.receipt_format || 'paper'),
-          issuedAt: String(raw.issuedAt || raw.issued_at || ''),
-          issuedBy: String(raw.issuedBy || raw.issued_by || 'บรรณารักษ์ห้องสมุด').trim(),
-          status: String(raw.status || 'issued'),
-          notes: String(raw.notes || '').trim(),
-        };
-      };
+      // Unified OPAC Overdue & Lost-Book Fine History (100% synced with Billing Notices & Receipts)
+      let accountRows = Array.isArray(accRes.data) ? accRes.data : [];
+      try {
+        const procCheck = await ensureLostBookProcessingFeeForMember({
+          supabase,
+          mbrid: member.mbrid,
+        });
+        if (procCheck.insertedRows.length > 0) {
+          const { data: refreshedAcc } = await supabase
+            .from('member_account')
+            .select('transid, mbrid, create_dt, transaction_type_cd, amount, description')
+            .eq('mbrid', member.mbrid)
+            .order('transid', { ascending: true })
+            .limit(200);
+          if (Array.isArray(refreshedAcc)) accountRows = refreshedAcc;
+        }
+      } catch {}
 
       const billingPosCfg =
         configMap.acq_billing_pos_data && typeof configMap.acq_billing_pos_data === 'object'
           ? configMap.acq_billing_pos_data
           : {};
-      const allNoticesById = new Map<string, any>();
-      for (const raw of [
+      const posNoticesRaw = [
         ...(Array.isArray(finNoticesRes?.data) ? finNoticesRes.data : []),
         ...(Array.isArray(billingPosCfg.notices) ? billingPosCfg.notices : []),
-      ]) {
-        const n = normalizePosNotice(raw);
-        if (!n || !n.id) continue;
-        const matchesMember =
-          (n.memberMbrid && Number(n.memberMbrid) === member.mbrid) ||
-          (memberBarNorm && n.memberBarcode.toLowerCase() === memberBarNorm) ||
-          (memberNameNorm && !n.memberMbrid && !n.memberBarcode && n.memberName.toLowerCase() === memberNameNorm);
-        if (matchesMember) allNoticesById.set(n.id, n);
-      }
-      const memberPosNotices = Array.from(allNoticesById.values());
-      const memberNoticeIdSet = new Set(memberPosNotices.map((n) => n.id));
-      const memberNoticeNoSet = new Set(memberPosNotices.map((n) => n.noticeNo).filter(Boolean));
-
-      const allReceiptsById = new Map<string, any>();
-      for (const raw of [
+      ];
+      const posReceiptsRaw = [
         ...(Array.isArray(finReceiptsRes?.data) ? finReceiptsRes.data : []),
         ...(Array.isArray(billingPosCfg.receipts) ? billingPosCfg.receipts : []),
-      ]) {
-        const r = normalizePosReceipt(raw);
-        if (!r || !r.id || r.status === 'voided') continue;
-        const matchesMember =
-          (memberBarNorm && r.payerCode.toLowerCase() === memberBarNorm) ||
-          (r.noticeId && memberNoticeIdSet.has(r.noticeId)) ||
-          (r.noticeNo && memberNoticeNoSet.has(r.noticeNo)) ||
-          (memberNameNorm && !r.payerCode && r.payerName.toLowerCase() === memberNameNorm);
-        if (matchesMember) allReceiptsById.set(r.id, r);
-      }
-      const memberPosReceipts = Array.from(allReceiptsById.values()).sort((a, b) =>
-        String(a.issuedAt || '').localeCompare(String(b.issuedAt || ''))
-      );
+      ];
 
-      const usedPosNoticeIds = new Set<string>();
-      const usedPosReceiptIds = new Set<string>();
-
-      const buildNoticeLineItems = (notice: any, fallbackTitle: string, fallbackAmount: number, overdueDays: number) => {
-        const lines: Array<{ description: string; amount: number; barcode?: string; dueDate?: string; overdueDays?: number }> = [];
-        if (notice) {
-          const books = Array.isArray(notice.books) ? notice.books : [];
-          if (notice.reasonType === 'damaged_lost') {
-            if (books.length > 0) {
-              for (const b of books) {
-                const price = Number(b.price || 0);
-                if (price > 0) {
-                  lines.push({
-                    description: `ค่าชดใช้หนังสือ (${b.title || notice.bookTitle || fallbackTitle})`,
-                    amount: price,
-                    barcode: String(b.barcode || ''),
-                    dueDate: b.dueDate ? String(b.dueDate) : undefined,
-                  });
-                }
-              }
-            } else if (Number(notice.bookReplacementAmount || 0) > 0) {
-              lines.push({
-                description: `ค่าชดใช้หนังสือ (${notice.bookTitle || fallbackTitle})`,
-                amount: Number(notice.bookReplacementAmount),
-              });
-            }
-            if (Number(notice.overdueFineAmount || 0) > 0) {
-              lines.push({
-                description: `ค่าปรับค้างส่งเกินกำหนด${notice.overdueDays ? ` (${notice.overdueDays} วัน)` : ''}`,
-                amount: Number(notice.overdueFineAmount),
-              });
-            }
-            if (Number(notice.processingFee || 0) > 0) {
-              lines.push({
-                description: 'ค่าดำเนินการจัดการทรัพยากร',
-                amount: Number(notice.processingFee),
-              });
-            }
-          } else if (notice.reasonType === 'overdue_fine' && books.length > 0) {
-            for (const b of books) {
-              const fineVal = Number(b.overdueFine || (books.length === 1 ? notice.originalAmount || notice.netAmount : 0));
-              lines.push({
-                description: `${b.title || notice.bookTitle || fallbackTitle}${b.overdueDays ? ` (เกินกำหนด ${b.overdueDays} วัน)` : ''}`,
-                amount: fineVal,
-                barcode: String(b.barcode || ''),
-                dueDate: b.dueDate ? String(b.dueDate) : undefined,
-                overdueDays: Number(b.overdueDays || 0),
-              });
-            }
-          }
-          if (lines.length === 0) {
-            lines.push({
-              description: notice.description || notice.bookTitle || fallbackTitle,
-              amount: Number(notice.originalAmount || notice.netAmount || fallbackAmount),
-            });
-          }
-          return lines;
-        }
-        lines.push({
-          description: `${fallbackTitle}${overdueDays > 0 ? ` (เกินกำหนด ${overdueDays} วัน)` : ''}`,
-          amount: Number(fallbackAmount || 0),
-        });
-        return lines;
-      };
-
-      const findLinkedReceiptsForNotice = (notice: any) => {
-        if (!notice) return [];
-        const matched = memberPosReceipts.filter(
-          (r) =>
-            (r.noticeId && r.noticeId === notice.id) ||
-            (r.noticeNo && notice.noticeNo && r.noticeNo === notice.noticeNo) ||
-            (notice.receiptNo && r.receiptNo === notice.receiptNo)
-        );
-        for (const r of matched) usedPosReceiptIds.add(r.id);
-        return matched;
-      };
-
-      const formatReceiptSnapshot = (r: any, fallbackDueDate: string, fallbackNoticeNo: string) => ({
-        id: r.id,
-        receiptNo: r.receiptNo,
-        noticeNo: r.noticeNo || fallbackNoticeNo || '',
-        payerName: r.payerName || member.fullName,
-        payerCode: r.payerCode || member.barcode_nmbr,
-        payerClass: r.payerClass || memberClassDisplay,
-        accountCategory: r.accountCategory || 'ค่าปรับห้องสมุด',
-        items:
-          Array.isArray(r.items) && r.items.length > 0
-            ? r.items
-            : [{ description: 'ชำระค่าปรับห้องสมุด', amount: Number(r.totalAmount || 0) }],
-        totalAmount: Number(r.totalAmount || 0),
-        paymentMethod: r.paymentMethod || 'cash',
-        paymentMethodLabel: r.paymentMethodLabel || 'เงินสด',
-        issuedAt: r.issuedAt,
-        issuedBy: r.issuedBy || 'บรรณารักษ์ห้องสมุด',
-        notes: r.notes || '',
-        dueDate: fallbackDueDate || '',
+      const unifiedFines = buildUnifiedMemberOverdueHistory({
+        member,
+        accountRows,
+        posNoticesRaw,
+        posReceiptsRaw,
+        activeLoans,
+        borrowingHistory,
+        bookByBarcode,
       });
-
-      // Overdue & Fine History (9 requested columns) with FIFO payment reconciliation & POS/Billing linkage
-      const overdueHistory: any[] = [];
-      const accountRows = Array.isArray(accRes.data) ? accRes.data : [];
-      const paymentsPool = accountRows
-        .filter((tx: any) => {
-          const t = String(tx.transaction_type_cd || '').trim().toLowerCase();
-          return t === '-p' || (Number(tx.amount || 0) < 0 && t !== '-c');
-        })
-        .map((tx: any) => ({
-          transid: Number(tx.transid || 0),
-          remaining: Math.abs(Number(tx.amount || 0)),
-          paidAt: String(tx.create_dt || ''),
-          description: String(tx.description || '').trim(),
-        }));
-
-      let fineBalance = 0;
-      const recordedFineKeys = new Set<string>();
-      const recordedFineBookIds = new Set<string>();
-
-      for (const tx of accountRows) {
-        const amt = Number(tx.amount || 0);
-        fineBalance = Number((fineBalance + amt).toFixed(2));
-        const txType = String(tx.transaction_type_cd || '').trim().toLowerCase();
-        const desc = String(tx.description || '').trim();
-        if (txType === '-p') continue;
-
-        const barcodeHint = opacExtractBarcodeFromText(desc);
-        const matchedBook =
-          (barcodeHint
-            ? bookByBarcode.get(barcodeHint.toLowerCase()) ||
-              bookByBarcode.get(barcodeHint.replace(/^0+/, '').toLowerCase())
-            : undefined) || null;
-        const resolvedBarcode = String(
-          barcodeHint || matchedBook?.barcode || matchedBook?.accession_no || ''
-        ).trim();
-        const titleHint = opacExtractTitleHintFromDesc(desc);
-        const resolvedTitle = matchedBook ? String(matchedBook.title || '') : titleHint || desc || 'รายการค่าปรับห้องสมุด';
-        const txYmd = opacNormalizeYmd(tx.create_dt) || '';
-        const matchingCycle = matchedBook
-          ? borrowingHistory.find(
-              (c) =>
-                c.book_id === String(matchedBook.id) &&
-                Boolean(c.returned_at) &&
-                opacNormalizeYmd(c.returned_at) === txYmd
-            ) ||
-            borrowingHistory.find(
-              (c) =>
-                c.book_id === String(matchedBook.id) &&
-                Boolean(c.due_date) &&
-                Boolean(txYmd) &&
-                c.due_date <= txYmd
-            )
-          : undefined;
-        const overdueDaysFromDesc = opacExtractOverdueDaysFromText(desc);
-        const resolvedDueDate =
-          matchingCycle?.due_date ||
-          (txYmd && overdueDaysFromDesc > 0 ? opacShiftDays(txYmd, -overdueDaysFromDesc) : txYmd);
-        const computedLateDays =
-          overdueDaysFromDesc > 0
-            ? overdueDaysFromDesc
-            : resolvedDueDate && txYmd
-              ? Math.max(0, opacDiffDays(resolvedDueDate, txYmd))
-              : 0;
-
-        let feeType: 'ค่าปรับ' | 'เครดิต' | 'ค่าปรับหนังสือหาย/ชำรุด' = 'ค่าปรับ';
-        if (txType === '-c' || /เครดิต|credit|ลดหย่อน/i.test(desc)) feeType = 'เครดิต';
-        else if (txType === '+n' || /หาย|ชำรุด|lost|damaged/i.test(desc)) feeType = 'ค่าปรับหนังสือหาย/ชำรุด';
-
-        let paidAt = '';
-        let paymentStatus: 'ชำระแล้ว' | 'ค้างชำระ' = 'ค้างชำระ';
-        let paidAmount = 0;
-        let remainingAmount = Number(Math.abs(amt).toFixed(2));
-        const allocatedPayments: Array<{ transid: number; paidAt: string; amount: number; description: string }> = [];
-
-        if (feeType === 'เครดิต' || amt <= 0) {
-          paymentStatus = 'ชำระแล้ว';
-          paidAt = String(tx.create_dt || '');
-          paidAmount = Number(Math.abs(amt).toFixed(2));
-          remainingAmount = 0;
-        } else {
-          let toCover = Math.abs(amt);
-          let lastPayDt = '';
-          for (const p of paymentsPool) {
-            if (p.remaining <= 0 || toCover <= 0) continue;
-            const take = Math.min(p.remaining, toCover);
-            p.remaining = Number((p.remaining - take).toFixed(2));
-            toCover = Number((toCover - take).toFixed(2));
-            paidAmount = Number((paidAmount + take).toFixed(2));
-            lastPayDt = p.paidAt;
-            allocatedPayments.push({
-              transid: p.transid,
-              paidAt: p.paidAt,
-              amount: Number(take.toFixed(2)),
-              description: p.description,
-            });
-          }
-          remainingAmount = Number(Math.max(0, toCover).toFixed(2));
-          if (remainingAmount <= 0.009) {
-            paymentStatus = 'ชำระแล้ว';
-            paidAt = lastPayDt || String(tx.create_dt || '');
-            remainingAmount = 0;
-          }
-        }
-
-        // Match POS/Billing Notice for this transaction
-        const fineAbs = Number(Math.abs(amt).toFixed(2));
-        const matchedPosNotice =
-          memberPosNotices.find((n) => {
-            if (usedPosNoticeIds.has(n.id) || n.status === 'voided') return false;
-            if (n.backendFineId && (n.backendFineId === `acc_${tx.transid}` || n.backendFineId === String(tx.transid))) {
-              return true;
-            }
-            return false;
-          }) ||
-          memberPosNotices.find((n) => {
-            if (usedPosNoticeIds.has(n.id) || n.status === 'voided') return false;
-            const nBarcodes = (Array.isArray(n.books) ? n.books : [])
-              .map((b: any) => String(b?.barcode || '').trim().toLowerCase())
-              .filter(Boolean);
-            const barMatched =
-              Boolean(resolvedBarcode) &&
-              (nBarcodes.includes(resolvedBarcode.toLowerCase()) ||
-                n.description.toLowerCase().includes(resolvedBarcode.toLowerCase()));
-            const titleMatched =
-              Boolean(resolvedTitle) &&
-              (n.bookTitle.toLowerCase() === resolvedTitle.toLowerCase() ||
-                n.description.toLowerCase().includes(resolvedTitle.toLowerCase()));
-            const amtMatched = Math.abs(Number(n.netAmount || n.originalAmount || 0) - fineAbs) < 0.02;
-            return (barMatched || titleMatched) && amtMatched;
-          }) ||
-          null;
-
-        if (matchedPosNotice) usedPosNoticeIds.add(matchedPosNotice.id);
-
-        let linkedReceipts = findLinkedReceiptsForNotice(matchedPosNotice);
-        if (linkedReceipts.length === 0 && paymentStatus === 'ชำระแล้ว' && fineAbs > 0) {
-          const directReceipt = memberPosReceipts.find((r) => {
-            if (usedPosReceiptIds.has(r.id)) return false;
-            const amtClose = Math.abs(Number(r.totalAmount || 0) - fineAbs) < 0.02;
-            const textMatch =
-              (resolvedBarcode && r.items.some((it: any) => String(it.description || '').includes(resolvedBarcode))) ||
-              (resolvedTitle && r.items.some((it: any) => String(it.description || '').toLowerCase().includes(resolvedTitle.toLowerCase())));
-            const dateClose =
-              paidAt && r.issuedAt && opacNormalizeYmd(paidAt) === opacNormalizeYmd(r.issuedAt);
-            return (amtClose && textMatch) || (amtClose && dateClose);
-          });
-          if (directReceipt) {
-            usedPosReceiptIds.add(directReceipt.id);
-            linkedReceipts = [directReceipt];
-          }
-        }
-
-        const effectiveDueDate = matchedPosNotice?.dueDate || resolvedDueDate || txYmd;
-        const effectiveNoticeNo =
-          matchedPosNotice?.noticeNo ||
-          `INV-${(txYmd || todayYmd).replace(/-/g, '')}-${String(tx.transid || '').padStart(4, '0')}`;
-        const invoiceItems = buildNoticeLineItems(matchedPosNotice, resolvedTitle, fineAbs, computedLateDays);
-        const invoiceTotal = matchedPosNotice ? Number(matchedPosNotice.netAmount || fineAbs) : fineAbs;
-
-        // Build payment history: ONLY show "ใบเสร็จ" (can_view_receipt: true) when payment is actually paid
-        const paymentHistory: any[] = [];
-        if (linkedReceipts.length > 0 && (paymentStatus === 'ชำระแล้ว' || matchedPosNotice?.status === 'paid')) {
-          for (const r of linkedReceipts) {
-            paymentHistory.push({
-              id: r.id,
-              paid_at: r.issuedAt || paidAt,
-              amount: Number(r.totalAmount || 0),
-              payment_method: r.paymentMethod,
-              payment_method_label: r.paymentMethodLabel,
-              receipt_no: r.receiptNo,
-              can_view_receipt: true,
-              receipt: formatReceiptSnapshot(r, effectiveDueDate, effectiveNoticeNo),
-            });
-          }
-        } else if (paymentStatus === 'ชำระแล้ว' && fineAbs > 0) {
-          const paySources =
-            allocatedPayments.length > 0
-              ? allocatedPayments
-              : [{ transid: Number(tx.transid || 0), paidAt: paidAt || String(tx.create_dt || ''), amount: fineAbs, description: desc }];
-          for (const p of paySources) {
-            const pYmd = (opacNormalizeYmd(p.paidAt) || txYmd || todayYmd).replace(/-/g, '');
-            const syntheticReceiptNo = `RE-${pYmd}-${String(p.transid || tx.transid || '0001').padStart(4, '0')}`;
-            paymentHistory.push({
-              id: `pay_${tx.transid}_${p.transid}`,
-              paid_at: p.paidAt || paidAt,
-              amount: Number(p.amount || fineAbs),
-              payment_method: 'cash',
-              payment_method_label: feeType === 'เครดิต' ? 'เครดิต / ลดหย่อน' : 'ชำระที่เคาน์เตอร์ห้องสมุด',
-              receipt_no: syntheticReceiptNo,
-              can_view_receipt: true,
-              receipt: {
-                id: `rcp_acc_${tx.transid}_${p.transid}`,
-                receiptNo: syntheticReceiptNo,
-                noticeNo: effectiveNoticeNo,
-                payerName: member.fullName,
-                payerCode: member.barcode_nmbr,
-                payerClass: memberClassDisplay,
-                accountCategory: matchedPosNotice?.accountCategory || feeType,
-                items: invoiceItems.map((ln) => ({
-                  description: ln.description,
-                  amount: paySources.length === 1 ? ln.amount : Number(p.amount || ln.amount),
-                })),
-                totalAmount: Number(p.amount || fineAbs),
-                paymentMethod: 'cash',
-                paymentMethodLabel: feeType === 'เครดิต' ? 'เครดิต / ลดหย่อน' : 'ชำระที่เคาน์เตอร์ห้องสมุด',
-                issuedAt: p.paidAt || paidAt,
-                issuedBy: matchedPosNotice?.librarianName || 'บรรณารักษ์ห้องสมุด',
-                notes: p.description || '',
-                dueDate: effectiveDueDate,
-              },
-            });
-          }
-        }
-
-        const effectivePaidTotal =
-          paymentStatus === 'ชำระแล้ว'
-            ? invoiceTotal
-            : paymentHistory.reduce((s, p) => s + Number(p.amount || 0), 0);
-        const effectiveRemaining =
-          paymentStatus === 'ชำระแล้ว' ? 0 : Math.max(0, Number((invoiceTotal - effectivePaidTotal).toFixed(2)));
-
-        const detailParts = [
-          resolvedBarcode ? `บาร์โค้ด ${resolvedBarcode}` : '',
-          matchedBook?.call_number ? `เลขเรียก ${matchedBook.call_number}` : '',
-          desc,
-        ].filter(Boolean);
-
-        overdueHistory.push({
-          id: `acc_${tx.transid}`,
-          transid: Number(tx.transid || 0),
-          source: 'fine_record',
-          book_id: matchedBook ? String(matchedBook.id) : '',
-          book_barcode: resolvedBarcode,
-          paid_at: paidAt || (linkedReceipts[0]?.issuedAt ?? ''),
-          fee_type: feeType,
-          book_title: resolvedTitle,
-          book_detail: detailParts.join(' · '),
-          due_date: effectiveDueDate,
-          overdue_days: computedLateDays,
-          fine_amount: invoiceTotal,
-          paid_amount: effectivePaidTotal,
-          remaining_amount: effectiveRemaining,
-          payment_status: paymentStatus,
-          created_at: String(tx.create_dt || ''),
-          invoice: {
-            id: matchedPosNotice?.id || `inv_acc_${tx.transid}`,
-            noticeNo: effectiveNoticeNo,
-            reasonType: matchedPosNotice?.reasonType || (feeType === 'ค่าปรับหนังสือหาย/ชำรุด' ? 'damaged_lost' : 'overdue_fine'),
-            accountCategory: matchedPosNotice?.accountCategory || feeType,
-            description: matchedPosNotice?.description || desc || resolvedTitle,
-            items: invoiceItems,
-            originalAmount: matchedPosNotice ? Number(matchedPosNotice.originalAmount || invoiceTotal) : invoiceTotal,
-            waivedAmount: matchedPosNotice ? Number(matchedPosNotice.waivedAmount || 0) : 0,
-            netAmount: invoiceTotal,
-            createdAt: matchedPosNotice?.createdAt || String(tx.create_dt || ''),
-            dueDate: effectiveDueDate,
-            librarianName: matchedPosNotice?.librarianName || 'บรรณารักษ์ห้องสมุด',
-            status: paymentStatus === 'ชำระแล้ว' ? 'paid' : 'unpaid',
-            fromPosBilling: Boolean(matchedPosNotice),
-          },
-          payment_history: paymentHistory,
-        });
-        if (matchedBook) {
-          recordedFineKeys.add(`${matchedBook.id}_${txYmd}`);
-          recordedFineBookIds.add(String(matchedBook.id));
-        }
-      }
-
-      // Include any standalone POS/Billing Notices created in pos/billing for this member not already linked above
-      for (const notice of memberPosNotices) {
-        if (usedPosNoticeIds.has(notice.id) || notice.status === 'voided') continue;
-        const linkedReceipts = findLinkedReceiptsForNotice(notice);
-        const firstBook = Array.isArray(notice.books) && notice.books[0] ? notice.books[0] : null;
-        const noticeBarcode = String(firstBook?.barcode || '').trim();
-        const noticeBookTitle = String(
-          notice.bookTitle || firstBook?.title || notice.description || notice.accountCategory || 'รายการแจ้งชำระค่าบริการ'
-        ).trim();
-        const matchedBook =
-          (noticeBarcode
-            ? bookByBarcode.get(noticeBarcode.toLowerCase()) ||
-              bookByBarcode.get(noticeBarcode.replace(/^0+/, '').toLowerCase())
-            : undefined) || null;
-        const isNoticePaid = notice.status === 'paid' || notice.status === 'waived';
-        const feeType: 'ค่าปรับ' | 'เครดิต' | 'ค่าปรับหนังสือหาย/ชำรุด' =
-          notice.reasonType === 'damaged_lost'
-            ? 'ค่าปรับหนังสือหาย/ชำรุด'
-            : notice.status === 'waived'
-              ? 'เครดิต'
-              : 'ค่าปรับ';
-        const invoiceItems = buildNoticeLineItems(
-          notice,
-          noticeBookTitle,
-          Number(notice.netAmount || notice.originalAmount || 0),
-          Number(notice.overdueDays || 0)
-        );
-        const noticeNetAmt = Number(notice.netAmount || notice.originalAmount || 0);
-        const paymentHistory =
-          isNoticePaid
-            ? linkedReceipts.length > 0
-              ? linkedReceipts.map((r) => ({
-                  id: r.id,
-                  paid_at: r.issuedAt,
-                  amount: Number(r.totalAmount || 0),
-                  payment_method: r.paymentMethod,
-                  payment_method_label: r.paymentMethodLabel,
-                  receipt_no: r.receiptNo,
-                  can_view_receipt: true,
-                  receipt: formatReceiptSnapshot(r, notice.dueDate || '', notice.noticeNo),
-                }))
-              : notice.receiptNo || noticeNetAmt > 0
-                ? (() => {
-                    const paidYmd = (opacNormalizeYmd(notice.createdAt) || todayYmd).replace(/-/g, '');
-                    const resolvedReceiptNo =
-                      notice.receiptNo || `RE-${paidYmd}-${String(notice.id || '0001').replace(/\D/g, '').slice(-4).padStart(4, '0')}`;
-                    return [
-                      {
-                        id: `pay_ntc_${notice.id}`,
-                        paid_at: notice.createdAt || todayYmd,
-                        amount: noticeNetAmt,
-                        payment_method: 'cash',
-                        payment_method_label: notice.status === 'waived' ? 'เครดิต / ลดหย่อน' : 'เงินสด',
-                        receipt_no: resolvedReceiptNo,
-                        can_view_receipt: true,
-                        receipt: {
-                          id: `rcp_ntc_${notice.id}`,
-                          receiptNo: resolvedReceiptNo,
-                          noticeNo: notice.noticeNo,
-                          payerName: notice.memberName || member.fullName,
-                          payerCode: notice.memberBarcode || member.barcode_nmbr,
-                          payerClass: notice.memberClass || memberClassDisplay,
-                          accountCategory: notice.accountCategory || feeType,
-                          items: invoiceItems.map((ln) => ({ description: ln.description, amount: ln.amount })),
-                          totalAmount: noticeNetAmt,
-                          paymentMethod: 'cash',
-                          paymentMethodLabel: notice.status === 'waived' ? 'เครดิต / ลดหย่อน' : 'เงินสด',
-                          issuedAt: notice.createdAt || todayYmd,
-                          issuedBy: notice.librarianName || 'บรรณารักษ์ห้องสมุด',
-                          notes: '',
-                          dueDate: notice.dueDate || '',
-                        },
-                      },
-                    ];
-                  })()
-                : []
-            : [];
-        const latestPaidAt = paymentHistory[paymentHistory.length - 1]?.paid_at || '';
-        const paidSum = isNoticePaid
-          ? Number(notice.netAmount || 0)
-          : paymentHistory.reduce((s, p) => s + Number(p.amount || 0), 0);
-
-        overdueHistory.push({
-          id: `pos_ntc_${notice.id}`,
-          transid: 0,
-          source: 'billing_notice',
-          book_id: matchedBook ? String(matchedBook.id) : String(firstBook?.bookId || ''),
-          book_barcode: noticeBarcode,
-          paid_at: latestPaidAt,
-          fee_type: feeType,
-          book_title: noticeBookTitle,
-          book_detail: notice.description || notice.noticeNo,
-          due_date: notice.dueDate || '',
-          overdue_days: Number(notice.overdueDays || firstBook?.overdueDays || 0),
-          fine_amount: Number(notice.netAmount || 0),
-          paid_amount: paidSum,
-          remaining_amount: isNoticePaid ? 0 : Math.max(0, Number((Number(notice.netAmount || 0) - paidSum).toFixed(2))),
-          payment_status: isNoticePaid ? 'ชำระแล้ว' : 'ค้างชำระ',
-          created_at: notice.createdAt || notice.dueDate || '',
-          invoice: {
-            id: notice.id,
-            noticeNo: notice.noticeNo,
-            reasonType: notice.reasonType,
-            accountCategory: notice.accountCategory || feeType,
-            description: notice.description || noticeBookTitle,
-            items: invoiceItems,
-            originalAmount: Number(notice.originalAmount || notice.netAmount || 0),
-            waivedAmount: Number(notice.waivedAmount || 0),
-            netAmount: Number(notice.netAmount || 0),
-            createdAt: notice.createdAt || '',
-            dueDate: notice.dueDate || '',
-            librarianName: notice.librarianName || 'บรรณารักษ์ห้องสมุด',
-            status: notice.status,
-            fromPosBilling: true,
-          },
-          payment_history: paymentHistory,
-        });
-      }
-
-      for (const loan of activeLoans) {
-        if (loan.overdue_days > 0) {
-          const activeBarcode = String(loan.barcode || loan.accession_no || '').trim();
-          const estFine = Number(loan.estimated_fine || 0);
-          overdueHistory.push({
-            id: `active_ov_${loan.book_id}`,
-            transid: 0,
-            source: 'active_overdue',
-            book_id: loan.book_id,
-            book_barcode: activeBarcode,
-            paid_at: '',
-            fee_type: 'ค่าปรับ',
-            book_title: loan.title,
-            book_detail: [
-              activeBarcode ? `บาร์โค้ด ${activeBarcode}` : '',
-              loan.call_number ? `เลขเรียก ${loan.call_number}` : '',
-              `กำลังค้างส่ง (อัตราค่าปรับ ฿${loan.daily_fine_rate}/วัน)`,
-            ]
-              .filter(Boolean)
-              .join(' · '),
-            due_date: loan.due_date,
-            overdue_days: loan.overdue_days,
-            fine_amount: estFine,
-            paid_amount: 0,
-            remaining_amount: estFine,
-            payment_status: 'ค้างชำระ',
-            created_at: todayYmd,
-            invoice: {
-              id: `inv_active_${loan.book_id}`,
-              noticeNo: `EST-${(loan.due_date || todayYmd).replace(/-/g, '')}`,
-              reasonType: 'overdue_fine',
-              accountCategory: 'ค่าปรับเกินกำหนด',
-              description: `ค่าปรับค้างส่งเกินกำหนด ${loan.overdue_days} วัน (${loan.title})`,
-              items: [
-                {
-                  description: `${loan.title} (เกินกำหนด ${loan.overdue_days} วัน · ฿${loan.daily_fine_rate}/วัน)`,
-                  amount: estFine,
-                  barcode: activeBarcode,
-                  dueDate: loan.due_date,
-                  overdueDays: loan.overdue_days,
-                },
-              ],
-              originalAmount: estFine,
-              waivedAmount: 0,
-              netAmount: estFine,
-              createdAt: todayYmd,
-              dueDate: loan.due_date,
-              librarianName: 'บรรณารักษ์ห้องสมุด',
-              status: 'unpaid',
-              fromPosBilling: false,
-            },
-            payment_history: [],
-          });
-        }
-      }
-
-      for (const c of borrowingHistory) {
-        if (!c.returned_at || !c.due_date) continue;
-        const retYmd = opacNormalizeYmd(c.returned_at);
-        if (!retYmd) continue;
-        const lateDays = opacDiffDays(c.due_date, retYmd);
-        if (lateDays > 0 && !recordedFineKeys.has(`${c.book_id}_${retYmd}`) && !recordedFineBookIds.has(String(c.book_id))) {
-          const cycleBarcode = String(c.barcode || '').trim();
-          // Check if there is an unallocated -p payment in paymentsPool matching this return date or book
-          const matchedPoolPayment = paymentsPool.find(
-            (p) =>
-              p.remaining > 0.009 &&
-              (opacNormalizeYmd(p.paidAt) === retYmd ||
-                (cycleBarcode && p.description.includes(cycleBarcode)) ||
-                (c.title && p.description.toLowerCase().includes(String(c.title).toLowerCase())))
-          );
-          const allocatedAmt = matchedPoolPayment ? Number(matchedPoolPayment.remaining.toFixed(2)) : 0;
-          if (matchedPoolPayment) {
-            matchedPoolPayment.remaining = 0;
-          }
-          const payDt = matchedPoolPayment?.paidAt || c.returned_at;
-          const pYmd = (opacNormalizeYmd(payDt) || retYmd).replace(/-/g, '');
-          const matchedPosReceipt =
-            allocatedAmt > 0
-              ? memberPosReceipts.find(
-                  (r) =>
-                    !usedPosReceiptIds.has(r.id) &&
-                    Math.abs(Number(r.totalAmount || 0) - allocatedAmt) < 0.02
-                )
-              : undefined;
-          if (matchedPosReceipt) usedPosReceiptIds.add(matchedPosReceipt.id);
-
-          const latePaymentHistory =
-            allocatedAmt > 0
-              ? matchedPosReceipt
-                ? [
-                    {
-                      id: matchedPosReceipt.id,
-                      paid_at: matchedPosReceipt.issuedAt || payDt,
-                      amount: Number(matchedPosReceipt.totalAmount || allocatedAmt),
-                      payment_method: matchedPosReceipt.paymentMethod,
-                      payment_method_label: matchedPosReceipt.paymentMethodLabel,
-                      receipt_no: matchedPosReceipt.receiptNo,
-                      can_view_receipt: true,
-                      receipt: formatReceiptSnapshot(matchedPosReceipt, c.due_date, `RET-${retYmd.replace(/-/g, '')}`),
-                    },
-                  ]
-                : [
-                    {
-                      id: `pay_late_${c.id}_${matchedPoolPayment?.transid || 0}`,
-                      paid_at: payDt,
-                      amount: allocatedAmt,
-                      payment_method: 'cash',
-                      payment_method_label: 'ชำระที่เคาน์เตอร์ห้องสมุด',
-                      receipt_no: `RE-${pYmd}-${String(matchedPoolPayment?.transid || '0001').padStart(4, '0')}`,
-                      can_view_receipt: true,
-                      receipt: {
-                        id: `rcp_late_${c.id}_${matchedPoolPayment?.transid || 0}`,
-                        receiptNo: `RE-${pYmd}-${String(matchedPoolPayment?.transid || '0001').padStart(4, '0')}`,
-                        noticeNo: `RET-${retYmd.replace(/-/g, '')}`,
-                        payerName: member.fullName,
-                        payerCode: member.barcode_nmbr,
-                        payerClass: memberClassDisplay,
-                        accountCategory: 'ค่าปรับเกินกำหนด',
-                        items: [{ description: `${c.title} (ส่งคืนล่าช้า ${lateDays} วัน)`, amount: allocatedAmt }],
-                        totalAmount: allocatedAmt,
-                        paymentMethod: 'cash',
-                        paymentMethodLabel: 'ชำระที่เคาน์เตอร์ห้องสมุด',
-                        issuedAt: payDt,
-                        issuedBy: 'บรรณารักษ์ห้องสมุด',
-                        notes: matchedPoolPayment?.description || '',
-                        dueDate: c.due_date,
-                      },
-                    },
-                  ]
-              : [];
-
-          overdueHistory.push({
-            id: `late_cycle_${c.id}`,
-            transid: matchedPoolPayment?.transid || 0,
-            source: 'returned_late',
-            book_id: c.book_id,
-            book_barcode: cycleBarcode,
-            paid_at: allocatedAmt > 0 ? payDt : '',
-            fee_type: 'ค่าปรับ',
-            book_title: c.title,
-            book_detail: [
-              cycleBarcode ? `บาร์โค้ด ${cycleBarcode}` : '',
-              c.call_number ? `เลขเรียก ${c.call_number}` : '',
-              `ส่งคืนล่าช้า ${lateDays} วัน`,
-            ]
-              .filter(Boolean)
-              .join(' · '),
-            due_date: c.due_date,
-            overdue_days: lateDays,
-            fine_amount: allocatedAmt,
-            paid_amount: allocatedAmt,
-            remaining_amount: 0,
-            payment_status: 'ชำระแล้ว',
-            created_at: c.returned_at,
-            invoice: {
-              id: `inv_ret_${c.id}`,
-              noticeNo: `RET-${retYmd.replace(/-/g, '')}`,
-              reasonType: 'overdue_fine',
-              accountCategory: 'ค่าปรับเกินกำหนด',
-              description: allocatedAmt > 0 ? `ส่งคืนล่าช้า ${lateDays} วัน` : `ส่งคืนล่าช้า ${lateDays} วัน (ไม่มียอดค่าปรับ)`,
-              items: [
-                {
-                  description: `${c.title} (ส่งคืนล่าช้า ${lateDays} วัน)`,
-                  amount: allocatedAmt,
-                  barcode: cycleBarcode,
-                  dueDate: c.due_date,
-                  overdueDays: lateDays,
-                },
-              ],
-              originalAmount: allocatedAmt,
-              waivedAmount: 0,
-              netAmount: allocatedAmt,
-              createdAt: c.returned_at,
-              dueDate: c.due_date,
-              librarianName: 'บรรณารักษ์ห้องสมุด',
-              status: 'paid',
-              fromPosBilling: false,
-            },
-            payment_history: latePaymentHistory,
-          });
-        }
-      }
-
-      // Include any remaining unallocated -p payments so direct payments without a prior + charge still show a receipt
-      for (const p of paymentsPool) {
-        if (p.remaining <= 0.009) continue;
-        const payAmt = Number(p.remaining.toFixed(2));
-        const pYmd = opacNormalizeYmd(p.paidAt) || todayYmd;
-        const pYmdClean = pYmd.replace(/-/g, '');
-        const matchedPosReceipt = memberPosReceipts.find(
-          (r) => !usedPosReceiptIds.has(r.id) && Math.abs(Number(r.totalAmount || 0) - payAmt) < 0.02
-        );
-        if (matchedPosReceipt) usedPosReceiptIds.add(matchedPosReceipt.id);
-        const receiptNo =
-          matchedPosReceipt?.receiptNo || `RE-${pYmdClean}-${String(p.transid || '0001').padStart(4, '0')}`;
-        const desc = p.description || 'ชำระค่าปรับห้องสมุด';
-        const barcodeHint = opacExtractBarcodeFromText(desc);
-        const matchedBook =
-          (barcodeHint
-            ? bookByBarcode.get(barcodeHint.toLowerCase()) ||
-              bookByBarcode.get(barcodeHint.replace(/^0+/, '').toLowerCase())
-            : undefined) || null;
-        const resolvedBarcode = String(barcodeHint || matchedBook?.barcode || matchedBook?.accession_no || '').trim();
-        const titleHint = opacExtractTitleHintFromDesc(desc);
-        const resolvedTitle = matchedBook ? String(matchedBook.title || '') : titleHint || desc;
-        overdueHistory.push({
-          id: `pay_only_${p.transid}`,
-          transid: p.transid,
-          source: 'fine_record',
-          book_id: matchedBook ? String(matchedBook.id) : '',
-          book_barcode: resolvedBarcode,
-          paid_at: p.paidAt || pYmd,
-          fee_type: /หาย|ชำรุด|lost|damaged/i.test(desc) ? 'ค่าปรับหนังสือหาย/ชำรุด' : 'ค่าปรับ',
-          book_title: resolvedTitle,
-          book_detail: desc,
-          due_date: pYmd,
-          overdue_days: 0,
-          fine_amount: payAmt,
-          paid_amount: payAmt,
-          remaining_amount: 0,
-          payment_status: 'ชำระแล้ว',
-          created_at: p.paidAt || pYmd,
-          invoice: {
-            id: `inv_pay_${p.transid}`,
-            noticeNo: matchedPosReceipt?.noticeNo || `INV-${pYmdClean}-${String(p.transid || '0001').padStart(4, '0')}`,
-            reasonType: /หาย|ชำรุด|lost|damaged/i.test(desc) ? 'damaged_lost' : 'overdue_fine',
-            accountCategory: matchedPosReceipt?.accountCategory || 'ค่าปรับห้องสมุด',
-            description: desc,
-            items: [{ description: resolvedTitle, amount: payAmt, barcode: resolvedBarcode }],
-            originalAmount: payAmt,
-            waivedAmount: 0,
-            netAmount: payAmt,
-            createdAt: p.paidAt || pYmd,
-            dueDate: pYmd,
-            librarianName: matchedPosReceipt?.issuedBy || 'บรรณารักษ์ห้องสมุด',
-            status: 'paid',
-            fromPosBilling: Boolean(matchedPosReceipt),
-          },
-          payment_history: [
-            matchedPosReceipt
-              ? {
-                  id: matchedPosReceipt.id,
-                  paid_at: matchedPosReceipt.issuedAt || p.paidAt,
-                  amount: Number(matchedPosReceipt.totalAmount || payAmt),
-                  payment_method: matchedPosReceipt.paymentMethod,
-                  payment_method_label: matchedPosReceipt.paymentMethodLabel,
-                  receipt_no: matchedPosReceipt.receiptNo,
-                  can_view_receipt: true,
-                  receipt: formatReceiptSnapshot(matchedPosReceipt, pYmd, matchedPosReceipt.noticeNo || ''),
-                }
-              : {
-                  id: `pay_direct_${p.transid}`,
-                  paid_at: p.paidAt || pYmd,
-                  amount: payAmt,
-                  payment_method: 'cash',
-                  payment_method_label: 'ชำระที่เคาน์เตอร์ห้องสมุด',
-                  receipt_no: receiptNo,
-                  can_view_receipt: true,
-                  receipt: {
-                    id: `rcp_direct_${p.transid}`,
-                    receiptNo,
-                    noticeNo: `INV-${pYmdClean}-${String(p.transid || '0001').padStart(4, '0')}`,
-                    payerName: member.fullName,
-                    payerCode: member.barcode_nmbr,
-                    payerClass: memberClassDisplay,
-                    accountCategory: 'ค่าปรับห้องสมุด',
-                    items: [{ description: resolvedTitle, amount: payAmt }],
-                    totalAmount: payAmt,
-                    paymentMethod: 'cash',
-                    paymentMethodLabel: 'ชำระที่เคาน์เตอร์ห้องสมุด',
-                    issuedAt: p.paidAt || pYmd,
-                    issuedBy: 'บรรณารักษ์ห้องสมุด',
-                    notes: desc,
-                    dueDate: pYmd,
-                  },
-                },
-          ],
-        });
-      }
-
-      // Sort strictly by latest fine/payment transaction first (most recent on top)
-      const toOverdueSortEpoch = (row: any): number => {
-        const candidates = [row.paid_at, row.created_at, row.due_date];
-        for (const raw of candidates) {
-          const s = String(raw || '').trim();
-          if (!s) continue;
-          const normalized = /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T23:59:59` : s.replace(' ', 'T');
-          const t = new Date(normalized).getTime();
-          if (!Number.isNaN(t)) return t;
-        }
-        return 0;
-      };
-      overdueHistory.sort((a, b) => {
-        const diff = toOverdueSortEpoch(b) - toOverdueSortEpoch(a);
-        if (diff !== 0) return diff;
-        return Number(b.transid || 0) - Number(a.transid || 0);
-      });
+      const overdueHistory = unifiedFines.overdueHistory;
+      const fineBalance = unifiedFines.fineBalance;
 
       const [attTableRes, pcTableRes] = await Promise.all([
         supabase
@@ -4789,6 +4271,18 @@ async function handleVercelOpacMemberAndAnalytics(
       const usageHistory = Array.from(usageById.values()).sort((a, b) =>
         (b.timestamp || '').localeCompare(a.timestamp || '')
       );
+      const attendanceCheckinCount = usageHistory.filter((u) => u.type === 'attendance').length;
+      const computerUsageCount = usageHistory.filter((u) => u.type === 'computer').length;
+
+      const readerStats = await opacComputeMemberReaderStats({
+        supabase,
+        memberRow: memberRes.data,
+        memberBarcode: member.barcode_nmbr,
+        currentPhysicalBorrowsFloor: borrowingHistory.length,
+        classifyMap,
+        ebookRegistryFallback: Array.isArray(configMap.ebook_loans_registry) ? configMap.ebook_loans_registry : [],
+        readingLogsConfigFallback: Array.isArray(configMap.member_reading_logs) ? configMap.member_reading_logs : [],
+      });
 
       res.json({
         success: true,
@@ -4805,8 +4299,16 @@ async function handleVercelOpacMemberAndAnalytics(
           totalBorrowingsCount: borrowingHistory.length,
           totalOverdueHistoryCount: overdueHistory.length,
           totalUsageCount: usageHistory.length,
+          attendanceCheckinCount,
+          computerUsageCount,
           reservationsCount: reservations.length,
           fineBalance: Math.max(0, fineBalance),
+          overallReaderRank: readerStats.overallReaderRank,
+          overallReadersTotal: readerStats.overallReadersTotal,
+          gradeReaderRank: readerStats.gradeReaderRank,
+          gradeReadersTotal: readerStats.gradeReadersTotal,
+          readerGradeGroup: readerStats.readerGradeGroup,
+          readingLogsCount: readerStats.readingLogsCount,
         },
       });
       return true;
@@ -5666,6 +5168,11 @@ async function handleVercelOpacMemberAndAnalytics(
       const unreadReserveCount = selfReserveItems.filter((x) => !x.read).length;
       const onShelfReserveCount = selfReserveItems.filter((x) => x.is_on_shelf && !x.acknowledged).length;
 
+      const [vapid, adminSubs] = await Promise.all([
+        opacGetOrCreateServerVapidConfig(supabase),
+        opacLoadAdminPushSubscriptions(supabase),
+      ]);
+
       res.json({
         success: true,
         overdueItems,
@@ -5679,11 +5186,74 @@ async function handleVercelOpacMemberAndAnalytics(
           unreadSelfReserve: unreadReserveCount,
           onShelfPending: onShelfReserveCount,
         },
+        pushConfigured: Boolean(vapid),
+        vapidPublicKey: vapid?.publicKey || null,
+        hasPushSubscription: adminSubs.length > 0,
         generatedAt: new Date().toISOString(),
       });
       return true;
     } catch {
       res.status(500).json({ success: false, error: 'ไม่สามารถโหลดรายการแจ้งเตือนเจ้าหน้าที่ได้' });
+      return true;
+    }
+  }
+
+  if (cleanAction === 'admin-push-subscribe' && method === 'POST') {
+    const staff = opacVerifyStaffSession(req);
+    if (!staff.ok) {
+      res.status(staff.status).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนดำเนินการ' });
+      return true;
+    }
+    try {
+      const mode = String(req.body?.mode || 'subscribe').trim().toLowerCase();
+      const existingSubs = await opacLoadAdminPushSubscriptions(supabase);
+
+      if (mode === 'unsubscribe') {
+        const endpoint = String(req.body?.endpoint || '').trim();
+        const nextSubs = endpoint ? existingSubs.filter((s: any) => s.endpoint !== endpoint) : [];
+        await opacSaveAdminPushSubscriptions(supabase, nextSubs);
+        res.json({ success: true, subscribed: nextSubs.length > 0 });
+        return true;
+      }
+
+      if (mode === 'test') {
+        const vapid = await opacGetOrCreateServerVapidConfig(supabase);
+        if (vapid && existingSubs.length > 0) {
+          await opacDispatchWebPush(
+            existingSubs,
+            {
+              title: 'ทดสอบการแจ้งเตือนเจ้าหน้าที่ IAB IQRA LIBRARY',
+              body: 'ระบบ Web Push Notification สำหรับเจ้าหน้าที่พร้อมรับแจ้งเตือนนอกเบราว์เซอร์แล้ว',
+              tag: `admin_test_push_${Date.now()}`,
+              url: '/',
+            },
+            supabase
+          );
+        }
+        res.json({ success: true, pushed: Boolean(vapid && existingSubs.length > 0) });
+        return true;
+      }
+
+      const sub = req.body?.subscription;
+      const safeEndpoint = opacIsSafePushEndpointUrl(sub?.endpoint);
+      const p256dh = String(sub?.keys?.p256dh || '').trim();
+      const authKey = String(sub?.keys?.auth || '').trim();
+      if (!safeEndpoint || !p256dh || !authKey || p256dh.length > 256 || authKey.length > 256) {
+        res.status(400).json({ success: false, error: 'ข้อมูล Push Subscription ไม่ถูกต้อง' });
+        return true;
+      }
+      const nextSub = {
+        endpoint: safeEndpoint,
+        keys: { p256dh, auth: authKey },
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 180),
+        createdAt: new Date().toISOString(),
+      };
+      const merged = [nextSub, ...existingSubs.filter((s: any) => s.endpoint !== safeEndpoint)].slice(0, 30);
+      await opacSaveAdminPushSubscriptions(supabase, merged);
+      res.json({ success: true, subscribed: true, count: merged.length });
+      return true;
+    } catch {
+      res.status(500).json({ success: false, error: 'ไม่สามารถบันทึกการรับแจ้งเตือนเจ้าหน้าที่ได้' });
       return true;
     }
   }
@@ -6385,7 +5955,7 @@ async function handleVercelOpacMemberAndAnalytics(
         .slice(0, 50);
 
       const unreadCount = notifications.filter((n) => !n.read).length;
-      const vapid = opacGetServerVapidConfig();
+      const vapid = await opacGetOrCreateServerVapidConfig(supabase);
       const hasPushSubscription = Array.isArray(bucket.pushSubscriptions) && bucket.pushSubscriptions.length > 0;
 
       res.json({
@@ -6680,7 +6250,7 @@ async function handleVercelOpacMemberAndAnalytics(
         pushedDevices = allSubs.length;
         let expiredSet = new Set<string>();
         if (allSubs.length > 0) {
-          expiredSet = new Set(await opacDispatchWebPush(allSubs, { title, body: message, tag: id, url: '/opac' }));
+          expiredSet = new Set(await opacDispatchWebPush(allSubs, { title, body: message, tag: id, url: '/opac' }, supabase));
         }
         const nextStore: Record<string, any> = {
           ...store,
@@ -6706,7 +6276,7 @@ async function handleVercelOpacMemberAndAnalytics(
         }
         pushedDevices = allSubs.length;
         if (allSubs.length > 0) {
-          const expired = await opacDispatchWebPush(allSubs, { title, body: message, tag: id, url: '/opac' });
+          const expired = await opacDispatchWebPush(allSubs, { title, body: message, tag: id, url: '/opac' }, supabase);
           if (expired.length > 0) {
             const expSet = new Set(expired);
             for (const r of stateRows || []) {
@@ -6793,14 +6363,18 @@ async function handleVercelOpacMemberAndAnalytics(
       }
 
       if (mode === 'test') {
-        const vapid = opacGetServerVapidConfig();
+        const vapid = await opacGetOrCreateServerVapidConfig(supabase);
         if (vapid && existingSubs.length > 0) {
-          await opacDispatchWebPush(existingSubs, {
-            title: 'ทดสอบการแจ้งเตือนห้องสมุด IAB IQRA LIBRARY',
-            body: 'ระบบการแจ้งเตือนผ่านเบราว์เซอร์และมือถือพร้อมใช้งานแล้ว',
-            tag: `test_push_${Date.now()}`,
-            url: '/opac',
-          });
+          await opacDispatchWebPush(
+            existingSubs,
+            {
+              title: 'ทดสอบการแจ้งเตือนห้องสมุด IAB IQRA LIBRARY',
+              body: 'ระบบการแจ้งเตือนผ่านเบราว์เซอร์และมือถือพร้อมใช้งานแล้ว',
+              tag: `test_push_${Date.now()}`,
+              url: '/opac',
+            },
+            supabase
+          );
         }
         res.json({ success: true, pushed: Boolean(vapid && existingSubs.length > 0) });
         return true;
@@ -7481,10 +7055,19 @@ async function vercelLoadCopyMetadata(supabase: SupabaseClient): Promise<Record<
 }
 
 async function vercelSaveCopyMetadata(supabase: SupabaseClient, copyMeta: Record<string, any>): Promise<void> {
+  const sanitized: Record<string, any> = {};
+  for (const [k, v] of Object.entries(copyMeta || {})) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && 'marc_tags' in v) {
+      const { marc_tags: _ignored, ...rest } = v as Record<string, any>;
+      sanitized[k] = rest;
+    } else {
+      sanitized[k] = v;
+    }
+  }
   await supabase.from('system_admin_configs').upsert(
     {
       config_key: 'copy_metadata',
-      config_value: copyMeta,
+      config_value: sanitized,
       updated_at: new Date().toISOString(),
     },
     { onConflict: 'config_key' }
@@ -7964,9 +7547,15 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
       }
       if (method === 'POST' && routePath === '/api/computer-usage') {
         const rawCode = String(req.body?.barcode || req.body?.memberName || '').trim();
+        const rawMbrid = req.body?.mbrid ? Number(req.body.mbrid) : 0;
+        const rawMemberName = String(req.body?.memberName || '').trim();
+        const rawDegree = String(req.body?.degree || '').trim();
+        const userType = req.body?.userType === 'staff' ? 'staff' : 'student';
+        const durationMinutes = Number(req.body?.durationMinutes || 30) || 30;
+        const clientDeviceId = String(req.body?.clientDeviceId || '').trim();
         const stationId = String(req.body?.stationId || 'PC-01').trim();
         const purpose = String(req.body?.purpose || 'สืบค้นข้อมูล / ทำรายงาน').trim();
-        if (!rawCode) {
+        if (!rawCode && !rawMemberName) {
           res.status(400).json({ success: false, error: 'กรุณาระบุรหัสสมาชิกหรือชื่อผู้ใช้บริการ' });
           return;
         }
@@ -7978,6 +7567,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         const q = rawCode.toLowerCase();
         const matched = memRows.find(
           (m: any) =>
+            (rawMbrid > 0 && Number(m.mbrid) === rawMbrid) ||
             String(m.barcode_nmbr || '').toLowerCase() === q ||
             String(m.mbrid || '') === rawCode ||
             String(m.username || '').toLowerCase() === q
@@ -7986,16 +7576,19 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         const entry = {
           id: `pc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           stationId,
-          mbrid: Number(matched?.mbrid || 0),
+          mbrid: Number(matched?.mbrid || rawMbrid || 0),
           barcode: String(matched?.barcode_nmbr || rawCode),
           memberName: matched
             ? `${matched.pre_name && matched.pre_name !== 'ไม่ระบุ' ? matched.pre_name : ''}${matched.first_name || ''} ${matched.last_name || ''}`.trim()
-            : rawCode,
-          degree: String(matched?.degree || matched?.academy || 'นักเรียน/นักศึกษา'),
+            : rawMemberName || rawCode,
+          degree: String(matched?.degree || matched?.academy || rawDegree || (userType === 'staff' ? 'บุคลากร' : 'นักเรียน/นักศึกษา')),
           purpose,
           startedAt: nowIso,
           endedAt: null,
           status: 'active',
+          userType,
+          durationMinutes,
+          ...(clientDeviceId ? { clientDeviceId } : {}),
         };
         const updated = [entry, ...existing].slice(0, 1000);
         await supabase.from('system_admin_configs').upsert(
@@ -8008,6 +7601,15 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
       const pcOutMatch = routePath.match(/^\/api\/computer-usage\/([^/]+)\/checkout$/);
       if (method === 'POST' && pcOutMatch) {
         const targetId = decodeURIComponent(pcOutMatch[1]);
+        const reqDeviceId = String(req.body?.clientDeviceId || '').trim();
+        const target = existing.find((x: any) => x.id === targetId);
+        if (target?.clientDeviceId && reqDeviceId !== target.clientDeviceId) {
+          res.status(403).json({
+            success: false,
+            error: 'ไม่สามารถกดเลิกใช้งาน / คืนเครื่องของผู้ใช้งานจากเครื่องอื่นได้',
+          });
+          return;
+        }
         const nowIso = new Date().toISOString();
         const updated = existing.map((x: any) => (x.id === targetId ? { ...x, status: 'completed', endedAt: nowIso } : x));
         await supabase.from('system_admin_configs').upsert(
@@ -8135,28 +7737,36 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
 
       // GET /api/fines/member-account-payments
       if (routePath === '/api/fines/member-account-payments' && method === 'GET') {
-        const [accRows, memRows] = await Promise.all([
+        const [accRows, memRows, classifyRes, cfgRowsRes] = await Promise.all([
           vercelFetchAllRows(supabase, 'member_account'),
-          vercelFetchAllRows(supabase, 'member', 'mbrid, barcode_nmbr, pre_name, first_name, last_name, class, degree'),
+          vercelFetchAllRows(supabase, 'member', 'mbrid, barcode_nmbr, pre_name, first_name, last_name, class, degree, classification'),
+          supabase.from('mbr_classify_dm').select('code, description'),
+          supabase
+            .from('system_admin_configs')
+            .select('config_key, config_value')
+            .in('config_key', ['acq_cashflow_data', 'acq_billing_pos_data']),
         ]);
-        const memMap = new Map<number, any>();
-        for (const m of memRows) memMap.set(Number(m.mbrid), m);
-        const payments = accRows
-          .filter((r) => Number(r.amount || 0) < 0 || String(r.transaction_type_cd || '').startsWith('-'))
-          .sort((a, b) => String(b.create_dt || '').localeCompare(String(a.create_dt || '')))
-          .slice(0, 500)
-          .map((r) => {
-            const m = memMap.get(Number(r.mbrid));
-            return {
-              ...r,
-              amount: Math.abs(Number(r.amount || 0)),
-              member_name: m ? `${m.first_name || ''} ${m.last_name || ''}`.trim() : `สมาชิก #${r.mbrid}`,
-              member_barcode: m?.barcode_nmbr || String(r.mbrid),
-              member_class: m?.class || '',
-              member_degree: m?.degree || '',
-            };
-          });
-        res.status(200).json({ success: true, payments });
+        const cfgMap: Record<string, any> = {};
+        for (const row of cfgRowsRes.data || []) cfgMap[String(row.config_key)] = row.config_value;
+
+        const normalized = buildNormalizedMemberAccountPaymentEntries({
+          accRows,
+          memberRows: memRows,
+          classifyRows: classifyRes.data || [],
+          posConfig: cfgMap.acq_billing_pos_data || null,
+          cashflowConfig: cfgMap.acq_cashflow_data || null,
+        });
+        res.status(200).json({ success: true, ...normalized, payments: normalized.paymentRecords });
+        return;
+      }
+
+      // POST /api/fines/sync-billing-notices
+      if (routePath === '/api/fines/sync-billing-notices' && method === 'POST') {
+        const result = await reconcileAllBillingNoticesWithMemberAccounts(
+          supabase,
+          req.body?.operatorName || req.body?.operator_name
+        );
+        res.status(200).json({ success: true, ...result });
         return;
       }
 
@@ -8290,13 +7900,13 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
     // 0n. GET /api/reports/circulation-data
     if (routePath === '/api/reports/circulation-data' && method === 'GET') {
       const [booksRaw, copyMeta, statusRes, histRes, memRows, accRows, holdsRes, scanRes, staffRes, clsRes] = await Promise.all([
-        opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, storage_location'),
+        opacFetchPagedBooks(supabase, 'id, title, author, isbn, accession_no, barcode, call_number, status, category, resource_type, storage_location, library_branch'),
         vercelLoadCopyMetadata(supabase),
         supabase.from('biblio_status_dm').select('code, description'),
         supabase.from('biblio_status_hist').select('*').order('status_begin_dt', { ascending: false }).limit(3000),
         vercelFetchAllRows(supabase, 'member'),
         vercelFetchAllRows(supabase, 'member_account'),
-        supabase.from('biblio_hold').select('*').order('hold_begin_dt', { ascending: false }).limit(500),
+        supabase.from('biblio_hold').select('*').order('hold_begin_dt', { ascending: false }).limit(1000),
         supabase.from('scan_history').select('*').order('created_at', { ascending: false }).limit(200),
         supabase.from('staff').select('userid, username, first_name, last_name'),
         supabase.from('mbr_classify_dm').select('code, description'),
@@ -8307,16 +7917,51 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
       const staffMap = new Map<number, string>();
       for (const s of staffRes.data || []) staffMap.set(Number(s.userid), `${s.first_name || ''} ${s.last_name || ''}`.trim() || String(s.username || ''));
       const bookByCopyId = new Map<number, any>();
+      const bookByBibCopy = new Map<string, any>();
+      const bookByBibId = new Map<number, any>();
       const loanCountMap = new Map<string, number>();
       for (const rawB of booksRaw) {
         const b = opacApplyCopyMeta(rawB, copyMeta);
-        const { copyid } = opacResolveBookIds(b);
-        if (!bookByCopyId.has(copyid)) bookByCopyId.set(copyid, b);
+        const { bibid, copyid } = opacResolveBookIds(b);
+        if (copyid > 0 && !bookByCopyId.has(copyid)) bookByCopyId.set(copyid, b);
+        if (bibid > 0 && copyid > 0 && !bookByBibCopy.has(`${bibid}_${copyid}`)) {
+          bookByBibCopy.set(`${bibid}_${copyid}`, b);
+        }
+        if (bibid > 0 && !bookByBibId.has(bibid)) bookByBibId.set(bibid, b);
+
+        // Also index by unpadded numeric accession/barcode digits and raw id hash
+        // to match rows saved from either Express server.ts or legacy MySQL
+        const rawAccStr = String(b.accession_no || b.barcode || '').trim();
+        const rawDigits = rawAccStr.replace(/\D/g, '');
+        if (rawDigits.length > 0 && rawDigits.length <= 10) {
+          const parsedNum = parseInt(rawDigits, 10);
+          if (parsedNum > 0 && !Number.isNaN(parsedNum)) {
+            if (!bookByCopyId.has(parsedNum)) bookByCopyId.set(parsedNum, b);
+            if (bibid > 0 && !bookByBibCopy.has(`${bibid}_${parsedNum}`)) {
+              bookByBibCopy.set(`${bibid}_${parsedNum}`, b);
+            }
+          }
+        }
+        if (b.id) {
+          const idHash = opacHashPositiveInt(String(b.id));
+          if (!bookByCopyId.has(idHash)) bookByCopyId.set(idHash, b);
+        }
+
         if (opacIsCheckedOut(b.status, statuses) && b.borrower_id) {
           const k = String(b.borrower_id).trim().toLowerCase();
           loanCountMap.set(k, (loanCountMap.get(k) || 0) + 1);
         }
       }
+      const resolveMatchedBook = (bibidRaw: any, copyidRaw: any) => {
+        const bid = Number(bibidRaw || 0);
+        const cid = Number(copyidRaw || 0);
+        return (
+          (bid > 0 && cid > 0 ? bookByBibCopy.get(`${bid}_${cid}`) : null) ||
+          (cid > 0 ? bookByCopyId.get(cid) : null) ||
+          (bid > 0 ? bookByBibId.get(bid) : null) ||
+          null
+        );
+      };
       const memberById = new Map<number, any>();
       const enrichedMembers = memRows.map((raw) => {
         const m = vercelNormalizeMemberRecord(raw);
@@ -8333,8 +7978,15 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
       });
       const stMap = new Map<string, string>();
       for (const st of statuses) stMap.set(String(st.code || '').toLowerCase(), String(st.description || ''));
-      const history = (histRes.data || []).map((h: any) => {
-        const b = bookByCopyId.get(Number(h.copyid));
+      const resolveStatusDesc = (rawStatus: unknown) => {
+        const raw = String(rawStatus || '').trim();
+        if (!raw) return '';
+        const lower = raw.toLowerCase();
+        return stMap.get(lower) || raw;
+      };
+      const rawHistoryList = histRes.data || [];
+      const history = rawHistoryList.map((h: any) => {
+        const b = resolveMatchedBook(h.bibid, h.copyid);
         const m = h.mbrid ? memberById.get(Number(h.mbrid)) : null;
         const cd = String(h.status_cd || '').trim().toLowerCase();
         return {
@@ -8343,14 +7995,82 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           status_description: cd === 'rnw' ? 'ยืมต่อ' : stMap.get(cd) || cd,
           book_id: b?.id || '',
           book_title: b?.title || `รายการทรัพยากร #${h.copyid}`,
+          book_author: b?.author || '-',
           book_barcode: b ? opacFormatAcc(b.accession_no || b.barcode) || b.id : String(h.copyid),
+          call_number: b?.call_number || '-',
+          storage_location: b?.storage_location || b?.category || '-',
           resource_type: b?.resource_type || '-',
           category: b?.category || '-',
+          library_branch: b?.library_branch || '',
+          book_status: b ? resolveStatusDesc(b.status) : '',
           member_name: m ? `${m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : ''}${m.first_name} ${m.last_name}`.trim() : '-',
           member_barcode: m?.barcode_nmbr || '',
           member_class: m?.class || '',
           member_degree: m?.degree || '',
           operator_name: (h.user_id ? staffMap.get(Number(h.user_id)) : '') || b?.checked_out_by || '-',
+        };
+      });
+      const hldHistRows = rawHistoryList.filter((h: any) => String(h.status_cd || '').trim().toLowerCase() === 'hld');
+      const reservations = (holdsRes.data || []).map((h: any) => {
+        const bibid = Number(h.bibid || 0);
+        const copyid = Number(h.copyid || 0);
+        const holdid = Number(h.holdid || 0);
+        const mbrid = Number(h.mbrid || 0);
+        const userId = h.user_id !== null && h.user_id !== undefined ? Number(h.user_id) : null;
+        const b = resolveMatchedBook(bibid, copyid);
+        const m = mbrid > 0 ? memberById.get(mbrid) : null;
+        const memberName = m
+          ? `${m.pre_name && m.pre_name !== 'ไม่ระบุ' ? m.pre_name : ''}${m.first_name} ${m.last_name}`.trim()
+          : mbrid > 0
+            ? `สมาชิก #${mbrid}`
+            : '-';
+        const memberBarcode = m?.barcode_nmbr || (mbrid > 0 ? String(mbrid) : '');
+        const bookBarcode = b ? opacFormatAcc(b.accession_no || b.barcode) || b.id : copyid > 0 ? String(copyid) : '';
+        const checkedOutNow = Boolean(b && opacIsCheckedOut(b.status, statuses));
+        const borrowerIdStr = String(b?.borrower_id || '').trim().toLowerCase();
+        const checkedOutByReserver =
+          checkedOutNow &&
+          Boolean(
+            borrowerIdStr &&
+              (borrowerIdStr === String(mbrid).toLowerCase() ||
+                (memberBarcode && borrowerIdStr === memberBarcode.toLowerCase()))
+          );
+        const matchedHist = hldHistRows.find(
+          (hr: any) => Number(hr.copyid) === copyid && Number(hr.mbrid) === mbrid && hr.due_back_dt
+        );
+        const holdDt = h.hold_begin_dt || h.created_at || '';
+        return {
+          ...h,
+          id: `hold_${bibid}_${copyid}_${holdid}`,
+          holdid,
+          bibid,
+          copyid,
+          user_id: userId,
+          mbrid,
+          member_name: memberName,
+          member_barcode: memberBarcode,
+          member_class: m?.class || '-',
+          member_degree: m?.degree || '',
+          book_id: b?.id || '',
+          book_title: b?.title || `รายการทรัพยากร #${copyid || bibid}`,
+          title: b?.title || `รายการทรัพยากร #${copyid || bibid}`,
+          book_barcode: bookBarcode,
+          barcode: bookBarcode,
+          accession_no: bookBarcode,
+          call_number: b?.call_number || '',
+          resource_type: b?.resource_type || '-',
+          storage_location: b?.storage_location || b?.category || '-',
+          library_branch: b?.library_branch || '',
+          book_status: b ? resolveStatusDesc(b.status) : '',
+          book_author: b?.author || '',
+          status: 'active',
+          hold_begin_dt: holdDt,
+          reserved_at: holdDt,
+          expires_at: matchedHist?.due_back_dt ? String(matchedHist.due_back_dt).slice(0, 10) : '',
+          operator_name: (userId && staffMap.get(userId)) || '-',
+          borrower_id: b?.borrower_id || '',
+          is_checked_out: checkedOutNow,
+          is_checked_out_by_reserver: checkedOutByReserver,
         };
       });
       const accounts = accRows.map((a) => {
@@ -8367,7 +8087,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         history,
         members: enrichedMembers,
         accounts,
-        reservations: holdsRes.data || [],
+        reservations,
         scans: scanRes.data || [],
         damageLostRecords: [],
       });
@@ -8782,6 +8502,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         }
         const member = vercelNormalizeMemberRecord(mData);
         const safeMem = opacSafeMember(mData);
+        await ensureLostBookProcessingFeeForMember({ supabase, mbrid }).catch(() => {});
         const [booksRaw, copyMeta, statusRes, histRes, accRes, holdsRes, staffRes, privConfig] = await Promise.all([
           opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, storage_location, cover_image'),
           vercelLoadCopyMetadata(supabase),
@@ -8794,11 +8515,30 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         ]);
         const statuses = statusRes.data || [];
         const todayYmd = opacBangkokTodayYmd();
+        const latestHistByCopyId = new Map<number, any>();
+        for (const h of histRes.data || []) {
+          const cid = Number(h.copyid);
+          if (cid && !latestHistByCopyId.has(cid)) latestHistByCopyId.set(cid, h);
+        }
         const copyIdBookMap = new Map<number, any>();
         const activeLoans: any[] = [];
         for (const rawB of booksRaw) {
-          const b = opacApplyCopyMeta(rawB, copyMeta);
+          let b = opacApplyCopyMeta(rawB, copyMeta);
           const { copyid } = opacResolveBookIds(b);
+          if (opacIsCheckedOut(b.status, statuses) && !opacLoanMatchesMember(b, safeMem)) {
+            const hasBorrowerMeta = Boolean(String(b.borrower_id || '').trim() || String(b.borrower_name || '').trim());
+            const latestHist = !hasBorrowerMeta ? latestHistByCopyId.get(copyid) : null;
+            const scd = String(latestHist?.status_cd || '').trim().toLowerCase();
+            if (latestHist && (scd === 'out' || scd === 'rnw')) {
+              b = {
+                ...b,
+                borrower_id: String(member.mbrid),
+                due_date: opacNormalizeYmd(latestHist.due_back_dt) || b.due_date || '',
+                checkout_date: opacNormalizeYmd(latestHist.status_begin_dt) || b.checkout_date || '',
+                renewal_count: Number(latestHist.renewal_count ?? b.renewal_count ?? 0),
+              };
+            }
+          }
           if (!copyIdBookMap.has(copyid)) copyIdBookMap.set(copyid, b);
           if (opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem)) {
             const dueYmd = opacNormalizeYmd(b.due_date) || '';
@@ -9175,6 +8915,8 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             payment_method,
             payment_method_label,
             operator_name,
+            payment_scope,
+            round_date,
             skip_cashflow_sync,
             skip_billing_sync,
           } = req.body || {};
@@ -9184,7 +8926,22 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             res.status(400).json({ success: false, error: 'ข้อมูลรายการบัญชีไม่ถูกต้อง' });
             return;
           }
-          const isPaymentTx = txType.toLowerCase() === '-p';
+          let dbTxTypeDesc = '';
+          if (txType.startsWith('-')) {
+            try {
+              const { data: txTypeRow } = await supabase
+                .from('transaction_type_dm')
+                .select('code, description')
+                .eq('code', txType)
+                .maybeSingle();
+              dbTxTypeDesc = String(txTypeRow?.description || '').trim();
+            } catch {}
+          }
+          const isPaymentTx =
+            isPaymentTransactionCodeOrDesc(txType, dbTxTypeDesc || description) ||
+            Boolean(payment_method) ||
+            payment_scope === 'lost_damaged' ||
+            payment_scope === 'processing_fee';
           const rawChannel = String(payment_method || '').toLowerCase();
           const validMethod: 'cash' | 'transfer' | 'qr' =
             rawChannel === 'qr' || /qr|พร้อมเพย์|promptpay/i.test(String(payment_method_label || ''))
@@ -9195,8 +8952,31 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           const methodLabel =
             String(payment_method_label || '').trim() ||
             (validMethod === 'qr' ? 'QR Payment' : validMethod === 'transfer' ? 'โอนเงินธนาคาร' : 'เงินสด');
+          let resolvedDesc = String(description || '').trim();
+          if (!resolvedDesc && isPaymentTx) {
+            try {
+              const { data: existingMemberAcc } = await supabase
+                .from('member_account')
+                .select('*')
+                .eq('mbrid', mbrid)
+                .order('transid', { ascending: true });
+              if (Array.isArray(existingMemberAcc) && existingMemberAcc.length > 0) {
+                const auto = buildAutoFinePaymentSuggestion(existingMemberAcc, {
+                  mode:
+                    payment_scope === 'processing_fee' || /ดำเนินการ/.test(dbTxTypeDesc)
+                      ? 'processing_only'
+                      : payment_scope === 'lost_damaged' || /หาย|ชำรุด/.test(dbTxTypeDesc)
+                        ? 'lost_only'
+                        : 'all',
+                  roundDate: round_date || undefined,
+                  targetAmount: numAmt,
+                });
+                if (auto.description) resolvedDesc = auto.description;
+              }
+            } catch {}
+          }
           const baseDesc = String(
-            description ||
+            resolvedDesc ||
               (isPaymentTx
                 ? `ชำระค่าปรับ ${numAmt} บาท`
                 : txType.startsWith('-')
@@ -9230,210 +9010,44 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             return;
           }
 
+          let syncedCashflowEntries: any[] = [];
           let syncedCashflowEntry: any = null;
           let issuedReceipt: any = null;
-          const updatedNoticeIds: string[] = [];
+          let updatedNoticeIds: string[] = [];
+          let updatedNotice: any = null;
+          let partialPaymentRemaining = 0;
           const maKey = `ma_${mbrid}_${nextTransId}`;
 
-          if (isPaymentTx && !skip_cashflow_sync) {
+          if (isPaymentTx && (!skip_cashflow_sync || !skip_billing_sync)) {
             try {
-              const [{ data: memberRow }, { data: classifyRows }] = await Promise.all([
-                supabase
-                  .from('member')
-                  .select('mbrid, barcode_nmbr, pre_name, first_name, last_name, class, classification, degree')
-                  .eq('mbrid', mbrid)
-                  .maybeSingle(),
-                supabase.from('mbr_classify_dm').select('code, description'),
-              ]);
-              const classifyMap = new Map<number, string>();
-              for (const c of classifyRows || []) {
-                classifyMap.set(Number(c.code), String(c.description || '').trim());
-              }
-              const memberCls =
-                String(memberRow?.class || '').trim() ||
-                classifyMap.get(Number(memberRow?.classification || 0)) ||
-                '';
-              const memberDeg = String(memberRow?.degree || '').trim();
-              const deptParts = [memberCls, memberDeg].filter((p) => p && p !== '-' && p !== 'ไม่ระบุ');
-              const memberDepartment = deptParts.length > 0 ? Array.from(new Set(deptParts)).join(', ') : '-';
-              const memberName = memberRow
-                ? `${String(memberRow.pre_name || '').trim()}${String(memberRow.first_name || '').trim()} ${String(memberRow.last_name || '').trim()}`.trim()
-                : `รหัสสมาชิก #${mbrid}`;
-              const memberBarcode = String(memberRow?.barcode_nmbr || '').trim();
-              const memberCode = memberBarcode ? ` (${memberBarcode})` : '';
-              const isoDate = String(createDt || new Date().toISOString()).slice(0, 10);
-              const absAmt = Number(Math.abs(numAmt).toFixed(2));
-              let syncedCategory = 'ค่าปรับเกินกำหนด';
-              if (/หาย|ชำรุด|ชดใช้|สูญหาย/.test(finalDesc)) syncedCategory = 'ค่าปรับหนังสือหาย/ชำรุด';
-              else if (/สมาชิก|ต่ออายุ/.test(finalDesc)) syncedCategory = 'ค่าสมัครและต่ออายุสมาชิก';
-              else if (/ถ่ายเอกสาร|พิมพ์/.test(finalDesc)) syncedCategory = 'ค่าถ่ายเอกสาร/พิมพ์งาน';
-
-              if (!skip_billing_sync) {
-                const { data: posCfgRows } = await supabase
-                  .from('system_admin_configs')
-                  .select('config_key, config_value')
-                  .in('config_key', ['acq_billing_pos_data', 'finance_report_settings']);
-                const posCfgMap: Record<string, any> = {};
-                for (const row of posCfgRows || []) {
-                  posCfgMap[String(row.config_key)] = row.config_value;
-                }
-                const currentPos =
-                  posCfgMap.acq_billing_pos_data && typeof posCfgMap.acq_billing_pos_data === 'object'
-                    ? posCfgMap.acq_billing_pos_data
-                    : { notices: [], receipts: [], auditLogs: [] };
-                const existingNotices = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
-                const existingReceipts = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
-                const receiptPrefix = String(posCfgMap.finance_report_settings?.receiptPrefix || 'RCP').trim() || 'RCP';
-                const fiscalYearTh = String(new Date().getFullYear() + 543);
-                const prefixPattern = `${receiptPrefix}-${fiscalYearTh}-`;
-                const maxSeq = existingReceipts.reduce((max: number, r: any) => {
-                  const rNo = String(r?.receiptNo || '');
-                  if (rNo.startsWith(prefixPattern)) {
-                    const n = parseInt(rNo.slice(prefixPattern.length), 10);
-                    if (!Number.isNaN(n) && n > max) return n;
-                  }
-                  return max;
-                }, 0);
-                const autoReceiptNo = `${prefixPattern}${String(maxSeq + 1).padStart(4, '0')}`;
-
-                const memberBarLower = memberBarcode.toLowerCase();
-                const memberUnpaidIndices: number[] = [];
-                existingNotices.forEach((n: any, idx: number) => {
-                  if (!n || n.status !== 'unpaid') return;
-                  const matchMbrid = Number(n.memberMbrid || 0) === mbrid;
-                  const matchBar = memberBarLower && String(n.memberBarcode || '').trim().toLowerCase() === memberBarLower;
-                  if (matchMbrid || matchBar) memberUnpaidIndices.push(idx);
-                });
-
-                const matchedIndices: number[] = [];
-                const exactIdx = memberUnpaidIndices.find(
-                  (idx) => Math.abs(Number(existingNotices[idx]?.netAmount || 0) - absAmt) < 0.02
-                );
-                if (exactIdx !== undefined) {
-                  matchedIndices.push(exactIdx);
-                } else {
-                  let remainingPay = absAmt;
-                  for (const idx of [...memberUnpaidIndices].reverse()) {
-                    const nAmt = Number(existingNotices[idx]?.netAmount || 0);
-                    if (nAmt > 0 && remainingPay + 0.02 >= nAmt) {
-                      matchedIndices.push(idx);
-                      remainingPay = Number((remainingPay - nAmt).toFixed(2));
-                    }
-                  }
-                }
-
-                const primaryNotice = matchedIndices.length > 0 ? existingNotices[matchedIndices[0]] : null;
-                for (const idx of matchedIndices) {
-                  existingNotices[idx] = {
-                    ...existingNotices[idx],
-                    status: 'paid',
-                    receiptNo: autoReceiptNo,
-                  };
-                  if (existingNotices[idx]?.id) updatedNoticeIds.push(String(existingNotices[idx].id));
-                }
-
-                const receiptId = `rcp_${maKey}`;
-                if (!existingReceipts.some((r: any) => r && r.id === receiptId)) {
-                  const receiptItems =
-                    primaryNotice && Array.isArray(primaryNotice.books) && primaryNotice.books.length > 0
-                      ? primaryNotice.books.map((bk: any) => ({
-                          description: `${bk.title || primaryNotice.bookTitle || finalDesc}${bk.overdueDays ? ` (เกินกำหนด ${bk.overdueDays} วัน)` : ''}`,
-                          amount:
-                            primaryNotice.books.length === 1
-                              ? absAmt
-                              : Number(bk.overdueFine || bk.price || 0) || absAmt,
-                          quantity: 1,
-                          unitPrice:
-                            primaryNotice.books.length === 1
-                              ? absAmt
-                              : Number(bk.overdueFine || bk.price || 0) || absAmt,
-                          unitLabel: 'รายการ',
-                        }))
-                      : [{ description: finalDesc, amount: absAmt, quantity: 1, unitPrice: absAmt, unitLabel: 'รายการ' }];
-
-                  issuedReceipt = {
-                    id: receiptId,
-                    receiptNo: autoReceiptNo,
-                    noticeId: primaryNotice?.id,
-                    noticeNo: primaryNotice?.noticeNo,
-                    payerName: memberName,
-                    payerCode: memberBarcode || String(mbrid),
-                    payerClass: memberDepartment !== '-' ? memberDepartment : undefined,
-                    accountCategory: syncedCategory,
-                    items: receiptItems,
-                    totalAmount: absAmt,
-                    paymentMethod: validMethod,
-                    paymentMethodLabel: methodLabel,
-                    format: 'e_receipt',
-                    issuedAt: new Date().toISOString(),
-                    issuedBy: String(operator_name || 'บรรณารักษ์ห้องสมุด').trim(),
-                    status: 'issued',
-                    notes: `ออกใบเสร็จอัตโนมัติจากการรับชำระค่าปรับสมาชิก (${maKey})`,
-                  };
-                  existingReceipts.unshift(issuedReceipt);
-
-                  await supabase.from('system_admin_configs').upsert(
-                    {
-                      config_key: 'acq_billing_pos_data',
-                      config_value: {
-                        ...currentPos,
-                        notices: existingNotices,
-                        receipts: existingReceipts,
-                        auditLogs: Array.isArray(currentPos.auditLogs) ? currentPos.auditLogs : [],
-                      },
-                      updated_at: new Date().toISOString(),
-                    },
-                    { onConflict: 'config_key' }
-                  );
-                }
-              }
-
-              syncedCashflowEntry = {
-                id: `cf_${maKey}`,
-                type: 'income',
-                date: isoDate,
-                documentDate: isoDate,
-                documentNo: issuedReceipt?.receiptNo || `MA-${mbrid}-${nextTransId}`,
-                category: syncedCategory,
-                title: `รับชำระค่าปรับสมาชิก: ${memberName}${memberCode} — ${finalDesc}`,
-                referenceNo: issuedReceipt?.receiptNo || `MA-${mbrid}-${nextTransId}`,
-                paymentMethod: validMethod,
-                paymentMethodLabel: methodLabel,
-                amount: absAmt,
-                linkedReceiptId: issuedReceipt?.id,
-                linkedMemberAccountKey: maKey,
-                memberMbrid: mbrid,
-                memberBarcode,
-                memberName,
-                memberDepartment,
-                recordedBy: String(operator_name || 'ระบบค่าปรับสมาชิก').trim(),
-                notes: `ดึงอัตโนมัติจากบัญชีค่าปรับสมาชิก (${methodLabel})`,
-              };
-
-              const { data: cfgRow } = await supabase
-                .from('system_admin_configs')
-                .select('config_value')
-                .eq('config_key', 'acq_cashflow_data')
-                .maybeSingle();
-              const currentCf =
-                cfgRow?.config_value && typeof cfgRow.config_value === 'object'
-                  ? (cfgRow.config_value as { entries?: any[]; closings?: any[] })
-                  : { entries: [], closings: [] };
-              const existingEntries = Array.isArray(currentCf.entries) ? currentCf.entries : [];
-              if (!existingEntries.some((e: any) => e.id === syncedCashflowEntry.id || e.linkedMemberAccountKey === maKey)) {
-                await supabase.from('system_admin_configs').upsert(
-                  {
-                    config_key: 'acq_cashflow_data',
-                    config_value: {
-                      ...currentCf,
-                      entries: [syncedCashflowEntry, ...existingEntries],
-                    },
-                    updated_at: new Date().toISOString(),
-                  },
-                  { onConflict: 'config_key' }
-                );
-              }
+              const syncRes = await syncMemberPaymentToBillingAndCashflow({
+                supabase,
+                mbrid,
+                insertedTx: insertedRow,
+                absAmt: Number(Math.abs(numAmt).toFixed(2)),
+                finalDesc,
+                validMethod,
+                methodLabel,
+                operatorName: operator_name,
+                paymentScope: payment_scope,
+                roundDate: round_date,
+                skipBillingSync: Boolean(skip_billing_sync),
+                skipCashflowSync: Boolean(skip_cashflow_sync),
+              });
+              syncedCashflowEntries = syncRes.cashflowEntries || [];
+              syncedCashflowEntry = syncRes.cashflowEntry || null;
+              issuedReceipt = syncRes.issuedReceipt || null;
+              updatedNoticeIds = syncRes.updatedNoticeIds || [];
+              updatedNotice = syncRes.updatedNotice || null;
+              partialPaymentRemaining = syncRes.partialPaymentRemaining || 0;
             } catch {}
+          } else if (txType.startsWith('+') && /หาย|สูญหาย|lost/i.test(finalDesc)) {
+            await ensureLostBookProcessingFeeForMember({
+              supabase,
+              mbrid,
+              targetRoundDate: getBangkokTodayYmd(),
+              forceForTargetDate: true,
+            }).catch(() => {});
           }
 
           const { data: accounts } = await supabase
@@ -9449,8 +9063,11 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             accounts: accounts || [],
             fineBalance,
             cashflowEntry: syncedCashflowEntry,
+            cashflowEntries: syncedCashflowEntries,
             issuedReceipt,
             updatedNoticeIds,
+            updatedNotice,
+            partialPaymentRemaining,
           });
           return;
         }
@@ -9482,6 +9099,13 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           return;
         }
         if (method === 'DELETE' && subId) {
+          const { data: targetRow } = await supabase
+            .from('member_account')
+            .select('*')
+            .eq('mbrid', mbrid)
+            .eq('transid', subId)
+            .maybeSingle();
+
           const { error: delErr } = await supabase
             .from('member_account')
             .delete()
@@ -9491,13 +9115,29 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             res.status(400).json({ success: false, error: delErr.message });
             return;
           }
+
+          let cascadeSummary = {
+            removedCashflowCount: 0,
+            removedNoticeCount: 0,
+            removedReceiptCount: 0,
+            removedMemberFinesCount: 0,
+          };
+          try {
+            cascadeSummary = await cascadeDeleteMemberAccountTransaction({
+              supabase,
+              mbrid,
+              transid: Number(subId),
+              deletedRow: targetRow || null,
+            });
+          } catch {}
+
           const { data: accounts } = await supabase
             .from('member_account')
             .select('*')
             .eq('mbrid', mbrid)
             .order('transid', { ascending: false });
           const fineBalance = Number((accounts || []).reduce((s: number, r: any) => s + Number(r.amount || 0), 0).toFixed(2));
-          res.status(200).json({ success: true, accounts: accounts || [], fineBalance });
+          res.status(200).json({ success: true, accounts: accounts || [], fineBalance, cascade: cascadeSummary });
           return;
         }
       }

@@ -103,6 +103,8 @@ interface BookReviewEntry {
   bookId: string;
   role: 'librarian' | 'member';
   authorName: string;
+  mbrid?: number;
+  memberBarcode?: string;
   rating: number;
   comment: string;
   createdAt: string;
@@ -931,6 +933,12 @@ export const OpacBookDetailPage: React.FC<OpacBookDetailPageProps> = ({
       bookId: bookKey,
       role,
       authorName,
+      ...(role === 'member' && opacMemberSession?.member
+        ? {
+            mbrid: Number(opacMemberSession.member.mbrid || 0) || undefined,
+            memberBarcode: String(opacMemberSession.member.barcode_nmbr || '').trim() || undefined,
+          }
+        : {}),
       rating: reviewRating,
       comment: trimmed,
       createdAt: new Date().toISOString(),

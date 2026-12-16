@@ -877,14 +877,6 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
         label: 'ระบบและความปลอดภัย (Account)',
         items: [
           {
-            id: 'sys_barcode_format',
-            label: 'การกำหนดเลขทะเบียน/บาร์โค้ด',
-            mainTab: 'system_admin',
-            actionType: 'system_admin_subtab',
-            payload: 'barcode_format',
-            iconName: 'barcode'
-          },
-          {
             id: 'sys_backup_logs',
             label: 'สำรองข้อมูลและประวัติระบบ',
             mainTab: 'system_admin',
@@ -935,6 +927,7 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
               { id: 'rpt_res_failed_imports', label: 'ทรัพยากรสารสนเทศที่นำเข้าไม่สำเร็จ', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_res_failed_imports' },
               { id: 'rpt_res_no_cover', label: 'ทรัพยากรสารสนเทศที่ไม่มีภาพปก', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_res_no_cover' },
               { id: 'rpt_res_system_usage', label: 'รายงานการใช้งานระบบ', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_res_system_usage' },
+              { id: 'rpt_res_computer_usage', label: 'รายงานสถิติการใช้งานคอมพิวเตอร์', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_res_computer_usage' },
               { id: 'rpt_res_line_email_logs', label: 'รายงานการส่งไลน์/อีเมล์', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_res_line_email_logs' }
             ]
           },
@@ -1291,6 +1284,28 @@ export const PORTAL_SIDEBAR_NODES: Partial<Record<SystemAdminSubTab, MainMenuNod
             actionType: 'system_admin_subtab',
             payload: 'manage_reports',
             iconName: 'credit_card'
+          }
+        ]
+      }
+    ]
+  },
+  barcode_format: {
+    id: 'system_admin',
+    label: 'ตั้งค่างานสนับสนุน',
+    shortBrand: 'ตั้งค่างานสนับสนุน',
+    subtitle: 'ตั้งค่าเลขทะเบียน บาร์โค้ด และงานสนับสนุน',
+    groups: [
+      {
+        id: 'support_set_grp_main',
+        label: 'ตั้งค่างานสนับสนุน',
+        items: [
+          {
+            id: 'sys_barcode_format',
+            label: 'การกำหนดเลขทะเบียน/บาร์โค้ด',
+            mainTab: 'system_admin',
+            actionType: 'system_admin_subtab',
+            payload: 'barcode_format',
+            iconName: 'barcode'
           }
         ]
       }

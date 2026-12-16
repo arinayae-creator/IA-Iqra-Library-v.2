@@ -20,6 +20,8 @@ import {
   UserCircle2,
   ShieldCheck,
   FileEdit,
+  UserCheck,
+  ScrollText,
 } from 'lucide-react';
 import type { OpacMyLibraryTabType, PublicOpacViewType } from '../utils/appRouter';
 import type { StaffProfileTab } from './StaffProfilePanel';
@@ -183,8 +185,16 @@ export const OpacMobileBottomNav: React.FC<OpacMobileBottomNavProps> = ({
   const isMenuRouteActive =
     selectedBookDetailOpen ||
     publicOpacView === 'home_opac' ||
+    publicOpacView === 'home_rules' ||
+    publicOpacView === 'home_attendance' ||
+    publicOpacView === 'home_computer' ||
+    publicOpacView === 'home_computer_report' ||
     (chatEnabled && publicOpacView === 'opac_analytics') ||
     (isLoggedIn && publicOpacView === 'my_library' && opacMyLibraryTab === 'my_list');
+  const visibleUnreadChatCount =
+    chatEnabled && isLoggedIn && publicOpacView !== 'member_chat'
+      ? Math.max(0, Number(memberChatUnreadCount || 0))
+      : 0;
 
   const memberName = opacMemberSession?.member?.fullName || '';
   const memberInitials =
@@ -246,7 +256,7 @@ export const OpacMobileBottomNav: React.FC<OpacMobileBottomNavProps> = ({
             labelEn: 'Messages',
             icon: <Send className="w-[21px] h-[21px]" strokeWidth={2} />,
             active: publicOpacView === 'member_chat',
-            badge: memberChatUnreadCount > 0 ? memberChatUnreadCount : undefined,
+            badge: visibleUnreadChatCount > 0 ? visibleUnreadChatCount : undefined,
             onClick: handleSelectChat,
           },
         ]
@@ -318,6 +328,30 @@ export const OpacMobileBottomNav: React.FC<OpacMobileBottomNavProps> = ({
       icon: <Home className="w-[22px] h-[22px]" strokeWidth={2} />,
       active: isHomeActive,
       onClick: handleGoHome,
+    },
+    {
+      key: 'rules',
+      labelTh: 'ระเบียบห้องสมุด',
+      labelEn: 'Rules',
+      icon: <ScrollText className="w-[22px] h-[22px]" strokeWidth={2} />,
+      active: publicOpacView === 'home_rules',
+      onClick: () => {
+        setMenuOpen(false);
+        onNavigateView('home_rules');
+        scrollToTopSmooth();
+      },
+    },
+    {
+      key: 'attendance',
+      labelTh: 'สถิติเข้าใช้',
+      labelEn: 'Check-In',
+      icon: <UserCheck className="w-[22px] h-[22px]" strokeWidth={2} />,
+      active: publicOpacView === 'home_attendance',
+      onClick: () => {
+        setMenuOpen(false);
+        onNavigateView('home_attendance');
+        scrollToTopSmooth();
+      },
     },
     {
       key: 'logout',
@@ -685,10 +719,23 @@ export const OpacMobileBottomNav: React.FC<OpacMobileBottomNavProps> = ({
               type="button"
               onClick={handleGoChatOrAnalytics}
               aria-current={isChatOrStatsActive ? 'page' : undefined}
+              aria-label={
+                chatEnabled
+                  ? visibleUnreadChatCount > 0
+                    ? isEn
+                      ? `Chat (${visibleUnreadChatCount} unread messages)`
+                      : `แชท (${visibleUnreadChatCount} ข้อความใหม่ยังไม่อ่าน)`
+                    : isEn
+                      ? 'Chat'
+                      : 'แชท'
+                  : isEn
+                    ? 'Stats'
+                    : 'สถิติ'
+              }
               className="relative min-h-[54px] w-full flex flex-col items-center justify-end gap-1 rounded-xl transition-colors active:scale-95 focus-visible:outline-none cursor-pointer"
               style={isChatOrStatsActive ? { color: resolvedAccent } : undefined}
             >
-              <span className="relative inline-flex">
+              <span className="relative inline-flex overflow-visible">
                 {chatEnabled ? (
                   <Send
                     className={`w-[21px] h-[21px] transition-colors ${
@@ -704,9 +751,12 @@ export const OpacMobileBottomNav: React.FC<OpacMobileBottomNavProps> = ({
                     strokeWidth={isChatOrStatsActive ? 2.3 : 1.85}
                   />
                 )}
-                {chatEnabled && memberChatUnreadCount > 0 && (
-                  <span className="absolute -top-1.5 -right-2.5 min-w-[17px] h-[17px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-slate-900">
-                    {memberChatUnreadCount > 99 ? '99+' : memberChatUnreadCount}
+                {visibleUnreadChatCount > 0 && (
+                  <span className="absolute -top-2 -right-2.5 z-10 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold leading-none flex items-center justify-center tabular-nums shadow-sm ring-2 ring-white dark:ring-slate-900">
+                    <span className="absolute inset-0 rounded-full bg-rose-400 animate-ping opacity-55 pointer-events-none" />
+                    <span className="relative">
+                      {visibleUnreadChatCount > 99 ? '99+' : visibleUnreadChatCount}
+                    </span>
                   </span>
                 )}
               </span>
@@ -717,7 +767,7 @@ export const OpacMobileBottomNav: React.FC<OpacMobileBottomNavProps> = ({
                     : 'font-medium text-slate-500 dark:text-slate-400'
                 }`}
               >
-                {chatEnabled ? (isEn ? 'Message' : 'ข้อความ') : isEn ? 'Stats' : 'สถิติ'}
+                {chatEnabled ? (isEn ? 'Chat' : 'แชท') : isEn ? 'Stats' : 'สถิติ'}
               </span>
             </button>
 

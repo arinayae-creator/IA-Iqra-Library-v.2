@@ -16,6 +16,20 @@ import marc21Handler, { generateMarcTagsFromRecord } from './api/generate-marc21
 import uctalHandler from './api/uctal-search';
 import { formatFullCallNumber } from './src/utils/callNumber';
 import {
+  analyzeMemberLostBookRounds,
+  buildAutoFinePaymentSuggestion,
+  formatBangkokDbDatetime,
+  isPaymentTransactionCodeOrDesc,
+} from './src/utils/lostBookBillingRules';
+import {
+  buildNormalizedMemberAccountPaymentEntries,
+  cascadeDeleteMemberAccountTransaction,
+  ensureLostBookProcessingFeeForMember,
+  reconcileAllBillingNoticesWithMemberAccounts,
+  syncMemberPaymentToBillingAndCashflow,
+  upsertLostBookBillingNotice,
+} from './server/fineBillingSyncService';
+import {
   isMySqlConfigured,
   isValidConfigKey,
   getMySqlStatus,
@@ -1214,30 +1228,48 @@ const DEFAULT_SERVER_BIBLIO_STATUSES = [
   { code: 'crt', description: 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ', default_flg: 'N' }
 ];
 
-async function fetchServerBiblioStatuses(): Promise<{ code: string; description: string; default_flg: string }[]> {
-  try {
-    const { data, error } = await supabase.from('biblio_status_dm').select('code, description, default_flg');
-    if (!error && Array.isArray(data) && data.length > 0) {
-      const cleaned = data
-        .map((r: any) => ({
-          code: String(r.code || '').trim(),
-          description: String(r.description || '').trim(),
-          default_flg: String(r.default_flg || 'N').trim().toUpperCase()
-        }))
-        .filter((r: any) => r.description !== '');
-      if (cleaned.length > 0) {
-        cleaned.sort((a, b) => {
-          if (a.default_flg === 'Y' && b.default_flg !== 'Y') return -1;
-          if (b.default_flg === 'Y' && a.default_flg !== 'Y') return 1;
-          return 0;
-        });
-        return cleaned;
-      }
-    }
-  } catch (err) {
-    console.warn('[biblio_status_dm] Server query note:', err);
+let cachedServerBiblioStatuses: { code: string; description: string; default_flg: string }[] = [];
+let cachedServerBiblioStatusesAt = 0;
+let biblioStatusesLoadPromise: Promise<{ code: string; description: string; default_flg: string }[]> | null = null;
+
+async function fetchServerBiblioStatuses(forceRefresh = false): Promise<{ code: string; description: string; default_flg: string }[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedServerBiblioStatuses.length > 0 && now - cachedServerBiblioStatusesAt < 30000) {
+    return cachedServerBiblioStatuses;
   }
-  return DEFAULT_SERVER_BIBLIO_STATUSES;
+  if (!forceRefresh && biblioStatusesLoadPromise) {
+    return biblioStatusesLoadPromise;
+  }
+  biblioStatusesLoadPromise = (async () => {
+    try {
+      const { data, error } = await supabase.from('biblio_status_dm').select('code, description, default_flg');
+      if (!error && Array.isArray(data) && data.length > 0) {
+        const cleaned = data
+          .map((r: any) => ({
+            code: String(r.code || '').trim(),
+            description: String(r.description || '').trim(),
+            default_flg: String(r.default_flg || 'N').trim().toUpperCase()
+          }))
+          .filter((r: any) => r.description !== '');
+        if (cleaned.length > 0) {
+          cleaned.sort((a, b) => {
+            if (a.default_flg === 'Y' && b.default_flg !== 'Y') return -1;
+            if (b.default_flg === 'Y' && a.default_flg !== 'Y') return 1;
+            return 0;
+          });
+          cachedServerBiblioStatuses = cleaned;
+          cachedServerBiblioStatusesAt = Date.now();
+          return cleaned;
+        }
+      }
+    } catch (err) {
+      console.warn('[biblio_status_dm] Server query note:', err);
+    }
+    return cachedServerBiblioStatuses.length > 0 ? cachedServerBiblioStatuses : DEFAULT_SERVER_BIBLIO_STATUSES;
+  })().finally(() => {
+    biblioStatusesLoadPromise = null;
+  });
+  return biblioStatusesLoadPromise;
 }
 
 function isServerCheckedOutStatus(status: string | null | undefined, statuses: { code: string; description: string }[] = []): boolean {
@@ -1298,42 +1330,96 @@ function normalizeServerBookStatus(
   return raw;
 }
 
-let cachedServerBiblioStatuses: { code: string; description: string; default_flg: string }[] = [];
-let cachedServerBiblioStatusesAt = 0;
-
 async function fetchServerBiblioStatusesCached(forceRefresh = false): Promise<{ code: string; description: string; default_flg: string }[]> {
-  const now = Date.now();
-  if (!forceRefresh && cachedServerBiblioStatuses.length > 0 && now - cachedServerBiblioStatusesAt < 15000) {
-    return cachedServerBiblioStatuses;
-  }
-  const fresh = await fetchServerBiblioStatuses();
-  cachedServerBiblioStatuses = fresh;
-  cachedServerBiblioStatusesAt = now;
-  return fresh;
+  return fetchServerBiblioStatuses(forceRefresh);
 }
 
-async function loadCopyMetadataFromSupabase() {
-  try {
-    const { data, error } = await supabase
-      .from('system_admin_configs')
-      .select('config_key, config_value')
-      .in('config_key', ['copy_metadata', 'return_cart_logs', 'member_fines', 'recommended_book_ids']);
-    if (!error && Array.isArray(data)) {
-      for (const row of data) {
-        if (row.config_key === 'copy_metadata' && row.config_value && typeof row.config_value === 'object') {
-          cachedCopyMetadata = { ...cachedCopyMetadata, ...(row.config_value as Record<string, any>) };
-        } else if (row.config_key === 'return_cart_logs' && Array.isArray(row.config_value)) {
-          cachedReturnCartLogs = row.config_value as ReturnCartLogEntry[];
-        } else if (row.config_key === 'member_fines' && Array.isArray(row.config_value)) {
-          cachedMemberFines = row.config_value as MemberFineRecord[];
-        } else if (row.config_key === 'recommended_book_ids' && Array.isArray(row.config_value)) {
-          cachedRecommendedBookIds = row.config_value.map((x: any) => String(x)).filter(Boolean);
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[copy_metadata] Load note:', err);
+let lastCopyMetadataLoadAt = 0;
+let copyMetadataLoadPromise: Promise<void> | null = null;
+let copyMetadataSaveQueue: Promise<void> = Promise.resolve();
+
+function stripMarcTagsFromCopyMetaEntry(entry: any): Record<string, any> {
+  if (!entry || typeof entry !== 'object') return {};
+  if (!('marc_tags' in entry)) return entry;
+  const { marc_tags: _ignored, ...rest } = entry;
+  return rest;
+}
+
+function parseMetaTimestamp(val: any): number {
+  if (!val) return 0;
+  const t = Date.parse(String(val));
+  return Number.isFinite(t) ? t : 0;
+}
+
+async function loadCopyMetadataFromSupabase(force = false) {
+  const now = Date.now();
+  if (!force && lastCopyMetadataLoadAt > 0 && now - lastCopyMetadataLoadAt < 15000) {
+    return;
   }
+  if (!force && copyMetadataLoadPromise) {
+    return copyMetadataLoadPromise;
+  }
+  copyMetadataLoadPromise = (async () => {
+    try {
+      const { data, error } = await supabase
+        .from('system_admin_configs')
+        .select('config_key, config_value')
+        .in('config_key', ['copy_metadata', 'return_cart_logs', 'member_fines', 'recommended_book_ids']);
+      if (!error && Array.isArray(data)) {
+        for (const row of data) {
+          if (row.config_key === 'copy_metadata' && row.config_value && typeof row.config_value === 'object') {
+            const incoming = row.config_value as Record<string, any>;
+            const merged: Record<string, any> = { ...cachedCopyMetadata };
+            for (const [k, rawVal] of Object.entries(incoming)) {
+              const cleanVal = stripMarcTagsFromCopyMetaEntry(rawVal);
+              const existingVal = merged[k];
+              if (!existingVal) {
+                merged[k] = cleanVal;
+              } else {
+                const incomingTs = parseMetaTimestamp(cleanVal?.updated_at);
+                const localTs = parseMetaTimestamp(existingVal?.updated_at);
+                // Never allow a stale DB snapshot to overwrite a fresher in-memory checkout/edit
+                if (incomingTs >= localTs) {
+                  merged[k] = cleanVal;
+                }
+              }
+            }
+            cachedCopyMetadata = merged;
+          } else if (row.config_key === 'return_cart_logs' && Array.isArray(row.config_value)) {
+            cachedReturnCartLogs = row.config_value as ReturnCartLogEntry[];
+          } else if (row.config_key === 'member_fines' && Array.isArray(row.config_value)) {
+            cachedMemberFines = row.config_value as MemberFineRecord[];
+          } else if (row.config_key === 'recommended_book_ids' && Array.isArray(row.config_value)) {
+            cachedRecommendedBookIds = row.config_value.map((x: any) => String(x)).filter(Boolean);
+          }
+        }
+        lastCopyMetadataLoadAt = Date.now();
+      }
+    } catch (err) {
+      console.warn('[copy_metadata] Load note:', err);
+    }
+  })().finally(() => {
+    copyMetadataLoadPromise = null;
+  });
+  return copyMetadataLoadPromise;
+}
+
+function queueCopyMetadataSave(nowIso: string): Promise<void> {
+  const snapshot = { ...cachedCopyMetadata };
+  copyMetadataSaveQueue = copyMetadataSaveQueue
+    .catch(() => {})
+    .then(async () => {
+      try {
+        await supabase.from('system_admin_configs').upsert({
+          config_key: 'copy_metadata',
+          config_value: snapshot,
+          updated_at: nowIso
+        }, { onConflict: 'config_key' });
+      } catch (err) {
+        console.warn('[copy_metadata] Save note:', err);
+      }
+    });
+  return copyMetadataSaveQueue;
 }
 
 async function saveRecommendedBookIdsToSupabase(ids: string[]) {
@@ -1376,22 +1462,40 @@ async function saveMemberFinesToSupabase() {
 async function upsertCopyMetadataEntry(bookId: string, accNo: string | undefined, patch: Record<string, any>) {
   const nowIso = new Date().toISOString();
   const cleanAcc = formatAccessionNo(accNo || '');
+  const baseEntry = stripMarcTagsFromCopyMetaEntry(
+    cachedCopyMetadata[bookId] || (cleanAcc ? cachedCopyMetadata[`acc_${cleanAcc}`] : {}) || {}
+  );
+  const cleanPatch = stripMarcTagsFromCopyMetaEntry(patch || {});
   const entry = {
-    ...(cachedCopyMetadata[bookId] || (cleanAcc ? cachedCopyMetadata[`acc_${cleanAcc}`] : {}) || {}),
-    ...patch,
+    ...baseEntry,
+    ...cleanPatch,
     updated_at: nowIso
   };
   if (bookId) cachedCopyMetadata[bookId] = entry;
   if (cleanAcc) cachedCopyMetadata[`acc_${cleanAcc}`] = entry;
-  try {
-    await supabase.from('system_admin_configs').upsert({
-      config_key: 'copy_metadata',
-      config_value: cachedCopyMetadata,
+  lastCopyMetadataLoadAt = Date.now();
+  await queueCopyMetadataSave(nowIso);
+}
+
+async function upsertCopyMetadataBatch(items: Array<{ bookId: string; accNo?: string; patch: Record<string, any> }>) {
+  if (!items || items.length === 0) return;
+  const nowIso = new Date().toISOString();
+  for (const item of items) {
+    const cleanAcc = formatAccessionNo(item.accNo || '');
+    const baseEntry = stripMarcTagsFromCopyMetaEntry(
+      cachedCopyMetadata[item.bookId] || (cleanAcc ? cachedCopyMetadata[`acc_${cleanAcc}`] : {}) || {}
+    );
+    const cleanPatch = stripMarcTagsFromCopyMetaEntry(item.patch || {});
+    const entry = {
+      ...baseEntry,
+      ...cleanPatch,
       updated_at: nowIso
-    }, { onConflict: 'config_key' });
-  } catch (err) {
-    console.warn('[copy_metadata] Save note:', err);
+    };
+    if (item.bookId) cachedCopyMetadata[item.bookId] = entry;
+    if (cleanAcc) cachedCopyMetadata[`acc_${cleanAcc}`] = entry;
   }
+  lastCopyMetadataLoadAt = Date.now();
+  await queueCopyMetadataSave(nowIso);
 }
 
 function applyCopyMetadataToBook(b: any): any {
@@ -1560,55 +1664,81 @@ const DEFAULT_SERVER_PRIVILEGE_RULE = {
   maxReservations: 3
 };
 
+let cachedCalendarRaw: {
+  settingsRow: any;
+  calRows: any[];
+  cfgRows: any[];
+  loadedAt: number;
+} | null = null;
+let calendarRawLoadPromise: Promise<{ settingsRow: any; calRows: any[]; cfgRows: any[]; loadedAt: number }> | null = null;
+
+async function fetchRawLibraryCalendarData() {
+  const now = Date.now();
+  if (cachedCalendarRaw && now - cachedCalendarRaw.loadedAt < 20000) {
+    return cachedCalendarRaw;
+  }
+  if (calendarRawLoadPromise) {
+    return calendarRawLoadPromise;
+  }
+  calendarRawLoadPromise = (async () => {
+    let settingsRow: any = null;
+    let calRows: any[] = [];
+    let cfgRows: any[] = [];
+    try {
+      const [setRes, calRes, cfgRes] = await Promise.all([
+        supabase.from('settings').select('*').limit(1),
+        supabase.from('calendar').select('create_dt, skip_fine, branch'),
+        supabase
+          .from('system_admin_configs')
+          .select('config_key, config_value')
+          .in('config_key', ['holidays', 'library_settings'])
+      ]);
+      if (Array.isArray(setRes.data) && setRes.data.length > 0) settingsRow = setRes.data[0];
+      if (Array.isArray(calRes.data)) calRows = calRes.data;
+      if (Array.isArray(cfgRes.data)) cfgRows = cfgRes.data;
+    } catch {}
+    cachedCalendarRaw = { settingsRow, calRows, cfgRows, loadedAt: Date.now() };
+    return cachedCalendarRaw;
+  })().finally(() => {
+    calendarRawLoadPromise = null;
+  });
+  return calendarRawLoadPromise;
+}
+
 async function fetchServerLibraryCalendarSettings(libraryBranch?: string | null) {
-  let settingsRow: any = null;
+  const raw = await fetchRawLibraryCalendarData();
+  const settingsRow = raw.settingsRow;
   let adminLibSettings: any = null;
   const returnHolidaySet = new Set<string>();
   const fineHolidaySet = new Set<string>();
-  try {
-    const [setRes, calRes, cfgRes] = await Promise.all([
-      supabase.from('settings').select('*').limit(1),
-      supabase.from('calendar').select('create_dt, skip_fine, branch'),
-      supabase
-        .from('system_admin_configs')
-        .select('config_key, config_value')
-        .in('config_key', ['holidays', 'library_settings'])
-    ]);
-    if (Array.isArray(setRes.data) && setRes.data.length > 0) {
-      settingsRow = setRes.data[0];
+  const bookBranch = String(libraryBranch || '').trim();
+
+  for (const h of raw.calRows) {
+    const hBranch = String(h.branch || 'ทุกสาขา').trim();
+    if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
+    const ymd = normalizeDateToYmd(h.create_dt);
+    if (!ymd) continue;
+    returnHolidaySet.add(ymd);
+    if (h.skip_fine !== false) {
+      fineHolidaySet.add(ymd);
     }
-    const bookBranch = String(libraryBranch || '').trim();
-    if (Array.isArray(calRes.data)) {
-      for (const h of calRes.data) {
-        const hBranch = String(h.branch || 'ทุกสาขา').trim();
+  }
+  for (const row of raw.cfgRows) {
+    if (row.config_key === 'holidays' && Array.isArray(row.config_value)) {
+      for (const h of row.config_value as any[]) {
+        const hBranch = String(h?.branch || 'ทุกสาขา').trim();
         if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
-        const ymd = normalizeDateToYmd(h.create_dt);
+        const ymd = normalizeDateToYmd(h?.date || h?.create_dt);
         if (!ymd) continue;
         returnHolidaySet.add(ymd);
-        if (h.skip_fine !== false) {
+        if (h?.skipFine !== false && h?.skip_fine !== false) {
           fineHolidaySet.add(ymd);
         }
       }
+    } else if (row.config_key === 'library_settings' && row.config_value && typeof row.config_value === 'object') {
+      adminLibSettings = row.config_value;
     }
-    if (Array.isArray(cfgRes.data)) {
-      for (const row of cfgRes.data) {
-        if (row.config_key === 'holidays' && Array.isArray(row.config_value)) {
-          for (const h of row.config_value as any[]) {
-            const hBranch = String(h?.branch || 'ทุกสาขา').trim();
-            if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
-            const ymd = normalizeDateToYmd(h?.date || h?.create_dt);
-            if (!ymd) continue;
-            returnHolidaySet.add(ymd);
-            if (h?.skipFine !== false && h?.skip_fine !== false) {
-              fineHolidaySet.add(ymd);
-            }
-          }
-        } else if (row.config_key === 'library_settings' && row.config_value && typeof row.config_value === 'object') {
-          adminLibSettings = row.config_value;
-        }
-      }
-    }
-  } catch {}
+  }
 
   const closedWeekdays = new Set<number>();
   if (adminLibSettings?.workingDays && typeof adminLibSettings.workingDays === 'object') {
@@ -1690,7 +1820,8 @@ async function calculateServerOverdueFine(
   borrowerGrade?: string | null,
   overrideDailyRate?: number | null,
   borrowerId?: string | null,
-  isCustomOverride?: boolean
+  isCustomOverride?: boolean,
+  prefetchedMember?: any
 ): Promise<{ overdueDays: number; dailyRate: number; fineAmount: number }> {
   const dueYmd = normalizeDateToYmd(dueDateStr);
   if (!dueYmd) return { overdueDays: 0, dailyRate: DEFAULT_SERVER_PRIVILEGE_RULE.finePerDay, fineAmount: 0 };
@@ -1726,18 +1857,16 @@ async function calculateServerOverdueFine(
   }
 
   // 1b. If book's storage_location is a standalone collection without a dedicated material_type_dm (e.g. เกมการศึกษา / โสตทัศนวัสดุ), honor collection_dm.daily_late_fee
-  if (dailyRate < 0) {
+  const masterTables = dailyRate < 0 ? await fetchCachedPrivilegeMasterTables() : null;
+  if (dailyRate < 0 && masterTables) {
     try {
       const targetLoc = String(book?.storage_location || book?.category || '').trim();
       if (targetLoc) {
-        const [{ data: colRows }, { data: matRows }] = await Promise.all([
-          supabase.from('collection_dm').select('code, description, days_due_back, daily_late_fee').eq('description', targetLoc).limit(1),
-          supabase.from('material_type_dm').select('code, description')
-        ]);
-        if (Array.isArray(colRows) && colRows.length > 0) {
-          const linkedMatCd = resolveServerLinkedMaterialCdForCollection(colRows[0], matRows || []);
-          if (!linkedMatCd && colRows[0].daily_late_fee !== undefined && colRows[0].daily_late_fee !== null) {
-            dailyRate = Number(colRows[0].daily_late_fee);
+        const matchedCol = masterTables.collections.find((c: any) => String(c.description || '').trim() === targetLoc);
+        if (matchedCol) {
+          const linkedMatCd = resolveServerLinkedMaterialCdForCollection(matchedCol, masterTables.materials || []);
+          if (!linkedMatCd && matchedCol.daily_late_fee !== undefined && matchedCol.daily_late_fee !== null) {
+            dailyRate = Number(matchedCol.daily_late_fee);
           }
         }
       }
@@ -1747,8 +1876,8 @@ async function calculateServerOverdueFine(
   // 2. Resolve live rate from checkout_privs (synced with collection_dm.daily_late_fee) using borrower member + book resource_type
   if (dailyRate < 0) {
     try {
-      let memberObj: any = null;
-      if (borrowerId) {
+      let memberObj: any = prefetchedMember || null;
+      if (!memberObj && borrowerId) {
         const pId = parseInt(String(borrowerId), 10);
         if (!Number.isNaN(pId) && String(pId) === String(borrowerId).trim()) {
           const { data: mRow } = await supabase.from('member').select('*').eq('mbrid', pId).limit(1);
@@ -1777,17 +1906,13 @@ async function calculateServerOverdueFine(
   }
 
   // 4. Fallback to storage location (collection_dm)
-  if (dailyRate < 0) {
+  if (dailyRate < 0 && masterTables) {
     try {
       const targetLoc = String(book?.storage_location || book?.category || '').trim();
       if (targetLoc) {
-        const { data: colRows } = await supabase
-          .from('collection_dm')
-          .select('description, daily_late_fee')
-          .eq('description', targetLoc)
-          .limit(1);
-        if (Array.isArray(colRows) && colRows.length > 0 && colRows[0].daily_late_fee !== undefined && colRows[0].daily_late_fee !== null) {
-          dailyRate = Number(colRows[0].daily_late_fee);
+        const matchedCol = masterTables.collections.find((c: any) => String(c.description || '').trim() === targetLoc);
+        if (matchedCol && matchedCol.daily_late_fee !== undefined && matchedCol.daily_late_fee !== null) {
+          dailyRate = Number(matchedCol.daily_late_fee);
         }
       }
     } catch {}
@@ -4736,8 +4861,7 @@ app.post('/api/books', async (req, res) => {
         ...(Array.isArray(bookData.corporate_110) ? { corporate_110: bookData.corporate_110 } : {}),
         ...(Array.isArray(bookData.titles_246) ? { titles_246: bookData.titles_246 } : {}),
         ...(Array.isArray(bookData.contributors_700) ? { contributors_700: bookData.contributors_700 } : {}),
-        ...(Array.isArray(bookData.extra_marc_fields) ? { extra_marc_fields: bookData.extra_marc_fields } : {}),
-        ...(Array.isArray(data.marc_tags) ? { marc_tags: data.marc_tags } : {})
+        ...(Array.isArray(bookData.extra_marc_fields) ? { extra_marc_fields: bookData.extra_marc_fields } : {})
       });
     }
     if (bookData.is_recommended !== undefined) {
@@ -5400,6 +5524,8 @@ app.post('/api/books/report-lost', async (req, res) => {
 
     // Record fines into member_account immediately for borrower when checked out
     const recordedTransactions: any[] = [];
+    let processingFeeAdded = 0;
+    let syncedBillingNotice: any = null;
     if (isCheckedOut && resolvedMbrid) {
       let lostChargeCode = '+c';
       let overdueChargeCode = '+c';
@@ -5455,6 +5581,58 @@ app.post('/api/books/report-lost', async (req, res) => {
         await saveMemberFinesToSupabase();
       }
 
+      // Requirement 1: Immediately add 50 THB processing fee once per calendar day per member
+      const todayYmd = getBangkokTodayYmd();
+      try {
+        const procRes = await ensureLostBookProcessingFeeForMember({
+          supabase,
+          mbrid: resolvedMbrid,
+          targetRoundDate: todayYmd,
+          createUserId: staffInfo.userid || 1,
+          forceForTargetDate: true,
+          onInsertedRow: (row) => {
+            void mysqlUpsertMemberAccount(row).catch(() => {});
+          },
+        });
+        if (procRes.insertedRows.length > 0) {
+          for (const pr of procRes.insertedRows) {
+            recordedTransactions.push(pr);
+            processingFeeAdded = Number((processingFeeAdded + Math.abs(Number(pr.amount || 0))).toFixed(2));
+          }
+        }
+      } catch (procErr) {
+        console.warn('[Report Lost] processing fee sync warning:', procErr);
+      }
+
+      // Requirement 1 & 4: Immediately create/merge consolidated Billing Notice (LIB-...) for today's lost-book round
+      try {
+        const noticeRes = await upsertLostBookBillingNotice({
+          supabase,
+          mbrid: resolvedMbrid,
+          roundDate: todayYmd,
+          book: {
+            bookId: existingBook.id,
+            barcode: accDisplay,
+            coverImage: existingBook.cover_image || '',
+            title: existingBook.title || '-',
+            author: existingBook.author || '',
+            isbn: existingBook.isbn || '',
+            publisher: existingBook.publisher || '',
+            publicationYear: existingBook.publication_year || '',
+            price: finalPrice,
+            dueDate: dueDateStr,
+            overdueDays,
+            overdueFine,
+          },
+          overdueDays,
+          overdueFine,
+          operatorName: staffInfo.fullName,
+        });
+        syncedBillingNotice = noticeRes;
+      } catch (ntcErr) {
+        console.warn('[Report Lost] billing notice upsert warning:', ntcErr);
+      }
+
       // Persist structured lost record in system_admin_configs (member_damage_lost)
       try {
         const { data: cfgRow } = await supabase
@@ -5484,12 +5662,13 @@ app.post('/api/books/report-lost', async (req, res) => {
           due_date: dueDateStr,
           overdue_days: overdueDays,
           overdue_fine: overdueFine,
-          fine_amount: Number((finalPrice + overdueFine).toFixed(2)),
+          processing_fee: processingFeeAdded,
+          fine_amount: Number((finalPrice + overdueFine + processingFeeAdded).toFixed(2)),
           paid_amount: 0,
-          unpaid_amount: Number((finalPrice + overdueFine).toFixed(2)),
+          unpaid_amount: Number((finalPrice + overdueFine + processingFeeAdded).toFixed(2)),
           type: 'แจ้งหาย',
           status: lostStatusDesc,
-          note: noteStr || `แจ้งหนังสือหาย (ราคาหนังสือ ${finalPrice} บาท${overdueFine > 0 ? ` + ค่าปรับเกินกำหนด ${overdueFine} บาท` : ''})`,
+          note: noteStr || `แจ้งหนังสือหาย (ราคาหนังสือ ${finalPrice} บาท${processingFeeAdded > 0 ? ` + ค่าดำเนินการ ${processingFeeAdded} บาท` : ''}${overdueFine > 0 ? ` + ค่าปรับเกินกำหนด ${overdueFine} บาท` : ''})`,
           reported_at: nowIso,
           operator_name: staffInfo.fullName
         };
@@ -5619,7 +5798,9 @@ app.post('/api/books/report-lost', async (req, res) => {
       bookPrice: finalPrice,
       overdueDays,
       overdueFine,
-      totalRecordedFine: Number((finalPrice + overdueFine).toFixed(2)),
+      processingFeeAdded,
+      billingNotice: syncedBillingNotice,
+      totalRecordedFine: Number((finalPrice + overdueFine + processingFeeAdded).toFixed(2)),
       recordedTransactions
     });
   } catch (err: any) {
@@ -6329,19 +6510,25 @@ app.post('/api/books/batch', async (req, res) => {
 
       await saveBatchBooksToSupabase(batchBooks);
 
+      await upsertCopyMetadataBatch(
+        batchBooks.map(bk => ({
+          bookId: bk.id,
+          accNo: bk.accession_no,
+          patch: {
+            acquisition_source: bk.acquisition_source,
+            show_in_opac: bk.show_in_opac,
+            authors_100: bk.authors_100,
+            corporate_110: bk.corporate_110,
+            contributors_700: bk.contributors_700
+          }
+        }))
+      );
+
       const SYNC_CHUNK = 15;
       for (let i = 0; i < batchBooks.length; i += SYNC_CHUNK) {
         const chunk = batchBooks.slice(i, i + SYNC_CHUNK);
         await Promise.all(
           chunk.map(async bk => {
-            await upsertCopyMetadataEntry(bk.id, bk.accession_no, {
-              acquisition_source: bk.acquisition_source,
-              show_in_opac: bk.show_in_opac,
-              authors_100: bk.authors_100,
-              corporate_110: bk.corporate_110,
-              contributors_700: bk.contributors_700,
-              marc_tags: bk.marc_tags
-            });
             await syncBookToMarc21Supabase(bk);
           })
         );
@@ -6493,8 +6680,7 @@ app.put('/api/books/:id', async (req, res) => {
         ...(Array.isArray(bookData.corporate_110) ? { corporate_110: bookData.corporate_110 } : {}),
         ...(Array.isArray(bookData.titles_246) ? { titles_246: bookData.titles_246 } : {}),
         ...(Array.isArray(bookData.contributors_700) ? { contributors_700: bookData.contributors_700 } : {}),
-        ...(Array.isArray(bookData.extra_marc_fields) ? { extra_marc_fields: bookData.extra_marc_fields } : {}),
-        ...(Array.isArray(updatedBook.marc_tags) ? { marc_tags: updatedBook.marc_tags } : {})
+        ...(Array.isArray(bookData.extra_marc_fields) ? { extra_marc_fields: bookData.extra_marc_fields } : {})
       });
     }
     if (bookData.is_recommended !== undefined) {
@@ -7345,10 +7531,7 @@ function resolveBookNumericIds(book: any): { bibid: number; copyid: number } {
 }
 
 function toDbDatetimeString(isoOrDate?: string | null): string {
-  if (!isoOrDate) return new Date().toISOString().slice(0, 19).replace('T', ' ');
-  const s = String(isoOrDate).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s} 00:00:00`;
-  return s.slice(0, 19).replace('T', ' ');
+  return formatBangkokDbDatetime(isoOrDate);
 }
 
 async function recordBiblioStatusHistory(params: {
@@ -7472,12 +7655,28 @@ async function fetchBiblioHoldRecords(options?: {
 
     const byBibCopy = new Map<string, any>();
     const byCopyId = new Map<number, any>();
+    const byBibId = new Map<number, any>();
     for (const rawBook of cachedBooks) {
       const book = applyCopyMetadataToBook(rawBook);
       const { bibid, copyid } = resolveBookNumericIds(book);
       const key = `${bibid}_${copyid}`;
       if (!byBibCopy.has(key)) byBibCopy.set(key, book);
       if (copyid > 0 && !byCopyId.has(copyid)) byCopyId.set(copyid, book);
+      if (bibid > 0 && !byBibId.has(bibid)) byBibId.set(bibid, book);
+
+      const rawAccStr = String(book.accession_no || book.barcode || '').trim();
+      const rawDigits = rawAccStr.replace(/\D/g, '');
+      if (rawDigits.length > 0 && rawDigits.length <= 10) {
+        const parsedNum = parseInt(rawDigits, 10);
+        if (parsedNum > 0 && !Number.isNaN(parsedNum)) {
+          if (!byCopyId.has(parsedNum)) byCopyId.set(parsedNum, book);
+          if (bibid > 0 && !byBibCopy.has(`${bibid}_${parsedNum}`)) byBibCopy.set(`${bibid}_${parsedNum}`, book);
+        }
+      }
+      if (book.id) {
+        const idHash = hashStringToPositiveInt(String(book.id));
+        if (!byCopyId.has(idHash)) byCopyId.set(idHash, book);
+      }
     }
 
     let targetMatchCopyIds: Set<number> | null = null;
@@ -7564,7 +7763,8 @@ async function fetchBiblioHoldRecords(options?: {
         const mbrid = Number(h.mbrid || 0);
         const userId = h.user_id !== null && h.user_id !== undefined ? Number(h.user_id) : null;
 
-        const matchedBook = byBibCopy.get(`${bibid}_${copyid}`) || byCopyId.get(copyid) || null;
+        const matchedBook =
+          byBibCopy.get(`${bibid}_${copyid}`) || byCopyId.get(copyid) || byBibId.get(bibid) || null;
         const member = memberMap.get(mbrid) || null;
         const memberName = member
           ? `${member.pre_name && member.pre_name !== 'ไม่ระบุ' ? member.pre_name : ''}${member.first_name} ${member.last_name}`.trim()
@@ -7575,6 +7775,14 @@ async function fetchBiblioHoldRecords(options?: {
 
         const matInfo = matchedBook ? resolveBookMaterialInfo(matchedBook, matRows) : { materialCd: 3, resourceType: 'หนังสือทั่วไป (000-900)' };
         const checkedOutNow = Boolean(matchedBook && isServerCheckedOutStatus(matchedBook.status, statuses));
+        const borrowerIdStr = String(matchedBook?.borrower_id || '').trim().toLowerCase();
+        const checkedOutByReserver =
+          checkedOutNow &&
+          Boolean(
+            borrowerIdStr &&
+              (borrowerIdStr === String(mbrid).toLowerCase() ||
+                (memberBarcode && borrowerIdStr === memberBarcode.toLowerCase()))
+          );
 
         const matchedHist = hldHistRows.find(
           (hr: any) => Number(hr.copyid) === copyid && Number(hr.mbrid) === mbrid && normalizeDateToYmd(hr.due_back_dt)
@@ -7583,6 +7791,12 @@ async function fetchBiblioHoldRecords(options?: {
         const expiresAt =
           (matchedHist ? normalizeDateToYmd(matchedHist.due_back_dt) : '') ||
           (await calculateServerDueDate(holdMaxDays, matchedBook?.library_branch, holdBeginYmd));
+
+        const formattedBarcode = matchedBook
+          ? formatAccessionNo(matchedBook.accession_no) || matchedBook.barcode || matchedBook.id
+          : String(copyid);
+        const resolvedTitle = matchedBook?.title || `รายการทรัพยากร #${copyid || bibid}`;
+        const holdDt = h.hold_begin_dt || new Date().toISOString();
 
         return {
           id: `hold_${bibid}_${copyid}_${holdid}`,
@@ -7594,21 +7808,29 @@ async function fetchBiblioHoldRecords(options?: {
           member_name: memberName,
           member_barcode: memberBarcode,
           member_class: memberClass,
+          member_degree: member?.degree || member?.academy || member?.workplace || '',
           book_id: matchedBook?.id || '',
-          barcode: matchedBook ? formatAccessionNo(matchedBook.accession_no) || matchedBook.barcode || matchedBook.id : String(copyid),
-          title: matchedBook?.title || `รายการทรัพยากร #${copyid}`,
+          barcode: formattedBarcode,
+          book_barcode: formattedBarcode,
+          accession_no: formattedBarcode,
+          title: resolvedTitle,
+          book_title: resolvedTitle,
           call_number: matchedBook ? formatFullCallNumber(matchedBook) || matchedBook.call_number || '' : '',
           resource_type: matInfo.resourceType,
           material_cd: matInfo.materialCd,
           status: 'active' as const,
-          reserved_at: h.hold_begin_dt || new Date().toISOString(),
+          hold_begin_dt: holdDt,
+          reserved_at: holdDt,
           expires_at: expiresAt,
           operator_name: (userId && staffMap.get(userId)) || '-',
           book_author: matchedBook?.author || '',
           storage_location: matchedBook?.storage_location || matchedBook?.category || '-',
+          library_branch: matchedBook?.library_branch || '',
           book_status: matchedBook ? normalizeServerBookStatus(matchedBook.status, statuses) : '',
           book_due_date: checkedOutNow ? matchedBook?.due_date || '' : '',
-          is_checked_out: checkedOutNow
+          borrower_id: matchedBook?.borrower_id || '',
+          is_checked_out: checkedOutNow,
+          is_checked_out_by_reserver: checkedOutByReserver
         };
       })
     );
@@ -7895,20 +8117,54 @@ function resolveMemberClassifyRow(member: any, classes: any[], degrees: any[]) {
   return matchedClassify || classes[0] || null;
 }
 
-async function resolveMemberPrivilegeConfig(member: any, bookOrResourceType?: any) {
-  const [clsRes, degRes, matRes, privRes, colRes] = await Promise.all([
-    supabase.from('mbr_classify_dm').select('*').order('code', { ascending: true }),
-    supabase.from('mbr_degree_dm').select('*').order('code', { ascending: true }),
-    supabase.from('material_type_dm').select('*').order('code', { ascending: true }),
-    supabase.from('checkout_privs').select('*').order('classification', { ascending: true }).order('material_cd', { ascending: true }),
-    supabase.from('collection_dm').select('*').order('code', { ascending: true })
-  ]);
+let cachedPrivilegeMasterTables: {
+  classes: any[];
+  degrees: any[];
+  materials: any[];
+  collections: any[];
+  privs: any[];
+  loadedAt: number;
+} | null = null;
+let privilegeMasterLoadPromise: Promise<{
+  classes: any[];
+  degrees: any[];
+  materials: any[];
+  collections: any[];
+  privs: any[];
+  loadedAt: number;
+}> | null = null;
 
-  const classes = clsRes.data || [];
-  const degrees = degRes.data || [];
-  const materials = matRes.data || [];
-  const collections = colRes.data || [];
-  const privs = await ensureServerCheckoutPrivsMatrix(classes, materials, privRes.data || [], collections);
+async function fetchCachedPrivilegeMasterTables(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedPrivilegeMasterTables && now - cachedPrivilegeMasterTables.loadedAt < 20000) {
+    return cachedPrivilegeMasterTables;
+  }
+  if (!forceRefresh && privilegeMasterLoadPromise) {
+    return privilegeMasterLoadPromise;
+  }
+  privilegeMasterLoadPromise = (async () => {
+    const [clsRes, degRes, matRes, privRes, colRes] = await Promise.all([
+      supabase.from('mbr_classify_dm').select('*').order('code', { ascending: true }),
+      supabase.from('mbr_degree_dm').select('*').order('code', { ascending: true }),
+      supabase.from('material_type_dm').select('*').order('code', { ascending: true }),
+      supabase.from('checkout_privs').select('*').order('classification', { ascending: true }).order('material_cd', { ascending: true }),
+      supabase.from('collection_dm').select('*').order('code', { ascending: true })
+    ]);
+    const classes = clsRes.data || [];
+    const degrees = degRes.data || [];
+    const materials = matRes.data || [];
+    const collections = colRes.data || [];
+    const privs = await ensureServerCheckoutPrivsMatrix(classes, materials, privRes.data || [], collections);
+    cachedPrivilegeMasterTables = { classes, degrees, materials, collections, privs, loadedAt: Date.now() };
+    return cachedPrivilegeMasterTables;
+  })().finally(() => {
+    privilegeMasterLoadPromise = null;
+  });
+  return privilegeMasterLoadPromise;
+}
+
+async function resolveMemberPrivilegeConfig(member: any, bookOrResourceType?: any) {
+  const { classes, degrees, materials, privs } = await fetchCachedPrivilegeMasterTables();
 
   const matchedClassify = resolveMemberClassifyRow(member, classes, degrees);
   const targetClassifyCode = matchedClassify ? Number(matchedClassify.code) : Number(member?.classification || 1);
@@ -8249,7 +8505,7 @@ app.post('/api/members/print-report', async (req, res) => {
         runningBalanceByTransId.set(Number(acc.transid), runningSum);
         if (cd === '+c' || amt > 0) {
           totalCharged = Number((totalCharged + Math.abs(amt)).toFixed(2));
-        } else if (cd === '-p') {
+        } else if (isPaymentTransactionCodeOrDesc(cd, acc.description)) {
           totalPaid = Number((totalPaid + Math.abs(amt)).toFixed(2));
         } else {
           totalWaived = Number((totalWaived + Math.abs(amt)).toFixed(2));
@@ -8342,7 +8598,7 @@ app.post('/api/members/print-report', async (req, res) => {
         const settle = isCharge ? chargeSettlementMap.get(tid) : undefined;
         const paymentStatus = isCharge
           ? settle?.paymentStatus || 'ค้างชำระ'
-          : cd === '-p'
+          : isPaymentTransactionCodeOrDesc(cd, acc.description)
           ? 'ชำระแล้ว'
           : 'ยกเว้น/ลดหนี้';
         const resolvedBookTitle = resolveBookFromDescription(acc.description, Math.abs(amt));
@@ -8689,15 +8945,9 @@ app.get('/api/members/:mbrid', async (req, res) => {
       return res.status(400).json({ success: false, error: 'รหัสสมาชิกไม่ถูกต้อง' });
     }
 
-    const { data: mData, error: mErr } = await supabase.from('member').select('*').eq('mbrid', mbrid).single();
-    if (mErr || !mData) {
-      return res.status(404).json({ success: false, error: 'ไม่พบข้อมูลสมาชิกนี้ในระบบ' });
-    }
-    const member = normalizeMemberRecord(mData);
-    const statuses = await fetchServerBiblioStatuses();
-    const activeLoans = getMemberCheckedOutBooks(member, statuses);
-
-    const [histRes, accRes, privConfig, memberReservations, staffRowsRes] = await Promise.all([
+    const [memberRes, statuses, histRes, accResInitial, memberReservations, staffRowsRes] = await Promise.all([
+      supabase.from('member').select('*').eq('mbrid', mbrid).single(),
+      fetchServerBiblioStatuses(),
       supabase
         .from('biblio_status_hist')
         .select('*')
@@ -8709,10 +8959,39 @@ app.get('/api/members/:mbrid', async (req, res) => {
         .select('*')
         .eq('mbrid', mbrid)
         .order('transid', { ascending: false }),
-      resolveMemberPrivilegeConfig(member),
       fetchBiblioHoldRecords({ mbrid, orderBy: 'desc' }),
       supabase.from('staff').select('userid, username, first_name, last_name')
     ]);
+
+    if (memberRes.error || !memberRes.data) {
+      return res.status(404).json({ success: false, error: 'ไม่พบข้อมูลสมาชิกนี้ในระบบ' });
+    }
+    const member = normalizeMemberRecord(memberRes.data);
+    const privConfig = await resolveMemberPrivilegeConfig(member);
+
+    let accounts = accResInitial.data || [];
+    // Only invoke processing-fee sync if member actually has an unpaid lost-book round missing its 50 THB fee
+    const lostRoundsCheck = analyzeMemberLostBookRounds(accounts as any[]);
+    const needsLostProcessingFee = lostRoundsCheck.rounds.some(
+      r => !r.isFullyPaid && r.books.length > 0 && !r.hasRecordedProcessingFee
+    );
+    if (needsLostProcessingFee) {
+      const feeSyncRes = await ensureLostBookProcessingFeeForMember({
+        supabase,
+        mbrid,
+        onInsertedRow: (row) => {
+          void mysqlUpsertMemberAccount(row).catch(() => {});
+        },
+      }).catch(() => null);
+      if (feeSyncRes && (feeSyncRes as any).insertedCount > 0) {
+        const refreshedAcc = await supabase
+          .from('member_account')
+          .select('*')
+          .eq('mbrid', mbrid)
+          .order('transid', { ascending: false });
+        if (Array.isArray(refreshedAcc.data)) accounts = refreshedAcc.data;
+      }
+    }
 
     const staffNameById = new Map<number, string>();
     for (const s of staffRowsRes.data || []) {
@@ -8724,6 +9003,50 @@ app.get('/api/members/:mbrid', async (req, res) => {
     for (const b of cachedBooks) {
       const { copyid } = resolveBookNumericIds(b);
       if (!copyIdBookMap.has(copyid)) copyIdBookMap.set(copyid, applyCopyMetadataToBook(b));
+    }
+
+    // Active loans + automatic self-healing from biblio_status_hist if copy_metadata ever dropped a borrower_id
+    const activeLoans = getMemberCheckedOutBooks(member, statuses);
+    const activeLoanIdSet = new Set(activeLoans.map(b => String(b.id)));
+    const latestHistByCopyId = new Map<number, any>();
+    for (const h of histRes.data || []) {
+      const cid = Number(h.copyid);
+      if (cid && !latestHistByCopyId.has(cid)) {
+        latestHistByCopyId.set(cid, h);
+      }
+    }
+    const fullMemberName = `${member.pre_name || ''}${member.first_name || ''} ${member.last_name || ''}`.trim();
+    const memberGradeLabel = [member.degree, member.room ? `ห้อง ${member.room}` : ''].filter(Boolean).join(' ') || member.class || '';
+    const healedBatch: Array<{ bookId: string; accNo?: string; patch: Record<string, any> }> = [];
+    for (const [cid, h] of latestHistByCopyId.entries()) {
+      const scd = String(h.status_cd || '').trim().toLowerCase();
+      if (scd !== 'out' && scd !== 'rnw') continue;
+      const matched = copyIdBookMap.get(cid);
+      if (!matched || activeLoanIdSet.has(String(matched.id))) continue;
+      if (!isServerCheckedOutStatus(matched.status, statuses)) continue;
+      const hasBorrowerMeta = Boolean(String(matched.borrower_id || '').trim() || String(matched.borrower_name || '').trim());
+      if (hasBorrowerMeta) continue;
+      const dueYmd = normalizeDateToYmd(h.due_back_dt) || '';
+      const checkoutYmd = normalizeDateToYmd(h.status_begin_dt) || getBangkokTodayYmd();
+      const staffOp = (h.user_id !== null && h.user_id !== undefined ? staffNameById.get(Number(h.user_id)) : '') || '';
+      const patch = {
+        borrower_id: String(member.mbrid),
+        borrower_name: fullMemberName,
+        borrower_grade: memberGradeLabel,
+        due_date: dueYmd,
+        checkout_date: checkoutYmd,
+        checked_out_by: staffOp || matched.checked_out_by || '',
+        renewal_count: Number(h.renewal_count || 0),
+        fine_per_day: matched.fine_per_day ?? privConfig.finePerDay ?? 1
+      };
+      const healedBook = { ...matched, ...patch };
+      activeLoans.push(healedBook);
+      activeLoanIdSet.add(String(matched.id));
+      copyIdBookMap.set(cid, healedBook);
+      healedBatch.push({ bookId: matched.id, accNo: matched.accession_no || matched.barcode, patch });
+    }
+    if (healedBatch.length > 0) {
+      void upsertCopyMetadataBatch(healedBatch).catch(() => {});
     }
 
     const history = (histRes.data || []).map((h: any) => {
@@ -8764,12 +9087,11 @@ app.get('/api/members/:mbrid', async (req, res) => {
       };
     });
 
-    const accounts = accRes.data || [];
     const fineBalance = Number(
       accounts.reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0).toFixed(2)
     );
 
-    // Enrich activeLoans with live overdue days & fine preview using checkout_privs + holidays
+    // Enrich activeLoans with live overdue days & fine preview using cached checkout_privs + holidays
     const enrichedLoans = await Promise.all(
       activeLoans.map(async loan => {
         const finePreview = await calculateServerOverdueFine(
@@ -8778,7 +9100,8 @@ app.get('/api/members/:mbrid', async (req, res) => {
           loan.borrower_grade,
           loan.fine_per_day !== null && loan.fine_per_day !== undefined ? Number(loan.fine_per_day) : null,
           String(member.mbrid),
-          Boolean((loan as any).fine_per_day_custom)
+          Boolean((loan as any).fine_per_day_custom),
+          member
         );
         return {
           ...loan,
@@ -9922,7 +10245,10 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
       payment_method,
       payment_method_label,
       operator_name,
-      skip_cashflow_sync
+      payment_scope,
+      round_date,
+      skip_cashflow_sync,
+      skip_billing_sync
     } = req.body || {};
     if (Number.isNaN(mbrid)) {
       return res.status(400).json({ success: false, error: 'รหัสสมาชิกไม่ถูกต้อง' });
@@ -9938,10 +10264,51 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
 
     const validMethod = normalizePaymentChannel(payment_method, payment_method_label);
     const methodLabel = String(payment_method_label || '').trim() || getPaymentMethodThaiLabel(validMethod);
-    const isPaymentTx = txType.toLowerCase() === '-p';
+
+    let dbTxTypeDesc = '';
+    if (txType.startsWith('-')) {
+      try {
+        const { data: txTypeRow } = await supabase
+          .from('transaction_type_dm')
+          .select('code, description')
+          .eq('code', txType)
+          .maybeSingle();
+        dbTxTypeDesc = String(txTypeRow?.description || '').trim();
+      } catch {}
+    }
+
+    const isPaymentTx =
+      isPaymentTransactionCodeOrDesc(txType, dbTxTypeDesc || description) ||
+      Boolean(payment_method) ||
+      payment_scope === 'lost_damaged' ||
+      payment_scope === 'processing_fee';
+
+    let resolvedDesc = String(description || '').trim();
+    if (!resolvedDesc && isPaymentTx) {
+      try {
+        const { data: existingMemberAcc } = await supabase
+          .from('member_account')
+          .select('*')
+          .eq('mbrid', mbrid)
+          .order('transid', { ascending: true });
+        if (Array.isArray(existingMemberAcc) && existingMemberAcc.length > 0) {
+          const auto = buildAutoFinePaymentSuggestion(existingMemberAcc, {
+            mode:
+              payment_scope === 'processing_fee' || /ดำเนินการ/.test(dbTxTypeDesc)
+                ? 'processing_only'
+                : payment_scope === 'lost_damaged' || /หาย|ชำรุด/.test(dbTxTypeDesc)
+                  ? 'lost_only'
+                  : 'all',
+            roundDate: round_date || undefined,
+            targetAmount: numAmt,
+          });
+          if (auto.description) resolvedDesc = auto.description;
+        }
+      } catch {}
+    }
 
     const baseDesc = String(
-      description ||
+      resolvedDesc ||
         (isPaymentTx
           ? `ชำระค่าปรับ ${numAmt} บาท`
           : txType.startsWith('-')
@@ -9965,267 +10332,49 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
       return res.status(500).json({ success: false, error: 'ไม่สามารถบันทึกรายการค่าปรับลงฐานข้อมูลได้' });
     }
 
+    let syncedCashflowEntries: any[] = [];
     let syncedCashflowEntry: any = null;
     let issuedReceipt: any = null;
     let updatedNoticeIds: string[] = [];
+    let updatedNotice: any = null;
+    let partialPaymentRemaining = 0;
     const maKey = `ma_${mbrid}_${inserted.transid}`;
-    if (isPaymentTx && !skip_cashflow_sync) {
+
+    if (isPaymentTx && (!skip_cashflow_sync || !skip_billing_sync)) {
       try {
-        const [{ data: memberRow }, { data: classifyRows }, { data: prevAccRows }] = await Promise.all([
-          supabase
-            .from('member')
-            .select('mbrid, barcode_nmbr, pre_name, first_name, last_name, class, classification, degree')
-            .eq('mbrid', mbrid)
-            .maybeSingle(),
-          supabase.from('mbr_classify_dm').select('code, description'),
-          supabase
-            .from('member_account')
-            .select('transid, amount, description, create_dt')
-            .eq('mbrid', mbrid)
-            .gt('amount', 0)
-            .order('transid', { ascending: false })
-        ]);
-
-        const classifyMap = new Map<number, string>();
-        for (const c of classifyRows || []) {
-          classifyMap.set(Number(c.code), String(c.description || '').trim());
-        }
-        const memberCls =
-          String(memberRow?.class || '').trim() ||
-          classifyMap.get(Number(memberRow?.classification || 0)) ||
-          '';
-        const memberDeg = String(memberRow?.degree || '').trim();
-        const deptParts = [memberCls, memberDeg].filter(p => p && p !== '-' && p !== 'ไม่ระบุ');
-        const memberDepartment = deptParts.length > 0 ? Array.from(new Set(deptParts)).join(', ') : '-';
-
-        const memberName = memberRow
-          ? `${String(memberRow.pre_name || '').trim()}${String(memberRow.first_name || '').trim()} ${String(memberRow.last_name || '').trim()}`.trim()
-          : `รหัสสมาชิก #${mbrid}`;
-        const memberBarcode = String(memberRow?.barcode_nmbr || '').trim();
-        const memberCode = memberBarcode ? ` (${memberBarcode})` : '';
-        const isoDate = String(inserted.create_dt || new Date().toISOString()).slice(0, 10);
-        const absAmt = Number(Math.abs(Number(inserted.amount || numAmt)).toFixed(2));
-
-        const descLower = finalDesc.toLowerCase();
-        let syncedCategory = 'ค่าปรับเกินกำหนด';
-        if (descLower.includes('สมาชิก') || descLower.includes('ต่ออายุ')) {
-          syncedCategory = 'ค่าสมัครและต่ออายุสมาชิก';
-        } else if (descLower.includes('ถ่ายเอกสาร') || descLower.includes('พิมพ์')) {
-          syncedCategory = 'ค่าถ่ายเอกสาร/พิมพ์งาน';
-        } else if (descLower.includes('บริจาค') || descLower.includes('สนับสนุน')) {
-          syncedCategory = 'เงินบริจาคและสนับสนุน';
-        } else if (/หาย|ชำรุด|ชดใช้|สูญหาย/.test(finalDesc)) {
-          syncedCategory = 'ค่าปรับหนังสือหาย/ชำรุด';
-        } else if (!/เกินกำหนด|ค้างส่ง/.test(finalDesc)) {
-          const priorCharges = (prevAccRows || []).filter((c: any) => Number(c.transid) < Number(inserted.transid));
-          const isLostCharge = (c: any) =>
-            /หาย|ชำรุด|ชดใช้|สูญหาย/.test(String(c.description || '')) &&
-            !/^ค่าปรับเกินกำหนด/.test(String(c.description || '').trim());
-          const isOverdueCharge = (c: any) =>
-            /เกินกำหนด|ค้างส่ง|ค่าปรับล่าสุด/.test(String(c.description || '')) &&
-            !/แจ้งหนังสือหาย|แจ้งหนังสือชำรุด/.test(String(c.description || ''));
-          const exactMatches = priorCharges.filter((c: any) => Math.abs(Number(c.amount || 0) - absAmt) < 0.01);
-          if (exactMatches.some(isLostCharge) && !exactMatches.some(isOverdueCharge)) {
-            syncedCategory = 'ค่าปรับหนังสือหาย/ชำรุด';
-          } else if (
-            exactMatches.length === 0 &&
-            priorCharges.length > 0 &&
-            priorCharges.every(isLostCharge)
-          ) {
-            syncedCategory = 'ค่าปรับหนังสือหาย/ชำรุด';
-          }
-        }
-
-        // Auto-sync POS/Billing Notices & Official Receipt (so admin doesn't have to re-collect in POS/Billing)
-        const skipBillingSync = Boolean((req.body || {}).skip_billing_sync);
-        let autoReceiptNo = `MA-${mbrid}-${inserted.transid}`;
-        if (!skipBillingSync) {
-          try {
-            const { data: posCfgRows } = await supabase
-              .from('system_admin_configs')
-              .select('config_key, config_value')
-              .in('config_key', ['acq_billing_pos_data', 'finance_report_settings']);
-            const posCfgMap: Record<string, any> = {};
-            for (const row of posCfgRows || []) {
-              posCfgMap[String(row.config_key)] = row.config_value;
-            }
-            const currentPos =
-              posCfgMap.acq_billing_pos_data && typeof posCfgMap.acq_billing_pos_data === 'object'
-                ? posCfgMap.acq_billing_pos_data
-                : { notices: [], receipts: [], auditLogs: [] };
-            const existingNotices = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
-            const existingReceipts = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
-            const receiptPrefix = String(posCfgMap.finance_report_settings?.receiptPrefix || 'RCP').trim() || 'RCP';
-            const fiscalYearTh = String(new Date().getFullYear() + 543);
-            const prefixPattern = `${receiptPrefix}-${fiscalYearTh}-`;
-            const maxSeq = existingReceipts.reduce((max: number, r: any) => {
-              const rNo = String(r?.receiptNo || '');
-              if (rNo.startsWith(prefixPattern)) {
-                const n = parseInt(rNo.slice(prefixPattern.length), 10);
-                if (!Number.isNaN(n) && n > max) return n;
-              }
-              return max;
-            }, 0);
-            autoReceiptNo = `${prefixPattern}${String(maxSeq + 1).padStart(4, '0')}`;
-
-            const memberBarLower = memberBarcode.toLowerCase();
-            const memberUnpaidIndices: number[] = [];
-            existingNotices.forEach((n: any, idx: number) => {
-              if (!n || n.status !== 'unpaid') return;
-              const matchMbrid = Number(n.memberMbrid || 0) === mbrid;
-              const matchBar = memberBarLower && String(n.memberBarcode || '').trim().toLowerCase() === memberBarLower;
-              if (matchMbrid || matchBar) memberUnpaidIndices.push(idx);
-            });
-
-            // Match exact amount first, otherwise cover oldest unpaid notices up to paid amount
-            const matchedIndices: number[] = [];
-            const exactIdx = memberUnpaidIndices.find(
-              idx => Math.abs(Number(existingNotices[idx]?.netAmount || 0) - absAmt) < 0.02
-            );
-            if (exactIdx !== undefined) {
-              matchedIndices.push(exactIdx);
-            } else {
-              let remainingPay = absAmt;
-              // Oldest first
-              for (const idx of [...memberUnpaidIndices].reverse()) {
-                const nAmt = Number(existingNotices[idx]?.netAmount || 0);
-                if (nAmt > 0 && remainingPay + 0.02 >= nAmt) {
-                  matchedIndices.push(idx);
-                  remainingPay = Number((remainingPay - nAmt).toFixed(2));
-                }
-              }
-            }
-
-            const primaryNotice = matchedIndices.length > 0 ? existingNotices[matchedIndices[0]] : null;
-            for (const idx of matchedIndices) {
-              existingNotices[idx] = {
-                ...existingNotices[idx],
-                status: 'paid',
-                receiptNo: autoReceiptNo
-              };
-              if (existingNotices[idx]?.id) updatedNoticeIds.push(String(existingNotices[idx].id));
-            }
-
-            const receiptId = `rcp_${maKey}`;
-            const alreadyHasReceipt = existingReceipts.some((r: any) => r && r.id === receiptId);
-            if (!alreadyHasReceipt) {
-              const receiptItems =
-                primaryNotice && Array.isArray(primaryNotice.books) && primaryNotice.books.length > 0
-                  ? primaryNotice.books.map((bk: any) => ({
-                      description: `${bk.title || primaryNotice.bookTitle || finalDesc}${bk.overdueDays ? ` (เกินกำหนด ${bk.overdueDays} วัน)` : ''}`,
-                      amount:
-                        primaryNotice.books.length === 1
-                          ? absAmt
-                          : Number(bk.overdueFine || bk.price || 0) || absAmt,
-                      quantity: 1,
-                      unitPrice:
-                        primaryNotice.books.length === 1
-                          ? absAmt
-                          : Number(bk.overdueFine || bk.price || 0) || absAmt,
-                      unitLabel: 'รายการ'
-                    }))
-                  : [
-                      {
-                        description: finalDesc,
-                        amount: absAmt,
-                        quantity: 1,
-                        unitPrice: absAmt,
-                        unitLabel: 'รายการ'
-                      }
-                    ];
-
-              issuedReceipt = {
-                id: receiptId,
-                receiptNo: autoReceiptNo,
-                noticeId: primaryNotice?.id,
-                noticeNo: primaryNotice?.noticeNo,
-                payerName: memberName,
-                payerCode: memberBarcode || String(mbrid),
-                payerClass: memberDepartment !== '-' ? memberDepartment : undefined,
-                accountCategory: syncedCategory,
-                items: receiptItems,
-                totalAmount: absAmt,
-                paymentMethod: validMethod,
-                paymentMethodLabel: methodLabel,
-                format: 'e_receipt',
-                issuedAt: new Date().toISOString(),
-                issuedBy: String(operator_name || 'บรรณารักษ์ห้องสมุด').trim(),
-                status: 'issued',
-                notes: `ออกใบเสร็จอัตโนมัติจากการรับชำระค่าปรับสมาชิก (${maKey})`
-              };
-              existingReceipts.unshift(issuedReceipt);
-
-              await supabase.from('system_admin_configs').upsert(
-                {
-                  config_key: 'acq_billing_pos_data',
-                  config_value: {
-                    ...currentPos,
-                    notices: existingNotices,
-                    receipts: existingReceipts,
-                    auditLogs: Array.isArray(currentPos.auditLogs) ? currentPos.auditLogs : []
-                  },
-                  updated_at: new Date().toISOString()
-                },
-                { onConflict: 'config_key' }
-              );
-            }
-          } catch (posSyncErr: any) {
-            console.warn('[member_account -> billing_pos] Auto-receipt warning:', posSyncErr?.message || posSyncErr);
-          }
-        }
-
-        syncedCashflowEntry = {
-          id: `cf_${maKey}`,
-          type: 'income',
-          date: isoDate,
-          documentDate: isoDate,
-          documentNo: issuedReceipt?.receiptNo || `MA-${mbrid}-${inserted.transid}`,
-          category: syncedCategory,
-          title: `รับชำระค่าปรับสมาชิก: ${memberName}${memberCode} — ${finalDesc}`,
-          referenceNo: issuedReceipt?.receiptNo || `MA-${mbrid}-${inserted.transid}`,
-          paymentMethod: validMethod,
-          paymentMethodLabel: methodLabel,
-          amount: absAmt,
-          linkedReceiptId: issuedReceipt?.id,
-          linkedMemberAccountKey: maKey,
-          memberMbrid: mbrid,
-          memberBarcode,
-          memberName,
-          memberDepartment,
-          recordedBy: String(operator_name || 'ระบบค่าปรับสมาชิก').trim(),
-          notes: `ดึงอัตโนมัติจากบัญชีค่าปรับสมาชิก (${methodLabel})`
-        };
-
-        const { data: cfgRow } = await supabase
-          .from('system_admin_configs')
-          .select('config_value')
-          .eq('config_key', 'acq_cashflow_data')
-          .maybeSingle();
-
-        const currentCf =
-          cfgRow?.config_value && typeof cfgRow.config_value === 'object'
-            ? (cfgRow.config_value as { entries?: any[]; closings?: any[] })
-            : { entries: [], closings: [] };
-        const existingEntries = Array.isArray(currentCf.entries) ? currentCf.entries : [];
-        const alreadyExists = existingEntries.some(
-          (e: any) => e.id === syncedCashflowEntry.id || e.linkedMemberAccountKey === maKey
-        );
-        if (!alreadyExists) {
-          await supabase.from('system_admin_configs').upsert(
-            {
-              config_key: 'acq_cashflow_data',
-              config_value: {
-                ...currentCf,
-                entries: [syncedCashflowEntry, ...existingEntries]
-              },
-              updated_at: new Date().toISOString()
-            },
-            { onConflict: 'config_key' }
-          );
-        }
+        const syncRes = await syncMemberPaymentToBillingAndCashflow({
+          supabase,
+          mbrid,
+          insertedTx: inserted,
+          absAmt: Number(Math.abs(Number(inserted.amount || numAmt)).toFixed(2)),
+          finalDesc,
+          validMethod: validMethod === 'cheque' ? 'transfer' : validMethod,
+          methodLabel,
+          operatorName: operator_name,
+          paymentScope: payment_scope,
+          roundDate: round_date,
+          skipBillingSync: Boolean(skip_billing_sync),
+          skipCashflowSync: Boolean(skip_cashflow_sync),
+        });
+        syncedCashflowEntries = syncRes.cashflowEntries || [];
+        syncedCashflowEntry = syncRes.cashflowEntry || null;
+        issuedReceipt = syncRes.issuedReceipt || null;
+        updatedNoticeIds = syncRes.updatedNoticeIds || [];
+        updatedNotice = syncRes.updatedNotice || null;
+        partialPaymentRemaining = syncRes.partialPaymentRemaining || 0;
       } catch (syncErr: any) {
-        console.warn('[member_account -> cashflow] Auto-sync warning:', syncErr?.message || syncErr);
+        console.warn('[member_account -> billing/cashflow] Auto-sync warning:', syncErr?.message || syncErr);
       }
+    } else if (txType.startsWith('+') && /หาย|สูญหาย|lost/i.test(finalDesc)) {
+      await ensureLostBookProcessingFeeForMember({
+        supabase,
+        mbrid,
+        targetRoundDate: getBangkokTodayYmd(),
+        forceForTargetDate: true,
+        onInsertedRow: (row) => {
+          void mysqlUpsertMemberAccount(row).catch(() => {});
+        },
+      }).catch(() => {});
     }
 
     const { data: accRows } = await supabase
@@ -10246,11 +10395,27 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
       accounts: accRows || [],
       fineBalance: balance,
       cashflowEntry: syncedCashflowEntry,
+      cashflowEntries: syncedCashflowEntries,
       issuedReceipt,
-      updatedNoticeIds
+      updatedNoticeIds,
+      updatedNotice,
+      partialPaymentRemaining
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 11.0 Reconcile all Billing Notices & Receipts with member_account (fixes historical/stale notices & missing 50 THB fees)
+app.post('/api/fines/sync-billing-notices', async (req, res) => {
+  try {
+    const result = await reconcileAllBillingNoticesWithMemberAccounts(
+      supabase,
+      req.body?.operatorName || req.body?.operator_name
+    );
+    res.json({ success: true, ...result });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถซิงค์ข้อมูลใบแจ้งหนี้ได้' });
   }
 });
 
@@ -10283,8 +10448,20 @@ app.put('/api/members/:mbrid/account/:transid', async (req, res) => {
     const signedAmount = txType.startsWith('+') ? Math.abs(numAmt) : -Math.abs(numAmt);
     const validMethod = normalizePaymentChannel(payment_method, payment_method_label);
     const methodLabel = String(payment_method_label || '').trim() || getPaymentMethodThaiLabel(validMethod);
-    const isPaymentTx = txType.toLowerCase() === '-p';
     const finalDesc = String(description || '').trim();
+    let dbEditTypeDesc = '';
+    if (txType.startsWith('-')) {
+      try {
+        const { data: txTypeRow } = await supabase
+          .from('transaction_type_dm')
+          .select('description')
+          .eq('code', txType)
+          .maybeSingle();
+        dbEditTypeDesc = String(txTypeRow?.description || '').trim();
+      } catch {}
+    }
+    const isPaymentTx =
+      isPaymentTransactionCodeOrDesc(txType, dbEditTypeDesc || finalDesc) || Boolean(payment_method);
 
     const { data: updatedRow, error: updErr } = await supabase
       .from('member_account')
@@ -10376,7 +10553,7 @@ app.put('/api/members/:mbrid/account/:transid', async (req, res) => {
   }
 });
 
-// 11.2 Delete an existing member_account transaction (and remove synced cashflow entry if any)
+// 11.2 Delete an existing member_account transaction (cascade across cashflow, billing notices, receipts, and member_fines)
 app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
   try {
     const mbrid = parseInt(req.params.mbrid, 10);
@@ -10384,6 +10561,14 @@ app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
     if (Number.isNaN(mbrid) || Number.isNaN(transid)) {
       return res.status(400).json({ success: false, error: 'รหัสสมาชิกหรือเลขที่รายการไม่ถูกต้อง' });
     }
+
+    // Fetch row before deleting so cascade knows whether it was a charge or payment
+    const { data: targetRow } = await supabase
+      .from('member_account')
+      .select('*')
+      .eq('mbrid', mbrid)
+      .eq('transid', transid)
+      .maybeSingle();
 
     const { error: delErr } = await supabase
       .from('member_account')
@@ -10396,33 +10581,24 @@ app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
     }
     void mysqlDeleteMemberAccount(mbrid, transid).catch(() => {});
 
-    // Also remove synced cashflow entry if this was a payment (-p)
+    let cascadeSummary = {
+      removedCashflowCount: 0,
+      removedNoticeCount: 0,
+      removedReceiptCount: 0,
+      removedMemberFinesCount: 0,
+    };
     try {
-      const maKey = `ma_${mbrid}_${transid}`;
-      const { data: cfgRow } = await supabase
-        .from('system_admin_configs')
-        .select('config_value')
-        .eq('config_key', 'acq_cashflow_data')
-        .maybeSingle();
-      if (cfgRow?.config_value && typeof cfgRow.config_value === 'object') {
-        const currentCf = cfgRow.config_value as { entries?: any[]; closings?: any[] };
-        const existingEntries = Array.isArray(currentCf.entries) ? currentCf.entries : [];
-        const nextEntries = existingEntries.filter(
-          (e: any) => e.id !== `cf_${maKey}` && e.linkedMemberAccountKey !== maKey
-        );
-        if (nextEntries.length !== existingEntries.length) {
-          await supabase.from('system_admin_configs').upsert(
-            {
-              config_key: 'acq_cashflow_data',
-              config_value: { ...currentCf, entries: nextEntries },
-              updated_at: new Date().toISOString()
-            },
-            { onConflict: 'config_key' }
-          );
-        }
+      cascadeSummary = await cascadeDeleteMemberAccountTransaction({
+        supabase,
+        mbrid,
+        transid,
+        deletedRow: targetRow || null,
+      });
+      if (cascadeSummary.removedMemberFinesCount > 0) {
+        await loadCopyMetadataFromSupabase(true);
       }
     } catch (syncErr: any) {
-      console.warn('[member_account DELETE -> cashflow] Sync warning:', syncErr?.message || syncErr);
+      console.warn('[member_account DELETE -> cascade] Sync warning:', syncErr?.message || syncErr);
     }
 
     const { data: accRows } = await supabase
@@ -10438,7 +10614,8 @@ app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
     res.json({
       success: true,
       accounts: accRows || [],
-      fineBalance: balance
+      fineBalance: balance,
+      cascade: cascadeSummary,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -10448,189 +10625,28 @@ app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
 // 12. Fetch all member_account fine payment (-p) transactions as normalized CashFlow income entries + printable receipt rows
 app.get('/api/fines/member-account-payments', async (_req, res) => {
   try {
-    const [accRows, memberRows, classifyRes, cfCfgRes] = await Promise.all([
+    const [accRows, memberRows, classifyRes, cfgRowsRes] = await Promise.all([
       fetchAllSupaTable('member_account'),
       fetchAllSupaTable('member'),
       supabase.from('mbr_classify_dm').select('code, description'),
       supabase
         .from('system_admin_configs')
-        .select('config_value')
-        .eq('config_key', 'acq_cashflow_data')
-        .maybeSingle()
+        .select('config_key, config_value')
+        .in('config_key', ['acq_cashflow_data', 'acq_billing_pos_data'])
     ]);
 
-    const classifyMap = new Map<number, string>();
-    for (const c of classifyRes.data || []) {
-      classifyMap.set(Number(c.code), String(c.description || '').trim());
-    }
+    const cfgMap: Record<string, any> = {};
+    for (const row of cfgRowsRes.data || []) cfgMap[String(row.config_key)] = row.config_value;
 
-    const linkedCfCategoryMap = new Map<string, string>();
-    const cfCfgEntries = Array.isArray((cfCfgRes.data?.config_value as any)?.entries)
-      ? ((cfCfgRes.data?.config_value as any).entries as any[])
-      : [];
-    for (const entry of cfCfgEntries) {
-      if (entry?.linkedMemberAccountKey && entry?.category) {
-        const catStr = String(entry.category).trim();
-        const titleStr = String(entry.title || '').trim();
-        if (/หาย|ชำรุด|ชดใช้|สูญหาย/.test(`${catStr} ${titleStr}`) && !/ค่าดำเนินการ/.test(titleStr)) {
-          linkedCfCategoryMap.set(String(entry.linkedMemberAccountKey), 'ค่าปรับหนังสือหาย/ชำรุด');
-        } else if (catStr && catStr !== 'ค่าปรับหนังสือ') {
-          linkedCfCategoryMap.set(String(entry.linkedMemberAccountKey), catStr);
-        }
-      }
-    }
-
-    const memberMap = new Map<
-      number,
-      { name: string; fullName: string; barcode: string; memberClass: string; memberDegree: string; department: string }
-    >();
-    const memberDirectory: Array<{
-      mbrid: number;
-      barcode_nmbr: string;
-      name: string;
-      full_name: string;
-      member_class: string;
-      member_degree: string;
-      department: string;
-    }> = [];
-
-    for (const m of memberRows || []) {
-      const pre = String(m.pre_name || '').trim();
-      const plainName = `${String(m.first_name || '').trim()} ${String(m.last_name || '').trim()}`.trim();
-      const fullName = `${pre}${plainName}`.trim() || plainName;
-      const cls = String(m.class || '').trim() || classifyMap.get(Number(m.classification || 0)) || '';
-      const deg = String(m.degree || '').trim();
-      const deptParts = [cls, deg].filter(p => p && p !== '-' && p !== 'ไม่ระบุ');
-      const department = deptParts.length > 0 ? Array.from(new Set(deptParts)).join(', ') : '-';
-      const mbridNum = Number(m.mbrid);
-      const barcodeStr = String(m.barcode_nmbr || '').trim();
-      memberMap.set(mbridNum, {
-        name: plainName || `สมาชิก #${m.mbrid}`,
-        fullName: fullName || `สมาชิก #${m.mbrid}`,
-        barcode: barcodeStr,
-        memberClass: cls,
-        memberDegree: deg,
-        department
-      });
-      memberDirectory.push({
-        mbrid: mbridNum,
-        barcode_nmbr: barcodeStr,
-        name: plainName || `สมาชิก #${m.mbrid}`,
-        full_name: fullName || `สมาชิก #${m.mbrid}`,
-        member_class: cls,
-        member_degree: deg,
-        department
-      });
-    }
-
-    const chargesByMbrid = new Map<number, any[]>();
-    for (const row of accRows || []) {
-      if (Number(row.amount || 0) > 0) {
-        const mb = Number(row.mbrid || 0);
-        const list = chargesByMbrid.get(mb) || [];
-        list.push(row);
-        chargesByMbrid.set(mb, list);
-      }
-    }
-
-    const paymentRows = (accRows || [])
-      .filter((row: any) => String(row.transaction_type_cd || '').trim().toLowerCase() === '-p')
-      .sort((a: any, b: any) => String(b.create_dt || '').localeCompare(String(a.create_dt || '')));
-
-    const inferIncomeCategoryForPayment = (row: any): string => {
-      const maKey = `ma_${row.mbrid}_${row.transid}`;
-      const linkedCat = linkedCfCategoryMap.get(maKey);
-      if (linkedCat) {
-        if (/หาย|ชำรุด|ชดใช้|สูญหาย/.test(linkedCat)) return 'ค่าปรับหนังสือหาย/ชำรุด';
-        return linkedCat;
-      }
-
-      const desc = String(row.description || '').trim();
-      const d = desc.toLowerCase();
-      if (d.includes('สมาชิก') || d.includes('ต่ออายุ')) return 'ค่าสมัครและต่ออายุสมาชิก';
-      if (d.includes('ถ่ายเอกสาร') || d.includes('พิมพ์')) return 'ค่าถ่ายเอกสาร/พิมพ์งาน';
-      if (d.includes('บริจาค') || d.includes('สนับสนุน')) return 'เงินบริจาคและสนับสนุน';
-      if (d.includes('ดำเนินการ')) return 'ค่าดำเนินการห้องสมุด';
-      if (/หาย|ชำรุด|ชดใช้|สูญหาย/.test(desc)) return 'ค่าปรับหนังสือหาย/ชำรุด';
-      if (/เกินกำหนด|ค้างส่ง/.test(desc)) return 'ค่าปรับเกินกำหนด';
-
-      const payAmt = Math.abs(Number(row.amount || 0));
-      const allCharges = chargesByMbrid.get(Number(row.mbrid)) || [];
-      const priorCharges = allCharges.filter(
-        (c: any) =>
-          Number(c.transid || 0) < Number(row.transid || 0) ||
-          (String(c.create_dt || '') && String(row.create_dt || '') && String(c.create_dt) <= String(row.create_dt))
-      );
-
-      const isLostCharge = (c: any) =>
-        /หาย|ชำรุด|ชดใช้|สูญหาย/.test(String(c.description || '')) &&
-        !/^ค่าปรับเกินกำหนด/.test(String(c.description || '').trim());
-      const isOverdueCharge = (c: any) =>
-        /เกินกำหนด|ค้างส่ง|ค่าปรับล่าสุด/.test(String(c.description || '')) &&
-        !/แจ้งหนังสือหาย|แจ้งหนังสือชำรุด/.test(String(c.description || ''));
-
-      const exactMatches = priorCharges.filter((c: any) => Math.abs(Number(c.amount || 0) - payAmt) < 0.01);
-      if (exactMatches.some(isLostCharge) && !exactMatches.some(isOverdueCharge)) {
-        return 'ค่าปรับหนังสือหาย/ชำรุด';
-      }
-      if (exactMatches.some(isOverdueCharge) && !exactMatches.some(isLostCharge)) {
-        return 'ค่าปรับเกินกำหนด';
-      }
-      if (priorCharges.length > 0 && priorCharges.every(isLostCharge)) {
-        return 'ค่าปรับหนังสือหาย/ชำรุด';
-      }
-      return 'ค่าปรับเกินกำหนด';
-    };
-
-    const entries = paymentRows.slice(0, 1000).map((row: any) => {
-      const mInfo = memberMap.get(Number(row.mbrid));
-      const maKey = `ma_${row.mbrid}_${row.transid}`;
-      const memberDisplay = mInfo
-        ? `${mInfo.name}${mInfo.barcode ? ` (${mInfo.barcode})` : ''}`
-        : `สมาชิก #${row.mbrid}`;
-      const paymentMethod = inferPaymentMethodFromDesc(row.description);
-      const rawAmt = Math.abs(Number(row.amount || 0));
-      const isoDate = String(row.create_dt || new Date().toISOString()).slice(0, 10);
-      const inferredCategory = inferIncomeCategoryForPayment(row);
-      return {
-        id: `cf_${maKey}`,
-        type: 'income',
-        date: isoDate,
-        documentDate: isoDate,
-        documentNo: `MA-${row.mbrid}-${row.transid}`,
-        category: inferredCategory,
-        title: `รับชำระค่าปรับสมาชิก: ${memberDisplay} — ${String(row.description || 'ชำระค่าปรับ').trim()}`,
-        referenceNo: `MA-${row.mbrid}-${row.transid}`,
-        paymentMethod,
-        paymentMethodLabel: getPaymentMethodThaiLabel(paymentMethod),
-        amount: Number(rawAmt.toFixed(2)),
-        linkedMemberAccountKey: maKey,
-        memberMbrid: Number(row.mbrid),
-        memberBarcode: mInfo?.barcode || '',
-        memberName: mInfo?.name || `สมาชิก #${row.mbrid}`,
-        memberDepartment: mInfo?.department || '-',
-        recordedBy: 'ระบบค่าปรับสมาชิก',
-        notes: `ดึงอัตโนมัติจากบัญชีค่าปรับสมาชิก (${getPaymentMethodThaiLabel(paymentMethod)})`
-      };
+    const normalized = buildNormalizedMemberAccountPaymentEntries({
+      accRows,
+      memberRows,
+      classifyRows: classifyRes.data || [],
+      posConfig: cfgMap.acq_billing_pos_data || null,
+      cashflowConfig: cfgMap.acq_cashflow_data || null,
     });
 
-    const paymentRecords = paymentRows.map((row: any) => {
-      const mInfo = memberMap.get(Number(row.mbrid));
-      const descStr = String(row.description || '').trim();
-      return {
-        mbrid: Number(row.mbrid),
-        transid: Number(row.transid),
-        barcode_nmbr: mInfo?.barcode || String(row.mbrid),
-        member_name: mInfo?.name || `สมาชิก #${row.mbrid}`,
-        department: mInfo?.department || '-',
-        amount: Number(Math.abs(Number(row.amount || 0)).toFixed(2)),
-        create_dt: String(row.create_dt || ''),
-        description: descStr,
-        category: inferIncomeCategoryForPayment(row)
-      };
-    });
-
-    res.json({ success: true, entries, paymentRecords, memberDirectory });
+    res.json({ success: true, ...normalized });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -10952,9 +10968,12 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
       }
     >();
 
+    const accRowsByMbrid = new Map<number, any[]>();
     for (const row of accRows || []) {
       const mid = Number(row.mbrid || 0);
       if (!mid) continue;
+      if (!accRowsByMbrid.has(mid)) accRowsByMbrid.set(mid, []);
+      accRowsByMbrid.get(mid)!.push(row);
       const cur = accStats.get(mid) || {
         balance: 0,
         chargeCount: 0,
@@ -10969,7 +10988,6 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
       const cd = String(row.transaction_type_cd || '').trim();
       const txDesc = txDescMap.get(cd.toLowerCase()) || '';
       const desc = String(row.description || '').trim();
-      const combined = `${txDesc} ${desc}`;
       cur.balance = Number((cur.balance + amt).toFixed(2));
       if (amt > 0 || cd.startsWith('+')) {
         cur.chargeCount += 1;
@@ -10979,11 +10997,34 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
           cur.latestChargeDesc = desc;
           cur.latestChargeTypeDesc = txDesc;
         }
-        if (/หาย|สูญหาย|lost/i.test(combined)) cur.hasLost = true;
-        if (/ชำรุด|ซ่อม|damage|เสียหาย/i.test(combined)) cur.hasDamaged = true;
-        if (/เกินกำหนด|ค้างส่ง|overdue|ล่าช้า/i.test(combined)) cur.hasOverdue = true;
       }
       accStats.set(mid, cur);
+    }
+
+    // Recompute unpaid-only lost/damaged/overdue flags so historical already-paid lost books never misclassify new overdue fines
+    for (const [mid, rows] of accRowsByMbrid.entries()) {
+      const cur = accStats.get(mid);
+      if (!cur) continue;
+      const analysis = analyzeMemberLostBookRounds(rows);
+      const lostTransIds = new Set<number>();
+      for (const r of analysis.rounds) {
+        for (const b of r.books) lostTransIds.add(b.transid);
+        if (r.processingFeeTransid) lostTransIds.add(r.processingFeeTransid);
+      }
+      const unpaidStandaloneRows = rows.filter((row: any) => {
+        const tid = Number(row.transid || 0);
+        if (lostTransIds.has(tid)) return false;
+        const rem = analysis.chargeRemainingMap.get(tid)?.remaining ?? 0;
+        return rem > 0.009;
+      });
+      cur.hasLost = analysis.unpaidRounds.length > 0;
+      cur.hasDamaged = unpaidStandaloneRows.some((row: any) =>
+        /ชำรุด|ซ่อม|damage|เสียหาย/i.test(String(row.description || ''))
+      );
+      cur.hasOverdue =
+        unpaidStandaloneRows.some((row: any) =>
+          /เกินกำหนด|ค้างส่ง|overdue|ล่าช้า|ค่าปรับเพิ่มเติม|ค่าปรับ/i.test(String(row.description || ''))
+        ) || analysis.unpaidRounds.some((r) => r.overdueRemaining > 0.009);
     }
 
     // Active overdue & lost/damaged books by member id / barcode
@@ -11025,19 +11066,16 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
       const idKey = String(m.mbrid);
       const ov = overdueByKey.get(idKey) || (barKey ? overdueByKey.get(barKey) : undefined);
       const lostFromBook = lostBookByKey.get(idKey) || (barKey ? lostBookByKey.get(barKey) : undefined);
-      const lostFromHist = dmgByMember.get(m.mbrid);
 
-      const hasLostRaw = Boolean(stat?.hasLost || lostFromBook === 'lost' || lostFromHist === 'lost');
-      const hasDamagedRaw = Boolean(stat?.hasDamaged || lostFromBook === 'damaged' || lostFromHist === 'damaged');
       const fineBalance = Number((stat?.balance || 0).toFixed(2));
       const hasUnpaidBalance = fineBalance > 0.009;
       const overdueCount = ov?.count || 0;
       const overdueEstimated = ov?.estFine || 0;
       const chargeCount = hasUnpaidBalance ? stat?.chargeCount || 0 : 0;
 
-      // Only treat as active lost/damaged candidate if member still has unpaid balance > 0
-      const hasLost = hasUnpaidBalance && hasLostRaw;
-      const hasDamaged = hasUnpaidBalance && hasDamagedRaw;
+      // Only treat as active lost/damaged candidate if member currently has an UNPAID lost/damaged charge
+      const hasLost = hasUnpaidBalance && Boolean(stat?.hasLost || lostFromBook === 'lost');
+      const hasDamaged = hasUnpaidBalance && Boolean(stat?.hasDamaged || lostFromBook === 'damaged');
       const hasLostOrDamaged = hasLost || hasDamaged;
 
       let suggestedReason: 'damaged_lost' | 'overdue_fine' | 'membership_fee' | 'printing_service' | 'other' = 'overdue_fine';
@@ -11863,11 +11901,34 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
     }
 
     const bookByCopyId = new Map<number, any>();
+    const bookByBibCopy = new Map<string, any>();
+    const bookByBibId = new Map<number, any>();
     for (const b of cachedBooks) {
       const enrichedBook = applyCopyMetadataToBook(b);
-      const { copyid } = resolveBookNumericIds(enrichedBook);
+      const { bibid, copyid } = resolveBookNumericIds(enrichedBook);
       if (copyid > 0 && !bookByCopyId.has(copyid)) {
         bookByCopyId.set(copyid, enrichedBook);
+      }
+      if (bibid > 0 && copyid > 0 && !bookByBibCopy.has(`${bibid}_${copyid}`)) {
+        bookByBibCopy.set(`${bibid}_${copyid}`, enrichedBook);
+      }
+      if (bibid > 0 && !bookByBibId.has(bibid)) {
+        bookByBibId.set(bibid, enrichedBook);
+      }
+      const rawAccStr = String(enrichedBook.accession_no || enrichedBook.barcode || '').trim();
+      const rawDigits = rawAccStr.replace(/\D/g, '');
+      if (rawDigits.length > 0 && rawDigits.length <= 10) {
+        const parsedNum = parseInt(rawDigits, 10);
+        if (parsedNum > 0 && !Number.isNaN(parsedNum)) {
+          if (!bookByCopyId.has(parsedNum)) bookByCopyId.set(parsedNum, enrichedBook);
+          if (bibid > 0 && !bookByBibCopy.has(`${bibid}_${parsedNum}`)) {
+            bookByBibCopy.set(`${bibid}_${parsedNum}`, enrichedBook);
+          }
+        }
+      }
+      if (enrichedBook.id) {
+        const idHash = hashStringToPositiveInt(String(enrichedBook.id));
+        if (!bookByCopyId.has(idHash)) bookByCopyId.set(idHash, enrichedBook);
       }
     }
 
@@ -11926,9 +11987,14 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
 
     const enrichedHistory = rawHistoryList.map((h: any) => {
       const copyId = Number(h.copyid || 0);
+      const bibId = Number(h.bibid || 0);
       const linkedOut = pairedCheckoutRow.get(h) || null;
       const mbrid = Number(h.mbrid || linkedOut?.mbrid || 0);
-      const bk = bookByCopyId.get(copyId);
+      const bk =
+        (bibId > 0 && copyId > 0 ? bookByBibCopy.get(`${bibId}_${copyId}`) : null) ||
+        (copyId > 0 ? bookByCopyId.get(copyId) : null) ||
+        (bibId > 0 ? bookByBibId.get(bibId) : null) ||
+        null;
       const mbr = mbrid > 0 ? memberById.get(mbrid) : null;
       const statusCd = String(h.status_cd || '').trim().toLowerCase();
       const statusDesc = normalizeServerBookStatus(statusCd, statuses);
@@ -11951,7 +12017,7 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
       const dueBackDt = h.due_back_dt || linkedOut?.due_back_dt || null;
 
       return {
-        bibid: Number(h.bibid || 0),
+        bibid: bibId,
         copyid: copyId,
         status_cd: statusCd,
         status_description: statusDesc,
@@ -11964,13 +12030,14 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
         mbrid,
         renewal_count: Number(h.renewal_count || 0),
         book_id: bk?.id || '',
-        book_title: bk?.title || `รายการ #${h.bibid || copyId}`,
+        book_title: bk?.title || `รายการ #${bibId || copyId}`,
         book_author: bk?.author || '-',
         book_barcode: bk?.accession_no || bk?.barcode || (copyId > 0 ? String(copyId).padStart(10, '0') : '-'),
         call_number: bk?.call_number || '-',
         storage_location: bk?.storage_location || bk?.category || '-',
         resource_type: bk?.resource_type || '-',
-        library_branch: bk?.library_branch || '-',
+        library_branch: bk?.library_branch || '',
+        book_status: bk ? normalizeServerBookStatus(bk.status, statuses) : '',
         is_recommended: Boolean(bk?.is_recommended),
         member_name: mbrName || (mbrid > 0 ? `สมาชิก #${mbrid}` : '-'),
         member_barcode: mbr?.barcode_nmbr || '',
@@ -12287,10 +12354,16 @@ app.get('/api/computer-usage', async (_req, res) => {
 app.post('/api/computer-usage', async (req, res) => {
   try {
     const rawCode = String(req.body?.barcode || req.body?.memberName || '').trim();
+    const rawMbrid = req.body?.mbrid ? Number(req.body.mbrid) : 0;
+    const rawMemberName = String(req.body?.memberName || '').trim();
+    const rawDegree = String(req.body?.degree || '').trim();
+    const userType = req.body?.userType === 'staff' ? 'staff' : 'student';
+    const durationMinutes = Number(req.body?.durationMinutes || 30) || 30;
+    const clientDeviceId = String(req.body?.clientDeviceId || '').trim();
     const stationId = String(req.body?.stationId || 'PC-01').trim();
     const purpose = String(req.body?.purpose || 'สืบค้นข้อมูล / ทำรายงาน').trim();
 
-    if (!rawCode) {
+    if (!rawCode && !rawMemberName) {
       return res.status(400).json({ success: false, error: 'กรุณาระบุรหัสสมาชิกหรือชื่อผู้ใช้บริการ' });
     }
 
@@ -12298,6 +12371,7 @@ app.post('/api/computer-usage', async (req, res) => {
     const normalized = (memRows || []).map(r => normalizeMemberRecord(r));
     const q = rawCode.toLowerCase();
     const matched = normalized.find(m =>
+      (rawMbrid > 0 && Number(m.mbrid) === rawMbrid) ||
       String(m.barcode_nmbr || '').toLowerCase() === q ||
       String(m.mbrid || '') === rawCode ||
       String(m.username || '').toLowerCase() === q
@@ -12312,16 +12386,19 @@ app.post('/api/computer-usage', async (req, res) => {
     const entry = {
       id: `pc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       stationId,
-      mbrid: matched?.mbrid || 0,
+      mbrid: matched?.mbrid || rawMbrid || 0,
       barcode: matched?.barcode_nmbr || rawCode,
       memberName: matched
         ? `${matched.pre_name && matched.pre_name !== 'ไม่ระบุ' ? matched.pre_name : ''}${matched.first_name || ''} ${matched.last_name || ''}`.trim()
-        : rawCode,
-      degree: matched?.degree || matched?.academy || 'นักเรียน/นักศึกษา',
+        : rawMemberName || rawCode,
+      degree: matched?.degree || matched?.academy || rawDegree || (userType === 'staff' ? 'บุคลากร' : 'นักเรียน/นักศึกษา'),
       purpose,
       startedAt: new Date().toISOString(),
       endedAt: null,
-      status: 'active'
+      status: 'active',
+      userType,
+      durationMinutes,
+      ...(clientDeviceId ? { clientDeviceId } : {})
     };
 
     const updated = [entry, ...existing].slice(0, 1000);
@@ -12349,7 +12426,15 @@ app.post('/api/computer-usage', async (req, res) => {
 app.post('/api/computer-usage/:id/checkout', async (req, res) => {
   try {
     const id = String(req.params.id || '');
+    const reqDeviceId = String(req.body?.clientDeviceId || '').trim();
     const existing = await readConfigList('computer_usage_logs');
+    const target = existing.find((x: any) => x.id === id);
+    if (target?.clientDeviceId && reqDeviceId !== target.clientDeviceId) {
+      return res.status(403).json({
+        success: false,
+        error: 'ไม่สามารถกดเลิกใช้งาน / คืนเครื่องของผู้ใช้งานจากเครื่องอื่นได้'
+      });
+    }
     const nowIso = new Date().toISOString();
     const updated = existing.map((x: any) =>
       x.id === id ? { ...x, status: 'completed', endedAt: nowIso } : x

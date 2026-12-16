@@ -82,7 +82,11 @@ export interface OpacOverdueFineRecord {
   book_id: string;
   book_barcode?: string;
   paid_at: string;
-  fee_type: 'ค่าปรับ' | 'เครดิต' | 'ค่าปรับหนังสือหาย/ชำรุด';
+  fee_type:
+    | 'ค่าปรับ'
+    | 'เครดิต'
+    | 'ค่าปรับหนังสือหาย/ชำรุด'
+    | 'ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด';
   book_title: string;
   book_detail: string;
   due_date: string;
@@ -214,31 +218,61 @@ export const OpacMemberFineMobileList: React.FC<OpacMemberFineMobileListProps> =
     <div className="md:hidden bg-[#f5f6fa] dark:bg-slate-950/60 px-3.5 py-3.5 space-y-3">
       {items.map((item, idx) => {
         const isPaid = item.payment_status === 'ชำระแล้ว';
+        const isActiveOverdueUnreturned = !isPaid && item.source === 'active_overdue';
+        const paidAmt = Number(item.paid_amount || 0);
         const remaining =
           item.remaining_amount !== undefined
             ? Number(item.remaining_amount)
             : isPaid
               ? 0
-              : Number(item.fine_amount || 0);
+              : Math.max(0, Number(item.fine_amount || 0) - paidAmt);
+        const isPartial = !isPaid && !isActiveOverdueUnreturned && paidAmt > 0.009 && remaining > 0.009;
         const indicatorClass =
           item.fee_type === 'เครดิต'
             ? 'bg-sky-500'
             : isPaid
               ? 'bg-emerald-500'
-              : 'bg-rose-500';
+              : isActiveOverdueUnreturned
+                ? 'bg-orange-500'
+                : isPartial
+                  ? 'bg-amber-500'
+                  : 'bg-rose-500';
+        const statusDisplayText = isPaid
+          ? isEn
+            ? 'Paid'
+            : 'ชำระแล้ว'
+          : isActiveOverdueUnreturned
+            ? isEn
+              ? 'Not Returned & Overdue Fine'
+              : 'ยังไม่คืน และมีค่าปรับ'
+            : isPartial
+              ? isEn
+                ? 'Partial Paid'
+                : 'ชำระบางส่วน'
+              : isEn
+                ? 'Unpaid'
+                : 'ค้างชำระ';
         const headerDate = item.paid_at || item.created_at || item.due_date;
         const cardTitle =
-          item.fee_type === 'ค่าปรับหนังสือหาย/ชำรุด'
+          item.fee_type === 'ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด'
             ? isEn
-              ? 'Lost / Damaged Book Fine'
-              : 'แจ้งชำระค่าปรับหนังสือหาย/ชำรุด'
-            : item.fee_type === 'เครดิต'
+              ? 'Overdue & Lost/Damaged Book Fine'
+              : 'แจ้งชำระค่าปรับเกินกำหนด และหนังสือหาย/ชำรุด'
+            : item.fee_type === 'ค่าปรับหนังสือหาย/ชำรุด'
               ? isEn
-                ? 'Credit / Waiver'
-                : 'รายการเครดิต / ลดหย่อน'
-              : isEn
-                ? 'Library Overdue Fine'
-                : 'แจ้งชำระค่าปรับห้องสมุด';
+                ? 'Lost / Damaged Book Fine'
+                : 'แจ้งชำระค่าปรับหนังสือหาย/ชำรุด'
+              : item.fee_type === 'เครดิต'
+                ? isEn
+                  ? 'Credit / Waiver'
+                  : 'รายการเครดิต / ลดหย่อน'
+                : isEn
+                  ? 'Library Overdue Fine'
+                  : 'แจ้งชำระค่าปรับห้องสมุด';
+        const itemizedLines =
+          Array.isArray(item.invoice?.items) && item.invoice.items.length > 1
+            ? item.invoice.items
+            : [];
 
         return (
           <button
@@ -271,10 +305,14 @@ export const OpacMemberFineMobileList: React.FC<OpacMemberFineMobileListProps> =
                   className={`mt-1 text-[13px] font-semibold ${
                     isPaid
                       ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-rose-600 dark:text-rose-400'
+                      : isActiveOverdueUnreturned
+                        ? 'text-orange-600 dark:text-orange-400'
+                        : isPartial
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-rose-600 dark:text-rose-400'
                   }`}
                 >
-                  ({item.payment_status})
+                  ({statusDisplayText})
                 </p>
               </div>
             </div>
@@ -289,6 +327,25 @@ export const OpacMemberFineMobileList: React.FC<OpacMemberFineMobileListProps> =
                   {item.book_title || '-'}
                 </span>
               </div>
+
+              {itemizedLines.length > 0 && (
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 px-3 py-2 space-y-1 text-[12px]">
+                  {itemizedLines.map((ln, lineIdx) => {
+                    const desc = String(ln.description || '').trim();
+                    const prefix = /^\d+\.\s/.test(desc) ? '' : `${lineIdx + 1}. `;
+                    return (
+                      <div key={`${ln.description}_${lineIdx}`} className="flex items-start justify-between gap-2">
+                        <span className="text-slate-600 dark:text-slate-300 leading-snug flex-1 break-words">
+                          {prefix}{desc}
+                        </span>
+                        <span className="font-semibold text-slate-800 dark:text-slate-100 tabular-nums shrink-0">
+                          ฿{formatAmountNumber(ln.amount)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="flex items-center gap-2">
                 <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
@@ -331,6 +388,17 @@ export const OpacMemberFineMobileList: React.FC<OpacMemberFineMobileListProps> =
                   {formatAmountNumber(item.fine_amount)}
                 </span>
               </div>
+
+              {isPartial && (
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
+                    {isEn ? 'Paid So Far' : 'ชำระแล้ว (บาท)'}
+                  </span>
+                  <span className="font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
+                    {formatAmountNumber(paidAmt)}
+                  </span>
+                </div>
+              )}
 
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -471,6 +539,16 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
                 {receipt.payerClass || '-'}
               </span>
             </div>
+            {receipt.accountCategory && (
+              <div className="grid grid-cols-[118px_1fr] gap-2">
+                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                  {isEn ? 'Type' : 'ประเภท'}
+                </span>
+                <span className="text-slate-700 dark:text-slate-200 break-words">
+                  {receipt.accountCategory}
+                </span>
+              </div>
+            )}
             <div className="grid grid-cols-[118px_1fr] gap-2">
               <span className="font-semibold text-slate-800 dark:text-slate-200">
                 {isEn ? 'Payment Method' : 'ช่องทางชำระ'}
@@ -496,16 +574,20 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
             {isEn ? 'Items' : 'รายการ'}
           </h5>
           <div className="space-y-2.5 text-[13.5px]">
-            {lineItems.map((ln, idx) => (
-              <div key={`${ln.description}_${idx}`} className="flex items-start justify-between gap-3">
-                <span className="text-slate-700 dark:text-slate-200 leading-relaxed flex-1 break-words">
-                  {ln.description || (isEn ? 'Library Fine' : 'ค่าปรับห้องสมุด')}
-                </span>
-                <span className="font-medium text-slate-800 dark:text-slate-100 tabular-nums shrink-0">
-                  {formatAmountNumber(ln.amount)}
-                </span>
-              </div>
-            ))}
+            {lineItems.map((ln, idx) => {
+              const desc = String(ln.description || (isEn ? 'Library Fine' : 'ค่าปรับห้องสมุด')).trim();
+              const prefix = lineItems.length > 1 && !/^\d+\.\s/.test(desc) ? `${idx + 1}. ` : '';
+              return (
+                <div key={`${ln.description}_${idx}`} className="flex items-start justify-between gap-3">
+                  <span className="text-slate-700 dark:text-slate-200 leading-relaxed flex-1 break-words">
+                    {prefix}{desc}
+                  </span>
+                  <span className="font-medium text-slate-800 dark:text-slate-100 tabular-nums shrink-0">
+                    {formatAmountNumber(ln.amount)}
+                  </span>
+                </div>
+              );
+            })}
           </div>
 
           <hr className="border-t border-slate-800/80 dark:border-slate-600 my-4" />
@@ -642,18 +724,21 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
   const memberClassDisplay =
     member?.class_name || member?.degree || member?.classifyDescription || '-';
 
-  // Strict rule: Only show "ใบเสร็จ" in payment history when the user has actually paid
-  const rawPaidEntries = isPaid
+  const paidAmountValue = Number(fine.paid_amount ?? (isPaid ? netTotal : 0) ?? 0);
+  const isFullyPaid = isPaid && remainingAmount <= 0.009;
+  const isPartiallyPaid = !isFullyPaid && paidAmountValue > 0.009 && remainingAmount > 0.009;
+
+  // Strict rule: Only show "ใบเสร็จ" in payment history when paid in full
+  const rawPaidEntries = isFullyPaid
     ? (Array.isArray(fine.payment_history) ? fine.payment_history : []).filter(
         (p) => p.can_view_receipt && Boolean(p.receipt)
       )
     : [];
 
-  const paidAmountValue = Number(fine.paid_amount ?? (isPaid ? netTotal : 0) ?? 0);
   const paidPaymentEntries: OpacFinePaymentHistoryEntry[] =
     rawPaidEntries.length > 0
       ? rawPaidEntries
-      : isPaid && (netTotal > 0 || paidAmountValue > 0)
+      : isFullyPaid && (netTotal > 0 || paidAmountValue > 0)
         ? (() => {
             const effectiveAmt = paidAmountValue > 0 ? paidAmountValue : netTotal;
             const paidDateRaw = fine.paid_at || fine.created_at || dueDateDisplay || new Date().toISOString();
@@ -777,14 +862,6 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
               </div>
               <div className="grid grid-cols-[124px_1fr] gap-2">
                 <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  {isEn ? 'Book Barcode' : 'บาร์โค้ดหนังสือ'}
-                </span>
-                <span className="font-mono text-slate-700 dark:text-slate-200 tabular-nums">
-                  {fine.book_barcode || '-'}
-                </span>
-              </div>
-              <div className="grid grid-cols-[124px_1fr] gap-2">
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
                   {isEn ? 'Type' : 'ประเภท'}
                 </span>
                 <span className="text-slate-700 dark:text-slate-200">
@@ -800,23 +877,27 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
               {isEn ? 'Items' : 'รายการ'}
             </h4>
             <div className="space-y-2.5 text-[14px]">
-              {lineItems.map((ln, idx) => (
-                <div key={`${ln.description}_${idx}`} className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <p className="text-slate-700 dark:text-slate-200 leading-relaxed break-words">
-                      {ln.description}
-                    </p>
-                    {ln.barcode && ln.barcode !== '-' && (
-                      <p className="text-[11.5px] font-mono text-slate-400 dark:text-slate-500 mt-0.5 tabular-nums">
-                        {isEn ? 'Barcode:' : 'บาร์โค้ด:'} {ln.barcode}
+              {lineItems.map((ln, idx) => {
+                const desc = String(ln.description || '').trim();
+                const prefix = lineItems.length > 1 && !/^\d+\.\s/.test(desc) ? `${idx + 1}. ` : '';
+                return (
+                  <div key={`${ln.description}_${idx}`} className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-slate-700 dark:text-slate-200 leading-relaxed break-words">
+                        {prefix}{desc}
                       </p>
-                    )}
+                      {ln.barcode && ln.barcode !== '-' && (
+                        <p className="text-[11.5px] font-mono text-slate-400 dark:text-slate-500 mt-0.5 tabular-nums">
+                          {isEn ? 'Barcode:' : 'บาร์โค้ด:'} {ln.barcode}
+                        </p>
+                      )}
+                    </div>
+                    <span className="font-medium text-slate-800 dark:text-slate-100 tabular-nums shrink-0">
+                      {formatAmountNumber(ln.amount)}
+                    </span>
                   </div>
-                  <span className="font-medium text-slate-800 dark:text-slate-100 tabular-nums shrink-0">
-                    {formatAmountNumber(ln.amount)}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
 
               {waivedAmount > 0 && (
                 <div className="flex items-center justify-between gap-3 text-emerald-600 dark:text-emerald-400">
@@ -835,7 +916,7 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
               </span>
               <span
                 className={`text-[18px] font-bold tabular-nums ${
-                  isPaid
+                  isFullyPaid
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : 'text-rose-600 dark:text-rose-400'
                 }`}
@@ -846,7 +927,7 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
 
             <hr className="border-t border-slate-800/80 dark:border-slate-600 my-4" />
 
-            {/* Payment History Section (Strict: "ใบเสร็จ" appears ONLY when paid) */}
+            {/* Payment History Section (Strict: "ใบเสร็จ" appears ONLY when paid in full) */}
             <h4 className="text-base font-bold text-slate-900 dark:text-white text-center mb-3">
               {isEn ? 'Payment History' : 'ประวัติการชำระเงิน'}
             </h4>
@@ -879,9 +960,22 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
                   </div>
                 ))}
               </div>
+            ) : isPartiallyPaid ? (
+              <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50 px-3.5 py-2.5 text-center space-y-1">
+                <p className="text-[13px] font-semibold text-amber-800 dark:text-amber-300 tabular-nums">
+                  {isEn
+                    ? `Partially paid: ${formatAmountNumber(paidAmountValue)} THB`
+                    : `ชำระแล้วบางส่วน: ${formatAmountNumber(paidAmountValue)} บาท`}
+                </p>
+                <p className="text-[11.5px] text-amber-700/90 dark:text-amber-400/90">
+                  {isEn
+                    ? 'Official receipt will be issued once the full balance is paid.'
+                    : 'ใบเสร็จรับเงินจะออกให้เมื่อชำระครบเต็มจำนวนตามใบแจ้งหนี้นี้'}
+                </p>
+              </div>
             ) : (
               <p className="py-2 text-center text-xs text-slate-400 dark:text-slate-500">
-                {isPaid
+                {isFullyPaid
                   ? isEn
                     ? 'No receipt document required (0.00 balance)'
                     : 'ไม่มียอดชำระเงิน (ค่าปรับ 0.00 บาท)'
@@ -892,6 +986,18 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
             )}
 
             <hr className="border-t border-slate-800/80 dark:border-slate-600 my-4" />
+
+            {/* Paid So Far (when partially paid) */}
+            {isPartiallyPaid && (
+              <div className="flex items-center justify-between gap-2 mb-2 text-[14px]">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">
+                  {isEn ? 'Paid Amount' : 'ยอดชำระแล้ว'}
+                </span>
+                <span className="font-bold text-amber-600 dark:text-amber-400 tabular-nums">
+                  {formatAmountNumber(paidAmountValue)}
+                </span>
+              </div>
+            )}
 
             {/* Remaining Balance */}
             <div className="flex items-center justify-between gap-2">
@@ -915,6 +1021,20 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
                 {formatSlashDateAD(dueDateDisplay)}
               </p>
             )}
+
+            {!isFullyPaid && fine.source === 'active_overdue' && (() => {
+              const rateMatch = String(fine.book_detail || '').match(/฿\s*([\d,]+(?:\.\d+)?)\s*\/\s*วัน/);
+              const dailyRateText = rateMatch?.[1] || '1';
+              return (
+                <div className="mt-4 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200/80 dark:border-amber-800/60 px-3.5 py-2.5 text-center">
+                  <p className="text-xs font-medium text-amber-800 dark:text-amber-300 leading-relaxed">
+                    {isEn
+                      ? `Note: The overdue fine will increase by ${dailyRateText} THB per book per day until the book is returned.`
+                      : `หมายเหตุ: ค่าปรับจะเพิ่มวันละ ${dailyRateText} บาทต่อเล่ม จนกว่าจะทำการคืนหนังสือ`}
+                  </p>
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>

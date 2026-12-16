@@ -45,6 +45,11 @@ import {
   printOfficialReceiptA4
 } from './billingNoticePrint';
 import {
+  buildConsolidatedLostNoticeItems,
+  buildReceiptItemsFromNotice,
+  getNoticeDisplayTypeLabel
+} from '../../utils/lostBookBillingRules';
+import {
   FINANCE_REPORT_SETTINGS_EVENT,
   FinanceReportSettings,
   loadFinanceReportSettings,
@@ -62,8 +67,10 @@ interface BillingPosModuleProps {
   onUpdateNotice: (notice: BillingNoticeInvoice) => void;
   onDeleteNotice: (noticeId: string) => void;
   onSyncBackendFines: (notices: BillingNoticeInvoice[]) => void;
+  onReconcilePaidNotices?: () => Promise<number>;
   onIssueReceipt: (receipt: FinancialReceipt, noticeId?: string, backendFineId?: string) => void;
   onUpdateReceipt?: (receipt: FinancialReceipt) => void;
+  onDeleteReceipt?: (receiptId: string) => void;
   onWaiveNotice: (noticeId: string, waiveAmount: number, reason: string, approvedBy: string) => void;
   onVoidReceipt: (receiptId: string, reason: string, approvedBy: string) => void;
   onNavigateToReceipts: () => void;
@@ -136,8 +143,10 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   onUpdateNotice,
   onDeleteNotice,
   onSyncBackendFines,
+  onReconcilePaidNotices,
   onIssueReceipt,
   onUpdateReceipt,
+  onDeleteReceipt,
   onWaiveNotice,
   onVoidReceipt,
   onNavigateToReceipts,
@@ -204,6 +213,8 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   );
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [receiptSearchQuery, setReceiptSearchQuery] = useState('');
+  const [receiptCategoryFilter, setReceiptCategoryFilter] = useState('');
   const [isSyncingFines, setIsSyncingFines] = useState(false);
   const [memberCandidates, setMemberCandidates] = useState<MemberBillingCandidate[]>([]);
   const [memberSearchQuery, setMemberSearchQuery] = useState('');
@@ -215,6 +226,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   const [showNoticeModal, setShowNoticeModal] = useState(false);
   const [editingNoticeId, setEditingNoticeId] = useState<string | null>(null);
   const [deletingNoticeTarget, setDeletingNoticeTarget] = useState<BillingNoticeInvoice | null>(null);
+  const [deletingReceiptTarget, setDeletingReceiptTarget] = useState<FinancialReceipt | null>(null);
   const [noticeMemberMbrid, setNoticeMemberMbrid] = useState<number | undefined>(undefined);
   const [noticeMemberCode, setNoticeMemberCode] = useState('');
   const [noticeMemberName, setNoticeMemberName] = useState('');
@@ -482,16 +494,51 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   const handlePullCirculationFines = async () => {
     setIsSyncingFines(true);
     try {
-      const resp = await fetch('/api/fines');
+      const reconciledCount = onReconcilePaidNotices ? await onReconcilePaidNotices() : 0;
+      const [resp, candResp, payResp] = await Promise.all([
+        fetch('/api/fines'),
+        fetch('/api/fines/member-billing-candidates').catch(() => null),
+        fetch('/api/fines/member-account-payments').catch(() => null)
+      ]);
       const data = await resp.json();
       if (!resp.ok || !data?.success || !Array.isArray(data.fines)) {
         onNotify('ไม่สามารถดึงข้อมูลค่าปรับจากระบบยืม-คืนได้');
         return;
       }
+      const candJson = candResp && candResp.ok ? await candResp.json().catch(() => null) : null;
+      const liveCandidates: MemberBillingCandidate[] =
+        candJson?.success && Array.isArray(candJson.candidates) ? candJson.candidates : memberCandidates;
+      if (candJson?.success && Array.isArray(candJson.candidates)) {
+        setMemberCandidates(candJson.candidates);
+      }
+      const payJson = payResp && payResp.ok ? await payResp.json().catch(() => null) : null;
+      const paidMemberKeys = new Set<string>();
+      for (const p of Array.isArray(payJson?.entries) ? payJson.entries : []) {
+        if (p?.memberMbrid) paidMemberKeys.add(String(p.memberMbrid).trim().toLowerCase());
+        if (p?.memberBarcode) paidMemberKeys.add(String(p.memberBarcode).trim().toLowerCase());
+        if (p?.memberName) paidMemberKeys.add(String(p.memberName).trim().toLowerCase());
+      }
+      const owingMemberKeys = new Set<string>();
+      for (const c of liveCandidates) {
+        if (Number(c.fine_balance || 0) > 0.009) {
+          owingMemberKeys.add(String(c.mbrid).trim().toLowerCase());
+          if (c.barcode_nmbr) owingMemberKeys.add(c.barcode_nmbr.trim().toLowerCase());
+          if (c.full_name) owingMemberKeys.add(c.full_name.trim().toLowerCase());
+        }
+      }
+
       const existingBackendIds = new Set(billing.notices.map(n => n.backendFineId).filter(Boolean));
-      const unpaidFines = (Array.isArray(data?.fines) ? data.fines : []).filter(
-        (f: any) => f.status === 'unpaid' && !existingBackendIds.has(f.id)
-      );
+      const unpaidFines = (Array.isArray(data?.fines) ? data.fines : []).filter((f: any) => {
+        if (f.status !== 'unpaid' || existingBackendIds.has(f.id)) return false;
+        const bIdKey = String(f.borrower_id || '').trim().toLowerCase();
+        const bNameKey = String(f.borrower_name || '').trim().toLowerCase();
+        // Skip legacy member_fines item if member already paid in member_account and no longer owes balance
+        const isPaidAndZero =
+          ((bIdKey && paidMemberKeys.has(bIdKey)) || (bNameKey && paidMemberKeys.has(bNameKey))) &&
+          !(bIdKey && owingMemberKeys.has(bIdKey)) &&
+          !(bNameKey && owingMemberKeys.has(bNameKey));
+        return !isPaidAndZero;
+      });
       const existingNums = billing.notices.map(n => n.noticeNo);
       const today = getTodayIsoDate();
       const created: BillingNoticeInvoice[] = unpaidFines.map((f: any) => {
@@ -546,15 +593,6 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         };
       });
 
-      // Also pull unpaid member_account fine balances & overdue candidates not yet represented as an unpaid notice
-      const candResp = await fetch('/api/fines/member-billing-candidates').catch(() => null);
-      const candJson = candResp && candResp.ok ? await candResp.json().catch(() => null) : null;
-      const liveCandidates: MemberBillingCandidate[] =
-        candJson?.success && Array.isArray(candJson.candidates) ? candJson.candidates : memberCandidates;
-      if (candJson?.success && Array.isArray(candJson.candidates)) {
-        setMemberCandidates(candJson.candidates);
-      }
-
       const activeUnpaidMemberIds = new Set<number>(
         [...billing.notices, ...created]
           .filter(n => n.status === 'unpaid' && n.memberMbrid)
@@ -564,6 +602,10 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         [...billing.notices, ...created]
           .filter(n => n.status === 'unpaid' && n.memberBarcode)
           .map(n => String(n.memberBarcode).trim().toLowerCase())
+      );
+
+      const usedNoticeIds = new Set<string>(
+        [...billing.notices, ...created].map(n => String(n.id || '').trim()).filter(Boolean)
       );
 
       for (const c of liveCandidates) {
@@ -576,8 +618,19 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         const prefix = reason === 'damaged_lost' ? financeSettings.lostNoticePrefix || 'LIB' : financeSettings.noticePrefix || 'INV';
         const noticeNo = nextRunningNumber(prefix, existingNums, activeFiscalYear);
         existingNums.push(noticeNo);
+        const baseNoticeId = `ntc_mbr_${c.mbrid}_${Math.round(dueAmt * 100)}`;
+        let uniqueNoticeId = baseNoticeId;
+        if (usedNoticeIds.has(uniqueNoticeId)) {
+          const safeNo = noticeNo.replace(/[^A-Za-z0-9_-]/g, '');
+          uniqueNoticeId = `${baseNoticeId}__${safeNo || Date.now()}`;
+          let seq = 2;
+          while (usedNoticeIds.has(uniqueNoticeId)) {
+            uniqueNoticeId = `${baseNoticeId}_${seq++}`;
+          }
+        }
+        usedNoticeIds.add(uniqueNoticeId);
         created.push({
-          id: `ntc_mbr_${c.mbrid}_${Math.round(dueAmt * 100)}`,
+          id: uniqueNoticeId,
           noticeNo,
           memberBarcode: c.barcode_nmbr || '-',
           memberName: c.full_name,
@@ -607,11 +660,19 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       }
 
       if (created.length === 0) {
-        onNotify('ข้อมูลค่าปรับค้างชำระจากระบบยืม-คืนเป็นปัจจุบันครบถ้วนแล้ว');
+        onNotify(
+          reconciledCount > 0
+            ? `ปรับสถานะใบแจ้งหนี้ที่ชำระแล้ว ${reconciledCount} รายการเรียบร้อย`
+            : 'ข้อมูลค่าปรับค้างชำระจากระบบยืม-คืนเป็นปัจจุบันครบถ้วนแล้ว'
+        );
         return;
       }
       onSyncBackendFines(created);
-      onNotify(`ดึงรายการค่าปรับค้างชำระเพิ่ม ${created.length} รายการเรียบร้อย`);
+      onNotify(
+        reconciledCount > 0
+          ? `ดึงรายการค้างชำระเพิ่ม ${created.length} รายการ และปรับสถานะชำระแล้ว ${reconciledCount} รายการ`
+          : `ดึงรายการค่าปรับค้างชำระเพิ่ม ${created.length} รายการเรียบร้อย`
+      );
     } catch {
       onNotify('เกิดข้อผิดพลาดในการเชื่อมต่อรายการค่าปรับ');
     } finally {
@@ -642,6 +703,10 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     const today = getTodayIsoDate();
     const autoCreated: BillingNoticeInvoice[] = [];
 
+    const usedAutoNoticeIds = new Set<string>(
+      billing.notices.map(n => String(n.id || '').trim()).filter(Boolean)
+    );
+
     for (const c of unpaidCandidates) {
       const dueAmt = Number((c.fine_balance > 0 ? c.fine_balance : c.overdue_estimated) || 0);
       if (dueAmt <= 0.009) continue;
@@ -655,8 +720,20 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       const prefix = reason === 'damaged_lost' ? financeSettings.lostNoticePrefix || 'LIB' : financeSettings.noticePrefix || 'INV';
       const noticeNo = nextRunningNumber(prefix, existingNums, activeFiscalYear);
       existingNums.push(noticeNo);
+      const baseAutoId = `ntc_mbr_${c.mbrid}_${Math.round(dueAmt * 100)}`;
+      let uniqueAutoId = baseAutoId;
+      if (usedAutoNoticeIds.has(uniqueAutoId)) {
+        const safeNo = noticeNo.replace(/[^A-Za-z0-9_-]/g, '');
+        uniqueAutoId = `${baseAutoId}__${safeNo || Date.now()}`;
+        let seq = 2;
+        while (usedAutoNoticeIds.has(uniqueAutoId)) {
+          uniqueAutoId = `${baseAutoId}_${seq++}`;
+        }
+      }
+      usedAutoNoticeIds.add(uniqueAutoId);
+      activeUnpaidMemberIds.add(c.mbrid);
       autoCreated.push({
-        id: `ntc_mbr_${c.mbrid}_${Math.round(dueAmt * 100)}`,
+        id: uniqueAutoId,
         noticeNo,
         memberBarcode: c.barcode_nmbr || '-',
         memberName: c.full_name,
@@ -1019,42 +1096,24 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     setPosPayerName(notice.memberName);
     setPosPayerCode(notice.memberBarcode);
     setPosPayerClass(notice.memberClass || '');
-    setPosAccountCategory(notice.accountCategory || '');
+    setPosAccountCategory(getNoticeDisplayTypeLabel(notice));
 
-    const procFee = notice.reasonType === 'damaged_lost' ? Number(notice.processingFee || 0) : 0;
-    if (notice.reasonType === 'damaged_lost' && procFee > 0 && notice.netAmount > procFee) {
-      const finePart = Number((notice.netAmount - procFee).toFixed(2));
-      const incidentLabel = notice.incidentSubtype === 'damaged' ? 'ชำรุด' : 'หาย';
-      setPosItems([
-        {
-          description: `ค่าปรับ/ค่าชดใช้หนังสือ${incidentLabel}${notice.bookTitle ? ` (${notice.bookTitle})` : ''}`,
-          amount: finePart,
-          quantity: 1,
-          unitPrice: finePart,
-          unitLabel: 'รายการ',
-          categoryTag: 'lost_fine'
-        },
-        {
-          description: `ค่าดำเนินการแจ้งหนังสือ${incidentLabel} (อ้างอิง ${notice.noticeNo})`,
-          amount: procFee,
-          quantity: 1,
-          unitPrice: procFee,
-          unitLabel: 'ฉบับ',
-          categoryTag: 'processing_fee'
-        }
-      ]);
-    } else {
-      setPosItems([
-        {
-          description: `${notice.description}${notice.bookTitle ? ` (${notice.bookTitle})` : ''}`,
-          amount: notice.netAmount,
-          quantity: 1,
-          unitPrice: notice.netAmount,
-          unitLabel: 'รายการ',
-          categoryTag: notice.reasonType === 'overdue_fine' ? 'overdue_fine' : 'general'
-        }
-      ]);
+    const itemized = buildReceiptItemsFromNotice(notice);
+    if (itemized.length > 0) {
+      setPosItems(itemized);
+      return;
     }
+
+    setPosItems([
+      {
+        description: `${notice.description}${notice.bookTitle ? ` (${notice.bookTitle})` : ''}`,
+        amount: notice.netAmount,
+        quantity: 1,
+        unitPrice: notice.netAmount,
+        unitLabel: 'รายการ',
+        categoryTag: notice.reasonType === 'overdue_fine' ? 'overdue_fine' : 'general'
+      }
+    ]);
   }, []);
 
   const handleProceedToReceiptFromNotice = (notice: BillingNoticeInvoice) => {
@@ -1288,8 +1347,65 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     );
   }, [billing.notices, searchQuery]);
 
+  const resolveReceiptCategoryLabel = useCallback(
+    (r: FinancialReceipt): string => {
+      const explicit = String(r.accountCategory || '').trim();
+      if (explicit) return explicit;
+      const linkedNotice =
+        (r.noticeId && billing.notices.find(n => n.id === r.noticeId)) ||
+        (r.noticeNo && billing.notices.find(n => n.noticeNo === r.noticeNo)) ||
+        undefined;
+      if (linkedNotice?.accountCategory) return linkedNotice.accountCategory;
+      if (linkedNotice?.reasonType) return pickAccountCategoryForReason(linkedNotice.reasonType);
+      const joinedDesc = `${r.items.map(i => i.description).join(' ')} ${r.notes || ''}`;
+      if (/หาย|ชำรุด|สูญหาย|ชดใช้/.test(joinedDesc)) return 'ค่าปรับหนังสือหาย/ชำรุด';
+      if (/สมาชิก|ต่ออายุ/.test(joinedDesc)) return 'ค่าสมัครและต่ออายุสมาชิก';
+      if (/ถ่ายเอกสาร|พิมพ์|สแกน/.test(joinedDesc)) return 'ค่าถ่ายเอกสาร/พิมพ์งาน';
+      if (/ดำเนินการ/.test(joinedDesc)) return 'ค่าดำเนินการห้องสมุด';
+      if (/เกินกำหนด|ค้างส่ง|ค่าปรับ/.test(joinedDesc)) return 'ค่าปรับเกินกำหนด';
+      return 'รายได้เบ็ดเตล็ดอื่นๆ';
+    },
+    [billing.notices, pickAccountCategoryForReason]
+  );
+
+  const receiptCategoryOptions = useMemo(() => {
+    const set = new Set<string>(incomeAccountCategories);
+    for (const r of billing.receipts) {
+      const cat = resolveReceiptCategoryLabel(r);
+      if (cat) set.add(cat);
+    }
+    return Array.from(set);
+  }, [incomeAccountCategories, billing.receipts, resolveReceiptCategoryLabel]);
+
+  const filteredReceipts = useMemo(() => {
+    const q = receiptSearchQuery.trim().toLowerCase();
+    return billing.receipts.filter(r => {
+      if (receiptCategoryFilter) {
+        const cat = resolveReceiptCategoryLabel(r);
+        if (cat !== receiptCategoryFilter) return false;
+      }
+      if (q) {
+        const hay = [
+          r.receiptNo,
+          r.noticeNo || '',
+          r.payerName,
+          r.payerCode || '',
+          r.payerClass || '',
+          resolveReceiptCategoryLabel(r),
+          r.issuedBy || '',
+          r.notes || '',
+          ...r.items.map(i => i.description)
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [billing.receipts, receiptSearchQuery, receiptCategoryFilter, resolveReceiptCategoryLabel]);
+
   const noticesPagination = useTablePagination(filteredNotices, 10);
-  const receiptsPagination = useTablePagination(billing.receipts, 10);
+  const receiptsPagination = useTablePagination(filteredReceipts, 10);
   const auditLogsPagination = useTablePagination(billing.auditLogs, 10);
 
   const unpaidMemberAccounts = useMemo(
@@ -1428,19 +1544,40 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                           {n.memberClass ? ` · ${n.memberClass}` : ''}
                         </div>
                       </td>
-                      <td className="py-3 px-4 max-w-xs">
+                      <td className="py-3 px-4 max-w-md">
                         <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          {n.accountCategory || NOTICE_TEMPLATE_META[n.reasonType]?.shortLabel || REASON_LABELS[n.reasonType]}
+                          {getNoticeDisplayTypeLabel(n)}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{n.description}</div>
-                        {n.reasonType === 'damaged_lost' && Number(n.processingFee ?? 50) > 0 && (
-                          <div className="text-[10px] text-amber-700 dark:text-amber-300 font-medium">
-                            รวมค่าดำเนินการ ฿{formatThb(Number(n.processingFee ?? 50))} (กรณีชดใช้เป็นเงิน)
+                        {n.reasonType === 'damaged_lost' ? (
+                          <div className="mt-1 space-y-0.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            {buildConsolidatedLostNoticeItems({
+                              books: n.books,
+                              bookTitle: n.bookTitle,
+                              bookReplacementAmount: n.bookReplacementAmount,
+                              processingFee: n.processingFee,
+                              overdueDays: n.overdueDays,
+                              overdueFineAmount: n.overdueFineAmount,
+                              incidentSubtype: n.incidentSubtype,
+                              fallbackDescription: n.description,
+                              fallbackAmount: n.netAmount
+                            }).map((line, lIdx) => (
+                              <div key={lIdx} className="leading-snug">
+                                <span className="font-mono text-slate-400 mr-1">{lIdx + 1}.</span>
+                                <span>{line.description}</span>
+                              </div>
+                            ))}
                           </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{n.description}</div>
                         )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums">
                         <div className="font-bold text-slate-900 dark:text-slate-100">{formatThb(n.netAmount)}</div>
+                        {n.status === 'unpaid' && Number(n.paidAmount || 0) > 0.009 && (
+                          <div className="text-[10px] text-amber-700 dark:text-amber-300">
+                            ชำระแล้ว ฿{formatThb(Number(n.paidAmount || 0))} · คงเหลือ ฿{formatThb(Number(n.remainingAmount ?? Math.max(0, n.netAmount - Number(n.paidAmount || 0))))}
+                          </div>
+                        )}
                         {n.waivedAmount > 0 && (
                           <div className="text-[10px] text-amber-700 dark:text-amber-300">ลดหย่อนแล้ว -{formatThb(n.waivedAmount)}</div>
                         )}
@@ -1463,7 +1600,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                             ? 'ยกเว้นค่าปรับแล้ว'
                             : n.status === 'voided'
                             ? 'ยกเลิกแล้ว'
-                            : 'รอชำระเงิน'}
+                            : Number(n.paidAmount || 0) > 0.009
+                              ? 'ชำระบางส่วน (รอชำระครบ)'
+                              : 'รอชำระเงิน'}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right">
@@ -1544,11 +1683,11 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         </div>
       )}
 
-      {/* VIEW 2: POS RECEIPT ISSUING */}
+      {/* VIEW 2: POS RECEIPT ISSUING (Stacked: POS Checkout Top, Receipts Registry Below) */}
       {mode === 'pos_receipts' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left: POS Checkout Drawer */}
-          <form onSubmit={handleSubmitReceipt} className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-5 space-y-4 text-xs">
+        <div className="space-y-6">
+          {/* Top: POS Checkout Drawer */}
+          <form onSubmit={handleSubmitReceipt} className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-5 space-y-4 text-xs">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700/80 pb-3">
               <div className="flex items-center gap-2">
                 <Receipt className="w-5 h-5 text-slate-800 dark:text-slate-100" />
@@ -1713,80 +1852,151 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
             </button>
           </form>
 
-          {/* Right: Issued Receipts Table */}
-          <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-xs font-bold text-slate-700 dark:text-slate-200">
-              ทะเบียนใบเสร็จรับเงิน / e-Receipt ล่าสุด ({billing.receipts.length} ฉบับ)
+          {/* Bottom: Issued Receipts Table with Search & Fine Category Filters */}
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                ทะเบียนใบเสร็จรับเงิน / e-Receipt ล่าสุด ({filteredReceipts.length}
+                {filteredReceipts.length !== billing.receipts.length ? ` / ${billing.receipts.length}` : ''} ฉบับ)
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <div className="relative min-w-[220px] sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={receiptSearchQuery}
+                    onChange={(e) => setReceiptSearchQuery(e.target.value)}
+                    placeholder="ค้นหาเลขใบเสร็จ, ชื่อสมาชิก, รหัส, รายการ..."
+                    className="w-full pl-8 pr-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <select
+                  value={receiptCategoryFilter}
+                  onChange={(e) => setReceiptCategoryFilter(e.target.value)}
+                  className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  aria-label="กรองตามประเภทรายการค่าปรับ"
+                >
+                  <option value="">ประเภทรายการค่าปรับ: ทั้งหมด</option>
+                  {receiptCategoryOptions.map(cat => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+                {(receiptSearchQuery || receiptCategoryFilter) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReceiptSearchQuery('');
+                      setReceiptCategoryFilter('');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap"
+                  >
+                    ล้างตัวกรอง
+                  </button>
+                )}
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    <th className="py-3 px-4">เลขที่ใบเสร็จ</th>
+                    <th className="py-3 px-4">เลขที่ใบเสร็จ / วันที่</th>
                     <th className="py-3 px-4">ผู้ชำระ / รายการ</th>
+                    <th className="py-3 px-4">ประเภทรายการค่าปรับ</th>
                     <th className="py-3 px-4 text-right">ยอดเงิน (฿)</th>
                     <th className="py-3 px-4">สถานะ</th>
                     <th className="py-3 px-4 text-right">ดำเนินการ</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-                  {receiptsPagination.paginatedItems.map(r => (
-                    <tr key={r.id} className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/70 ${r.status === 'voided' ? 'opacity-60' : ''}`}>
-                      <td className="py-3 px-4">
-                        <div className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{r.receiptNo}</div>
-                        <div className="text-[11px] text-slate-400">
-                          {r.format === 'e_receipt' ? 'e-Receipt' : 'ใบเสร็จกระดาษ'} · {r.paymentMethod === 'cash' ? 'เงินสด' : r.paymentMethod === 'qr' ? 'QR' : 'โอน'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">{r.payerName}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
-                          {r.items.map(i => i.description).join(', ')}
-                        </div>
-                      </td>
-                      <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                        {formatThb(r.totalAmount)}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span className={`font-semibold ${r.status === 'issued' ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-400'}`}>
-                          {r.status === 'issued' ? 'ออกใบเสร็จแล้ว' : 'ยกเลิก (Void)'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setPrintingReceipt(r)}
-                            className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                          >
-                            <Printer className="w-3 h-3" /> พิมพ์
-                          </button>
-                          {onUpdateReceipt && (
-                            <button
-                              type="button"
-                              onClick={() => openEditReceiptModal(r)}
-                              className="px-2 py-1 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                              title="แก้ไขข้อมูลใบเสร็จย้อนหลัง"
-                            >
-                              <Pencil className="w-3 h-3" /> แก้ไข
-                            </button>
-                          )}
-                          {r.status === 'issued' && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setVoidTarget(r);
-                                setVoidReason('');
-                              }}
-                              className="px-2 py-1 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md font-medium text-[11px] cursor-pointer whitespace-nowrap"
-                            >
-                              ยกเลิก (Void)
-                            </button>
-                          )}
-                        </div>
+                  {receiptsPagination.paginatedItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-10 text-center text-xs text-slate-400">
+                        {billing.receipts.length === 0
+                          ? 'ยังไม่มีใบเสร็จรับเงินในระบบ'
+                          : 'ไม่พบใบเสร็จรับเงินตามเงื่อนไขที่ค้นหา'}
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    receiptsPagination.paginatedItems.map(r => (
+                      <tr key={r.id} className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/70 ${r.status === 'voided' ? 'opacity-60' : ''}`}>
+                        <td className="py-3 px-4">
+                          <div className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{r.receiptNo}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {String(r.issuedAt || '').slice(0, 10)} · {r.format === 'e_receipt' ? 'e-Receipt' : 'ใบเสร็จกระดาษ'} · {r.paymentMethod === 'cash' ? 'เงินสด' : r.paymentMethod === 'qr' ? 'QR' : 'โอน'}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">
+                            {r.payerName}
+                            {r.payerCode && r.payerCode !== '-' && (
+                              <span className="ml-1.5 font-mono text-[11px] font-normal text-slate-400">({r.payerCode})</span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[340px]">
+                            {r.items.map(i => i.description).join(', ')}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60 whitespace-nowrap">
+                            {resolveReceiptCategoryLabel(r)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                          {formatThb(r.totalAmount)}
+                        </td>
+                        <td className="py-3 px-4">
+                          <span className={`font-semibold whitespace-nowrap ${r.status === 'issued' ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-600 dark:text-rose-400'}`}>
+                            {r.status === 'issued' ? 'ออกใบเสร็จแล้ว' : 'ยกเลิก (Void)'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setPrintingReceipt(r)}
+                              className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <Printer className="w-3 h-3" /> พิมพ์
+                            </button>
+                            {onUpdateReceipt && (
+                              <button
+                                type="button"
+                                onClick={() => openEditReceiptModal(r)}
+                                className="px-2 py-1 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/45 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                title="แก้ไขข้อมูลใบเสร็จย้อนหลัง"
+                              >
+                                <Pencil className="w-3 h-3" /> แก้ไข
+                              </button>
+                            )}
+                            {r.status === 'issued' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setVoidTarget(r);
+                                  setVoidReason('');
+                                }}
+                                className="px-2 py-1 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-md font-medium text-[11px] cursor-pointer whitespace-nowrap"
+                              >
+                                ยกเลิก (Void)
+                              </button>
+                            )}
+                            {onDeleteReceipt && (
+                              <button
+                                type="button"
+                                onClick={() => setDeletingReceiptTarget(r)}
+                                className="px-2 py-1 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/45 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70 rounded-md font-medium text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                title="ลบใบเสร็จรับเงินออกจากทะเบียน"
+                              >
+                                <Trash2 className="w-3 h-3" /> ลบ
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -3231,6 +3441,67 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* DELETE RECEIPT CONFIRMATION MODAL */}
+      {deletingReceiptTarget && onDeleteReceipt && (
+        <div className="fixed inset-0 z-[80] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between bg-rose-50/70 dark:bg-rose-950/30">
+              <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300 font-bold text-sm">
+                <Trash2 className="w-4 h-4" />
+                ยืนยันการลบใบเสร็จรับเงิน
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeletingReceiptTarget(null)}
+                className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-700 dark:text-slate-200">
+              <p>คุณต้องการลบใบเสร็จรับเงินฉบับนี้ออกจากทะเบียนอย่างถาวรใช่หรือไม่?</p>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">เลขที่ใบเสร็จ:</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-slate-100">{deletingReceiptTarget.receiptNo}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">ผู้ชำระ:</span>
+                  <span className="font-semibold">{deletingReceiptTarget.payerName}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">ยอดเงิน:</span>
+                  <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">฿{formatThb(deletingReceiptTarget.totalAmount)}</span>
+                </div>
+              </div>
+              <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                * ระบบจะลบรายการรายรับที่ผูกกับใบเสร็จนี้ในทะเบียนรายรับ-รายจ่ายห้องสมุดออกให้ตรงกันโดยอัตโนมัติ
+              </p>
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeletingReceiptTarget(null)}
+                className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const idToDelete = deletingReceiptTarget.id;
+                  setDeletingReceiptTarget(null);
+                  onDeleteReceipt(idToDelete);
+                }}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> ยืนยันลบใบเสร็จ
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

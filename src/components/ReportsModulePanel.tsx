@@ -57,7 +57,8 @@ import {
   DEFAULT_RESOURCE_TYPES,
   DEFAULT_STORAGE_LOCATIONS
 } from './SystemAdminPanel';
-import { AttendanceLogEntry } from './HomePortalView';
+import { AttendanceLogEntry, ComputerUsageLogEntry } from './HomePortalView';
+import { ComputerUsageReportPanel } from './ComputerUsageReportPanel';
 import { BarcodePrintStudio, BarcodeReportType } from './BarcodePrintStudio';
 import {
   ChartSeriesItem,
@@ -156,6 +157,7 @@ const REPORT_META: Record<string, { title: string; group: string; subtitle: stri
   rpt_res_failed_imports: { title: 'ทรัพยากรสารสนเทศที่นำเข้าไม่สำเร็จ', group: 'ทรัพยากรสารสนเทศ', subtitle: 'รายการทรัพยากรที่มีข้อมูลสำคัญไม่ครบถ้วน (เช่น ไม่มี ISBN/ผู้แต่ง/เลขเรียก)' },
   rpt_res_no_cover: { title: 'ทรัพยากรสารสนเทศที่ไม่มีภาพปก', group: 'ทรัพยากรสารสนเทศ', subtitle: 'รายการหนังสือที่ยังไม่มีภาพปกเพื่อใช้ดึงปกเพิ่มเติม' },
   rpt_res_system_usage: { title: 'รายงานการใช้งานระบบ', group: 'ทรัพยากรสารสนเทศ', subtitle: 'ประวัติการสแกนหน้าปกและกิจกรรมผู้ดูแลระบบ' },
+  rpt_res_computer_usage: { title: 'รายงานสถิติการใช้งานคอมพิวเตอร์', group: 'ทรัพยากรสารสนเทศ', subtitle: 'สถิติการลงชื่อเข้าใช้บริการคอมพิวเตอร์ ค้นหา กรองประเภท ระดับชั้น ช่วงวันที่ ส่งออก Excel และพิมพ์สรุปรายงาน' },
   rpt_res_line_email_logs: { title: 'รายงานการส่งไลน์/อีเมล์', group: 'ทรัพยากรสารสนเทศ', subtitle: 'รายการแจ้งเตือนและการกำหนดค่าการส่งข้อความผ่าน LINE และอีเมล' },
 
   rpt_mbr_fine_check: { title: 'ตรวจสอบยอดค่าปรับสมาชิก', group: 'สมาชิกห้องสมุด', subtitle: 'ตรวจสอบยอดค่าปรับค้างชำระและประวัติการชำระเงินของสมาชิกแต่ละราย' },
@@ -178,8 +180,8 @@ const REPORT_META: Record<string, { title: string; group: string; subtitle: stri
   rpt_ret_history: { title: 'ประวัติย้อนหลังการคืนทรัพยากรสารสนเทศ', group: 'การคืน', subtitle: 'รายการทรัพยากรที่นำมาส่งคืนเข้าสู่ระบบแล้ว' },
   rpt_ret_overdue: { title: 'รายงานทรัพยากรที่เกินกำหนด', group: 'การคืน', subtitle: 'หนังสือที่กำลังถูกยืมอยู่และเลยวันกำหนดส่งคืน' },
 
-  rpt_hld_current: { title: 'รายการจองปัจจุบัน', group: 'การจอง', subtitle: 'รายการจองหนังสือที่รอรับบริการในคิวปัจจุบัน' },
-  rpt_hld_history: { title: 'ประวัติย้อนหลังการจองทรัพยากรห้องสมุด', group: 'การจอง', subtitle: 'ประวัติการทำรายการจองทรัพยากรทั้งหมด' },
+  rpt_hld_current: { title: 'รายการจองปัจจุบัน', group: 'การจอง', subtitle: 'รายชื่อสมาชิกที่กำลังจองหนังสือปัจจุบันและยังไม่ได้ยืมหรือรับหนังสือจอง' },
+  rpt_hld_history: { title: 'ประวัติย้อนหลังการจองทรัพยากรห้องสมุด', group: 'การจอง', subtitle: 'ประวัติย้อนหลังรายการที่เคยทำการจองทรัพยากรทั้งหมด' },
 
   rpt_att_dept_dashboard: { title: 'แดชบอร์ดสถิติการเข้าใช้ห้องสมุดแยกตามระดับชั้น/แผนก', group: 'ผู้เข้าใช้บริการ', subtitle: 'สรุปจำนวนผู้เข้าใช้ห้องสมุดจำแนกตามระดับชั้นและหน่วยงาน' },
   rpt_att_by_time: { title: 'รายงานสถิติการเข้าใช้ห้องสมุดแยกตามเวลา', group: 'ผู้เข้าใช้บริการ', subtitle: 'การกระจายตัวของผู้เข้าใช้บริการตามช่วงเวลาในวัน' },
@@ -465,6 +467,14 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
       return [];
     }
   });
+  const [computerUsageLogs, setComputerUsageLogs] = useState<ComputerUsageLogEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem('iab_computer_usage_logs');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
   const [systemUsageLogs, setSystemUsageLogs] = useState<SystemUsageLogEntry[]>(() =>
     loadSystemUsageLogs()
   );
@@ -638,9 +648,10 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
   const loadAllReportData = async () => {
     setIsLoading(true);
     try {
-      const [circRes, attRes, cfData, posData] = await Promise.all([
+      const [circRes, attRes, pcRes, cfData, posData] = await Promise.all([
         fetch('/api/reports/circulation-data').then(r => r.json()).catch(() => null),
         fetch('/api/attendance').then(r => r.json()).catch(() => null),
+        fetch('/api/computer-usage').then(r => r.json()).catch(() => null),
         loadCashFlowData().catch(() => DEFAULT_CASHFLOW_STATE),
         loadBillingPosData().catch(() => DEFAULT_BILLING_POS_STATE)
       ]);
@@ -657,6 +668,9 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
       if (attRes?.success && Array.isArray(attRes.logs)) {
         setAttendanceLogs(attRes.logs);
       }
+      if (pcRes?.success && Array.isArray(pcRes.logs)) {
+        setComputerUsageLogs(pcRes.logs);
+      }
       setCashFlowState(cfData);
       setPosState(posData);
     } finally {
@@ -666,6 +680,17 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
 
   useEffect(() => {
     loadAllReportData();
+    const handleFinanceSync = () => {
+      void loadAllReportData();
+    };
+    window.addEventListener('iab-member-account-updated', handleFinanceSync);
+    window.addEventListener('iab-cashflow-updated', handleFinanceSync);
+    window.addEventListener('iab-billing-pos-updated', handleFinanceSync);
+    return () => {
+      window.removeEventListener('iab-member-account-updated', handleFinanceSync);
+      window.removeEventListener('iab-cashflow-updated', handleFinanceSync);
+      window.removeEventListener('iab-billing-pos-updated', handleFinanceSync);
+    };
   }, []);
 
   const exportRowsToExcel = (rows: Array<Record<string, any>>, filenamePrefix: string) => {
@@ -686,23 +711,104 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
     return true;
   };
 
+  // Lookup maps for matching books & members by id / copyid / bibid / barcode (defensive fallback)
+  const holdLookupMaps = useMemo(() => {
+    const hashPosInt = (str: string): number => {
+      let hash = 2166136261;
+      for (let i = 0; i < str.length; i++) {
+        hash ^= str.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      return 100000000 + (Math.abs(hash) % 1900000000);
+    };
+
+    const bookById = new Map<string, any>();
+    const bookByCopyId = new Map<number, any>();
+    const bookByBibCopy = new Map<string, any>();
+    const bookByBibId = new Map<number, any>();
+    const bookByBarcode = new Map<string, any>();
+
+    for (const b of books) {
+      const idStr = String(b?.id || '').trim();
+      if (idStr && !bookById.has(idStr)) bookById.set(idStr, b);
+
+      const rawAcc = String(b?.accession_no || b?.barcode || '').trim();
+      const rawBar = String(b?.barcode || '').trim();
+      for (const code of [rawAcc, rawBar]) {
+        const clean = code.toLowerCase();
+        if (clean && !bookByBarcode.has(clean)) bookByBarcode.set(clean, b);
+        const stripped = clean.replace(/^0+/, '');
+        if (stripped && !bookByBarcode.has(stripped)) bookByBarcode.set(stripped, b);
+      }
+
+      const digits = rawAcc.replace(/\D/g, '');
+      const parsedNum = digits.length > 0 && digits.length <= 10 ? parseInt(digits, 10) : 0;
+      const copyidShort = digits.length > 0 && digits.length <= 8 ? parseInt(digits, 10) : 0;
+      const idHash = idStr ? hashPosInt(idStr) : 0;
+      const primaryCopyId = copyidShort > 0 ? copyidShort : idHash || parsedNum;
+      const bibKey = String(b?.isbn || b?.title || idStr || primaryCopyId).trim().toLowerCase();
+      const bibid = b?.isbn || b?.title ? hashPosInt(bibKey) : primaryCopyId;
+
+      for (const cid of [primaryCopyId, parsedNum, idHash]) {
+        if (cid > 0 && !Number.isNaN(cid)) {
+          if (!bookByCopyId.has(cid)) bookByCopyId.set(cid, b);
+          if (bibid > 0 && !bookByBibCopy.has(`${bibid}_${cid}`)) bookByBibCopy.set(`${bibid}_${cid}`, b);
+        }
+      }
+      if (bibid > 0 && !bookByBibId.has(bibid)) bookByBibId.set(bibid, b);
+    }
+
+    const memberById = new Map<number, any>();
+    const memberByBarcode = new Map<string, any>();
+    for (const m of circData.members || []) {
+      const mid = Number(m?.mbrid || 0);
+      if (mid > 0 && !memberById.has(mid)) memberById.set(mid, m);
+      const mb = String(m?.barcode_nmbr || '').trim().toLowerCase();
+      if (mb && !memberByBarcode.has(mb)) memberByBarcode.set(mb, m);
+    }
+
+    return { bookById, bookByCopyId, bookByBibCopy, bookByBibId, bookByBarcode, memberById, memberByBarcode };
+  }, [books, circData.members]);
+
   // Helper: Find a full book object from catalog for linking straight to หน้าจัดการบรรณานุกรม
-  const findBookRecord = (candidate: { id?: any; book_id?: any; accession_no?: any; book_barcode?: any; barcode?: any; title?: any; book_title?: any }) => {
-    if (candidate && (candidate as any).call_number !== undefined && (candidate as any).id) {
+  const findBookRecord = (candidate: {
+    id?: any;
+    book_id?: any;
+    bibid?: any;
+    copyid?: any;
+    accession_no?: any;
+    book_barcode?: any;
+    barcode?: any;
+    title?: any;
+    book_title?: any;
+  }) => {
+    if (candidate && (candidate as any).call_number !== undefined && (candidate as any).id && !String((candidate as any).id).startsWith('hold_')) {
       return candidate;
     }
-    const targetId = String(candidate?.book_id || candidate?.id || '').trim();
+    const targetId = String(candidate?.book_id || (candidate?.id && !String(candidate.id).startsWith('hold_') ? candidate.id : '') || '').trim();
+    if (targetId && holdLookupMaps.bookById.has(targetId)) {
+      return holdLookupMaps.bookById.get(targetId);
+    }
+    const bid = Number(candidate?.bibid || 0);
+    const cid = Number(candidate?.copyid || 0);
+    if (bid > 0 && cid > 0 && holdLookupMaps.bookByBibCopy.has(`${bid}_${cid}`)) {
+      return holdLookupMaps.bookByBibCopy.get(`${bid}_${cid}`);
+    }
+    if (cid > 0 && holdLookupMaps.bookByCopyId.has(cid)) {
+      return holdLookupMaps.bookByCopyId.get(cid);
+    }
     const targetBarcode = String(candidate?.book_barcode || candidate?.accession_no || candidate?.barcode || '').trim().toLowerCase();
+    if (targetBarcode) {
+      const byBar =
+        holdLookupMaps.bookByBarcode.get(targetBarcode) ||
+        holdLookupMaps.bookByBarcode.get(targetBarcode.replace(/^0+/, ''));
+      if (byBar) return byBar;
+    }
+    if (bid > 0 && holdLookupMaps.bookByBibId.has(bid)) {
+      return holdLookupMaps.bookByBibId.get(bid);
+    }
     const targetTitle = String(candidate?.book_title || candidate?.title || '').trim().toLowerCase();
-
     return (
-      books.find(b => targetId && String(b.id) === targetId) ||
-      books.find(
-        b =>
-          targetBarcode &&
-          (String(b.accession_no || '').trim().toLowerCase() === targetBarcode ||
-            String(b.barcode || '').trim().toLowerCase() === targetBarcode)
-      ) ||
       books.find(b => targetTitle && String(b.title || '').trim().toLowerCase() === targetTitle) ||
       null
     );
@@ -968,6 +1074,9 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
   const buildActiveFilterSummary = (): string[] => {
     const parts: string[] = [];
     if (searchQuery.trim()) parts.push(`คำค้น: "${searchQuery.trim()}"`);
+    if (reportId === 'rpt_hld_current') {
+      return parts;
+    }
     if (startDate || endDate) parts.push(`ช่วงวันที่: ${startDate || '...'} ถึง ${endDate || '...'}`);
     if (reportId === 'rpt_mbr_fine_check' || reportId === 'rpt_fin_member_fines') {
       if (fineMinAmount) parts.push(`ยอดคงเหลือขั้นต่ำ: ${fineMinAmount} บาท`);
@@ -2746,6 +2855,20 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
       );
     }
 
+    if (reportId === 'rpt_res_computer_usage') {
+      return (
+        <ComputerUsageReportPanel
+          logs={computerUsageLogs}
+          members={circData.members}
+          librarySettings={librarySettings}
+          resolvedAccent={resolvedAccent}
+          isLoading={isLoading}
+          onRefresh={loadAllReportData}
+          embeddedInReports={true}
+        />
+      );
+    }
+
     if (reportId === 'rpt_res_line_email_logs') {
       let templates: any[] = [];
       try {
@@ -4284,11 +4407,393 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
     }
 
     if (reportId === 'rpt_hld_current' || reportId === 'rpt_hld_history') {
-      const rows = circData.reservations.filter(r => inDateRange(r.hold_begin_dt || r.created_at));
+      const formatHoldAcc = (val: unknown): string => {
+        const raw = String(val || '').trim();
+        if (!raw || raw === '-') return '';
+        if (/^\d+$/.test(raw) && raw.length < 10) return raw.padStart(10, '0');
+        if (/^b\d+$/i.test(raw)) return raw.slice(1).padStart(10, '0');
+        return raw;
+      };
+
+      const enrichHoldRecord = (raw: any, source: 'current' | 'history') => {
+        const matchedBook = findBookRecord(raw);
+        const mbridNum = Number(raw?.mbrid || 0);
+        const rawMbrBarcode = String(raw?.member_barcode || '').trim();
+        const matchedMember =
+          (mbridNum > 0 ? holdLookupMaps.memberById.get(mbridNum) : null) ||
+          (rawMbrBarcode ? holdLookupMaps.memberByBarcode.get(rawMbrBarcode.toLowerCase()) : null) ||
+          null;
+
+        const rawTitle = String(raw?.book_title || raw?.title || '').trim();
+        const isPlaceholderTitle = !rawTitle || rawTitle === '-' || /^รายการ(ทรัพยากร)?\s*#/.test(rawTitle);
+        const bookTitle =
+          matchedBook?.title ||
+          (!isPlaceholderTitle ? rawTitle : '') ||
+          rawTitle ||
+          'ไม่ระบุชื่อเรื่อง';
+
+        const bookBarcode =
+          formatHoldAcc(matchedBook?.accession_no || matchedBook?.barcode) ||
+          formatHoldAcc(raw?.book_barcode || raw?.barcode || raw?.accession_no) ||
+          (matchedBook?.id ? String(matchedBook.id) : raw?.copyid ? String(raw.copyid) : '-');
+
+        const memberNameFromObj = matchedMember
+          ? `${matchedMember.pre_name && matchedMember.pre_name !== 'ไม่ระบุ' ? matchedMember.pre_name : ''}${matchedMember.first_name || ''} ${matchedMember.last_name || ''}`.trim()
+          : '';
+        const rawMemberName = String(raw?.member_name || '').trim();
+        const isPlaceholderMember = !rawMemberName || rawMemberName === '-' || /^สมาชิก\s*#/.test(rawMemberName);
+        const memberName =
+          memberNameFromObj ||
+          (!isPlaceholderMember ? rawMemberName : '') ||
+          (mbridNum > 0 ? `สมาชิก #${mbridNum}` : '-');
+
+        const memberBarcode =
+          String(matchedMember?.barcode_nmbr || raw?.member_barcode || (mbridNum > 0 ? String(mbridNum) : '')).trim() || '-';
+
+        const storageLocation =
+          String(
+            matchedBook?.storage_location ||
+              matchedBook?.category ||
+              (raw?.storage_location && raw.storage_location !== '-' ? raw.storage_location : '') ||
+              (raw?.category && raw.category !== '-' ? raw.category : '')
+          ).trim() || '-';
+
+        const rawBranch = String(
+          matchedBook?.library_branch ||
+            (raw?.library_branch && raw.library_branch !== '-' ? raw.library_branch : '')
+        ).trim();
+        const libraryBranch = rawBranch || defaultBranchLabel;
+
+        const resourceType =
+          String(
+            matchedBook?.resource_type ||
+              (raw?.resource_type && raw.resource_type !== '-' ? raw.resource_type : '')
+          ).trim() || '-';
+
+        const bookStatusDesc = matchedBook
+          ? resolveBiblioStatusDescription(matchedBook.status, biblioStatuses).trim()
+          : String(raw?.book_status || '').trim() || '-';
+
+        const checkedOutNow = matchedBook
+          ? isCheckedOutStatus(matchedBook.status, biblioStatuses)
+          : Boolean(raw?.is_checked_out);
+
+        const borrowerIdStr = String(matchedBook?.borrower_id || raw?.borrower_id || '').trim().toLowerCase();
+        const checkedOutByReserver =
+          Boolean(raw?.is_checked_out_by_reserver) ||
+          (checkedOutNow &&
+            Boolean(
+              borrowerIdStr &&
+                ((mbridNum > 0 && borrowerIdStr === String(mbridNum).toLowerCase()) ||
+                  (memberBarcode !== '-' && borrowerIdStr === memberBarcode.toLowerCase()))
+            ));
+
+        const holdBeginDt = String(raw?.hold_begin_dt || raw?.reserved_at || raw?.status_begin_dt || raw?.created_at || '').trim();
+
+        return {
+          ...raw,
+          _source: source,
+          book_id: matchedBook?.id || raw?.book_id || '',
+          bibid: Number(raw?.bibid || 0),
+          copyid: Number(raw?.copyid || 0),
+          mbrid: mbridNum,
+          hold_begin_dt: holdBeginDt,
+          book_title: bookTitle,
+          title: bookTitle,
+          book_barcode: bookBarcode,
+          accession_no: bookBarcode,
+          member_name: memberName,
+          member_barcode: memberBarcode,
+          storage_location: storageLocation,
+          library_branch: libraryBranch,
+          resource_type: resourceType,
+          book_status: bookStatusDesc,
+          is_checked_out: checkedOutNow,
+          is_checked_out_by_reserver: checkedOutByReserver
+        };
+      };
+
+      // Active unfulfilled reservations (currently waiting in queue, NOT yet picked up/checked out by reserver)
+      const activeEnrichedHolds = (circData.reservations || [])
+        .map(r => enrichHoldRecord(r, 'current'))
+        .filter(r => {
+          const st = String(r.status || 'active').trim().toLowerCase();
+          if (['fulfilled', 'completed', 'cancelled', 'expired', 'returned'].includes(st)) return false;
+          if (r.is_checked_out_by_reserver) return false;
+          return true;
+        })
+        .sort((a, b) => String(b.hold_begin_dt || '').localeCompare(String(a.hold_begin_dt || '')));
+
+      if (reportId === 'rpt_hld_current') {
+        const q = searchQuery.trim().toLowerCase();
+        const rows = q
+          ? activeEnrichedHolds.filter(r =>
+              [
+                r.hold_begin_dt,
+                r.book_title,
+                r.book_barcode,
+                r.member_name,
+                r.member_barcode,
+                r.storage_location,
+                r.library_branch
+              ]
+                .join(' ')
+                .toLowerCase()
+                .includes(q)
+            )
+          : activeEnrichedHolds;
+
+        const holdTitleMap = new Map<string, number>();
+        let readyPickupCount = 0;
+        let waitingReturnCount = 0;
+        for (const r of rows) {
+          const t = String(r.book_title || 'ไม่ระบุชื่อเรื่อง');
+          holdTitleMap.set(t, (holdTitleMap.get(t) || 0) + 1);
+          if (r.is_checked_out) waitingReturnCount += 1;
+          else readyPickupCount += 1;
+        }
+        const topReserved: ChartSeriesItem[] = Array.from(holdTitleMap.entries())
+          .map(([label, value]) => ({ label, value }))
+          .sort((a, b) => b.value - a.value);
+
+        return (
+          <div className="space-y-5">
+            <ReportKpiStrip
+              resolvedAccent={resolvedAccent}
+              items={[
+                { label: 'รายการจองปัจจุบัน', value: `${rows.length.toLocaleString()} รายการ` },
+                { label: 'จำนวนเรื่องที่ถูกจอง', value: `${topReserved.length.toLocaleString()} เรื่อง`, accent: '#3b82f6' },
+                { label: 'พร้อมให้รับหนังสือ', value: `${readyPickupCount.toLocaleString()} รายการ`, accent: '#10b981' },
+                { label: 'รอส่งคืนจากผู้ยืมเดิม', value: `${waitingReturnCount.toLocaleString()} รายการ`, accent: '#f59e0b' }
+              ]}
+            />
+            <InfographicHorizontalBarCard
+              title="หนังสือที่มียอดการจองสูงสุด (รายการจองปัจจุบัน)"
+              items={topReserved}
+              unitLabel="ครั้ง"
+              maxItems={8}
+              resolvedAccent={resolvedAccent}
+            />
+            {renderDataTable(
+              [
+                {
+                  key: 'hold_begin_dt',
+                  label: 'วันที่จอง',
+                  sortValue: r => String(r.hold_begin_dt || ''),
+                  render: r => (
+                    <span className="whitespace-nowrap text-xs font-mono text-slate-700 dark:text-slate-200">
+                      {String(r.hold_begin_dt || '').slice(0, 16).replace('T', ' ') || '-'}
+                    </span>
+                  )
+                },
+                {
+                  key: 'book_title',
+                  label: 'ชื่อเรื่อง (คลิกเพื่อจัดการบรรณานุกรม)',
+                  sortValue: r => String(r.book_title || ''),
+                  render: r => renderCatalogBookTitleLink(r, r.book_title || '-')
+                },
+                {
+                  key: 'book_barcode',
+                  label: 'เลขทะเบียน',
+                  sortValue: r => String(r.book_barcode || ''),
+                  render: r => <span className="font-mono whitespace-nowrap">{r.book_barcode || '-'}</span>
+                },
+                {
+                  key: 'member_name',
+                  label: 'ผู้จอง',
+                  sortValue: r => String(r.member_name || ''),
+                  render: r => <span className="font-medium text-slate-800 dark:text-slate-100">{r.member_name || '-'}</span>
+                },
+                {
+                  key: 'member_barcode',
+                  label: 'รหัสสมาชิก',
+                  sortValue: r => String(r.member_barcode || ''),
+                  render: r => <span className="font-mono whitespace-nowrap">{r.member_barcode || '-'}</span>
+                },
+                {
+                  key: 'storage_location',
+                  label: 'สถานที่จัดเก็บ',
+                  sortValue: r => String(r.storage_location || ''),
+                  render: r => <span className="text-xs text-slate-700 dark:text-slate-200">{r.storage_location || '-'}</span>
+                },
+                {
+                  key: 'library_branch',
+                  label: 'สาขา',
+                  sortValue: r => String(r.library_branch || ''),
+                  render: r => <span className="text-xs text-slate-700 dark:text-slate-200">{r.library_branch || '-'}</span>
+                },
+                {
+                  key: 'queue_status',
+                  label: 'สถานะคิวจอง',
+                  sortValue: r => (r.is_checked_out ? 'รอหนังสือส่งคืน' : 'พร้อมให้รับหนังสือ'),
+                  render: r =>
+                    r.is_checked_out ? (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50 whitespace-nowrap">
+                        รอหนังสือส่งคืน
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/50 whitespace-nowrap">
+                        พร้อมให้รับหนังสือ
+                      </span>
+                    )
+                }
+              ],
+              rows,
+              r => ({
+                วันที่จอง: String(r.hold_begin_dt || '').slice(0, 16).replace('T', ' '),
+                ชื่อเรื่อง: r.book_title,
+                เลขทะเบียน: r.book_barcode,
+                ผู้จอง: r.member_name,
+                รหัสสมาชิก: r.member_barcode,
+                สถานที่จัดเก็บ: r.storage_location,
+                สาขา: r.library_branch,
+                สถานะคิวจอง: r.is_checked_out ? 'รอหนังสือส่งคืน' : 'พร้อมให้รับหนังสือ'
+              }),
+              { enableColumnSort: true }
+            )}
+          </div>
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // rpt_hld_history: ประวัติย้อนหลังการจองทรัพยากรห้องสมุด (All past + current holds with full 6 filters)
+      // -----------------------------------------------------------------------
+      const activeKeySet = new Set<string>();
+      for (const a of activeEnrichedHolds) {
+        if (a.copyid > 0 && a.mbrid > 0) activeKeySet.add(`c:${a.copyid}_m:${a.mbrid}`);
+        if (a.book_id && a.mbrid > 0) activeKeySet.add(`b:${a.book_id}_m:${a.mbrid}`);
+      }
+
+      // Build checkout lookup per (copyid/book_id + mbrid) to detect fulfilled reservations
+      const checkoutEventsByKey = new Map<string, string[]>();
+      for (const h of circData.history || []) {
+        const cd = String(h.status_cd || '').trim().toLowerCase();
+        if (cd !== 'out') continue;
+        const dt = String(h.status_begin_dt || '').trim();
+        const mid = Number(h.mbrid || 0);
+        const cid = Number(h.copyid || 0);
+        const bid = String(h.book_id || '').trim();
+        if (cid > 0 && mid > 0) {
+          const k = `c:${cid}_m:${mid}`;
+          const arr = checkoutEventsByKey.get(k) || [];
+          arr.push(dt);
+          checkoutEventsByKey.set(k, arr);
+        }
+        if (bid && mid > 0) {
+          const k = `b:${bid}_m:${mid}`;
+          const arr = checkoutEventsByKey.get(k) || [];
+          arr.push(dt);
+          checkoutEventsByKey.set(k, arr);
+        }
+      }
+
+      const histHoldRows = (circData.history || [])
+        .filter(h => String(h.status_cd || '').trim().toLowerCase() === 'hld')
+        .map(h => enrichHoldRecord(h, 'history'));
+
+      // Deduplicate active holds against hld history rows by (copyid/book_id + mbrid + YYYY-MM-DD)
+      const histDedupKeys = new Set<string>();
+      for (const hr of histHoldRows) {
+        const ymd = String(hr.hold_begin_dt || '').slice(0, 10);
+        if (hr.copyid > 0 && hr.mbrid > 0) histDedupKeys.add(`c:${hr.copyid}_m:${hr.mbrid}_d:${ymd}`);
+        if (hr.book_id && hr.mbrid > 0) histDedupKeys.add(`b:${hr.book_id}_m:${hr.mbrid}_d:${ymd}`);
+      }
+
+      const extraActiveRows = (circData.reservations || [])
+        .map(r => enrichHoldRecord(r, 'current'))
+        .filter(ar => {
+          const ymd = String(ar.hold_begin_dt || '').slice(0, 10);
+          const ck = ar.copyid > 0 && ar.mbrid > 0 ? `c:${ar.copyid}_m:${ar.mbrid}_d:${ymd}` : '';
+          const bk = ar.book_id && ar.mbrid > 0 ? `b:${ar.book_id}_m:${ar.mbrid}_d:${ymd}` : '';
+          return !(ck && histDedupKeys.has(ck)) && !(bk && histDedupKeys.has(bk));
+        });
+
+      const mergedHoldHistoryRaw = [...histHoldRows, ...extraActiveRows].sort((a, b) =>
+        String(b.hold_begin_dt || '').localeCompare(String(a.hold_begin_dt || ''))
+      );
+
+      // Assign hold lifecycle status (mark only the newest row per active key as กำลังจอง)
+      const markedActiveOnce = new Set<string>();
+      const allHoldHistory = mergedHoldHistoryRaw.map(r => {
+        const ck = r.copyid > 0 && r.mbrid > 0 ? `c:${r.copyid}_m:${r.mbrid}` : '';
+        const bk = r.book_id && r.mbrid > 0 ? `b:${r.book_id}_m:${r.mbrid}` : '';
+        const isActiveMatch =
+          ((ck && activeKeySet.has(ck) && !markedActiveOnce.has(ck)) ||
+            (bk && activeKeySet.has(bk) && !markedActiveOnce.has(bk))) &&
+          !r.is_checked_out_by_reserver;
+
+        let holdStatusCode: 'active' | 'fulfilled' | 'ended' = 'ended';
+        let holdStatusLabel = 'สิ้นสุด / ยกเลิกการจอง';
+
+        if (isActiveMatch) {
+          if (ck) markedActiveOnce.add(ck);
+          if (bk) markedActiveOnce.add(bk);
+          holdStatusCode = 'active';
+          holdStatusLabel = 'กำลังจอง / รอรับหนังสือ';
+        } else {
+          const outDates = [
+            ...(ck ? checkoutEventsByKey.get(ck) || [] : []),
+            ...(bk ? checkoutEventsByKey.get(bk) || [] : [])
+          ];
+          const wasCheckedOutAfterHold =
+            r.is_checked_out_by_reserver ||
+            outDates.some(dt => dt && (!r.hold_begin_dt || dt >= r.hold_begin_dt));
+          if (wasCheckedOutAfterHold) {
+            holdStatusCode = 'fulfilled';
+            holdStatusLabel = 'รับหนังสือ / ยืมแล้ว';
+          }
+        }
+
+        return {
+          ...r,
+          hold_status_code: holdStatusCode,
+          hold_status_label: holdStatusLabel
+        };
+      });
+
+      const q = searchQuery.trim().toLowerCase();
+      const rows = allHoldHistory.filter(r => {
+        if (!inDateRange(r.hold_begin_dt)) return false;
+        if (filterResourceType && String(r.resource_type || '').trim() !== filterResourceType) return false;
+        if (filterStorageLocation && String(r.storage_location || '').trim() !== filterStorageLocation) return false;
+        if (filterBranch) {
+          const br = String(r.library_branch || defaultBranchLabel).trim();
+          if (br !== filterBranch) return false;
+        }
+        if (filterStatus) {
+          const bkSt = String(r.book_status || '').trim();
+          const hDesc = String(r.status_description || '').trim();
+          const hLife = String(r.hold_status_label || '').trim();
+          if (bkSt !== filterStatus && hDesc !== filterStatus && hLife !== filterStatus) return false;
+        }
+        if (q) {
+          const hay = [
+            r.hold_begin_dt,
+            r.book_title,
+            r.book_barcode,
+            r.member_name,
+            r.member_barcode,
+            r.storage_location,
+            r.library_branch,
+            r.resource_type,
+            r.book_status,
+            r.hold_status_label
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
       const holdTitleMap = new Map<string, number>();
+      let activeCount = 0;
+      let fulfilledCount = 0;
       for (const r of rows) {
-        const t = String(r.book_title || r.title || 'ไม่ระบุชื่อเรื่อง');
+        const t = String(r.book_title || 'ไม่ระบุชื่อเรื่อง');
         holdTitleMap.set(t, (holdTitleMap.get(t) || 0) + 1);
+        if (r.hold_status_code === 'active') activeCount += 1;
+        else if (r.hold_status_code === 'fulfilled') fulfilledCount += 1;
       }
       const topReserved: ChartSeriesItem[] = Array.from(holdTitleMap.entries())
         .map(([label, value]) => ({ label, value }))
@@ -4299,8 +4804,10 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
           <ReportKpiStrip
             resolvedAccent={resolvedAccent}
             items={[
-              { label: 'รายการจองทั้งหมด', value: `${rows.length.toLocaleString()} รายการ` },
-              { label: 'จำนวนเรื่องที่ถูกจอง', value: `${topReserved.length} เรื่อง`, accent: '#3b82f6' }
+              { label: 'ประวัติการจองทั้งหมด', value: `${rows.length.toLocaleString()} รายการ` },
+              { label: 'กำลังจอง / รอรับหนังสือ', value: `${activeCount.toLocaleString()} รายการ`, accent: '#f59e0b' },
+              { label: 'รับหนังสือ / ยืมแล้ว', value: `${fulfilledCount.toLocaleString()} รายการ`, accent: '#10b981' },
+              { label: 'จำนวนเรื่องที่เคยถูกจอง', value: `${topReserved.length.toLocaleString()} เรื่อง`, accent: '#3b82f6' }
             ]}
           />
           <InfographicHorizontalBarCard
@@ -4312,14 +4819,92 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
           />
           {renderDataTable(
             [
-              { key: 'hold_begin_dt', label: 'วันที่จอง', render: r => String(r.hold_begin_dt || r.created_at || '').slice(0, 16).replace('T', ' ') },
-              { key: 'book_title', label: 'ชื่อเรื่อง (คลิกเพื่อจัดการบรรณานุกรม)', render: r => renderCatalogBookTitleLink(r, r.book_title || r.title || '-') },
-              { key: 'book_barcode', label: 'เลขทะเบียน', render: r => <span className="font-mono">{r.book_barcode || r.accession_no || '-'}</span> },
-              { key: 'member_name', label: 'ผู้จอง', render: r => r.member_name || '-' },
-              { key: 'member_barcode', label: 'รหัสสมาชิก', render: r => <span className="font-mono">{r.member_barcode || '-'}</span> }
+              {
+                key: 'hold_begin_dt',
+                label: 'วันที่จอง',
+                sortValue: r => String(r.hold_begin_dt || ''),
+                render: r => (
+                  <span className="whitespace-nowrap text-xs font-mono text-slate-700 dark:text-slate-200">
+                    {String(r.hold_begin_dt || '').slice(0, 16).replace('T', ' ') || '-'}
+                  </span>
+                )
+              },
+              {
+                key: 'book_title',
+                label: 'ชื่อเรื่อง (คลิกเพื่อจัดการบรรณานุกรม)',
+                sortValue: r => String(r.book_title || ''),
+                render: r => renderCatalogBookTitleLink(r, r.book_title || '-')
+              },
+              {
+                key: 'book_barcode',
+                label: 'เลขทะเบียน',
+                sortValue: r => String(r.book_barcode || ''),
+                render: r => <span className="font-mono whitespace-nowrap">{r.book_barcode || '-'}</span>
+              },
+              {
+                key: 'member_name',
+                label: 'ผู้จอง',
+                sortValue: r => String(r.member_name || ''),
+                render: r => <span className="font-medium text-slate-800 dark:text-slate-100">{r.member_name || '-'}</span>
+              },
+              {
+                key: 'member_barcode',
+                label: 'รหัสสมาชิก',
+                sortValue: r => String(r.member_barcode || ''),
+                render: r => <span className="font-mono whitespace-nowrap">{r.member_barcode || '-'}</span>
+              },
+              {
+                key: 'storage_location',
+                label: 'สถานที่จัดเก็บ',
+                sortValue: r => String(r.storage_location || ''),
+                render: r => <span className="text-xs text-slate-700 dark:text-slate-200">{r.storage_location || '-'}</span>
+              },
+              {
+                key: 'library_branch',
+                label: 'สาขา',
+                sortValue: r => String(r.library_branch || ''),
+                render: r => <span className="text-xs text-slate-700 dark:text-slate-200">{r.library_branch || '-'}</span>
+              },
+              {
+                key: 'hold_status_label',
+                label: 'สถานะการจอง',
+                sortValue: r => String(r.hold_status_label || ''),
+                render: r => (
+                  <div className="flex flex-col gap-0.5">
+                    <span
+                      className={`inline-flex items-center w-fit px-2 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap ${
+                        r.hold_status_code === 'active'
+                          ? 'bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/50'
+                          : r.hold_status_code === 'fulfilled'
+                            ? 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/50'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {r.hold_status_label}
+                    </span>
+                    {r.book_status && r.book_status !== '-' && (
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                        สถานภาพปัจจุบัน: {r.book_status}
+                      </span>
+                    )}
+                  </div>
+                )
+              }
             ],
             rows,
-            r => ({ วันที่จอง: r.hold_begin_dt || r.created_at, ชื่อเรื่อง: r.book_title || r.title, ผู้จอง: r.member_name })
+            r => ({
+              วันที่จอง: String(r.hold_begin_dt || '').slice(0, 16).replace('T', ' '),
+              ชื่อเรื่อง: r.book_title,
+              เลขทะเบียน: r.book_barcode,
+              ผู้จอง: r.member_name,
+              รหัสสมาชิก: r.member_barcode,
+              สถานที่จัดเก็บ: r.storage_location,
+              สาขา: r.library_branch,
+              ประเภททรัพยากร: r.resource_type,
+              สถานภาพหนังสือ: r.book_status,
+              สถานะการจอง: r.hold_status_label
+            }),
+            { enableColumnSort: true }
           )}
         </div>
       );
@@ -4821,7 +5406,7 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">{meta.subtitle}</p>
           </div>
           <div className="flex items-center flex-wrap gap-2 shrink-0 print:hidden">
-            {!isBarcodePrintMode && (
+            {!isBarcodePrintMode && reportId !== 'rpt_res_computer_usage' && (
               <>
                 <button
                   type="button"
@@ -4861,34 +5446,46 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
         </div>
 
         {/* Universal Filter Strip (Contextual per Report) */}
-        {!isBarcodePrintMode && (() => {
+        {!isBarcodePrintMode && reportId !== 'rpt_res_computer_usage' && (() => {
           const isTopReaders = reportId === 'rpt_bor_top_readers';
           const isLongTerm = reportId === 'rpt_bor_long_term';
           const isOverdueOnly = reportId === 'rpt_ret_overdue';
+          const isHoldCurrent = reportId === 'rpt_hld_current';
           const isMemberFineReport = reportId === 'rpt_mbr_fine_check' || reportId === 'rpt_fin_member_fines';
-          const showGlobal4Filters = !isTopReaders && !isLongTerm && !isOverdueOnly && !isMemberFineReport;
+          const showGlobal4Filters = !isTopReaders && !isLongTerm && !isOverdueOnly && !isMemberFineReport && !isHoldCurrent;
           const anyActive = Boolean(
             searchQuery ||
-              startDate ||
-              endDate ||
-              filterResourceType ||
-              filterStorageLocation ||
-              filterStatus ||
-              filterBranch ||
-              periodFilter ||
-              readerGroupFilter ||
-              longTermStatusFilter ||
-              (isLongTerm && longTermMinDays !== 14) ||
-              fineMinAmount ||
-              fineStatusFilter ||
-              fineDegreeFilter ||
-              fineMemberClassFilter
+              (!isHoldCurrent &&
+                (startDate ||
+                  endDate ||
+                  filterResourceType ||
+                  filterStorageLocation ||
+                  filterStatus ||
+                  filterBranch ||
+                  periodFilter ||
+                  readerGroupFilter ||
+                  longTermStatusFilter ||
+                  (isLongTerm && longTermMinDays !== 14) ||
+                  fineMinAmount ||
+                  fineStatusFilter ||
+                  fineDegreeFilter ||
+                  fineMemberClassFilter))
           );
 
           return (
             <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800 print:hidden">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-center">
-                <div className={isOverdueOnly ? 'lg:col-span-7 relative' : 'lg:col-span-6 relative'}>
+                <div
+                  className={
+                    isHoldCurrent
+                      ? anyActive
+                        ? 'sm:col-span-2 lg:col-span-11 relative'
+                        : 'sm:col-span-2 lg:col-span-12 relative'
+                      : isOverdueOnly
+                        ? 'lg:col-span-7 relative'
+                        : 'lg:col-span-6 relative'
+                  }
+                >
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
@@ -4898,35 +5495,13 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
                     className="w-full pl-9 pr-3 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white dark:focus:bg-slate-900"
                   />
                 </div>
-                <div className={isOverdueOnly ? 'lg:col-span-4 flex items-center gap-2' : 'lg:col-span-3 flex items-center gap-2'}>
-                  <span className="text-xs text-slate-500 dark:text-slate-400 shrink-0">
-                    {isOverdueOnly ? 'วันที่เริ่มต้น:' : 'ตั้งแต่:'}
-                  </span>
-                  <input
-                    type="date"
-                    value={startDate}
-                    onChange={e => setStartDate(e.target.value)}
-                    className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs"
-                  />
-                </div>
-                {!isOverdueOnly ? (
-                  <div className="lg:col-span-3 flex items-center gap-2">
-                    <span className="text-xs text-slate-500 dark:text-slate-400 shrink-0">ถึง:</span>
-                    <input
-                      type="date"
-                      value={endDate}
-                      onChange={e => setEndDate(e.target.value)}
-                      className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs"
-                    />
-                  </div>
-                ) : (
-                  <div className="lg:col-span-1 flex justify-end">
-                    {anyActive && (
+                {isHoldCurrent ? (
+                  anyActive ? (
+                    <div className="lg:col-span-1 flex justify-end">
                       <button
                         type="button"
                         onClick={() => {
                           setSearchQuery('');
-                          setStartDate('');
                           setTableSort(null);
                         }}
                         className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
@@ -4934,8 +5509,50 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
                         <RotateCcw className="w-3 h-3" />
                         <span>ล้าง</span>
                       </button>
+                    </div>
+                  ) : null
+                ) : (
+                  <>
+                    <div className={isOverdueOnly ? 'lg:col-span-4 flex items-center gap-2' : 'lg:col-span-3 flex items-center gap-2'}>
+                      <span className="text-xs text-slate-500 dark:text-slate-400 shrink-0">
+                        {isOverdueOnly ? 'วันที่เริ่มต้น:' : 'ตั้งแต่:'}
+                      </span>
+                      <input
+                        type="date"
+                        value={startDate}
+                        onChange={e => setStartDate(e.target.value)}
+                        className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs"
+                      />
+                    </div>
+                    {!isOverdueOnly ? (
+                      <div className="lg:col-span-3 flex items-center gap-2">
+                        <span className="text-xs text-slate-500 dark:text-slate-400 shrink-0">ถึง:</span>
+                        <input
+                          type="date"
+                          value={endDate}
+                          onChange={e => setEndDate(e.target.value)}
+                          className="w-full px-2.5 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs"
+                        />
+                      </div>
+                    ) : (
+                      <div className="lg:col-span-1 flex justify-end">
+                        {anyActive && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchQuery('');
+                              setStartDate('');
+                              setTableSort(null);
+                            }}
+                            className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>ล้าง</span>
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </div>
+                  </>
                 )}
               </div>
 

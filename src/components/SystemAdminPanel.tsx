@@ -53,6 +53,17 @@ import { SystemScreenSettingsView } from './system-admin/SystemScreenSettingsVie
 import { NotificationManagerView } from './system-admin/NotificationManagerView';
 import { ProcurementMasterSettingsView } from './system-admin/ProcurementMasterSettingsView';
 import { ReportFinanceSettingsView } from './system-admin/ReportFinanceSettingsView';
+import { HolidayCalendarWorkspace, HolidayItem } from './HolidayCalendarWorkspace';
+import {
+  adToBeIso,
+  beToAdIso,
+  getBangkokToday,
+  getHolidayColorTheme,
+  HOLIDAY_COLOR_ORDER,
+  HOLIDAY_COLOR_PALETTE,
+  HolidayColorKey,
+  parseHolidayDate
+} from '../utils/holidayCalendarUtils';
 import { supabase } from '../../supabaseClient';
 import {
   generateSupabaseSystemAdminSql,
@@ -186,13 +197,6 @@ export const SYSTEM_ADMIN_TABS: SystemAdminTabMeta[] = [
     description: 'เพิ่ม ลบ แก้ไขสภาพทรัพยากรตรวจรับ หมวดหมู่บัญชี ประเภทค่าใช้จ่าย ประเภทโครงการ และวิธีชำระเงินทั้งระบบ'
   },
   {
-    id: 'barcode_format',
-    label: 'การกำหนดเลขทะเบียน/บาร์โค้ด',
-    shortLabel: 'เลขทะเบียน/บาร์โค้ด',
-    group: 'รหัสบาร์โค้ดและความปลอดภัยระบบ',
-    description: 'ตั้งค่ารูปแบบเลขทะเบียนหนังสือ (Accession No.) ความยาวหลัก และรูปแบบการพิมพ์บาร์โค้ด'
-  },
-  {
     id: 'backup_logs',
     label: 'สำรองข้อมูลและประวัติระบบ',
     shortLabel: 'สำรองข้อมูล/ล็อก',
@@ -236,11 +240,18 @@ export const SYSTEM_ADMIN_PORTAL_TABS: SystemAdminTabMeta[] = [
     shortLabel: 'จัดการรายงาน',
     group: 'การเงินและงานจัดหาห้องสมุด',
     description: 'ตั้งค่ากระแสเงินสดและปิดงบ เอกสารการเงิน (POS & Billing) หมวดหมู่บัญชี และช่องทางรับชำระเงิน'
+  },
+  {
+    id: 'barcode_format',
+    label: 'การกำหนดเลขทะเบียน/บาร์โค้ด',
+    shortLabel: 'เลขทะเบียน/บาร์โค้ด',
+    group: 'ตั้งค่างานสนับสนุน',
+    description: 'ตั้งค่ารูปแบบเลขทะเบียนหนังสือ (Accession No.) ความยาวหลัก และรูปแบบการพิมพ์บาร์โค้ด'
   }
 ];
 
 export const SYSTEM_ADMIN_TOP_MENU_ITEMS: Array<{
-  id: 'core_admin' | 'articles_news' | 'opac_settings' | 'system_screen' | 'notifications' | 'manage_reports';
+  id: 'core_admin' | 'articles_news' | 'opac_settings' | 'system_screen' | 'notifications' | 'manage_reports' | 'barcode_format';
   label: string;
   targetSubTab: SystemAdminSubTab;
 }> = [
@@ -249,7 +260,8 @@ export const SYSTEM_ADMIN_TOP_MENU_ITEMS: Array<{
   { id: 'opac_settings', label: 'ตั้งค่าหน้า OPAC', targetSubTab: 'opac_settings' },
   { id: 'system_screen', label: 'หน้าจอระบบ', targetSubTab: 'system_screen' },
   { id: 'notifications', label: 'จัดการแจ้งเตือน', targetSubTab: 'notifications' },
-  { id: 'manage_reports', label: 'จัดการรายงาน', targetSubTab: 'manage_reports' }
+  { id: 'manage_reports', label: 'จัดการรายงาน', targetSubTab: 'manage_reports' },
+  { id: 'barcode_format', label: 'ตั้งค่างานสนับสนุน', targetSubTab: 'barcode_format' }
 ];
 
 export interface SystemAdminPanelProps {
@@ -492,14 +504,14 @@ const DEFAULT_HOLIDAY_TYPES = [
 ];
 
 const DEFAULT_HOLIDAYS = [
-  { id: 'hol_1', date: '2569-01-01', name: 'วันขึ้นปีใหม่', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา' },
-  { id: 'hol_2', date: '2569-03-03', name: 'วันมาฆบูชา', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา' },
-  { id: 'hol_3', date: '2569-03-20', name: 'วันอีฎิ้ลฟิตริ (วันรายอปอซอ)', type: 'วันหยุดพิเศษสถาบัน', skipFine: true, branch: 'ทุกสาขา' },
-  { id: 'hol_4', date: '2569-04-06', name: 'วันจักรี', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา' },
-  { id: 'hol_5', date: '2569-04-13', name: 'วันสงกรานต์', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา' },
-  { id: 'hol_6', date: '2569-05-27', name: 'วันอีฎิ้ลอัฎฮา (วันรายอฮัจยี)', type: 'วันหยุดพิเศษสถาบัน', skipFine: true, branch: 'ทุกสาขา' },
-  { id: 'hol_7', date: '2569-10-15', name: 'วันปิดภาคเรียนที่ 1 (ตรวจนับทรัพยากรประจำปี)', type: 'วันหยุดพิเศษห้องสมุด', skipFine: true, branch: 'ทุกสาขา' },
-  { id: 'hol_8', date: '2569-12-05', name: 'วันคล้ายวันพระบรมราชสมภพ ร.9 / วันพ่อแห่งชาติ', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา' }
+  { id: 'hol_1', date: '2569-01-01', name: 'วันขึ้นปีใหม่', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: true },
+  { id: 'hol_2', date: '2569-03-03', name: 'วันมาฆบูชา', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: false },
+  { id: 'hol_3', date: '2569-03-20', name: 'วันอีฎิ้ลฟิตริ (วันรายอปอซอ)', type: 'วันหยุดพิเศษสถาบัน', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: false },
+  { id: 'hol_4', date: '2569-04-06', name: 'วันจักรี', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: true },
+  { id: 'hol_5', date: '2569-04-13', name: 'วันสงกรานต์', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: true },
+  { id: 'hol_6', date: '2569-05-27', name: 'วันอีฎิ้ลอัฎฮา (วันรายอฮัจยี)', type: 'วันหยุดพิเศษสถาบัน', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: false },
+  { id: 'hol_7', date: '2569-10-15', name: 'วันปิดภาคเรียนที่ 1 (ตรวจนับทรัพยากรประจำปี)', type: 'วันหยุดพิเศษห้องสมุด', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: false },
+  { id: 'hol_8', date: '2569-12-05', name: 'วันคล้ายวันพระบรมราชสมภพ ร.9 / วันพ่อแห่งชาติ', type: 'วันหยุดราชการ', skipFine: true, branch: 'ทุกสาขา', isRecurringAnnual: true }
 ];
 
 export const EBOOK_RESOURCE_TYPE_NAME = 'หนังสืออิเล็กทรอนิกส์ (E-book)';
@@ -794,7 +806,26 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     }
   });
 
+  const [holidayTypeColors, setHolidayTypeColors] = useState<Record<string, string>>(() => {
+    try {
+      const saved = localStorage.getItem('iab_sys_holiday_type_colors');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const [suppressedAnnualMmDd, setSuppressedAnnualMmDd] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('iab_sys_suppressed_annual_holidays');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
   const [newHolidayTypeInput, setNewHolidayTypeInput] = useState<string>('');
+  const [newHolidayTypeColor, setNewHolidayTypeColor] = useState<HolidayColorKey>('amber');
   const [editingHolidayTypeIndex, setEditingHolidayTypeIndex] = useState<number | null>(null);
   const [editingHolidayTypeValue, setEditingHolidayTypeValue] = useState<string>('');
 
@@ -1359,6 +1390,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             window.dispatchEvent(new CustomEvent('iab_holiday_types_updated', { detail: dmTables.holidayTypes }));
           } catch {}
         }
+        if (dmTables.holidayTypeColors && typeof dmTables.holidayTypeColors === 'object') {
+          setHolidayTypeColors(dmTables.holidayTypeColors);
+          try {
+            localStorage.setItem('iab_sys_holiday_type_colors', JSON.stringify(dmTables.holidayTypeColors));
+          } catch {}
+        }
         if (dmTables.barcodeConfig && typeof dmTables.barcodeConfig === 'object') {
           setBarcodeConfig((prev: any) => {
             const merged = { ...prev, ...dmTables.barcodeConfig };
@@ -1441,6 +1478,16 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   }, [holidayTypes]);
   useEffect(() => {
     try {
+      localStorage.setItem('iab_sys_holiday_type_colors', JSON.stringify(holidayTypeColors));
+    } catch {}
+  }, [holidayTypeColors]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('iab_sys_suppressed_annual_holidays', JSON.stringify(suppressedAnnualMmDd));
+    } catch {}
+  }, [suppressedAnnualMmDd]);
+  useEffect(() => {
+    try {
       localStorage.setItem('iab_sys_resource_types', JSON.stringify(resourceTypes));
       window.dispatchEvent(new CustomEvent('iab_resource_types_updated', { detail: resourceTypes }));
     } catch {}
@@ -1484,6 +1531,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         gradesPositions,
         holidays,
         holidayTypes,
+        holidayTypeColors,
         resourceTypes,
         storageLocations,
         branches,
@@ -1538,6 +1586,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         gradesPositions,
         holidays,
         holidayTypes,
+        holidayTypeColors,
         resourceTypes,
         storageLocations,
         branches,
@@ -1547,7 +1596,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       });
     }, 1000);
     return () => clearTimeout(timer);
-  }, [librarySettings, userGroups, systemUsers, memberTypes, gradesPositions, holidays, holidayTypes, resourceTypes, storageLocations, branches, privileges, barcodeConfig]);
+  }, [librarySettings, userGroups, systemUsers, memberTypes, gradesPositions, holidays, holidayTypes, holidayTypeColors, resourceTypes, storageLocations, branches, privileges, barcodeConfig]);
 
   const triggerToast = (msg: string, isError = false) => {
     setSaveNoticeIsError(isError);
@@ -1575,7 +1624,8 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     activeSubTab === 'opac_settings' ||
     activeSubTab === 'system_screen' ||
     activeSubTab === 'notifications' ||
-    activeSubTab === 'manage_reports';
+    activeSubTab === 'manage_reports' ||
+    activeSubTab === 'barcode_format';
 
   const getTabIcon = (id: SystemAdminSubTab, className = 'w-4 h-4') => {
     switch (id) {
@@ -1759,16 +1809,86 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       });
     } else if (activeSubTab === 'holiday_calendar') {
       setFormState({
-        date: '2569-',
+        date: getBangkokToday().beIso,
         name: '',
         type: holidayTypes[0] || 'วันหยุดราชการ',
         branch: 'ทุกสาขา',
-        skipFine: true
+        skipFine: true,
+        isRecurringAnnual: false
       });
     } else {
       setFormState({});
     }
     setShowAddModal(true);
+  };
+
+  const handleOpenAddHolidayWithPreset = (presetBeDate?: string, presetType?: string) => {
+    setEditingItemId(null);
+    setModalError(null);
+    setFormState({
+      date: presetBeDate || getBangkokToday().beIso,
+      name: '',
+      type: presetType && holidayTypes.includes(presetType) ? presetType : holidayTypes[0] || 'วันหยุดราชการ',
+      branch: 'ทุกสาขา',
+      skipFine: true,
+      isRecurringAnnual: false
+    });
+    setShowAddModal(true);
+  };
+
+  const handleMoveHolidayDate = async (holiday: HolidayItem, targetBeDate: string) => {
+    if (!holiday || holiday.date === targetBeDate) return;
+    let nextHolidays: any[];
+    if (holiday.isAnnualPreset && !holiday.sourceHolidayId) {
+      if (holiday.presetMmDd) {
+        setSuppressedAnnualMmDd(prev => (prev.includes(holiday.presetMmDd!) ? prev : [...prev, holiday.presetMmDd!]));
+      }
+      const movedItem = {
+        id: `hol_${Date.now()}`,
+        date: targetBeDate,
+        name: holiday.name,
+        type: holiday.type || holidayTypes[0] || 'วันหยุดราชการ',
+        branch: holiday.branch || 'ทุกสาขา',
+        skipFine: holiday.skipFine !== false,
+        isRecurringAnnual: Boolean(holiday.isRecurringAnnual)
+      };
+      nextHolidays = [...holidays, movedItem];
+    } else {
+      const targetId = holiday.sourceHolidayId || holiday.id;
+      const target = holidays.find((h: any) => h.id === targetId);
+      if (!target || target.date === targetBeDate) return;
+      nextHolidays = holidays.map((h: any) =>
+        h.id === targetId ? { ...h, date: targetBeDate } : h
+      );
+    }
+    setHolidays(nextHolidays);
+    const syncRes = await syncNowToSupabase({ holidays: nextHolidays });
+    if (!syncRes?.ok) {
+      triggerToast(`ย้ายวันหยุด "${holiday.name}" เป็นวันที่ ${targetBeDate} แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+      return;
+    }
+    triggerToast(`ย้ายวันหยุด "${holiday.name}" ไปยังวันที่ ${targetBeDate} ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`);
+  };
+
+  const handleDeleteHolidayItem = async (holiday: HolidayItem) => {
+    if (!holiday) return;
+    const mmdd = holiday.presetMmDd || parseHolidayDate(holiday.date)?.mmdd;
+    if (mmdd && (holiday.isAnnualPreset || holiday.isRecurringAnnual)) {
+      setSuppressedAnnualMmDd(prev => (prev.includes(mmdd) ? prev : [...prev, mmdd]));
+    }
+    const targetId = holiday.sourceHolidayId || holiday.id;
+    const updated = holidays.filter((item: any) => item.id !== targetId);
+    setHolidays(updated);
+    if (editingItemId === targetId || holiday.isAnnualPreset) {
+      setEditingItemId(null);
+      setShowAddModal(false);
+    }
+    const syncRes = await syncNowToSupabase({ holidays: updated });
+    if (!syncRes?.ok) {
+      triggerToast(`ลบวันหยุด "${holiday.name}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+      return;
+    }
+    triggerToast(`ลบวันหยุด "${holiday.name}" ออกจากฐานข้อมูล Supabase แล้ว`);
   };
 
   const handleOpenEditModal = (item: any) => {
@@ -1829,6 +1949,23 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         ...item,
         syncFineWithCollection: true
       });
+    } else if (activeSubTab === 'holiday_calendar') {
+      if (item.isAnnualPreset && !item.sourceHolidayId) {
+        setEditingItemId(null);
+        setFormState({
+          ...item,
+          _editingPresetHoliday: item,
+          isRecurringAnnual: true
+        });
+      } else {
+        const targetId = item.sourceHolidayId || item.id;
+        const original = holidays.find((h: any) => h.id === targetId) || item;
+        setEditingItemId(original.id);
+        setFormState({
+          ...original,
+          isRecurringAnnual: Boolean(original.isRecurringAnnual ?? item.isRecurringAnnual)
+        });
+      }
     } else {
       setFormState({ ...item });
     }
@@ -1843,14 +1980,37 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       return;
     }
     const nextTypes = [...holidayTypes, trimmed];
+    const nextColors = {
+      ...holidayTypeColors,
+      [trimmed]: newHolidayTypeColor
+    };
     setHolidayTypes(nextTypes);
+    setHolidayTypeColors(nextColors);
     setNewHolidayTypeInput('');
-    const syncRes = await syncNowToSupabase({ holidayTypes: nextTypes });
+    setNewHolidayTypeColor(HOLIDAY_COLOR_ORDER[nextTypes.length % HOLIDAY_COLOR_ORDER.length]);
+    const syncRes = await syncNowToSupabase({
+      holidayTypes: nextTypes,
+      holidayTypeColors: nextColors
+    });
     if (!syncRes?.ok) {
       triggerToast(`เพิ่มประเภทวันหยุด "${trimmed}" แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
       return;
     }
     triggerToast(`เพิ่มประเภทวันหยุด "${trimmed}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`);
+  };
+
+  const handleSetHolidayTypeColor = async (typeName: string, colorKey: HolidayColorKey) => {
+    const nextColors = {
+      ...holidayTypeColors,
+      [typeName]: colorKey
+    };
+    setHolidayTypeColors(nextColors);
+    const syncRes = await syncNowToSupabase({ holidayTypeColors: nextColors });
+    if (!syncRes?.ok) {
+      triggerToast(`เปลี่ยนสีประเภทวันหยุด "${typeName}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
+      return;
+    }
+    triggerToast(`บันทึกสีประเภทวันหยุด "${typeName}" เรียบร้อยแล้ว`);
   };
 
   const handleSaveEditHolidayType = async (index: number) => {
@@ -1862,6 +2022,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       oldType && oldType !== trimmed
         ? holidays.map((h: any) => (h.type === oldType ? { ...h, type: trimmed } : h))
         : holidays;
+    let updatedColors = holidayTypeColors;
+    if (oldType && oldType !== trimmed && holidayTypeColors[oldType]) {
+      const { [oldType]: oldColor, ...restColors } = holidayTypeColors;
+      updatedColors = { ...restColors, [trimmed]: oldColor };
+      setHolidayTypeColors(updatedColors);
+    }
     setHolidayTypes(updatedTypes);
     if (oldType && oldType !== trimmed) {
       setHolidays(updatedHolidays);
@@ -1870,7 +2036,8 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     setEditingHolidayTypeValue('');
     const syncRes = await syncNowToSupabase({
       holidayTypes: updatedTypes,
-      holidays: updatedHolidays
+      holidays: updatedHolidays,
+      holidayTypeColors: updatedColors
     });
     if (!syncRes?.ok) {
       triggerToast(`แก้ไขประเภทวันหยุด "${oldType}" เป็น "${trimmed}" แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
@@ -1886,11 +2053,16 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       return;
     }
     const updated = holidayTypes.filter((_, i) => i !== index);
+    const { [targetType]: _removedColor, ...restColors } = holidayTypeColors;
     setHolidayTypes(updated);
+    setHolidayTypeColors(restColors);
     if (editingHolidayTypeIndex === index) {
       setEditingHolidayTypeIndex(null);
     }
-    const syncRes = await syncNowToSupabase({ holidayTypes: updated });
+    const syncRes = await syncNowToSupabase({
+      holidayTypes: updated,
+      holidayTypeColors: restColors
+    });
     if (!syncRes?.ok) {
       triggerToast(`ลบประเภทวันหยุด "${targetType}" แล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
       return;
@@ -2252,6 +2424,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
         typeof formState.skipFine === 'boolean'
           ? formState.skipFine
           : formState.skipFine !== 'false';
+      const recurringBool = Boolean(formState.isRecurringAnnual);
+      const targetDate = formState.date || '2569-12-31';
+      const targetMmDd = parseHolidayDate(targetDate)?.mmdd;
+      if (targetMmDd) {
+        setSuppressedAnnualMmDd(prev => prev.filter(m => m !== targetMmDd));
+      }
       let nextHolidays: any[];
       let msg: string;
       if (editingItemId) {
@@ -2259,11 +2437,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
           h.id === editingItemId
             ? {
                 ...h,
-                date: formState.date || h.date,
+                date: targetDate,
                 name: formState.name || h.name,
                 type: formState.type || h.type || holidayTypes[0] || 'วันหยุดราชการ',
                 branch: formState.branch || h.branch || 'ทุกสาขา',
-                skipFine: skipFineBool
+                skipFine: skipFineBool,
+                isRecurringAnnual: recurringBool
               }
             : h
         );
@@ -2271,14 +2450,17 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       } else {
         const newItem = {
           id: `hol_${Date.now()}`,
-          date: formState.date || '2569-12-31',
+          date: targetDate,
           name: formState.name || 'วันหยุดพิเศษห้องสมุด',
           type: formState.type || holidayTypes[0] || 'วันหยุดราชการ',
           skipFine: skipFineBool,
-          branch: formState.branch || 'ทุกสาขา'
+          branch: formState.branch || 'ทุกสาขา',
+          isRecurringAnnual: recurringBool
         };
         nextHolidays = [...holidays, newItem];
-        msg = `เพิ่มวันหยุด "${newItem.name}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`;
+        msg = formState._editingPresetHoliday
+          ? `บันทึกข้อมูลวันหยุด "${newItem.name}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`
+          : `เพิ่มวันหยุด "${newItem.name}" ลงฐานข้อมูล Supabase เรียบร้อยแล้ว`;
       }
       setHolidays(nextHolidays);
       setEditingItemId(null);
@@ -2753,32 +2935,6 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             </h2>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">{currentMeta.description}</p>
           </div>
-
-          {!isPortalSubTab && (
-            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
-              <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80">
-                <span className="text-slate-400 block text-[10px]">ทรัพยากรในระบบ</span>
-                <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{totalBooksCount.toLocaleString()} รายการ</span>
-              </div>
-              <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80">
-                <span className="text-slate-400 block text-[10px]">สถานที่จัดเก็บ/หมวด</span>
-                <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{storageLocations.length} โซน ({categoriesCount} หมวด)</span>
-              </div>
-              <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80">
-                <span className="text-slate-400 block text-[10px]">สาขาที่เปิดบริการ</span>
-                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">{branches.length} สาขา</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowSqlModal(true)}
-                className="px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold flex items-center gap-2 shadow-xs transition cursor-pointer"
-                title="ดูและคัดลอกคำสั่ง SQL ตารางข้อมูลงานดูแลระบบทั้งหมด (mylib2020 / Supabase)"
-              >
-                <Database className="w-4 h-4 text-amber-300" />
-                <span>คำสั่ง SQL ฐานข้อมูลงานดูแลระบบ</span>
-              </button>
-            </div>
-          )}
         </div>
       </div>
 
@@ -4042,96 +4198,31 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
 
       {/* SUB-TAB 6: การกำหนดปฏิทินวันหยุด */}
       {activeSubTab === 'holiday_calendar' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-6 shadow-xs space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
             <div>
               <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">การกำหนดปฏิทินวันหยุดห้องสมุด (Holiday Calendar)</h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">จัดการรายการวันหยุดนักขัตฤกษ์และวันหยุดพิเศษห้องสมุด เพื่อเลื่อนกำหนดส่งคืนและยกเว้นค่าปรับ</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingHolidayTypeIndex(null);
-                  setEditingHolidayTypeValue('');
-                  setNewHolidayTypeInput('');
-                  setShowHolidayTypesModal(true);
-                }}
-                className="px-3.5 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
-              >
-                <Settings className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-                <span>ตั้งค่าประเภทวันหยุด</span>
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-mono font-bold">
-                  {holidayTypes.length}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={handleOpenAddModal}
-                className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shadow-xs"
-              >
-                <Plus className="w-4 h-4" />
-                <span>เพิ่มวันหยุดพิเศษ/นักขัตฤกษ์</span>
-              </button>
+              <p className="text-xs text-slate-500 dark:text-slate-400">จัดการวันหยุดพิเศษและวันหยุดนักขัตฤกษ์แบบปฏิทิน พร้อมแยกสีตามประเภทวันหยุด เพื่อเลื่อนกำหนดส่งคืนและยกเว้นค่าปรับ</p>
             </div>
           </div>
 
-          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700/80">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700/80 font-bold">
-                <tr>
-                  <th className="py-3 px-4">วันที่ (พ.ศ.-ดด-วว)</th>
-                  <th className="py-3 px-4">ชื่อวันหยุด</th>
-                  <th className="py-3 px-4">ประเภทวันหยุด</th>
-                  <th className="py-3 px-4">สาขาที่ใช้บังคับ</th>
-                  <th className="py-3 px-4">การยกเว้นค่าปรับ</th>
-                  <th className="py-3 px-4 text-right">จัดการ</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-200">
-                {holidays.map((h: any) => (
-                  <tr key={h.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/70 transition">
-                    <td className="py-3.5 px-4 font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums">{h.date}</td>
-                    <td className="py-3.5 px-4 font-bold text-slate-900 dark:text-slate-100">{h.name}</td>
-                    <td className="py-3.5 px-4 text-slate-600 dark:text-slate-300">{h.type}</td>
-                    <td className="py-3.5 px-4 text-slate-600 dark:text-slate-300">{h.branch}</td>
-                    <td className={`py-3.5 px-4 font-semibold ${h.skipFine ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}`}>
-                      {h.skipFine ? 'ยกเว้นค่าปรับอัตโนมัติ' : 'คิดค่าปรับปกติ'}
-                    </td>
-                    <td className="py-3.5 px-4 text-right">
-                      <div className="inline-flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenEditModal(h)}
-                          className="p-1.5 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 transition cursor-pointer"
-                          title="แก้ไขวันหยุด"
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const updated = holidays.filter((item: any) => item.id !== h.id);
-                            setHolidays(updated);
-                            const syncRes = await syncNowToSupabase({ holidays: updated });
-                            if (!syncRes?.ok) {
-                              triggerToast(`ลบวันหยุด "${h.name}" ในเครื่องแล้ว แต่ซิงค์ Supabase ไม่สำเร็จ`, true);
-                              return;
-                            }
-                            triggerToast(`ลบวันหยุด "${h.name}" ออกจากฐานข้อมูล Supabase แล้ว`);
-                          }}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 transition cursor-pointer"
-                          title="ลบวันหยุด"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <HolidayCalendarWorkspace
+            holidays={holidays}
+            holidayTypes={holidayTypes}
+            holidayTypeColors={holidayTypeColors}
+            suppressedAnnualMmDd={suppressedAnnualMmDd}
+            onAddHoliday={handleOpenAddHolidayWithPreset}
+            onEditHoliday={handleOpenEditModal}
+            onDeleteHoliday={handleDeleteHolidayItem}
+            onMoveHoliday={handleMoveHolidayDate}
+            onOpenHolidayTypesModal={() => {
+              setEditingHolidayTypeIndex(null);
+              setEditingHolidayTypeValue('');
+              setNewHolidayTypeInput('');
+              setNewHolidayTypeColor(HOLIDAY_COLOR_ORDER[holidayTypes.length % HOLIDAY_COLOR_ORDER.length]);
+              setShowHolidayTypesModal(true);
+            }}
+          />
         </div>
       )}
 
@@ -4142,12 +4233,12 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             {/* Modal Header */}
             <div className="px-5 py-4 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-700/80 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-amber-50 dark:bg-amber-950/40 rounded-xl text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70">
+                <div className="p-2 bg-indigo-50 dark:bg-indigo-950/40 rounded-xl text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/70">
                   <Calendar className="w-4 h-4" />
                 </div>
                 <div>
                   <h4 className="font-bold text-slate-900 dark:text-slate-100 text-sm">ตั้งค่าประเภทวันหยุด</h4>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">เพิ่ม แก้ไข และลบประเภทวันหยุดสำหรับใช้ในระบบ</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">เพิ่ม แก้ไข ลบ และกำหนดสีของประเภทวันหยุดในปฏิทิน</p>
                 </div>
               </div>
               <button
@@ -4166,7 +4257,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
             {/* Modal Body */}
             <div className="p-5 space-y-4 text-xs">
               {/* Add New Holiday Type Box */}
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <label className="font-bold text-slate-700 dark:text-slate-200 block">เพิ่มประเภทวันหยุดใหม่:</label>
                 <div className="flex items-center gap-2">
                   <input
@@ -4180,16 +4271,38 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                       }
                     }}
                     placeholder="พิมพ์ชื่อประเภทวันหยุด เช่น วันหยุดตามมติ ครม."
-                    className="flex-1 px-3 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-amber-600 focus:ring-1 focus:ring-amber-500"
+                    className="flex-1 px-3 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-indigo-600 focus:ring-1 focus:ring-indigo-500"
                   />
                   <button
                     type="button"
                     onClick={handleAddHolidayType}
-                    className="px-4 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-xs"
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shrink-0 shadow-xs"
                   >
-                    <Plus className="w-3.5 h-3.5 text-amber-400" />
+                    <Plus className="w-3.5 h-3.5" />
                     <span>เพิ่มประเภท</span>
                   </button>
+                </div>
+                <div className="flex items-center gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">เลือกสีประจำประเภท:</span>
+                  <div className="flex items-center gap-1.5">
+                    {HOLIDAY_COLOR_ORDER.map(colorKey => {
+                      const palette = HOLIDAY_COLOR_PALETTE[colorKey];
+                      const active = newHolidayTypeColor === colorKey;
+                      return (
+                        <button
+                          key={colorKey}
+                          type="button"
+                          onClick={() => setNewHolidayTypeColor(colorKey)}
+                          title={palette.labelTh}
+                          className={`w-5 h-5 rounded-full transition cursor-pointer ${palette.swatchClass} ${
+                            active
+                              ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white dark:ring-offset-slate-900 scale-110'
+                              : 'opacity-70 hover:opacity-100'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -4197,12 +4310,13 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
               <div className="space-y-1.5 pt-2">
                 <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 font-semibold text-[11px]">
                   <span>รายการประเภทวันหยุดที่มีอยู่ในระบบ ({holidayTypes.length} ประเภท)</span>
-                  <span>จัดการ</span>
+                  <span>สี / จัดการ</span>
                 </div>
-                <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
                   {holidayTypes.map((hType, idx) => {
                     const isEditingThis = editingHolidayTypeIndex === idx;
                     const usedCount = holidays.filter((h: any) => h.type === hType).length;
+                    const activeTheme = getHolidayColorTheme(hType, holidayTypes, holidayTypeColors);
                     return (
                       <div
                         key={`${hType}_${idx}`}
@@ -4220,7 +4334,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                                   handleSaveEditHolidayType(idx);
                                 }
                               }}
-                              className="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-amber-500 rounded-lg text-xs text-slate-900 dark:text-slate-100 font-semibold focus:outline-none"
+                              className="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-indigo-500 rounded-lg text-xs text-slate-900 dark:text-slate-100 font-semibold focus:outline-none"
                               autoFocus
                             />
                             <button
@@ -4244,19 +4358,39 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                         ) : (
                           <>
                             <div className="flex items-center gap-2 min-w-0">
+                              <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${activeTheme.dotClass}`} />
                               <span className="font-bold text-slate-800 dark:text-slate-100 truncate">{hType}</span>
                               <span className="text-[11px] text-slate-400 font-mono shrink-0">
                                 ({usedCount} วันหยุด)
                               </span>
                             </div>
-                            <div className="flex items-center gap-1 shrink-0">
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div className="flex items-center gap-1 pr-1 border-r border-slate-200 dark:border-slate-700">
+                                {HOLIDAY_COLOR_ORDER.map(cKey => {
+                                  const pal = HOLIDAY_COLOR_PALETTE[cKey];
+                                  const isCur = activeTheme.key === cKey;
+                                  return (
+                                    <button
+                                      key={cKey}
+                                      type="button"
+                                      onClick={() => handleSetHolidayTypeColor(hType, cKey)}
+                                      title={`เปลี่ยนเป็นสี${pal.labelTh}`}
+                                      className={`w-3.5 h-3.5 rounded-full transition cursor-pointer ${pal.swatchClass} ${
+                                        isCur
+                                          ? 'ring-2 ring-offset-1 ring-slate-800 dark:ring-white dark:ring-offset-slate-900 scale-110'
+                                          : 'opacity-45 hover:opacity-100'
+                                      }`}
+                                    />
+                                  );
+                                })}
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => {
                                   setEditingHolidayTypeIndex(idx);
                                   setEditingHolidayTypeValue(hType);
                                 }}
-                                className="p-1.5 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-white dark:hover:bg-slate-800 rounded-lg transition cursor-pointer"
+                                className="p-1.5 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-white dark:hover:bg-slate-800 rounded-lg transition cursor-pointer"
                                 title="แก้ไขชื่อประเภทวันหยุด"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
@@ -5056,6 +5190,8 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                   <span>{editingItemId ? 'แก้ไขสถานที่จัดเก็บ:' : 'เพิ่มสถานที่จัดเก็บ:'}</span>
                 ) : activeSubTab === 'resource_types' ? (
                   <span>{editingItemId ? 'แก้ไขประเภททรัพยากรสารสนเทศ:' : 'เพิ่มประเภททรัพยากรสารสนเทศ:'}</span>
+                ) : activeSubTab === 'holiday_calendar' ? (
+                  <span>{editingItemId ? 'แก้ไขวันหยุดพิเศษ/นักขัตฤกษ์' : 'เพิ่มวันหยุดพิเศษ/นักขัตฤกษ์'}</span>
                 ) : (
                   <>
                     {getTabIcon(activeSubTab, 'w-4 h-4 text-amber-600 dark:text-amber-400')}
@@ -5928,24 +6064,34 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
               ) : activeSubTab === 'holiday_calendar' ? (
                 /* SUB-TAB 9: HOLIDAY CALENDAR */
                 <>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="font-bold text-slate-700 dark:text-slate-200">วันที่ (พ.ศ.-ดด-วว) *</label>
-                      <input
-                        required
-                        type="text"
-                        value={formState.date ?? ''}
-                        placeholder="เช่น 2569-07-28"
-                        onChange={e => setFormState({ ...formState, date: e.target.value })}
-                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-lg font-mono font-semibold"
+                  <div className="space-y-1.5">
+                    <label className="font-semibold text-slate-700 dark:text-slate-200 block">ชื่อวันหยุดพิเศษ / นักขัตฤกษ์ *</label>
+                    <input
+                      required
+                      type="text"
+                      value={formState.name ?? ''}
+                      placeholder="ระบุชื่อวันหยุด เช่น วันอาสาฬหบูชา / วันหยุดพิเศษสถาบัน"
+                      onChange={e => setFormState({ ...formState, name: e.target.value })}
+                      className="w-full px-3.5 py-2.5 border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="font-semibold text-slate-700 dark:text-slate-200 block">ประเภทวันหยุด (สีแยกตามประเภท) *</label>
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className={`w-3.5 h-3.5 rounded-full shrink-0 ${
+                          getHolidayColorTheme(
+                            formState.type || holidayTypes[0] || 'วันหยุดราชการ',
+                            holidayTypes,
+                            holidayTypeColors
+                          ).dotClass
+                        }`}
                       />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="font-bold text-slate-700 dark:text-slate-200">ประเภทวันหยุด *</label>
                       <select
                         value={formState.type || holidayTypes[0] || 'วันหยุดราชการ'}
                         onChange={e => setFormState({ ...formState, type: e.target.value })}
-                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-lg bg-white dark:bg-slate-900"
+                        className="flex-1 px-3 py-2.5 border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-500"
                       >
                         {holidayTypes.map((ht, i) => (
                           <option key={`${ht}_${i}`} value={ht}>
@@ -5956,25 +6102,40 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                     </div>
                   </div>
 
-                  <div className="space-y-1">
-                    <label className="font-bold text-slate-700 dark:text-slate-200">ชื่อวันหยุด *</label>
-                    <input
-                      required
-                      type="text"
-                      value={formState.name ?? ''}
-                      placeholder="ระบุชื่อวันหยุด เช่น วันอาสาฬหบูชา / วันหยุดพิเศษสถาบัน"
-                      onChange={e => setFormState({ ...formState, name: e.target.value })}
-                      className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-lg"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700 dark:text-slate-200 block">เลือกวันที่จากปฏิทิน (ค.ศ.)</label>
+                      <input
+                        type="date"
+                        value={beToAdIso(formState.date || '')}
+                        onChange={e => {
+                          if (e.target.value) {
+                            setFormState({ ...formState, date: adToBeIso(e.target.value) });
+                          }
+                        }}
+                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700 dark:text-slate-200 block">วันที่ (พ.ศ.-ดด-วว) *</label>
+                      <input
+                        required
+                        type="text"
+                        value={formState.date ?? ''}
+                        placeholder="เช่น 2569-12-25"
+                        onChange={e => setFormState({ ...formState, date: e.target.value })}
+                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-xl font-mono font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 tabular-nums"
+                      />
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="font-bold text-slate-700 dark:text-slate-200">สาขาที่ใช้บังคับ *</label>
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700 dark:text-slate-200 block">สาขาที่ใช้บังคับ *</label>
                       <select
                         value={formState.branch || 'ทุกสาขา'}
                         onChange={e => setFormState({ ...formState, branch: e.target.value })}
-                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-lg bg-white dark:bg-slate-900"
+                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                       >
                         <option value="ทุกสาขา">ทุกสาขา</option>
                         {branches.map((br: any) => (
@@ -5984,18 +6145,30 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                         ))}
                       </select>
                     </div>
-                    <div className="space-y-1">
-                      <label className="font-bold text-slate-700 dark:text-slate-200">การยกเว้นค่าปรับ *</label>
+                    <div className="space-y-1.5">
+                      <label className="font-semibold text-slate-700 dark:text-slate-200 block">การยกเว้นค่าปรับ *</label>
                       <select
                         value={formState.skipFine === false || formState.skipFine === 'false' ? 'false' : 'true'}
                         onChange={e => setFormState({ ...formState, skipFine: e.target.value === 'true' })}
-                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-lg bg-white dark:bg-slate-900"
+                        className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700/80 rounded-xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                       >
                         <option value="true">ยกเว้นค่าปรับอัตโนมัติ</option>
                         <option value="false">คิดค่าปรับปกติ</option>
                       </select>
                     </div>
                   </div>
+
+                  <label className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(formState.isRecurringAnnual)}
+                      onChange={e => setFormState({ ...formState, isRecurringAnnual: e.target.checked })}
+                      className="rounded border-slate-300 dark:border-slate-600 text-indigo-600 focus:ring-indigo-500 w-4 h-4 shrink-0"
+                    />
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                      กำหนดเป็นวันหยุดประจำทุกปี (แสดงซ้ำอัตโนมัติในเดือนและวันที่เดียวกันของทุกปี)
+                    </span>
+                  </label>
                 </>
               ) : (
                 /* FALLBACK */
@@ -6064,6 +6237,46 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                   <p className="text-center text-[11px] text-slate-500 dark:text-slate-400 font-medium">
                     *หมายเหตุ: ถ้าต้องการลบรายการประเภททรัพยากรสารสนเทศจะต้องไม่มีรายการทรัพยากรอยู่สำหรับประเภททรัพยากรที่ต้องการลบ
                   </p>
+                </div>
+              ) : activeSubTab === 'holiday_calendar' ? (
+                <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <div>
+                    {(editingItemId || formState._editingPresetHoliday) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target =
+                            holidays.find((h: any) => h.id === editingItemId) ||
+                            formState._editingPresetHoliday;
+                          if (target) {
+                            handleDeleteHolidayItem(target);
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>ลบวันหยุด</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingItemId(null);
+                        setShowAddModal(false);
+                      }}
+                      className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold cursor-pointer transition"
+                    >
+                      ปิด
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer transition"
+                    >
+                      บันทึก
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">

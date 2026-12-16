@@ -4701,6 +4701,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     bookPrice: number;
     overdueDays: number;
     overdueFine: number;
+    processingFeeAdded?: number;
     totalRecordedFine: number;
   } | null>(null);
 
@@ -5356,8 +5357,11 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
         bookPrice: Number(data.bookPrice || 0),
         overdueDays: Number(data.overdueDays || 0),
         overdueFine: Number(data.overdueFine || 0),
+        processingFeeAdded: Number(data.processingFeeAdded || 0),
         totalRecordedFine: Number(data.totalRecordedFine || 0)
       });
+      window.dispatchEvent(new CustomEvent('iab-member-account-updated'));
+      window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
 
       setLostPriceModal(null);
       setLostPriceInput('');
@@ -12462,6 +12466,11 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                       <>
                         {' · '}ทำคืนจากผู้ยืม: <strong>{lastLostReportSummary.borrowerName || '-'}</strong>
                         {' · '}บันทึกลงหน้าค่าปรับ (member_account): ค่าหนังสือ <strong>฿{lastLostReportSummary.bookPrice.toFixed(2)}</strong>
+                        {Number(lastLostReportSummary.processingFeeAdded || 0) > 0 && (
+                          <>
+                            {' + '}ค่าดำเนินการแจ้งหนังสือหาย <strong>฿{Number(lastLostReportSummary.processingFeeAdded).toFixed(2)}</strong>
+                          </>
+                        )}
                         {lastLostReportSummary.overdueFine > 0 && (
                           <>
                             {' + '}ค่าปรับเกินกำหนด ({lastLostReportSummary.overdueDays} วัน) <strong>฿{lastLostReportSummary.overdueFine.toFixed(2)}</strong>

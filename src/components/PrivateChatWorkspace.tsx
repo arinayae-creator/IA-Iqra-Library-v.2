@@ -16,7 +16,11 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { initChatSoundUnlock, playChatNotificationSound } from '../utils/chatSound';
+import {
+  initChatSoundUnlock,
+  playChatNotificationSound,
+  broadcastRealtimeNotificationRefresh,
+} from '../utils/chatSound';
 
 export interface ChatMessageItem {
   id: string;
@@ -215,6 +219,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
           setMessages(list);
           onUnreadCountChange?.(0);
           window.dispatchEvent(new CustomEvent('iab_chat_read_sync'));
+          broadcastRealtimeNotificationRefresh('member');
           setErrorMsg(null);
         } else if (!silent) {
           setErrorMsg(json?.error || 'ไม่สามารถโหลดห้องสนทนาได้');
@@ -292,6 +297,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
           setMessages(list);
           setErrorMsg(null);
           window.dispatchEvent(new CustomEvent('iab_chat_read_sync'));
+          broadcastRealtimeNotificationRefresh('admin');
           if (!isLockedSingleMember) {
             setConversations((prev) => {
               const exists = prev.some((c) => c.mbrid === mbrid);
@@ -454,6 +460,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
             });
           }
         }
+        broadcastRealtimeNotificationRefresh('all');
       } else {
         setErrorMsg(json?.error || 'ส่งข้อความไม่สำเร็จ');
       }

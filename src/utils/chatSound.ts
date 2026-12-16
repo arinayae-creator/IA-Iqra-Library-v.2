@@ -96,3 +96,84 @@ export function playChatNotificationSound(force = false): void {
     // ignore audio errors
   }
 }
+
+let lastBellChimeAtMs = 0;
+
+export function playBellNotificationSound(force = false): void {
+  if (typeof window === 'undefined') return;
+  const now = Date.now();
+  if (!force && now - lastBellChimeAtMs < 1500) return;
+  lastBellChimeAtMs = now;
+
+  try {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
+
+    const triggerBell = () => {
+      try {
+        const t0 = ctx.currentTime;
+        // Crisp 3-note bell chime (A5 -> C#6 -> E6)
+        const notes = [
+          { freq: 880.0, start: t0, dur: 0.14, peak: 0.10 },
+          { freq: 1108.73, start: t0 + 0.09, dur: 0.16, peak: 0.10 },
+          { freq: 1318.51, start: t0 + 0.18, dur: 0.28, peak: 0.11 },
+        ];
+
+        for (const note of notes) {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(note.freq, note.start);
+          gain.gain.setValueAtTime(0.0001, note.start);
+          gain.gain.linearRampToValueAtTime(note.peak, note.start + 0.015);
+          gain.gain.exponentialRampToValueAtTime(0.0001, note.start + note.dur);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(note.start);
+          osc.stop(note.start + note.dur + 0.02);
+        }
+      } catch {
+        // ignore playback errors
+      }
+    };
+
+    if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(() => {
+          if (ctx.state === 'running') triggerBell();
+        })
+        .catch(() => {});
+    } else if (ctx.state === 'running') {
+      triggerBell();
+    }
+  } catch {
+    // ignore audio errors
+  }
+}
+
+export const REALTIME_NOTIF_CHANNEL = 'iab_library_realtime_notifs';
+
+export function broadcastRealtimeNotificationRefresh(target: 'all' | 'admin' | 'member' = 'all'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (target === 'all' || target === 'admin') {
+      window.dispatchEvent(new CustomEvent('iab_admin_notifications_refresh'));
+    }
+    if (target === 'all' || target === 'member') {
+      window.dispatchEvent(new CustomEvent('iab_member_notifications_refresh'));
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if ('BroadcastChannel' in window) {
+      const ch = new BroadcastChannel(REALTIME_NOTIF_CHANNEL);
+      ch.postMessage({ type: 'refresh', target, ts: Date.now() });
+      ch.close();
+    }
+  } catch {
+    // ignore
+  }
+}
+

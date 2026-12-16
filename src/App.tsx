@@ -53,7 +53,10 @@ import {
   Lock,
   ShieldCheck,
   RotateCcw,
-  MessageSquare
+  MessageSquare,
+  Monitor,
+  UserCheck,
+  ScrollText
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { BrowserMultiFormatReader } from '@zxing/browser';
@@ -105,7 +108,11 @@ import { OpacBookDetailPage } from './components/OpacBookDetailPage';
 import { OpacArticleDetailPage } from './components/OpacArticleDetailPage';
 import { OpacMobileBottomNav } from './components/OpacMobileBottomNav';
 import { PrivateChatWorkspace } from './components/PrivateChatWorkspace';
-import { initChatSoundUnlock, playChatNotificationSound } from './utils/chatSound';
+import {
+  initChatSoundUnlock,
+  playChatNotificationSound,
+  REALTIME_NOTIF_CHANNEL,
+} from './utils/chatSound';
 import { hydrateBookWithSiblingCopies } from './utils/opacCatalogGrouping';
 import { ReportsModulePanel } from './components/ReportsModulePanel';
 import { AdminAuthGate, AdminAuthSession } from './components/AdminAuthGate';
@@ -350,6 +357,26 @@ export default function App() {
   const [publicOpacView, setPublicOpacView] = useState<PublicOpacViewType>(
     initialParsedRoute.publicOpacView
   );
+  const [isServicesMenuOpen, setIsServicesMenuOpen] = useState(false);
+  const servicesMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isServicesMenuOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (servicesMenuRef.current && !servicesMenuRef.current.contains(event.target as Node)) {
+        setIsServicesMenuOpen(false);
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsServicesMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleEscape);
+    };
+  }, [isServicesMenuOpen]);
   const [opacMyLibraryTab, setOpacMyLibraryTab] = useState<OpacMyLibraryTabType>(
     initialParsedRoute.opacMyLibraryTab
   );
@@ -737,7 +764,15 @@ export default function App() {
   }, [isAdminChatOpen]);
   useEffect(() => {
     publicOpacViewRef.current = publicOpacView;
-  }, [publicOpacView]);
+    if (publicOpacView === 'member_chat' && opacMemberSession?.token) {
+      setMemberChatUnreadCount(0);
+      memberUnreadBaselineRef.current = {
+        ...memberUnreadBaselineRef.current,
+        initialized: true,
+        count: 0,
+      };
+    }
+  }, [publicOpacView, opacMemberSession?.token]);
 
   useEffect(() => {
     initChatSoundUnlock();
@@ -828,7 +863,17 @@ export default function App() {
     window.addEventListener('iab_chat_updated', onRefresh);
     window.addEventListener('iab_chat_read_sync', onRefresh);
     window.addEventListener('focus', onRefresh);
+    window.addEventListener('pageshow', onRefresh);
     document.addEventListener('visibilitychange', onVisibility);
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel(REALTIME_NOTIF_CHANNEL);
+        bc.onmessage = () => onRefresh();
+      } catch {
+        bc = null;
+      }
+    }
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void fetchAdminUnread();
@@ -839,7 +884,13 @@ export default function App() {
       window.removeEventListener('iab_chat_updated', onRefresh);
       window.removeEventListener('iab_chat_read_sync', onRefresh);
       window.removeEventListener('focus', onRefresh);
+      window.removeEventListener('pageshow', onRefresh);
       document.removeEventListener('visibilitychange', onVisibility);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {}
+      }
       window.clearInterval(pollTimer);
     };
   }, [adminSession?.token, showIncomingChatToast]);
@@ -862,7 +913,8 @@ export default function App() {
         });
         const json = await res.json().catch(() => ({}));
         if (active && json?.success) {
-          const nextCount = Number(json.unreadCount || 0);
+          const isCurrentlyReadingChat = publicOpacViewRef.current === 'member_chat';
+          const nextCount = isCurrentlyReadingChat ? 0 : Number(json.unreadCount || 0);
           const nextKey = `${json.lastMessageAt || ''}|${json.lastMessageText || ''}`;
           const prev = memberUnreadBaselineRef.current;
           setMemberChatUnreadCount(nextCount);
@@ -881,7 +933,7 @@ export default function App() {
             lastKey: json.lastMessageAt ? nextKey : prev.lastKey,
           };
 
-          if (hasNewIncoming && publicOpacViewRef.current !== 'member_chat') {
+          if (hasNewIncoming && !isCurrentlyReadingChat) {
             if (json.soundEnabled !== false) {
               playChatNotificationSound();
             }
@@ -908,7 +960,17 @@ export default function App() {
     window.addEventListener('iab_chat_updated', onRefresh);
     window.addEventListener('iab_chat_read_sync', onRefresh);
     window.addEventListener('focus', onRefresh);
+    window.addEventListener('pageshow', onRefresh);
     document.addEventListener('visibilitychange', onVisibility);
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel(REALTIME_NOTIF_CHANNEL);
+        bc.onmessage = () => onRefresh();
+      } catch {
+        bc = null;
+      }
+    }
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void fetchMemberUnread();
@@ -919,7 +981,13 @@ export default function App() {
       window.removeEventListener('iab_chat_updated', onRefresh);
       window.removeEventListener('iab_chat_read_sync', onRefresh);
       window.removeEventListener('focus', onRefresh);
+      window.removeEventListener('pageshow', onRefresh);
       document.removeEventListener('visibilitychange', onVisibility);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {}
+      }
       window.clearInterval(pollTimer);
     };
   }, [opacMemberSession?.token, showIncomingChatToast]);
@@ -5921,10 +5989,11 @@ export default function App() {
             style={{ backgroundColor: resolvedHeaderBg }}
           >
             <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 min-h-[58px] py-2 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
                 <button
                   type="button"
                   onClick={() => {
+                    setIsServicesMenuOpen(false);
                     openBookDetailPage(null);
                     setSelectedArticleId(null);
                     setPublicOpacView('home_overview');
@@ -5947,6 +6016,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    setIsServicesMenuOpen(false);
                     openBookDetailPage(null);
                     setSelectedArticleId(null);
                     setPublicOpacView('home_opac');
@@ -5969,6 +6039,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    setIsServicesMenuOpen(false);
                     openBookDetailPage(null);
                     setSelectedArticleId(null);
                     setPublicOpacView('opac_analytics');
@@ -5987,6 +6058,136 @@ export default function App() {
                   <BarChart3 className="h-4 w-4" />
                   <span>{isEn ? 'Analytics' : 'สถิติและแนวโน้ม'}</span>
                 </button>
+
+                {/* บริการ (Services) Dropdown Menu */}
+                <div className="relative" ref={servicesMenuRef}>
+                  {(() => {
+                    const isServicesActive =
+                      !selectedBookDetail &&
+                      (publicOpacView === 'home_rules' ||
+                        publicOpacView === 'home_computer' ||
+                        publicOpacView === 'home_computer_report' ||
+                        publicOpacView === 'home_attendance');
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setIsServicesMenuOpen((prev) => !prev)}
+                          aria-expanded={isServicesMenuOpen}
+                          aria-haspopup="menu"
+                          className={`px-3.5 py-2 text-xs sm:text-sm rounded-xl transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                            isServicesActive
+                              ? 'font-bold'
+                              : 'font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                          style={
+                            isServicesActive
+                              ? { backgroundColor: `${resolvedSystemAccent}18`, color: resolvedSystemAccent }
+                              : undefined
+                          }
+                        >
+                          <Layers className="h-4 w-4" />
+                          <span>{isEn ? 'Services' : 'บริการ (Services)'}</span>
+                          <ChevronDown
+                            className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                              isServicesMenuOpen ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+
+                        {isServicesMenuOpen && (
+                          <div
+                            role="menu"
+                            className="absolute left-0 top-full mt-2 w-80 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl py-1.5 z-50"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setIsServicesMenuOpen(false);
+                                openBookDetailPage(null);
+                                setSelectedArticleId(null);
+                                setPublicOpacView('home_rules');
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-start gap-3 transition cursor-pointer ${
+                                publicOpacView === 'home_rules'
+                                  ? 'bg-blue-50/80 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                              }`}
+                            >
+                              <ScrollText className="w-4 h-4 mt-0.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-xs sm:text-sm font-bold leading-snug">
+                                  {isEn ? 'Library Regulations' : 'ระเบียบการใช้ห้องสมุด'}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  ชี้แจงระเบียบ มารยาท และสิทธิ์การยืม-คืน
+                                </div>
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setIsServicesMenuOpen(false);
+                                openBookDetailPage(null);
+                                setSelectedArticleId(null);
+                                setPublicOpacView('home_computer');
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-start gap-3 transition cursor-pointer ${
+                                publicOpacView === 'home_computer' || publicOpacView === 'home_computer_report'
+                                  ? 'bg-blue-50/80 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                              }`}
+                            >
+                              <Monitor className="w-4 h-4 mt-0.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-xs sm:text-sm font-bold leading-snug">
+                                  {isEn ? 'Library PC Sign-In' : 'ระบบลงชื่อใช้บริการคอมพิวเตอร์ห้องสมุด'}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  สำหรับลงทะเบียนใช้เครื่องคอมพิวเตอร์สืบค้น (PC)
+                                </div>
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setIsServicesMenuOpen(false);
+                                openBookDetailPage(null);
+                                setSelectedArticleId(null);
+                                setPublicOpacView('home_attendance');
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className={`w-full px-3.5 py-2.5 text-left flex items-start gap-3 transition cursor-pointer ${
+                                publicOpacView === 'home_attendance'
+                                  ? 'bg-blue-50/80 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                              }`}
+                            >
+                              <UserCheck className="w-4 h-4 mt-0.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-xs sm:text-sm font-bold leading-snug">
+                                  {isEn
+                                    ? 'IAB IQRA Library Check-In'
+                                    : 'ระบบบันทึกสถิติการเข้าใช้ IAB IQRA LIBRARY'}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  สแกนบัตรหรือระบุรหัสเพื่อบันทึกการเข้าใช้ห้องสมุด
+                                </div>
+                              </div>
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
               </div>
 
               {(opacMemberSession || opacSettingsConfig.allowMemberLoginOnOpac !== false) && (
@@ -6212,9 +6413,25 @@ export default function App() {
               <HomePortalView
                 publicOpacMode={true}
                 activeSubItemId={publicOpacView}
-                onSelectSubItemId={(subId) =>
-                  setPublicOpacView(subId === 'home_overview' ? 'home_overview' : 'home_opac')
-                }
+                onSelectSubItemId={(subId) => {
+                  const allowedPublic: PublicOpacViewType[] = [
+                    'home_overview',
+                    'home_opac',
+                    'home_rules',
+                    'home_computer',
+                    'home_computer_report',
+                    'home_attendance'
+                  ];
+                  const nextView = allowedPublic.includes(subId as PublicOpacViewType)
+                    ? (subId as PublicOpacViewType)
+                    : 'home_opac';
+                  setPublicOpacView(nextView);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                onOpenComputerReport={() => {
+                  setPublicOpacView('home_computer_report');
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
                 books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
                 categories={categories}
                 biblioStatuses={biblioStatuses}
@@ -6480,7 +6697,8 @@ export default function App() {
                       activeSystemAdminSubTab === 'opac_settings' ||
                       activeSystemAdminSubTab === 'system_screen' ||
                       activeSystemAdminSubTab === 'notifications' ||
-                      activeSystemAdminSubTab === 'manage_reports';
+                      activeSystemAdminSubTab === 'manage_reports' ||
+                      activeSystemAdminSubTab === 'barcode_format';
                     const isSubActive =
                       !isProfileViewOpen &&
                       activeTab === 'system_admin' &&
@@ -6510,7 +6728,13 @@ export default function App() {
                         }`}
                         style={isSubActive ? { backgroundColor: `${resolvedSystemAccent}18` } : undefined}
                       >
-                        <span className="truncate">{item.id === 'manage_reports' && isEn ? 'Manage Reports' : item.label}</span>
+                        <span className="truncate">
+                          {item.id === 'manage_reports' && isEn
+                            ? 'Manage Reports'
+                            : item.id === 'barcode_format' && isEn
+                              ? 'Support Settings'
+                              : item.label}
+                        </span>
                         {isSubActive && (
                           <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: resolvedSystemAccent }} />
                         )}
@@ -6682,11 +6906,50 @@ export default function App() {
           <button
             type="button"
             onClick={() => { hasUserNavigatedRef.current = true; setIsProfileViewOpen(false); setIsAdminChatOpen(false); setIsSystemAdminDropdownOpen(false); stopCamera(); setActiveTab('reports'); setActiveSubItemId('rpt_overview'); }}
-            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && activeTab === 'reports' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
-            style={!isProfileViewOpen && activeTab === 'reports' ? { color: resolvedSystemAccent } : undefined}
+            className={`flex flex-col items-center text-xs px-2 whitespace-nowrap cursor-pointer ${!isProfileViewOpen && !isAdminChatOpen && activeTab === 'reports' ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={!isProfileViewOpen && !isAdminChatOpen && activeTab === 'reports' ? { color: resolvedSystemAccent } : undefined}
           >
             <BarChart3 className="h-5 w-5 mb-0.5" />
             <span>{isEn ? 'Reports' : 'รายงาน'}</span>
+          </button>
+          )}
+          {adminSession?.token && (
+          <button
+            type="button"
+            onClick={() => {
+              hasUserNavigatedRef.current = true;
+              stopCamera();
+              openBookDetailPage(null);
+              setSelectedArticleId(null);
+              setIsProfileViewOpen(false);
+              setIsSystemAdminDropdownOpen(false);
+              setAdminChatTargetMbrid(null);
+              setIsAdminChatOpen(true);
+            }}
+            aria-label={
+              adminChatUnreadCount > 0
+                ? isEn
+                  ? `Chat (${adminChatUnreadCount} unread)`
+                  : `แชท (${adminChatUnreadCount} ข้อความใหม่)`
+                : isEn
+                  ? 'Chat'
+                  : 'แชท'
+            }
+            className={`flex flex-col items-center text-xs px-2 pt-0.5 whitespace-nowrap cursor-pointer ${isAdminChatOpen ? 'font-semibold' : 'text-slate-500 dark:text-slate-400'}`}
+            style={isAdminChatOpen ? { color: resolvedSystemAccent } : undefined}
+          >
+            <span className="relative inline-flex mb-0.5">
+              <MessageSquare className="h-5 w-5" />
+              {adminChatUnreadCount > 0 && !isAdminChatOpen && (
+                <span className="absolute -top-1.5 -right-2 z-10 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold leading-none flex items-center justify-center tabular-nums shadow-sm ring-2 ring-white dark:ring-slate-900">
+                  <span className="absolute inset-0 rounded-full bg-rose-400 animate-ping opacity-55 pointer-events-none" />
+                  <span className="relative">
+                    {adminChatUnreadCount > 99 ? '99+' : adminChatUnreadCount}
+                  </span>
+                </span>
+              )}
+            </span>
+            <span>{isEn ? 'Chat' : 'แชท'}</span>
           </button>
           )}
         </div>
@@ -6717,7 +6980,8 @@ export default function App() {
                     activeSystemAdminSubTab === 'opac_settings' ||
                     activeSystemAdminSubTab === 'system_screen' ||
                     activeSystemAdminSubTab === 'notifications' ||
-                    activeSystemAdminSubTab === 'manage_reports';
+                    activeSystemAdminSubTab === 'manage_reports' ||
+                    activeSystemAdminSubTab === 'barcode_format';
                   const isSubActive =
                     !isProfileViewOpen &&
                     activeTab === 'system_admin' &&
@@ -6748,7 +7012,11 @@ export default function App() {
                       style={isSubActive ? { backgroundColor: `${resolvedSystemAccent}18` } : undefined}
                     >
                       <span className="truncate">
-                        {item.id === 'manage_reports' && isEn ? 'Manage Reports' : item.label}
+                        {item.id === 'manage_reports' && isEn
+                          ? 'Manage Reports'
+                          : item.id === 'barcode_format' && isEn
+                            ? 'Support Settings'
+                            : item.label}
                       </span>
                       {isSubActive && (
                         <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: resolvedSystemAccent }} />
@@ -6934,6 +7202,15 @@ export default function App() {
           <HomePortalView
             activeSubItemId={activeSubItemId}
             onSelectSubItemId={setActiveSubItemId}
+            onOpenComputerReport={() => {
+              if (allowedMenuKeys.has('reports')) {
+                setActiveTab('reports');
+                setActiveSubItemId('rpt_res_computer_usage');
+              } else {
+                setActiveSubItemId('home_computer_report');
+              }
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
             categories={categories}
             biblioStatuses={biblioStatuses}
@@ -8379,7 +8656,8 @@ export default function App() {
                 subTab !== 'opac_settings' &&
                 subTab !== 'system_screen' &&
                 subTab !== 'notifications' &&
-                subTab !== 'manage_reports'
+                subTab !== 'manage_reports' &&
+                subTab !== 'barcode_format'
               ) {
                 setLastCoreSystemAdminSubTab(subTab);
               }

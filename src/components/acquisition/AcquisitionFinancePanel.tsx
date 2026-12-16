@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AcquisitionProcurementState,
+  BillingNoticeInvoice,
   BillingPosState,
   BudgetDocumentItem,
   BudgetDocumentsState,
@@ -32,6 +33,7 @@ import {
   loadProcurementMasterSettings,
   loadProcurementMasterSettingsSync,
   mapPaymentMethodCodeToChannel,
+  nextRunningNumber,
   normalizeCashFlowIncomeCategory,
   normalizeFundProjectCategory,
   saveBillingPosData,
@@ -41,6 +43,11 @@ import {
 } from '../../types/acquisitionFinance';
 import { ProcurementModule } from './ProcurementModule';
 import { CashFlowBudgetModule } from './CashFlowBudgetModule';
+import {
+  buildConsolidatedLostNoticeItems,
+  buildSplitCashflowEntries,
+  getNoticeDisplayTypeLabel
+} from '../../utils/lostBookBillingRules';
 import { BillingPosModule } from './BillingPosModule';
 import { BudgetDocumentsModule } from './BudgetDocumentsModule';
 import { ProjectManagementModule } from './ProjectManagementModule';
@@ -75,10 +82,15 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   );
   const [toastMsg, setToastMsg] = useState<string>('');
   const cashflowRef = useRef<CashFlowBudgetState>(cashflow);
+  const billingRef = useRef<BillingPosState>(billing);
 
   useEffect(() => {
     cashflowRef.current = cashflow;
   }, [cashflow]);
+
+  useEffect(() => {
+    billingRef.current = billing;
+  }, [billing]);
 
   const notify = (msg: string) => {
     setToastMsg(msg);
@@ -96,10 +108,77 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     saveCashFlowData(next);
   }, []);
 
-  const updateBilling = (next: BillingPosState) => {
-    setBilling(next);
-    saveBillingPosData(next);
-  };
+  const sanitizeUniqueBillingState = useCallback((state: BillingPosState): BillingPosState => {
+    const seenNoticeIds = new Set<string>();
+    const seenNoticeExact = new Set<string>();
+    const notices = (Array.isArray(state?.notices) ? state.notices : []).reduce<BillingNoticeInvoice[]>((acc, n) => {
+      if (!n) return acc;
+      const rawId = String(n.id || '').trim() || `ntc_${acc.length + 1}`;
+      const exactSig = `${rawId}::${String(n.noticeNo || '')}::${String(n.status || '')}::${Number(n.netAmount || 0)}`;
+      if (seenNoticeExact.has(exactSig)) return acc;
+      seenNoticeExact.add(exactSig);
+      let nextId = rawId;
+      if (seenNoticeIds.has(nextId)) {
+        const safeNo = String(n.noticeNo || '').replace(/[^A-Za-z0-9_-]/g, '');
+        nextId = safeNo && !seenNoticeIds.has(`${rawId}__${safeNo}`) ? `${rawId}__${safeNo}` : rawId;
+        let seq = 2;
+        while (seenNoticeIds.has(nextId)) {
+          nextId = `${rawId}_${seq++}`;
+        }
+      }
+      seenNoticeIds.add(nextId);
+      acc.push(nextId === n.id ? n : { ...n, id: nextId });
+      return acc;
+    }, []);
+
+    const seenReceiptIds = new Set<string>();
+    const seenReceiptExact = new Set<string>();
+    const receipts = (Array.isArray(state?.receipts) ? state.receipts : []).reduce<FinancialReceipt[]>((acc, r) => {
+      if (!r) return acc;
+      const rawId = String(r.id || '').trim() || `rcp_${acc.length + 1}`;
+      const exactSig = `${rawId}::${String(r.receiptNo || '')}::${String(r.status || '')}::${Number(r.totalAmount || 0)}`;
+      if (seenReceiptExact.has(exactSig)) return acc;
+      seenReceiptExact.add(exactSig);
+      let nextId = rawId;
+      if (seenReceiptIds.has(nextId)) {
+        const safeNo = String(r.receiptNo || '').replace(/[^A-Za-z0-9_-]/g, '');
+        nextId = safeNo && !seenReceiptIds.has(`${rawId}__${safeNo}`) ? `${rawId}__${safeNo}` : rawId;
+        let seq = 2;
+        while (seenReceiptIds.has(nextId)) {
+          nextId = `${rawId}_${seq++}`;
+        }
+      }
+      seenReceiptIds.add(nextId);
+      acc.push(nextId === r.id ? r : { ...r, id: nextId });
+      return acc;
+    }, []);
+
+    const seenLogIds = new Set<string>();
+    const auditLogs = (Array.isArray(state?.auditLogs) ? state.auditLogs : []).reduce<typeof state.auditLogs>((acc, log) => {
+      if (!log) return acc;
+      const rawId = String(log.id || '').trim() || `log_${acc.length + 1}`;
+      let nextId = rawId;
+      let seq = 2;
+      while (seenLogIds.has(nextId)) {
+        nextId = `${rawId}_${seq++}`;
+      }
+      seenLogIds.add(nextId);
+      acc.push(nextId === log.id ? log : { ...log, id: nextId });
+      return acc;
+    }, []);
+
+    return { ...state, notices, receipts, auditLogs };
+  }, []);
+
+  const updateBilling = useCallback(
+    (next: BillingPosState) => {
+      const clean = sanitizeUniqueBillingState(next);
+      billingRef.current = clean;
+      setBilling(clean);
+      saveBillingPosData(clean);
+    },
+    [sanitizeUniqueBillingState]
+  );
 
   const updateBudgetDocs = (next: BudgetDocumentsState) => {
     setBudgetDocs(next);
@@ -115,18 +194,85 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         if (!data?.success || !Array.isArray(data.entries)) return 0;
 
         const targetState = baseState || cashflowRef.current;
+        const serverEntries = data.entries as CashFlowEntry[];
         const serverByKey = new Map<string, CashFlowEntry>();
-        for (const row of data.entries as CashFlowEntry[]) {
+        const serverGroupsByMaKey = new Map<string, CashFlowEntry[]>();
+        for (const row of serverEntries) {
           serverByKey.set(row.id, row);
-          if (row.linkedMemberAccountKey) serverByKey.set(row.linkedMemberAccountKey, row);
+          if (row.linkedMemberAccountKey) {
+            const k = String(row.linkedMemberAccountKey);
+            if (!serverByKey.has(k)) serverByKey.set(k, row);
+            const list = serverGroupsByMaKey.get(k) || [];
+            list.push(row);
+            serverGroupsByMaKey.set(k, list);
+          }
+        }
+
+        // Count existing entries per linkedMemberAccountKey so we detect legacy un-split lump-sum rows (e.g. MA-956-11 = 345 THB)
+        const existingCountByMaKey = new Map<string, number>();
+        for (const e of targetState.entries) {
+          if (e?.linkedMemberAccountKey) {
+            const k = String(e.linkedMemberAccountKey);
+            existingCountByMaKey.set(k, (existingCountByMaKey.get(k) || 0) + 1);
+          }
         }
 
         const existingKeys = new Set<string>();
+        const existingReceiptNos = new Set<string>();
         let updatedExisting = false;
-        const refreshedExisting = targetState.entries.map(e => {
+        const upgradedMaKeys = new Set<string>();
+
+        const refreshedExisting: CashFlowEntry[] = targetState.entries.flatMap(e => {
           existingKeys.add(e.id);
           if (e.linkedMemberAccountKey) existingKeys.add(e.linkedMemberAccountKey);
-          if (e.type !== 'income') return e;
+          if (e.documentNo && /^(RCP|RE)-/i.test(String(e.documentNo))) {
+            existingReceiptNos.add(String(e.documentNo).trim().toLowerCase());
+          }
+          if (e.type !== 'income') return [e];
+
+          // Resolve maKey from linkedMemberAccountKey or legacy id/referenceNo ("cf_ma_956_11" / "MA-956-11")
+          const inferredMaKey =
+            e.linkedMemberAccountKey ||
+            (e.id.startsWith('cf_ma_')
+              ? e.id.replace(/^cf_/, '').replace(/_(book|proc|overdue)$/, '')
+              : '') ||
+            (/^MA-(\d+)-(\d+)$/i.test(String(e.referenceNo || ''))
+              ? `ma_${String(e.referenceNo).replace(/^MA-/i, '').replace('-', '_')}`
+              : '');
+
+          // If this cashflow entry was synced from a member_account row that has since been DELETED, prune it automatically
+          if (inferredMaKey && !serverGroupsByMaKey.has(inferredMaKey)) {
+            updatedExisting = true;
+            return [];
+          }
+
+          // Auto-upgrade a single un-split lump-sum entry into separate itemized rows (lost book + 50 THB processing fee + overdue)
+          if (inferredMaKey && !upgradedMaKeys.has(inferredMaKey)) {
+            const serverGroup = serverGroupsByMaKey.get(inferredMaKey);
+            const existingCount = existingCountByMaKey.get(inferredMaKey) || 1;
+            if (serverGroup && serverGroup.length > 1 && existingCount === 1) {
+              upgradedMaKeys.add(inferredMaKey);
+              updatedExisting = true;
+              const keepDocNo = e.documentNo && /^(RCP|RE)-/i.test(String(e.documentNo)) ? e.documentNo : undefined;
+              const keepRefNo = e.referenceNo && /^(RCP|RE)-/i.test(String(e.referenceNo)) ? e.referenceNo : undefined;
+              const keepRecorder =
+                e.recordedBy && e.recordedBy !== 'ระบบค่าปรับสมาชิก' ? e.recordedBy : undefined;
+              return serverGroup.map(sr => {
+                existingKeys.add(sr.id);
+                if (sr.linkedMemberAccountKey) existingKeys.add(sr.linkedMemberAccountKey);
+                if (keepDocNo) existingReceiptNos.add(String(keepDocNo).trim().toLowerCase());
+                return {
+                  ...sr,
+                  date: e.date || sr.date,
+                  documentDate: e.documentDate || e.date || sr.documentDate,
+                  ...(keepDocNo ? { documentNo: keepDocNo } : {}),
+                  ...(keepRefNo ? { referenceNo: keepRefNo } : {}),
+                  ...(e.linkedReceiptId ? { linkedReceiptId: e.linkedReceiptId } : {}),
+                  ...(keepRecorder ? { recordedBy: keepRecorder } : {}),
+                };
+              });
+            }
+          }
 
           const matchedServer =
             (e.linkedMemberAccountKey ? serverByKey.get(e.linkedMemberAccountKey) : undefined) ||
@@ -153,21 +299,38 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             nextMemberName !== e.memberName
           ) {
             updatedExisting = true;
-            return {
-              ...e,
-              category: nextCat,
-              ...(nextMemberMbrid ? { memberMbrid: nextMemberMbrid } : {}),
-              ...(nextMemberBarcode ? { memberBarcode: nextMemberBarcode } : {}),
-              ...(nextMemberName ? { memberName: nextMemberName } : {}),
-              ...(nextMemberDept ? { memberDepartment: nextMemberDept } : {})
-            };
+            return [
+              {
+                ...e,
+                category: nextCat,
+                ...(nextMemberMbrid ? { memberMbrid: nextMemberMbrid } : {}),
+                ...(nextMemberBarcode ? { memberBarcode: nextMemberBarcode } : {}),
+                ...(nextMemberName ? { memberName: nextMemberName } : {}),
+                ...(nextMemberDept ? { memberDepartment: nextMemberDept } : {})
+              }
+            ];
           }
-          return e;
+          return [e];
         });
 
+        // Also check linkedAccountKeys on current billing notices so already-split receipts never re-insert lump sums
+        const splitCoveredAccountKeys = new Set<string>();
+        for (const n of billingRef.current?.notices || []) {
+          if (n.status === 'paid' && n.receiptNo && existingReceiptNos.has(String(n.receiptNo).trim().toLowerCase())) {
+            for (const k of n.linkedAccountKeys || []) {
+              splitCoveredAccountKeys.add(String(k));
+            }
+          }
+        }
+
         const missing: CashFlowEntry[] = [];
-        for (const row of data.entries as CashFlowEntry[]) {
+        for (const row of serverEntries) {
+          const docNoLower = String(row.documentNo || '').trim().toLowerCase();
+          const alreadyCoveredBySplit =
+            (row.linkedMemberAccountKey && splitCoveredAccountKeys.has(row.linkedMemberAccountKey)) ||
+            (docNoLower && /^(rcp|re)-/i.test(docNoLower) && existingReceiptNos.has(docNoLower));
           if (
+            !alreadyCoveredBySplit &&
             !existingKeys.has(row.id) &&
             !(row.linkedMemberAccountKey && existingKeys.has(row.linkedMemberAccountKey))
           ) {
@@ -181,7 +344,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             entries: [...missing, ...refreshedExisting]
           };
           updateCashflow(nextState);
-          return missing.length;
+          return missing.length + upgradedMaKeys.size;
         }
         return 0;
       } catch {
@@ -189,6 +352,213 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       }
     },
     [updateCashflow]
+  );
+
+  const reconcilePaidNoticesFromMemberAccounts = useCallback(
+    async (baseBilling?: BillingPosState): Promise<number> => {
+      try {
+        // Authoritative server-side reconciliation: fixes missing 50 THB fees, misclassified notices,
+        // consolidates same-day lost books, and syncs paid status & receipts with member_account
+        const syncResp = await fetch('/api/fines/sync-billing-notices', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operatorName: currentOperator || 'บรรณารักษ์ห้องสมุด' })
+        }).catch(() => null);
+        if (syncResp && syncResp.ok) {
+          const syncJson = await syncResp.json().catch(() => null);
+          if (syncJson?.success && Array.isArray(syncJson.notices) && Array.isArray(syncJson.receipts)) {
+            const current = baseBilling || billingRef.current;
+            const nextState: BillingPosState = sanitizeUniqueBillingState({
+              notices: syncJson.notices,
+              receipts: syncJson.receipts,
+              auditLogs: Array.isArray(current?.auditLogs) ? current.auditLogs : []
+            });
+            billingRef.current = nextState;
+            setBilling(nextState);
+            try {
+              localStorage.setItem('iab_acq_billing_pos_data', JSON.stringify(nextState));
+            } catch {}
+            return Number(syncJson.updatedCount || 0) + Number(syncJson.createdCount || 0);
+          }
+        }
+        const current = baseBilling || billingRef.current;
+        if (!current || !Array.isArray(current.notices) || current.notices.length === 0) return 0;
+        const hasUnpaid = current.notices.some(n => n.status === 'unpaid');
+        if (!hasUnpaid) return 0;
+
+        const [payResp, candResp] = await Promise.all([
+          fetch('/api/fines/member-account-payments').catch(() => null),
+          fetch('/api/fines/member-billing-candidates').catch(() => null)
+        ]);
+        const payJson = payResp && payResp.ok ? await payResp.json().catch(() => null) : null;
+        const candJson = candResp && candResp.ok ? await candResp.json().catch(() => null) : null;
+        if (!payJson?.success && !candJson?.success) return 0;
+
+        const paymentEntries: CashFlowEntry[] = Array.isArray(payJson?.entries) ? payJson.entries : [];
+        const liveCandidates: any[] = Array.isArray(candJson?.candidates) ? candJson.candidates : [];
+
+        // Members who still owe a positive fine_balance in member_account
+        const stillOwingMbrids = new Set<number>();
+        const stillOwingBarcodes = new Set<string>();
+        const stillOwingNames = new Set<string>();
+        for (const c of liveCandidates) {
+          if (Number(c?.fine_balance || 0) > 0.009) {
+            if (Number(c?.mbrid || 0) > 0) stillOwingMbrids.add(Number(c.mbrid));
+            const b = String(c?.barcode_nmbr || '').trim().toLowerCase();
+            if (b && b !== '-') stillOwingBarcodes.add(b);
+            const nm = String(c?.full_name || '').trim().toLowerCase();
+            if (nm) stillOwingNames.add(nm);
+          }
+        }
+
+        const normStr = (v?: string | null) => String(v || '').trim().toLowerCase();
+        const findMatchingPayments = (notice: BillingNoticeInvoice) => {
+          const nMbrid = Number(notice.memberMbrid || 0);
+          const nBar = normStr(notice.memberBarcode);
+          const nName = normStr(notice.memberName);
+          return paymentEntries.filter(p => {
+            const pMbrid = Number(p.memberMbrid || 0);
+            const pBar = normStr(p.memberBarcode);
+            const pName = normStr(p.memberName);
+            if (nMbrid > 0 && pMbrid > 0 && nMbrid === pMbrid) return true;
+            if (nBar && nBar !== '-' && pBar && pBar === nBar) return true;
+            if (nName && pName && (pName === nName || pName.includes(nName) || nName.includes(pName))) return true;
+            return false;
+          });
+        };
+
+        const isStillOwing = (notice: BillingNoticeInvoice) => {
+          const nMbrid = Number(notice.memberMbrid || 0);
+          const nBar = normStr(notice.memberBarcode);
+          const nName = normStr(notice.memberName);
+          if (nMbrid > 0 && stillOwingMbrids.has(nMbrid)) return true;
+          if (nBar && nBar !== '-' && stillOwingBarcodes.has(nBar)) return true;
+          if (nName && stillOwingNames.has(nName)) return true;
+          return false;
+        };
+
+        const nextReceipts = [...(current.receipts || [])];
+        const receiptPrefix = loadFinanceReportSettingsSync().receiptPrefix || 'RCP';
+        const fiscalYearTh = String(new Date().getFullYear() + 543);
+        const existingReceiptNos = nextReceipts.map(r => r.receiptNo);
+        let reconciledCount = 0;
+
+        const nextNotices = current.notices.map(notice => {
+          if (notice.status !== 'unpaid') return notice;
+          const isFineNotice =
+            notice.reasonType === 'overdue_fine' ||
+            notice.reasonType === 'damaged_lost' ||
+            Boolean(notice.backendFineId);
+          if (!isFineNotice) return notice;
+
+          const nBar = normStr(notice.memberBarcode);
+          const nName = normStr(notice.memberName);
+          const nAmt = Number(notice.netAmount || notice.originalAmount || 0);
+
+          // 1) Check if an issued receipt already exists for this notice or this member+amount
+          const existingReceipt = nextReceipts.find(r => {
+            if (r.status !== 'issued') return false;
+            if (r.noticeId && r.noticeId === notice.id) return true;
+            if (r.noticeNo && r.noticeNo === notice.noticeNo) return true;
+            const rCode = normStr(r.payerCode);
+            const rName = normStr(r.payerName);
+            const sameMember =
+              (nBar && nBar !== '-' && rCode && rCode === nBar) ||
+              (nName && rName && rName === nName);
+            if (!sameMember) return false;
+            return Math.abs(Number(r.totalAmount || 0) - nAmt) < 0.02 && !isStillOwing(notice);
+          });
+
+          if (existingReceipt) {
+            reconciledCount += 1;
+            return {
+              ...notice,
+              status: 'paid' as const,
+              receiptNo: existingReceipt.receiptNo
+            };
+          }
+
+          // 2) Check member_account payment history + zero remaining fine balance
+          if (isStillOwing(notice)) return notice;
+          const memberPayments = findMatchingPayments(notice);
+          if (memberPayments.length === 0) return notice;
+
+          const matchedPay =
+            memberPayments.find(p => Math.abs(Number(p.amount || 0) - nAmt) < 0.02) ||
+            memberPayments[0];
+          const receiptNo = nextRunningNumber(receiptPrefix, existingReceiptNos, fiscalYearTh);
+          existingReceiptNos.push(receiptNo);
+
+          const maKey = matchedPay.linkedMemberAccountKey || matchedPay.id || `${notice.id}`;
+          const receiptId = `rcp_reconcile_${maKey}`;
+          if (!nextReceipts.some(r => r.id === receiptId)) {
+            const payMethod: 'cash' | 'transfer' | 'qr' = /qr|พร้อมเพย์/i.test(String(matchedPay.paymentMethod || matchedPay.notes || ''))
+              ? 'qr'
+              : /โอน|transfer/i.test(String(matchedPay.paymentMethod || matchedPay.notes || ''))
+              ? 'transfer'
+              : 'cash';
+            const payMethodLabel =
+              payMethod === 'qr' ? 'QR Payment' : payMethod === 'transfer' ? 'โอนเงินธนาคาร' : 'เงินสด';
+
+            nextReceipts.unshift({
+              id: receiptId,
+              receiptNo,
+              noticeId: notice.id,
+              noticeNo: notice.noticeNo,
+              payerName: notice.memberName,
+              payerCode: notice.memberBarcode || (notice.memberMbrid ? String(notice.memberMbrid) : '-'),
+              payerClass: notice.memberClass,
+              accountCategory: notice.accountCategory || matchedPay.category || 'ค่าปรับเกินกำหนด',
+              items:
+                Array.isArray(notice.books) && notice.books.length > 0
+                  ? notice.books.map(bk => ({
+                      description: `${bk.title || notice.bookTitle || notice.description}${bk.overdueDays ? ` (เกินกำหนด ${bk.overdueDays} วัน)` : ''}`,
+                      amount: notice.books && notice.books.length === 1 ? nAmt : Number(bk.overdueFine || bk.price || 0) || nAmt,
+                      quantity: 1,
+                      unitPrice: notice.books && notice.books.length === 1 ? nAmt : Number(bk.overdueFine || bk.price || 0) || nAmt,
+                      unitLabel: 'รายการ'
+                    }))
+                  : [
+                      {
+                        description: notice.description || matchedPay.title || 'ชำระค่าปรับห้องสมุด',
+                        amount: nAmt,
+                        quantity: 1,
+                        unitPrice: nAmt,
+                        unitLabel: 'รายการ'
+                      }
+                    ],
+              totalAmount: nAmt,
+              paymentMethod: payMethod,
+              paymentMethodLabel: payMethodLabel,
+              format: 'e_receipt',
+              issuedAt: matchedPay.date ? `${String(matchedPay.date).slice(0, 10)}T09:00:00.000Z` : new Date().toISOString(),
+              issuedBy: matchedPay.recordedBy || currentOperator || 'บรรณารักษ์ห้องสมุด',
+              status: 'issued',
+              notes: `ปรับสถานะอัตโนมัติจากการชำระค่าปรับในบัญชีสมาชิก (${maKey})`
+            });
+          }
+
+          reconciledCount += 1;
+          return {
+            ...notice,
+            status: 'paid' as const,
+            receiptNo
+          };
+        });
+
+        if (reconciledCount > 0) {
+          updateBilling({
+            ...current,
+            notices: nextNotices,
+            receipts: nextReceipts
+          });
+        }
+        return reconciledCount;
+      } catch {
+        return 0;
+      }
+    },
+    [currentOperator, updateBilling]
   );
 
   useEffect(() => {
@@ -217,8 +587,12 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       .catch(() => {});
 
     loadBillingPosData()
-      .then((b) => {
-        if (mounted && b) setBilling(b);
+      .then(async (b) => {
+        if (!mounted || !b) return;
+        const clean = sanitizeUniqueBillingState(b);
+        billingRef.current = clean;
+        setBilling(clean);
+        await reconcilePaidNoticesFromMemberAccounts(clean);
       })
       .catch(() => {});
 
@@ -244,8 +618,12 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     };
     const handleBillingExternalUpdate = () => {
       loadBillingPosData()
-        .then(b => {
-          if (mounted && b) setBilling(b);
+        .then(async b => {
+          if (!mounted || !b) return;
+          const clean = sanitizeUniqueBillingState(b);
+          billingRef.current = clean;
+          setBilling(clean);
+          await reconcilePaidNoticesFromMemberAccounts(clean);
         })
         .catch(() => {});
     };
@@ -260,6 +638,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
     window.addEventListener('iab-cashflow-updated', handleExternalUpdate);
     window.addEventListener('iab-billing-pos-updated', handleBillingExternalUpdate);
+    window.addEventListener('iab-member-account-updated', handleBillingExternalUpdate);
     window.addEventListener('iab_acq_master_settings_updated', handleMasterSettingsUpdate);
     window.addEventListener('storage', handleMasterSettingsUpdate);
 
@@ -267,10 +646,11 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       mounted = false;
       window.removeEventListener('iab-cashflow-updated', handleExternalUpdate);
       window.removeEventListener('iab-billing-pos-updated', handleBillingExternalUpdate);
+      window.removeEventListener('iab-member-account-updated', handleBillingExternalUpdate);
       window.removeEventListener('iab_acq_master_settings_updated', handleMasterSettingsUpdate);
       window.removeEventListener('storage', handleMasterSettingsUpdate);
     };
-  }, [syncMemberFinePayments]);
+  }, [syncMemberFinePayments, reconcilePaidNoticesFromMemberAccounts]);
 
   useEffect(() => {
     if (
@@ -287,8 +667,12 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     ) {
       let active = true;
       loadBillingPosData()
-        .then(b => {
-          if (active && b) setBilling(b);
+        .then(async b => {
+          if (!active || !b) return;
+          const clean = sanitizeUniqueBillingState(b);
+          billingRef.current = clean;
+          setBilling(clean);
+          await reconcilePaidNoticesFromMemberAccounts(clean);
         })
         .catch(() => {});
       return () => {
@@ -1077,11 +1461,27 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
   const handleIssueReceipt = async (receipt: FinancialReceipt, noticeId?: string, backendFineId?: string) => {
     const linkedNotice = noticeId ? billing.notices.find(n => n.id === noticeId) : undefined;
+    const normalizedReceipt: FinancialReceipt = linkedNotice
+      ? {
+          ...receipt,
+          accountCategory: receipt.accountCategory || getNoticeDisplayTypeLabel(linkedNotice)
+        }
+      : receipt;
     updateBilling({
       ...billing,
-      receipts: [receipt, ...billing.receipts],
+      receipts: [normalizedReceipt, ...billing.receipts],
       notices: noticeId
-        ? billing.notices.map(n => (n.id === noticeId ? { ...n, status: 'paid', receiptNo: receipt.receiptNo } : n))
+        ? billing.notices.map(n =>
+            n.id === noticeId
+              ? {
+                  ...n,
+                  status: 'paid',
+                  paidAmount: n.netAmount,
+                  remainingAmount: 0,
+                  receiptNo: normalizedReceipt.receiptNo
+                }
+              : n
+          )
         : billing.notices
     });
 
@@ -1208,13 +1608,17 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       ) ||
       /ค่าปรับ|หาย|ชำรุด/.test(String(receipt.accountCategory || linkedNotice?.accountCategory || ''));
 
-    // Settle member_account in backend so member's fine page records "ชำระค่าปรับ" (e.g. "ชำระค่าปรับ 1 บาท (เงินสด)")
+    // Settle member_account in backend with FULL remaining amount (since member_account now includes the 50 THB processing fee)
     let linkedMemberAccountKey: string | undefined;
     const resolvedMember = await resolveTargetMemberInfo();
     const targetMbrid = isFineRelatedPayment ? resolvedMember?.mbrid : undefined;
     if (targetMbrid) {
       try {
-        const settleAmt = shouldSplitLostBook ? lostFineAmount : receipt.totalAmount;
+        const priorPaidOnNotice = linkedNotice ? Number(linkedNotice.paidAmount || 0) : 0;
+        const settleAmt =
+          priorPaidOnNotice > 0.009 && linkedNotice && linkedNotice.netAmount > priorPaidOnNotice
+            ? Number((linkedNotice.netAmount - priorPaidOnNotice).toFixed(2))
+            : receipt.totalAmount;
         const amtText = Number.isInteger(settleAmt) ? String(settleAmt) : settleAmt.toFixed(2);
         const payLabel =
           receipt.paymentMethodLabel ||
@@ -1223,13 +1627,21 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             : receipt.paymentMethod === 'qr'
             ? 'QR Payment'
             : 'โอนเงินธนาคาร');
+        const isSettlingRemainingOverdue =
+          priorPaidOnNotice > 0.009 &&
+          linkedNotice &&
+          Number(linkedNotice.overdueFineAmount || 0) > 0 &&
+          Math.abs(settleAmt - Number(linkedNotice.overdueFineAmount || 0)) < 0.02;
+        const posAccountDesc = isSettlingRemainingOverdue
+          ? `ชำระค่าปรับเกินกำหนด${Number(linkedNotice?.overdueDays || 0) > 0 ? ` ${linkedNotice!.overdueDays} วัน` : ''}${linkedNotice?.bookTitle ? ` : ${linkedNotice.bookTitle}` : ''} (${payLabel}) [${receipt.receiptNo}]`
+          : `ชำระค่าปรับ ${amtText} บาท (${payLabel}) [${receipt.receiptNo}]`;
         const payResp = await fetch(`/api/members/${targetMbrid}/account`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             transaction_type_cd: '-p',
             amount: settleAmt,
-            description: `ชำระค่าปรับ ${amtText} บาท (${payLabel})`,
+            description: posAccountDesc,
             payment_method: receipt.paymentMethod,
             payment_method_label: payLabel,
             operator_name: currentOperator,
@@ -1244,12 +1656,27 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           }
           window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { mbrid: targetMbrid } }));
         }
-        if (noticeId && linkedNotice && !linkedNotice.memberMbrid) {
+        if (noticeId && linkedNotice) {
+          const nextLinkedKeys = Array.from(
+            new Set([
+              ...(linkedNotice.linkedAccountKeys || []),
+              ...(linkedMemberAccountKey ? [linkedMemberAccountKey] : [])
+            ])
+          );
           updateBilling({
-            ...billing,
-            receipts: [receipt, ...billing.receipts],
-            notices: billing.notices.map(n =>
-              n.id === noticeId ? { ...n, status: 'paid', receiptNo: receipt.receiptNo, memberMbrid: targetMbrid } : n
+            ...billingRef.current,
+            notices: billingRef.current.notices.map(n =>
+              n.id === noticeId
+                ? {
+                    ...n,
+                    status: 'paid',
+                    paidAmount: n.netAmount,
+                    remainingAmount: 0,
+                    receiptNo: normalizedReceipt.receiptNo,
+                    memberMbrid: n.memberMbrid || targetMbrid,
+                    linkedAccountKeys: nextLinkedKeys
+                  }
+                : n
             )
           });
         }
@@ -1258,92 +1685,112 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
     const baseCashflow = cashflowRef.current;
     const nowTs = Date.now();
-    const bookSummary = linkedNotice?.bookTitle ? ` (${linkedNotice.bookTitle})` : '';
-    const memberMeta = {
-      ...(resolvedMember?.mbrid ? { memberMbrid: resolvedMember.mbrid } : {}),
-      ...(resolvedMember?.barcode || receipt.payerCode
-        ? { memberBarcode: resolvedMember?.barcode || receipt.payerCode }
-        : {}),
-      ...(resolvedMember?.name || receipt.payerName
-        ? { memberName: resolvedMember?.name || receipt.payerName }
-        : {}),
-      ...(resolvedMember?.department || linkedNotice?.memberClass || receipt.payerClass
-        ? { memberDepartment: resolvedMember?.department || linkedNotice?.memberClass || receipt.payerClass }
-        : {})
-    };
+    const hasSplitItems =
+      shouldSplitLostBook ||
+      linkedNotice?.reasonType === 'damaged_lost' ||
+      receipt.items.length > 1 ||
+      receipt.items.some(
+        it =>
+          it.categoryTag === 'lost_fine' ||
+          it.categoryTag === 'processing_fee' ||
+          /หาย|ชำรุด|ค่าดำเนินการ/.test(it.description)
+      );
 
-    if (shouldSplitLostBook) {
-      const explicitLostCat =
-        [receipt.accountCategory, linkedNotice?.accountCategory].find(
-          c => c && /หาย|ชำรุด|ชดใช้/.test(c)
-        );
-      const lostFineCategory =
-        explicitLostCat ||
-        activeMaster.accountCategories.find(c => /หาย|ชำรุด|ชดใช้/.test(c)) ||
-        'ค่าปรับหนังสือหาย/ชำรุด';
-      const processingFeeCategory =
-        activeMaster.accountCategories.find(c => /ดำเนินการ|ค่าธรรมเนียม|บริการ/.test(c)) ||
-        'ค่าดำเนินการห้องสมุด';
+    // Requirement 5: Split CashFlow into separate income sub-entries (each book + 50 THB proc fee + overdue fine if > 0)
+    // whose sum strictly equals receipt.totalAmount
+    const itemsForCashflow =
+      linkedNotice?.reasonType === 'damaged_lost' && receipt.items.length <= 1
+        ? buildConsolidatedLostNoticeItems({
+            books: linkedNotice.books,
+            bookTitle: linkedNotice.bookTitle,
+            bookReplacementAmount: linkedNotice.bookReplacementAmount,
+            processingFee: linkedNotice.processingFee,
+            overdueDays: linkedNotice.overdueDays,
+            overdueFineAmount: linkedNotice.overdueFineAmount,
+            incidentSubtype: linkedNotice.incidentSubtype,
+            fallbackDescription: linkedNotice.description,
+            fallbackAmount: receipt.totalAmount
+          })
+        : receipt.items.map(it => ({
+            description: it.description,
+            amount: Number(it.amount || 0),
+            categoryTag:
+              it.categoryTag ||
+              (/ค่าดำเนินการ/.test(it.description)
+                ? ('processing_fee' as const)
+                : /เกินกำหนด|ค้างส่ง/.test(it.description)
+                  ? ('overdue_fine' as const)
+                  : /หาย|ชำรุด|ชดใช้/.test(it.description)
+                    ? ('lost_fine' as const)
+                    : ('general' as const))
+          }));
 
-      const fineEntry: CashFlowEntry = {
-        id: `cf_rcp_${nowTs}_fine`,
-        type: 'income',
+    if (hasSplitItems && itemsForCashflow.length > 0) {
+      const splitEntries = buildSplitCashflowEntries({
+        baseId: `rcp_${nowTs}`,
         date: today,
-        documentDate: today,
-        documentNo: receipt.receiptNo,
-        category: lostFineCategory,
-        title: `ค่าปรับหนังสือหาย/ชำรุด — ${receipt.payerName}${bookSummary} (${receipt.receiptNo})`,
-        referenceNo: receipt.receiptNo,
-        paymentMethod: receipt.paymentMethod,
-        paymentMethodLabel: receipt.paymentMethodLabel,
-        amount: lostFineAmount,
+        receiptNo: receipt.receiptNo,
         linkedReceiptId: receipt.id,
         linkedMemberAccountKey,
-        ...memberMeta,
-        recordedBy: currentOperator
-      };
-
-      const processingEntry: CashFlowEntry = {
-        id: `cf_rcp_${nowTs}_proc`,
-        type: 'income',
-        date: today,
-        documentDate: today,
-        documentNo: receipt.receiptNo,
-        category: processingFeeCategory,
-        title: `ค่าดำเนินการแจ้งหนังสือหาย/ชำรุด — ${receipt.payerName} (${receipt.receiptNo})`,
-        referenceNo: receipt.receiptNo,
+        payerName: receipt.payerName,
+        payerCode: resolvedMember?.barcode || receipt.payerCode,
+        memberMbrid: resolvedMember?.mbrid,
+        memberBarcode: resolvedMember?.barcode || receipt.payerCode,
+        memberName: resolvedMember?.name || receipt.payerName,
+        memberDepartment: resolvedMember?.department || linkedNotice?.memberClass || receipt.payerClass,
         paymentMethod: receipt.paymentMethod,
-        paymentMethodLabel: receipt.paymentMethodLabel,
-        amount: processingFeeAmount,
-        linkedReceiptId: receipt.id,
-        ...memberMeta,
-        recordedBy: currentOperator
-      };
+        paymentMethodLabel:
+          receipt.paymentMethodLabel ||
+          (receipt.paymentMethod === 'qr'
+            ? 'QR PromptPay'
+            : receipt.paymentMethod === 'transfer'
+              ? 'โอนผ่านบัญชีธนาคาร'
+              : 'เงินสด'),
+        recordedBy: currentOperator,
+        items: itemsForCashflow,
+        totalAmount: receipt.totalAmount,
+        notes: linkedNotice ? `อ้างอิงใบแจ้งหนี้ ${linkedNotice.noticeNo}` : undefined
+      });
+
+      const noticeKeysSet = new Set<string>([
+        ...(linkedNotice?.linkedAccountKeys || []),
+        ...(linkedMemberAccountKey ? [linkedMemberAccountKey] : [])
+      ]);
+      const cleanedBaseEntries = baseCashflow.entries.filter(e => {
+        if (!e) return false;
+        if (e.linkedReceiptId === receipt.id) return false;
+        if (linkedNotice?.noticeNo && e.referenceNo === linkedNotice.noticeNo) return false;
+        if (e.linkedMemberAccountKey && noticeKeysSet.has(e.linkedMemberAccountKey)) return false;
+        return true;
+      });
 
       updateCashflow({
         ...baseCashflow,
-        entries: [fineEntry, processingEntry, ...baseCashflow.entries]
+        entries: [...splitEntries, ...cleanedBaseEntries]
       });
     } else {
-      const isLostOrDamagedReceipt =
-        linkedNotice?.reasonType === 'damaged_lost' ||
-        receipt.items.some(
-          it => it.categoryTag === 'lost_fine' || /หาย|ชำรุด|ชดใช้|สูญหาย/.test(it.description)
-        );
+      const memberMeta = {
+        ...(resolvedMember?.mbrid ? { memberMbrid: resolvedMember.mbrid } : {}),
+        ...(resolvedMember?.barcode || receipt.payerCode
+          ? { memberBarcode: resolvedMember?.barcode || receipt.payerCode }
+          : {}),
+        ...(resolvedMember?.name || receipt.payerName
+          ? { memberName: resolvedMember?.name || receipt.payerName }
+          : {}),
+        ...(resolvedMember?.department || linkedNotice?.memberClass || receipt.payerClass
+          ? { memberDepartment: resolvedMember?.department || linkedNotice?.memberClass || receipt.payerClass }
+          : {})
+      };
       const rawSelectedCat = receipt.accountCategory || linkedNotice?.accountCategory;
-      const inferredCategory = isLostOrDamagedReceipt
-        ? (rawSelectedCat && /หาย|ชำรุด|ชดใช้/.test(rawSelectedCat)
-            ? rawSelectedCat
-            : activeMaster.accountCategories.find(c => /หาย|ชำรุด|ชดใช้/.test(c)) || 'ค่าปรับหนังสือหาย/ชำรุด')
-        : normalizeCashFlowIncomeCategory(
-            rawSelectedCat ||
-              (receipt.items[0]?.description.includes('สมาชิก')
-                ? 'ค่าสมัครและต่ออายุสมาชิก'
-                : receipt.items[0]?.description.includes('ถ่ายเอกสาร') || receipt.items[0]?.description.includes('พิมพ์')
-                ? 'ค่าถ่ายเอกสาร/พิมพ์งาน'
-                : 'ค่าปรับเกินกำหนด'),
-            receipt.items.map(i => i.description).join(' ')
-          );
+      const inferredCategory = normalizeCashFlowIncomeCategory(
+        rawSelectedCat ||
+          (receipt.items[0]?.description.includes('สมาชิก')
+            ? 'ค่าสมัครและต่ออายุสมาชิก'
+            : receipt.items[0]?.description.includes('ถ่ายเอกสาร') || receipt.items[0]?.description.includes('พิมพ์')
+            ? 'ค่าถ่ายเอกสาร/พิมพ์งาน'
+            : 'ค่าปรับเกินกำหนด'),
+        receipt.items.map(i => i.description).join(' ')
+      );
 
       const cfEntry: CashFlowEntry = {
         id: `cf_rcp_${nowTs}`,
@@ -1475,6 +1922,51 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     });
   };
 
+  const handleDeleteReceipt = (receiptId: string) => {
+    const target = billing.receipts.find(r => r.id === receiptId);
+    if (!target) return;
+
+    const nextReceipts = billing.receipts.filter(r => r.id !== receiptId);
+    const nextNotices = billing.notices.map(n => {
+      const matchesTarget =
+        (target.noticeId && n.id === target.noticeId) ||
+        (target.receiptNo && n.receiptNo === target.receiptNo);
+      if (!matchesTarget) return n;
+      const otherIssued = nextReceipts.find(
+        r => r.status === 'issued' && (r.noticeId === n.id || (n.noticeNo && r.noticeNo === n.noticeNo))
+      );
+      return {
+        ...n,
+        receiptNo: otherIssued?.receiptNo || undefined
+      };
+    });
+
+    updateBilling({
+      ...billing,
+      receipts: nextReceipts,
+      notices: nextNotices
+    });
+
+    const baseCf = cashflowRef.current;
+    const targetDocNo = String(target.receiptNo || '').trim().toLowerCase();
+    const filteredCf = baseCf.entries.filter(e => {
+      if (e.linkedReceiptId && e.linkedReceiptId === receiptId) return false;
+      if (targetDocNo && String(e.documentNo || '').trim().toLowerCase() === targetDocNo) return false;
+      if (targetDocNo && String(e.referenceNo || '').trim().toLowerCase() === targetDocNo) return false;
+      return true;
+    });
+    if (filteredCf.length !== baseCf.entries.length) {
+      updateCashflow({
+        ...baseCf,
+        entries: filteredCf
+      });
+    }
+
+    window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
+    window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
+    notify(`ลบใบเสร็จรับเงิน ${target.receiptNo} เรียบร้อยแล้ว`);
+  };
+
   const receiptsCountByDate = (dateStr: string) =>
     billing.receipts.filter(r => r.status === 'issued' && r.issuedAt.slice(0, 10) === dateStr).length;
 
@@ -1594,15 +2086,48 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
               notices: billing.notices.map(n => (n.id === updated.id ? updated : n))
             })
           }
-          onDeleteNotice={(noticeId) =>
+          onDeleteNotice={(noticeId) => {
+            const targetNotice = billing.notices.find(n => n.id === noticeId);
+            const removedRcpIds = new Set<string>();
+            const removedRcpNos = new Set<string>();
+            if (targetNotice?.receiptNo) removedRcpNos.add(String(targetNotice.receiptNo));
+            const nextReceipts = billing.receipts.filter(r => {
+              const linked =
+                r.noticeId === noticeId ||
+                (targetNotice?.noticeNo && r.noticeNo === targetNotice.noticeNo) ||
+                (targetNotice?.receiptNo && r.receiptNo === targetNotice.receiptNo);
+              if (linked) {
+                removedRcpIds.add(r.id);
+                if (r.receiptNo) removedRcpNos.add(String(r.receiptNo));
+                return false;
+              }
+              return true;
+            });
             updateBilling({
               ...billing,
-              notices: billing.notices.filter(n => n.id !== noticeId)
-            })
-          }
+              notices: billing.notices.filter(n => n.id !== noticeId),
+              receipts: nextReceipts
+            });
+            if (removedRcpIds.size > 0 || removedRcpNos.size > 0) {
+              const baseCf = cashflowRef.current;
+              const nextEntries = baseCf.entries.filter(e => {
+                if (e.linkedReceiptId && removedRcpIds.has(e.linkedReceiptId)) return false;
+                if (e.documentNo && removedRcpNos.has(String(e.documentNo))) return false;
+                if (e.referenceNo && removedRcpNos.has(String(e.referenceNo))) return false;
+                return true;
+              });
+              if (nextEntries.length !== baseCf.entries.length) {
+                updateCashflow({ ...baseCf, entries: nextEntries });
+              }
+            }
+            window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
+            window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
+          }}
           onSyncBackendFines={(list) => updateBilling({ ...billing, notices: [...list, ...billing.notices] })}
+          onReconcilePaidNotices={() => reconcilePaidNoticesFromMemberAccounts()}
           onIssueReceipt={handleIssueReceipt}
           onUpdateReceipt={handleUpdateReceipt}
+          onDeleteReceipt={handleDeleteReceipt}
           onWaiveNotice={handleWaiveNotice}
           onVoidReceipt={handleVoidReceipt}
           onNavigateToReceipts={() => onSelectSubItemId('pos_receipts')}

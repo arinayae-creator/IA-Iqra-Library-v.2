@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Award,
   Bookmark,
   BookMarked,
   BookOpen,
@@ -16,6 +17,7 @@ import {
   LogIn,
   MessageSquare,
   Monitor,
+  PenLine,
   RefreshCw,
   RotateCw,
   Search,
@@ -177,8 +179,16 @@ interface MemberLibraryPayload {
     totalBorrowingsCount: number;
     totalOverdueHistoryCount: number;
     totalUsageCount: number;
+    attendanceCheckinCount?: number;
+    computerUsageCount?: number;
     reservationsCount: number;
     fineBalance: number;
+    overallReaderRank?: number | null;
+    overallReadersTotal?: number;
+    gradeReaderRank?: number | null;
+    gradeReadersTotal?: number;
+    readerGradeGroup?: string;
+    readingLogsCount?: number;
   };
 }
 
@@ -438,8 +448,16 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
           totalBorrowingsCount: 0,
           totalOverdueHistoryCount: 0,
           totalUsageCount: 0,
+          attendanceCheckinCount: 0,
+          computerUsageCount: 0,
           reservationsCount: 0,
           fineBalance: 0,
+          overallReaderRank: null,
+          overallReadersTotal: 0,
+          gradeReaderRank: null,
+          gradeReadersTotal: 0,
+          readerGradeGroup: '',
+          readingLogsCount: 0,
         },
       });
     } catch (err: any) {
@@ -1019,15 +1037,56 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
     const n = Number(val);
     return Number.isFinite(n) ? n : 0;
   };
+  const toOptionalRank = (val: unknown): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+  };
   const summary = {
     activeLoansCount: toSafeNum(rawSummary?.activeLoansCount),
     overdueActiveCount: toSafeNum(rawSummary?.overdueActiveCount),
     totalBorrowingsCount: toSafeNum(rawSummary?.totalBorrowingsCount),
     totalOverdueHistoryCount: toSafeNum(rawSummary?.totalOverdueHistoryCount),
     totalUsageCount: toSafeNum(rawSummary?.totalUsageCount),
+    attendanceCheckinCount:
+      rawSummary?.attendanceCheckinCount !== undefined
+        ? toSafeNum(rawSummary.attendanceCheckinCount)
+        : (libraryData?.usageHistory || []).filter((u) => u.type === 'attendance').length,
+    computerUsageCount:
+      rawSummary?.computerUsageCount !== undefined
+        ? toSafeNum(rawSummary.computerUsageCount)
+        : (libraryData?.usageHistory || []).filter((u) => u.type === 'computer').length,
     reservationsCount: toSafeNum(rawSummary?.reservationsCount),
     fineBalance: toSafeNum(rawSummary?.fineBalance),
+    overallReaderRank: toOptionalRank(rawSummary?.overallReaderRank),
+    overallReadersTotal: toSafeNum(rawSummary?.overallReadersTotal),
+    gradeReaderRank: toOptionalRank(rawSummary?.gradeReaderRank),
+    gradeReadersTotal: toSafeNum(rawSummary?.gradeReadersTotal),
+    readerGradeGroup: String(rawSummary?.readerGradeGroup || member.degree || '').trim(),
+    readingLogsCount: toSafeNum(rawSummary?.readingLogsCount),
   };
+
+  const localReadingLogsCount = (() => {
+    try {
+      const raw = localStorage.getItem('iab_opac_book_reviews');
+      if (!raw) return 0;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return 0;
+      const memberFullName = String(memberSession.member.fullName || member.fullName || '').trim().toLowerCase();
+      const memberBarcode = String(member.barcode_nmbr || '').trim().toLowerCase();
+      const memberIdNum = Number(member.mbrid || 0);
+      return parsed.filter((entry: any) => {
+        if (!entry || entry.role !== 'member') return false;
+        if (memberIdNum > 0 && Number(entry.mbrid || 0) === memberIdNum) return true;
+        if (memberBarcode && String(entry.memberBarcode || '').trim().toLowerCase() === memberBarcode) return true;
+        const entryAuthor = String(entry.authorName || '').trim().toLowerCase();
+        return Boolean(memberFullName && entryAuthor && entryAuthor === memberFullName);
+      }).length;
+    } catch {
+      return 0;
+    }
+  })();
+  const totalReadingLogsCount = summary.readingLogsCount + localReadingLogsCount;
 
   const activeEbookCount = (ebookLoans || []).filter((l) => l.status === 'active').length;
   const totalEbookHistoryCount = (ebookLoans || []).length;
@@ -1319,79 +1378,106 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
         </div>
       </div>
 
-      {/* 4-Metric Hairline Summary Strip (PC & Tablet only) */}
-      <div className="hidden md:grid bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 overflow-hidden">
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {isEn ? 'Active Loans' : 'หนังสือที่กำลังยืมอยู่'}
-          </div>
-          <div className="mt-1.5 text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {summary.activeLoansCount + activeEbookCount}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {activeEbookCount > 0
-              ? isEn
-                ? `${summary.activeLoansCount} book(s) · ${activeEbookCount} E-book(s)`
-                : `หนังสือ ${summary.activeLoansCount} เล่ม · E-book ${activeEbookCount} เล่ม`
-              : summary.reservationsCount > 0
+      {/* 5-Metric Single-Row Hairline Summary Strip (PC & Tablet) */}
+      <div className="hidden md:block bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-x-auto">
+        <div className="grid grid-cols-5 min-w-[720px] lg:min-w-0 divide-x divide-slate-200 dark:divide-slate-800">
+          {/* 1. ยอดการยืม */}
+          <div className="p-3.5 sm:p-4 lg:p-5 min-w-0">
+            <div className="text-[11px] lg:text-xs font-medium text-slate-500 dark:text-slate-400 leading-snug">
+              {isEn ? 'Total Borrowings' : 'ยอดการยืม'}
+            </div>
+            <div className="mt-1.5 text-xl lg:text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+              {summary.totalBorrowingsCount + totalEbookHistoryCount}
+            </div>
+            <div className="mt-1 text-[11px] lg:text-xs text-slate-500 dark:text-slate-400 tabular-nums leading-snug">
+              {totalEbookHistoryCount > 0 || activeEbookCount > 0
                 ? isEn
-                  ? `${summary.reservationsCount} active hold(s)`
-                  : `กำลังจองอยู่ ${summary.reservationsCount} รายการ`
+                  ? `Active ${summary.activeLoansCount + activeEbookCount} · Books ${summary.totalBorrowingsCount} / E-book ${totalEbookHistoryCount}`
+                  : `กำลังยืม ${summary.activeLoansCount + activeEbookCount} · หนังสือ ${summary.totalBorrowingsCount} / E-book ${totalEbookHistoryCount}`
                 : isEn
-                  ? 'Current checked-out items'
-                  : 'รายการยืมที่ยังไม่ส่งคืน'}
+                  ? `${summary.activeLoansCount} currently borrowed`
+                  : `กำลังยืมอยู่ ${summary.activeLoansCount} เล่ม`}
+            </div>
           </div>
-        </div>
 
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {isEn ? 'Overdue & Fines' : 'เกินกำหนดส่ง / ค่าปรับค้าง'}
+          {/* 2. ยอดการเข้าใช้ห้องสมุด (เช็คอิน) */}
+          <div className="p-3.5 sm:p-4 lg:p-5 min-w-0">
+            <div className="text-[11px] lg:text-xs font-medium text-slate-500 dark:text-slate-400 leading-snug">
+              {isEn ? 'Library Check-ins' : 'ยอดการเข้าใช้ห้องสมุด (เช็คอิน)'}
+            </div>
+            <div className="mt-1.5 text-xl lg:text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+              {summary.attendanceCheckinCount}
+            </div>
+            <div className="mt-1 text-[11px] lg:text-xs text-slate-500 dark:text-slate-400 tabular-nums leading-snug">
+              {summary.computerUsageCount > 0
+                ? isEn
+                  ? `PC usage ${summary.computerUsageCount} time(s)`
+                  : `ใช้คอมพิวเตอร์ ${summary.computerUsageCount} ครั้ง`
+                : isEn
+                  ? 'Library check-in records'
+                  : 'สถิติเช็คอินเข้าใช้ห้องสมุด'}
+            </div>
           </div>
-          <div
-            className={`mt-1.5 text-2xl font-bold tabular-nums ${
-              summary.overdueActiveCount > 0 || summary.fineBalance > 0
-                ? 'text-rose-600 dark:text-rose-400'
-                : 'text-slate-900 dark:text-slate-100'
-            }`}
-          >
-            {summary.overdueActiveCount}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {summary.fineBalance > 0
-              ? `${isEn ? 'Account balance' : 'ยอดค่าปรับค้างชำระ'} ฿${Number(summary.fineBalance || 0).toFixed(2)}`
-              : isEn
-                ? 'No outstanding fine balance'
-                : 'ไม่มียอดค่าปรับค้างชำระ'}
-          </div>
-        </div>
 
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {isEn ? 'Borrowing Records' : 'ประวัติการยืม-คืนทั้งหมด'}
+          {/* 3. ลำดับยอดนักอ่าน (รวมทั้งหมด) / ลำดับยอดนักอ่าน (ตามระดับชั้น) */}
+          <div className="p-3.5 sm:p-4 lg:p-5 min-w-0">
+            <div className="text-[11px] lg:text-xs font-medium text-slate-500 dark:text-slate-400 leading-snug">
+              {isEn
+                ? 'Top Reader Rank (All / Grade)'
+                : 'ลำดับยอดนักอ่าน (รวมทั้งหมด / ตามระดับชั้น)'}
+            </div>
+            <div className="mt-1.5 text-xl lg:text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+              <span>{summary.overallReaderRank ? `#${summary.overallReaderRank}` : '-'}</span>
+              <span className="mx-1 text-slate-300 dark:text-slate-600 font-normal">/</span>
+              <span className="text-indigo-600 dark:text-indigo-400">
+                {summary.gradeReaderRank ? `#${summary.gradeReaderRank}` : '-'}
+              </span>
+            </div>
+            <div className="mt-1 text-[11px] lg:text-xs text-slate-500 dark:text-slate-400 tabular-nums leading-snug">
+              {summary.overallReaderRank
+                ? isEn
+                  ? `All ${summary.overallReadersTotal} · ${summary.readerGradeGroup || 'Group'} (${summary.gradeReadersTotal})`
+                  : `รวม ${summary.overallReadersTotal} คน · ${summary.readerGradeGroup || 'ระดับชั้น'} (${summary.gradeReadersTotal} คน)`
+                : isEn
+                  ? 'No ranking yet'
+                  : 'ยังไม่มีอันดับการยืมในระบบ'}
+            </div>
           </div>
-          <div className="mt-1.5 text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {summary.totalBorrowingsCount + totalEbookHistoryCount}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {totalEbookHistoryCount > 0
-              ? isEn
-                ? `${summary.totalBorrowingsCount} book(s) · ${totalEbookHistoryCount} E-book(s)`
-                : `หนังสือ ${summary.totalBorrowingsCount} · E-book ${totalEbookHistoryCount} รายการ`
-              : isEn
-                ? `${summary.totalOverdueHistoryCount} overdue log(s)`
-                : `ประวัติค้างส่ง ${summary.totalOverdueHistoryCount} รายการ`}
-          </div>
-        </div>
 
-        <div className="p-4 sm:p-5">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            {isEn ? 'Library Visits & PC' : 'เข้าใช้บริการห้องสมุด'}
+          {/* 4. จำนวนการเขียนบันทึกการอ่าน */}
+          <div className="p-3.5 sm:p-4 lg:p-5 min-w-0">
+            <div className="text-[11px] lg:text-xs font-medium text-slate-500 dark:text-slate-400 leading-snug">
+              {isEn ? 'Reading Logs Written' : 'จำนวนการเขียนบันทึกการอ่าน'}
+            </div>
+            <div className="mt-1.5 text-xl lg:text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+              {totalReadingLogsCount}
+            </div>
+            <div className="mt-1 text-[11px] lg:text-xs text-slate-500 dark:text-slate-400 leading-snug">
+              {isEn ? 'Reading notes & reviews' : 'รายการบันทึกการอ่าน / รีวิว'}
+            </div>
           </div>
-          <div className="mt-1.5 text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {summary.totalUsageCount}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {isEn ? 'Attendance & computer logs' : 'สถิติเช็กอินและใช้คอมพิวเตอร์'}
+
+          {/* 5. เกินกำหนดส่ง / ค่าปรับค้าง */}
+          <div className="p-3.5 sm:p-4 lg:p-5 min-w-0">
+            <div className="text-[11px] lg:text-xs font-medium text-slate-500 dark:text-slate-400 leading-snug">
+              {isEn ? 'Overdue / Outstanding Fines' : 'เกินกำหนดส่ง / ค่าปรับค้าง'}
+            </div>
+            <div
+              className={`mt-1.5 text-xl lg:text-2xl font-bold tabular-nums ${
+                summary.overdueActiveCount > 0 || summary.fineBalance > 0
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-slate-900 dark:text-slate-100'
+              }`}
+            >
+              {summary.overdueActiveCount}
+            </div>
+            <div className="mt-1 text-[11px] lg:text-xs text-slate-500 dark:text-slate-400 tabular-nums leading-snug">
+              {summary.fineBalance > 0
+                ? `${isEn ? 'Fine balance' : 'ยอดค่าปรับค้างชำระ'} ฿${Number(summary.fineBalance || 0).toFixed(2)}`
+                : isEn
+                  ? 'No outstanding fine'
+                  : 'ไม่มียอดค่าปรับค้างชำระ'}
+            </div>
           </div>
         </div>
       </div>
@@ -1901,6 +1987,120 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                   {/* TAB 1: ACTIVE LOANS & ONLINE RENEWAL */}
                   {activeTab === 'active_loans' && (
                     <div>
+                      {/* Mobile Compact Single Unified Card (4 Columns) */}
+                      <div className="md:hidden p-2.5 bg-slate-50/70 dark:bg-slate-950/40 border-b border-slate-100 dark:border-slate-800">
+                        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-800 shadow-2xs grid grid-cols-4 divide-x divide-slate-100 dark:divide-slate-800 overflow-hidden">
+                          {/* 1. เช็คอิน */}
+                          <div className="px-2 py-2 flex flex-col justify-between min-w-0">
+                            <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 leading-tight whitespace-nowrap">
+                              {isEn ? 'Check-ins' : 'เช็คอิน'}
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-1 min-w-0">
+                              <span className="w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center shrink-0">
+                                <UserCheck className="w-2.5 h-2.5" />
+                              </span>
+                              <span className="text-xs font-bold tabular-nums leading-none text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                {summary.attendanceCheckinCount}
+                              </span>
+                            </div>
+                            <div className="mt-1 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums leading-tight whitespace-nowrap">
+                              {summary.computerUsageCount > 0
+                                ? isEn
+                                  ? `PC ${summary.computerUsageCount}`
+                                  : `คอม ${summary.computerUsageCount}`
+                                : isEn
+                                  ? 'Visits'
+                                  : 'ครั้ง'}
+                            </div>
+                          </div>
+
+                          {/* 2. ยอดนักอ่าน */}
+                          <div className="px-2 py-2 flex flex-col justify-between min-w-0">
+                            <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 leading-tight whitespace-nowrap">
+                              {isEn ? 'Rank' : 'ยอดนักอ่าน'}
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-1 min-w-0">
+                              <span className="w-4 h-4 rounded-full bg-amber-500 text-white flex items-center justify-center shrink-0">
+                                <Award className="w-2.5 h-2.5" />
+                              </span>
+                              <span className="text-xs font-bold tabular-nums leading-none text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                {summary.overallReaderRank ? `#${summary.overallReaderRank}` : '-'}
+                                <span className="text-slate-300 dark:text-slate-600 font-normal">/</span>
+                                <span className="text-amber-600 dark:text-amber-400">
+                                  {summary.gradeReaderRank ? `#${summary.gradeReaderRank}` : '-'}
+                                </span>
+                              </span>
+                            </div>
+                            <div className="mt-1 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums leading-tight whitespace-nowrap">
+                              {summary.overallReaderRank
+                                ? isEn
+                                  ? `${summary.overallReadersTotal}/${summary.gradeReadersTotal}`
+                                  : `รวม ${summary.overallReadersTotal}`
+                                : isEn
+                                  ? 'Unranked'
+                                  : 'ไม่มีอันดับ'}
+                            </div>
+                          </div>
+
+                          {/* 3. บันทึกการอ่าน */}
+                          <div className="px-2 py-2 flex flex-col justify-between min-w-0">
+                            <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 leading-tight whitespace-nowrap">
+                              {isEn ? 'Reading' : 'บันทึกอ่าน'}
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-1 min-w-0">
+                              <span className="w-4 h-4 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                                <PenLine className="w-2.5 h-2.5" />
+                              </span>
+                              <span className="text-xs font-bold tabular-nums leading-none text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                {totalReadingLogsCount}
+                              </span>
+                            </div>
+                            <div className="mt-1 text-[10px] text-slate-500 dark:text-slate-400 leading-tight whitespace-nowrap">
+                              {isEn ? 'Logs' : 'รายการ'}
+                            </div>
+                          </div>
+
+                          {/* 4. เกินกำหนด / ค่าปรับค้าง */}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveTab('overdue_history');
+                              onChangeSubTab?.('overdue_history');
+                            }}
+                            className="text-left px-2 py-2 flex flex-col justify-between min-w-0 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition"
+                          >
+                            <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 leading-tight whitespace-nowrap">
+                              {isEn ? 'Overdue' : 'ค้าง/ปรับ'}
+                            </div>
+                            <div className="mt-1.5 flex items-center gap-1 min-w-0">
+                              <span className="w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0">
+                                <AlertTriangle className="w-2.5 h-2.5" />
+                              </span>
+                              <span
+                                className={`text-xs font-bold tabular-nums leading-none whitespace-nowrap ${
+                                  summary.overdueActiveCount > 0 || summary.fineBalance > 0
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-slate-900 dark:text-slate-100'
+                                }`}
+                              >
+                                {summary.overdueActiveCount}
+                              </span>
+                            </div>
+                            <div className="mt-1 text-[10px] tabular-nums leading-tight whitespace-nowrap">
+                              {summary.fineBalance > 0 ? (
+                                <span className="font-semibold text-rose-600 dark:text-rose-400">
+                                  {isEn ? 'Due' : 'ค้าง'} ฿{Number(summary.fineBalance || 0).toFixed(2)}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500 dark:text-slate-400">
+                                  {isEn ? 'No fine' : 'ไม่มีค่าปรับ'}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        </div>
+                      </div>
+
                       {(libraryData?.activeLoans || []).length === 0 && (ebookLoans || []).filter((l) => l.status === 'active').length === 0 ? (
                         <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2">
                           <BookOpen className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700" />
@@ -2634,12 +2834,42 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                         {paginatedOverdueHistory.map((item, idx) => {
                           const canOpen = Boolean(item.book_id && bookMapById.has(item.book_id));
                           const isPaid = item.payment_status === 'ชำระแล้ว';
+                          const isActiveOverdueUnreturned = !isPaid && item.source === 'active_overdue';
+                          const paidAmt = Number(item.paid_amount || 0);
+                          const remainingAmt =
+                            item.remaining_amount !== undefined
+                              ? Number(item.remaining_amount)
+                              : isPaid
+                                ? 0
+                                : Math.max(0, Number(item.fine_amount || 0) - paidAmt);
+                          const isPartial = !isPaid && !isActiveOverdueUnreturned && paidAmt > 0.009 && remainingAmt > 0.009;
+                          const statusLabel = isPaid
+                            ? isEn
+                              ? 'Paid'
+                              : 'ชำระแล้ว'
+                            : isActiveOverdueUnreturned
+                              ? isEn
+                                ? 'Not Returned & Overdue'
+                                : 'ยังไม่คืน และมีค่าปรับ'
+                              : isPartial
+                                ? isEn
+                                  ? 'Partial Paid'
+                                  : 'ชำระบางส่วน'
+                                : isEn
+                                  ? 'Unpaid'
+                                  : 'ค้างชำระ';
+                          const itemizedLines =
+                            Array.isArray(item.invoice?.items) && item.invoice.items.length > 1
+                              ? item.invoice.items
+                              : [];
                           const feeTypeColor =
                             item.fee_type === 'เครดิต'
                               ? 'text-sky-700 dark:text-sky-400'
-                              : item.fee_type === 'ค่าปรับหนังสือหาย/ชำรุด'
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-rose-700 dark:text-rose-400';
+                              : item.fee_type === 'ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด'
+                                ? 'text-orange-700 dark:text-orange-400'
+                                : item.fee_type === 'ค่าปรับหนังสือหาย/ชำรุด'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-rose-700 dark:text-rose-400';
                           return (
                             <tr
                               key={item.id}
@@ -2647,16 +2877,16 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                               title={isEn ? 'Click to view invoice & receipt' : 'คลิกเพื่อดูใบแจ้งหนี้ / ใบเสร็จ'}
                               className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors cursor-pointer"
                             >
-                              <td className="py-3 px-3 text-xs text-center text-slate-500 dark:text-slate-400 tabular-nums">
+                              <td className="py-3 px-3 text-xs text-center text-slate-500 dark:text-slate-400 tabular-nums align-top">
                                 {overdueStart + idx + 1}
                               </td>
-                              <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
+                              <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums align-top">
                                 {item.paid_at ? formatDisplayDate(item.paid_at, isEn) : '-'}
                               </td>
-                              <td className={`py-3 px-3 text-xs font-semibold whitespace-nowrap ${feeTypeColor}`}>
+                              <td className={`py-3 px-3 text-xs font-semibold leading-snug max-w-[195px] align-top ${feeTypeColor}`}>
                                 {item.fee_type}
                               </td>
-                              <td className="py-3 px-3 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              <td className="py-3 px-3 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 align-top">
                                 {canOpen ? (
                                   <button
                                     type="button"
@@ -2671,20 +2901,45 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                                 ) : (
                                   <span>{item.book_title}</span>
                                 )}
+                                {itemizedLines.length > 0 && (
+                                  <div className="mt-1 space-y-0.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                                    {itemizedLines.map((ln, lineIdx) => {
+                                      const desc = String(ln.description || '').trim();
+                                      const prefix = /^\d+\.\s/.test(desc) ? '' : `${lineIdx + 1}. `;
+                                      return (
+                                        <div key={`${ln.description}_${lineIdx}`} className="flex items-start justify-between gap-2">
+                                          <span className="leading-snug">{prefix}{desc}</span>
+                                          <span className="tabular-nums shrink-0 font-medium text-slate-600 dark:text-slate-300">
+                                            ฿{Number(ln.amount || 0).toFixed(2)}
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </td>
-                              <td className="py-3 px-3 text-xs font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums">
+                              <td className="py-3 px-3 text-xs font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums align-top">
                                 {item.book_barcode || '-'}
                               </td>
-                              <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
+                              <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums align-top">
                                 {item.due_date ? formatDisplayDate(item.due_date, isEn) : '-'}
                               </td>
-                              <td className="py-3 px-3 text-xs text-right font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                              <td className="py-3 px-3 text-xs text-right font-semibold tabular-nums text-rose-600 dark:text-rose-400 align-top">
                                 {item.overdue_days > 0 ? item.overdue_days : '-'}
                               </td>
-                              <td className="py-3 px-3 text-xs text-right font-semibold tabular-nums text-slate-800 dark:text-slate-200">
-                                {Number(item.fine_amount || 0) > 0 ? `฿${Number(item.fine_amount || 0).toFixed(2)}` : '-'}
+                              <td className="py-3 px-3 text-xs text-right font-semibold tabular-nums text-slate-800 dark:text-slate-200 align-top">
+                                <div>
+                                  {Number(item.fine_amount || 0) > 0 ? `฿${Number(item.fine_amount || 0).toFixed(2)}` : '-'}
+                                </div>
+                                {isPartial && (
+                                  <div className="mt-0.5 text-[10.5px] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap">
+                                    {isEn
+                                      ? `Paid ฿${paidAmt.toFixed(2)} / Rem ฿${remainingAmt.toFixed(2)}`
+                                      : `ชำระแล้ว ฿${paidAmt.toFixed(2)} / คงเหลือ ฿${remainingAmt.toFixed(2)}`}
+                                  </div>
+                                )}
                               </td>
-                              <td className="py-3 px-3 text-xs text-center font-semibold whitespace-nowrap">
+                              <td className="py-3 px-3 text-xs text-center font-semibold whitespace-nowrap align-top">
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -2694,10 +2949,14 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                                   className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold cursor-pointer hover:underline ${
                                     isPaid
                                       ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                                      : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
+                                      : isActiveOverdueUnreturned
+                                        ? 'bg-orange-50 dark:bg-orange-950/50 text-orange-700 dark:text-orange-300'
+                                        : isPartial
+                                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                                          : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
                                   }`}
                                 >
-                                  {item.payment_status}
+                                  {statusLabel}
                                 </button>
                               </td>
                             </tr>

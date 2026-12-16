@@ -58,6 +58,9 @@ import {
   OPAC_MY_LIST_EVENT,
   readOpacMyList,
 } from '../utils/opacMyList';
+import { ComputerSignInWorkspace, getOrCreatePcDeviceId } from './ComputerSignInWorkspace';
+import { LibraryRulesPage } from './LibraryRulesPage';
+import { ComputerUsageReportPanel } from './ComputerUsageReportPanel';
 
 export interface AttendanceLogEntry {
   id: string;
@@ -82,6 +85,9 @@ export interface ComputerUsageLogEntry {
   startedAt: string;
   endedAt: string | null;
   status: 'active' | 'completed';
+  clientDeviceId?: string;
+  userType?: 'student' | 'staff';
+  durationMinutes?: number;
 }
 
 interface HomePortalViewProps {
@@ -153,22 +159,16 @@ interface HomePortalViewProps {
   onRequireMemberLogin?: () => void;
   onReserveSuccess?: () => void;
   onOpenArticlePage?: (article: ArticleNewsItem) => void;
+  onOpenComputerReport?: () => void;
 }
 
 const ATTENDANCE_LOCAL_KEY = 'iab_library_attendance_logs';
 const COMPUTER_LOCAL_KEY = 'iab_computer_usage_logs';
+const PC_OWNED_SESSIONS_KEY = 'iab_pc_owned_session_ids';
 const KEYWORD_LOG_KEY = 'iab_opac_search_keywords';
 const BIB_VIEWS_KEY = 'iab_bib_view_counts';
 
-const PC_STATIONS = Array.from({ length: 12 }, (_, idx) => `PC-${String(idx + 1).padStart(2, '0')}`);
-
-const PURPOSE_OPTIONS = [
-  'สืบค้นข้อมูล / ทำรายงาน',
-  'สืบค้นรายการหนังสือ (OPAC)',
-  'พิมพ์งานเอกสาร / นำเสนองาน',
-  'เรียนออนไลน์ / แบบฝึกหัด',
-  'อ่าน E-Book / สื่อดิจิทัล'
-];
+const PC_STATIONS = Array.from({ length: 5 }, (_, idx) => `PC-${String(idx + 1).padStart(2, '0')}`);
 
 export const HomePortalView: React.FC<HomePortalViewProps> = ({
   activeSubItemId,
@@ -192,10 +192,23 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   opacMemberSession = null,
   onRequireMemberLogin,
   onReserveSuccess,
-  onOpenArticlePage
+  onOpenArticlePage,
+  onOpenComputerReport
 }) => {
+  const allowedPublicViews = new Set([
+    'home_overview',
+    'home_opac',
+    'home_rules',
+    'home_computer',
+    'home_computer_report',
+    'home_attendance'
+  ]);
   const effectiveSubItemId =
-    publicOpacMode && activeSubItemId !== 'home_overview' ? 'home_opac' : activeSubItemId;
+    publicOpacMode && !allowedPublicViews.has(activeSubItemId) ? 'home_opac' : activeSubItemId;
+  const isServiceKioskView =
+    effectiveSubItemId === 'home_attendance' ||
+    effectiveSubItemId === 'home_computer' ||
+    effectiveSubItemId === 'home_computer_report';
   const isEn = uiLang === 'en';
   const { now } = useThailandClock();
 
@@ -310,10 +323,10 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => window.removeEventListener('iab_recommended_updated', syncRec);
   }, []);
 
-  // Members cache (for autocomplete/quick validation in Attendance & Computer Sign-In — back-office only)
+  // Members cache (for autocomplete/quick validation in Attendance, Computer Sign-In & Computer Report)
   const [membersList, setMembersList] = useState<any[]>([]);
   useEffect(() => {
-    if (publicOpacMode) return;
+    if (publicOpacMode && !isServiceKioskView) return;
     let active = true;
     fetch('/api/members')
       .then(r => r.json())
@@ -326,7 +339,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => {
       active = false;
     };
-  }, [publicOpacMode]);
+  }, [publicOpacMode, isServiceKioskView]);
 
   // -------------------------------------------------------------------------
   // Attendance Logs State
@@ -348,7 +361,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   const attendanceInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (publicOpacMode) return;
+    if (publicOpacMode && effectiveSubItemId !== 'home_attendance') return;
     let active = true;
     fetch('/api/attendance')
       .then(r => r.json())
@@ -364,7 +377,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => {
       active = false;
     };
-  }, [activeSubItemId, publicOpacMode]);
+  }, [effectiveSubItemId, publicOpacMode]);
 
   // -------------------------------------------------------------------------
   // Computer Usage Logs State
@@ -379,14 +392,46 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     } catch {}
     return [];
   });
-  const [pcMemberCode, setPcMemberCode] = useState('');
   const [selectedStation, setSelectedStation] = useState('PC-01');
-  const [pcPurpose, setPcPurpose] = useState(PURPOSE_OPTIONS[0]);
   const [isRecordingPc, setIsRecordingPc] = useState(false);
   const [pcNotice, setPcNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const currentDeviceId = useMemo(() => getOrCreatePcDeviceId(), []);
+  const [ownedPcSessionIds, setOwnedPcSessionIds] = useState<Set<string>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(PC_OWNED_SESSIONS_KEY) || '[]');
+      return Array.isArray(saved) ? new Set(saved.map(String)) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+
+  const [isLoadingPcLogs, setIsLoadingPcLogs] = useState(false);
+
+  const refreshComputerLogs = React.useCallback(async () => {
+    setIsLoadingPcLogs(true);
+    try {
+      const r = await fetch('/api/computer-usage');
+      const data = await r.json();
+      if (data?.success && Array.isArray(data.logs)) {
+        setComputerLogs(data.logs);
+        try {
+          localStorage.setItem(COMPUTER_LOCAL_KEY, JSON.stringify(data.logs));
+        } catch {}
+      }
+    } catch {
+    } finally {
+      setIsLoadingPcLogs(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (publicOpacMode) return;
+    if (
+      publicOpacMode &&
+      effectiveSubItemId !== 'home_computer' &&
+      effectiveSubItemId !== 'home_computer_report'
+    ) {
+      return;
+    }
     let active = true;
     fetch('/api/computer-usage')
       .then(r => r.json())
@@ -402,7 +447,7 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     return () => {
       active = false;
     };
-  }, [activeSubItemId, publicOpacMode]);
+  }, [effectiveSubItemId, publicOpacMode]);
 
   const activePcSessionsMap = useMemo(() => {
     const map = new Map<string, ComputerUsageLogEntry>();
@@ -583,83 +628,164 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   // -------------------------------------------------------------------------
   // Computer Sign-In Actions
   // -------------------------------------------------------------------------
-  const handleRecordComputerSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = pcMemberCode.trim();
-    if (!raw || isRecordingPc) return;
+  const rememberOwnedSession = (sessionId: string) => {
+    if (!sessionId) return;
+    setOwnedPcSessionIds(prev => {
+      const next = new Set(prev);
+      next.add(sessionId);
+      try {
+        localStorage.setItem(PC_OWNED_SESSIONS_KEY, JSON.stringify(Array.from(next).slice(-200)));
+      } catch {}
+      return next;
+    });
+  };
 
-    if (activePcSessionsMap.has(selectedStation)) {
-      setPcNotice({ type: 'err', text: `เครื่อง ${selectedStation} กำลังถูกใช้งานอยู่ กรุณาเลือกเครื่องอื่น` });
-      return;
+  const handleComputerSignInSubmit = async (payload: {
+    userType: 'student' | 'staff';
+    department: string;
+    barcodeOrName: string;
+    matchedMember: any | null;
+    stationId: string;
+    purpose: string;
+  }): Promise<boolean> => {
+    const raw = payload.barcodeOrName.trim();
+    if (!raw || isRecordingPc) return false;
+
+    if (activePcSessionsMap.has(payload.stationId)) {
+      setPcNotice({
+        type: 'err',
+        text: `เครื่อง ${payload.stationId} กำลังถูกใช้งานอยู่ กรุณาเลือกเครื่องอื่น`
+      });
+      return false;
     }
 
     setIsRecordingPc(true);
     setPcNotice(null);
+
+    const matchedDisplayName = payload.matchedMember
+      ? `${payload.matchedMember.pre_name && payload.matchedMember.pre_name !== 'ไม่ระบุ' ? payload.matchedMember.pre_name : ''}${payload.matchedMember.first_name || ''} ${payload.matchedMember.last_name || ''}`.trim()
+      : raw;
 
     try {
       const res = await fetch('/api/computer-usage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          barcode: raw,
-          stationId: selectedStation,
-          purpose: pcPurpose
+          barcode: payload.matchedMember?.barcode_nmbr || raw,
+          mbrid: payload.matchedMember?.mbrid || undefined,
+          memberName: matchedDisplayName,
+          degree:
+            payload.department ||
+            payload.matchedMember?.degree ||
+            payload.matchedMember?.academy ||
+            (payload.userType === 'staff' ? 'บุคลากร' : 'นักเรียน'),
+          userType: payload.userType,
+          stationId: payload.stationId,
+          purpose: payload.purpose,
+          clientDeviceId: currentDeviceId
         })
       });
       const data = await res.json();
       if (res.ok && data.success && data.entry) {
-        const nextLogs = Array.isArray(data.logs) ? data.logs : [data.entry, ...computerLogs];
+        const enrichedEntry: ComputerUsageLogEntry = {
+          ...data.entry,
+          clientDeviceId: data.entry.clientDeviceId || currentDeviceId
+        };
+        const nextLogs = Array.isArray(data.logs)
+          ? data.logs.map((x: any) =>
+              x.id === enrichedEntry.id ? { ...x, clientDeviceId: x.clientDeviceId || currentDeviceId } : x
+            )
+          : [enrichedEntry, ...computerLogs];
+        rememberOwnedSession(enrichedEntry.id);
         setComputerLogs(nextLogs);
         try {
           localStorage.setItem(COMPUTER_LOCAL_KEY, JSON.stringify(nextLogs));
         } catch {}
         setPcNotice({
           type: 'ok',
-          text: `ลงชื่อเข้าใช้ ${selectedStation} สำเร็จ: ${data.entry.memberName}`
+          text: `ลงชื่อเข้าใช้ ${payload.stationId} สำเร็จ: ${enrichedEntry.memberName}`
         });
-        setPcMemberCode('');
         setIsRecordingPc(false);
-        return;
+        return true;
       } else if (data?.error) {
         setPcNotice({ type: 'err', text: data.error });
         setIsRecordingPc(false);
-        return;
+        return false;
       }
     } catch {}
 
     // Offline fallback
     const q = raw.toLowerCase();
-    const matched = membersList.find(
-      m =>
-        String(m.barcode_nmbr || '').toLowerCase() === q ||
-        String(m.mbrid || '') === raw ||
-        `${m.first_name || ''} ${m.last_name || ''}`.toLowerCase().includes(q)
-    );
+    const matched =
+      payload.matchedMember ||
+      membersList.find(
+        m =>
+          String(m.barcode_nmbr || '').toLowerCase() === q ||
+          String(m.mbrid || '') === raw ||
+          `${m.first_name || ''} ${m.last_name || ''}`.toLowerCase().includes(q)
+      );
     const entry: ComputerUsageLogEntry = {
       id: `pc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      stationId: selectedStation,
+      stationId: payload.stationId,
       mbrid: matched?.mbrid || 0,
       barcode: matched?.barcode_nmbr || raw,
       memberName: matched
         ? `${matched.pre_name && matched.pre_name !== 'ไม่ระบุ' ? matched.pre_name : ''}${matched.first_name || ''} ${matched.last_name || ''}`.trim()
         : raw,
-      degree: matched?.degree || matched?.academy || 'นักเรียน/นักศึกษา',
-      purpose: pcPurpose,
+      degree:
+        payload.department ||
+        matched?.degree ||
+        matched?.academy ||
+        (payload.userType === 'staff' ? 'บุคลากร' : 'นักเรียน'),
+      purpose: payload.purpose,
       startedAt: new Date().toISOString(),
       endedAt: null,
-      status: 'active'
+      status: 'active',
+      clientDeviceId: currentDeviceId,
+      userType: payload.userType
     };
+    rememberOwnedSession(entry.id);
     const nextLogs = [entry, ...computerLogs].slice(0, 1000);
     setComputerLogs(nextLogs);
     try {
       localStorage.setItem(COMPUTER_LOCAL_KEY, JSON.stringify(nextLogs));
     } catch {}
-    setPcNotice({ type: 'ok', text: `ลงชื่อเข้าใช้ ${selectedStation} สำเร็จ: ${entry.memberName}` });
-    setPcMemberCode('');
+    setPcNotice({ type: 'ok', text: `ลงชื่อเข้าใช้ ${payload.stationId} สำเร็จ: ${entry.memberName}` });
     setIsRecordingPc(false);
+    return true;
   };
 
   const handleCheckoutComputer = async (id: string) => {
+    const target = computerLogs.find(x => x.id === id);
+    if (
+      target &&
+      !ownedPcSessionIds.has(id) &&
+      target.clientDeviceId &&
+      target.clientDeviceId !== currentDeviceId
+    ) {
+      setPcNotice({
+        type: 'err',
+        text: 'ไม่สามารถกดเลิกใช้งาน / คืนเครื่องของผู้ใช้งานจากเครื่องอื่นได้'
+      });
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/computer-usage/${encodeURIComponent(id)}/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientDeviceId: currentDeviceId })
+      });
+      if (res.status === 403) {
+        const errData = await res.json().catch(() => null);
+        setPcNotice({
+          type: 'err',
+          text: errData?.error || 'ไม่สามารถกดเลิกใช้งาน / คืนเครื่องของผู้ใช้งานจากเครื่องอื่นได้'
+        });
+        return;
+      }
+    } catch {}
+
     const nowIso = new Date().toISOString();
     const nextLogs = computerLogs.map(x =>
       x.id === id ? { ...x, status: 'completed' as const, endedAt: nowIso } : x
@@ -667,7 +793,6 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
     setComputerLogs(nextLogs);
     try {
       localStorage.setItem(COMPUTER_LOCAL_KEY, JSON.stringify(nextLogs));
-      await fetch(`/api/computer-usage/${encodeURIComponent(id)}/checkout`, { method: 'POST' });
     } catch {}
   };
 
@@ -828,9 +953,9 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   });
 
   // -------------------------------------------------------------------------
-  // VIEW 3: สถิติผู้เข้าใช้บริการห้องสมุด (home_attendance) — back-office only
+  // VIEW 3: สถิติผู้เข้าใช้บริการห้องสมุด (home_attendance)
   // -------------------------------------------------------------------------
-  if (!publicOpacMode && effectiveSubItemId === 'home_attendance') {
+  if (effectiveSubItemId === 'home_attendance') {
     const maxHourly = Math.max(1, ...hourlyStatsToday.map(b => b.count));
 
     return (
@@ -1093,268 +1218,67 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
   }
 
   // -------------------------------------------------------------------------
-  // VIEW 4: ลงชื่อใช้บริการคอมพิวเตอร์ (home_computer) — back-office only
+  // VIEW 4: ลงชื่อใช้บริการคอมพิวเตอร์ (home_computer)
   // -------------------------------------------------------------------------
-  if (!publicOpacMode && effectiveSubItemId === 'home_computer') {
-    const todayPcLogs = computerLogs.filter(
-      l => String(l.startedAt || '').slice(0, 10) === todayYmd
-    );
-    const activeCount = activePcSessionsMap.size;
-    const freeCount = PC_STATIONS.length - activeCount;
-
+  if (effectiveSubItemId === 'home_computer') {
     return (
-      <div className="space-y-6">
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <div
-              className="w-12 h-12 rounded-xl text-white flex items-center justify-center shrink-0"
-              style={{ backgroundColor: resolvedAccent }}
-            >
-              <Monitor className="w-6 h-6" />
-            </div>
-            <div>
-              <h2 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100">
-                ระบบลงชื่อใช้บริการคอมพิวเตอร์ห้องสมุด
-              </h2>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                {librarySettings.institutionName || 'สถาบันการศึกษาอิบนุอับบาส'} · ประจำวันที่ {formattedFullDate} · เวลา {formattedClock} น.
-              </p>
-            </div>
-          </div>
+      <ComputerSignInWorkspace
+        librarySettings={librarySettings}
+        bannerLogoUrl={bannerLogoUrl}
+        stations={PC_STATIONS}
+        membersList={membersList}
+        activePcSessionsMap={activePcSessionsMap}
+        selectedStation={selectedStation}
+        onSelectStation={setSelectedStation}
+        currentDeviceId={currentDeviceId}
+        ownedSessionIds={ownedPcSessionIds}
+        isRecording={isRecordingPc}
+        notice={pcNotice}
+        onSubmitSignIn={handleComputerSignInSubmit}
+        onCheckoutSession={handleCheckoutComputer}
+        onNavigateOpac={() => onSelectSubItemId('home_opac')}
+        onOpenComputerReport={() => {
+          if (onOpenComputerReport) {
+            onOpenComputerReport();
+          } else {
+            onSelectSubItemId('home_computer_report');
+          }
+        }}
+      />
+    );
+  }
 
-          <div className="flex items-center gap-3 text-xs font-semibold tabular-nums">
-            <div className="px-3.5 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300">
-              เครื่องว่าง: <span className="font-bold text-sm">{freeCount}</span> / {PC_STATIONS.length}
-            </div>
-            <div className="px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-300">
-              กำลังใช้งาน: <span className="font-bold text-sm">{activeCount}</span> เครื่อง
-            </div>
-            <div className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700/80 text-slate-800 dark:text-slate-100">
-              วันนี้ทั้งหมด: <span className="font-bold text-sm">{todayPcLogs.length}</span> ครั้ง
-            </div>
-          </div>
-        </div>
+  // -------------------------------------------------------------------------
+  // VIEW 5: รายงานผู้ลงทะเบียนใช้คอมพิวเตอร์ (Dedicated full page)
+  // -------------------------------------------------------------------------
+  if (effectiveSubItemId === 'home_computer_report') {
+    return (
+      <ComputerUsageReportPanel
+        logs={computerLogs}
+        members={membersList}
+        librarySettings={librarySettings}
+        resolvedAccent={resolvedAccent}
+        isLoading={isLoadingPcLogs}
+        onRefresh={refreshComputerLogs}
+        onBack={() => onSelectSubItemId('home_computer')}
+      />
+    );
+  }
 
-        {/* Sign-in Form + Station Selector */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5 space-y-4">
-            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-              <UserCheck className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-              <span>บันทึกเข้าใช้งานเครื่องคอมพิวเตอร์</span>
-            </h3>
-
-            <form onSubmit={handleRecordComputerSignIn} className="space-y-3.5">
-              <div className="space-y-1">
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-200 block">
-                  รหัสสมาชิก / เลขประจำตัวนักเรียน / ชื่อผู้ใช้บริการ *
-                </label>
-                <input
-                  type="text"
-                  value={pcMemberCode}
-                  onChange={e => setPcMemberCode(e.target.value)}
-                  list="pc-members-datalist"
-                  placeholder="สแกนบัตร หรือพิมพ์รหัส / ชื่อสมาชิก..."
-                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-600 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 focus:bg-white dark:focus:bg-slate-900"
-                />
-                <datalist id="pc-members-datalist">
-                  {membersList.slice(0, 60).map(m => (
-                    <option key={m.mbrid} value={m.barcode_nmbr || String(m.mbrid)}>
-                      {`${m.first_name || ''} ${m.last_name || ''} (${m.degree || m.academy || ''})`.trim()}
-                    </option>
-                  ))}
-                </datalist>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-700 dark:text-slate-200 block">เลือกหมายเลขเครื่อง</label>
-                  <select
-                    value={selectedStation}
-                    onChange={e => setSelectedStation(e.target.value)}
-                    className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-600 rounded-xl text-sm font-semibold text-slate-800 dark:text-slate-100"
-                  >
-                    {PC_STATIONS.map(st => {
-                      const busy = activePcSessionsMap.has(st);
-                      return (
-                        <option key={st} value={st} disabled={busy}>
-                          {st} {busy ? '(ไม่ว่าง - กำลังใช้งาน)' : '(ว่าง)'}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-700 dark:text-slate-200 block">วัตถุประสงค์การใช้งาน</label>
-                  <select
-                    value={pcPurpose}
-                    onChange={e => setPcPurpose(e.target.value)}
-                    className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-600 rounded-xl text-sm text-slate-800 dark:text-slate-100"
-                  >
-                    {PURPOSE_OPTIONS.map(p => (
-                      <option key={p} value={p}>{p}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {pcNotice && (
-                <div
-                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold border ${
-                    pcNotice.type === 'ok'
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300'
-                      : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/70 text-rose-800 dark:text-rose-300'
-                  }`}
-                >
-                  {pcNotice.text}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={isRecordingPc || !pcMemberCode.trim() || freeCount === 0}
-                className="w-full py-2.5 text-white font-bold text-sm rounded-xl transition cursor-pointer disabled:opacity-50 shadow-xs"
-                style={{ backgroundColor: resolvedAccent }}
-              >
-                {isRecordingPc ? 'กำลังบันทึก...' : 'ลงชื่อเข้าใช้คอมพิวเตอร์'}
-              </button>
-            </form>
-          </div>
-
-          {/* 12 PC Station Monitor Grid */}
-          <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                ผังสถานะเครื่องคอมพิวเตอร์ให้บริการ ({PC_STATIONS.length} เครื่อง)
-              </h3>
-              <span className="text-xs text-slate-500 dark:text-slate-400">คลิกเครื่องที่ว่างเพื่อเลือก หรือเช็คเอาท์เมื่อเลิกใช้งาน</span>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-              {PC_STATIONS.map(st => {
-                const session = activePcSessionsMap.get(st);
-                const isSelected = selectedStation === st && !session;
-                return (
-                  <div
-                    key={st}
-                    onClick={() => !session && setSelectedStation(st)}
-                    className={`rounded-xl border p-3 transition flex flex-col justify-between gap-2 ${
-                      session
-                        ? 'bg-amber-50/80 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/80'
-                        : isSelected
-                          ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-500 ring-2 ring-emerald-500/20 cursor-pointer'
-                          : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80 hover:border-slate-400 cursor-pointer'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">{st}</span>
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                          session
-                            ? 'bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200'
-                            : 'bg-emerald-100 dark:bg-emerald-900/45 text-emerald-800 dark:text-emerald-300'
-                        }`}
-                      >
-                        {session ? 'กำลังใช้งาน' : 'ว่าง'}
-                      </span>
-                    </div>
-
-                    {session ? (
-                      <div className="space-y-1.5">
-                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate" title={session.memberName}>
-                          {session.memberName}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          เริ่ม {new Date(session.startedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })} น.
-                        </div>
-                        <button
-                          type="button"
-                          onClick={e => {
-                            e.stopPropagation();
-                            handleCheckoutComputer(session.id);
-                          }}
-                          className="w-full py-1 px-2 bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold rounded-lg transition cursor-pointer"
-                        >
-                          เลิกใช้งาน / คืนเครื่อง
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 py-2">
-                        {isSelected ? 'เลือกเครื่องนี้อยู่' : 'พร้อมให้บริการ'}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Today's Computer Usage History Table */}
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 shadow-xs overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
-              ประวัติการเข้าใช้บริการคอมพิวเตอร์วันนี้ ({todayPcLogs.length} รายการ)
-            </h3>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700/80">
-                <tr>
-                  <th className="py-2.5 px-4">เครื่อง</th>
-                  <th className="py-2.5 px-4">รหัสสมาชิก</th>
-                  <th className="py-2.5 px-4">ชื่อผู้ใช้บริการ</th>
-                  <th className="py-2.5 px-4">ระดับชั้น/หน่วยงาน</th>
-                  <th className="py-2.5 px-4">วัตถุประสงค์</th>
-                  <th className="py-2.5 px-4">เวลาเข้า</th>
-                  <th className="py-2.5 px-4">เวลาออก</th>
-                  <th className="py-2.5 px-4 text-right">สถานะ</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {todayPcLogs.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-400">
-                      ยังไม่มีประวัติการใช้บริการคอมพิวเตอร์ในวันนี้
-                    </td>
-                  </tr>
-                ) : (
-                  todayPcLogs.map(row => (
-                    <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
-                      <td className="py-2.5 px-4 font-mono font-bold text-slate-900 dark:text-slate-100">{row.stationId}</td>
-                      <td className="py-2.5 px-4 font-mono text-slate-700 dark:text-slate-200">{row.barcode}</td>
-                      <td className="py-2.5 px-4 font-semibold text-slate-900 dark:text-slate-100">{row.memberName}</td>
-                      <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300">{row.degree}</td>
-                      <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300">{row.purpose}</td>
-                      <td className="py-2.5 px-4 tabular-nums">
-                        {new Date(row.startedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })} น.
-                      </td>
-                      <td className="py-2.5 px-4 tabular-nums text-slate-500 dark:text-slate-400">
-                        {row.endedAt
-                          ? `${new Date(row.endedAt).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })} น.`
-                          : '-'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right">
-                        {row.status === 'active' ? (
-                          <button
-                            type="button"
-                            onClick={() => handleCheckoutComputer(row.id)}
-                            className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-md font-bold cursor-pointer"
-                          >
-                            เช็คเอาท์
-                          </button>
-                        ) : (
-                          <span className="text-emerald-700 dark:text-emerald-300 font-semibold">เสร็จสิ้น</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
+  // -------------------------------------------------------------------------
+  // VIEW 6: ระเบียบการใช้ห้องสมุด (home_rules)
+  // -------------------------------------------------------------------------
+  if (effectiveSubItemId === 'home_rules') {
+    return (
+      <LibraryRulesPage
+        librarySettings={librarySettings}
+        bannerLogoUrl={bannerLogoUrl}
+        resolvedAccent={resolvedAccent}
+        uiLang={uiLang}
+        onNavigateOpac={() => onSelectSubItemId('home_opac')}
+        onNavigateComputer={() => onSelectSubItemId('home_computer')}
+        onNavigateAttendance={() => onSelectSubItemId('home_attendance')}
+      />
     );
   }
 

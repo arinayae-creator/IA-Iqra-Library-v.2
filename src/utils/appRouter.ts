@@ -8,6 +8,10 @@ export type PublicOpacViewType =
   | 'home_overview'
   | 'home_opac'
   | 'opac_analytics'
+  | 'home_rules'
+  | 'home_computer'
+  | 'home_computer_report'
+  | 'home_attendance'
   | 'my_library'
   | 'member_profile'
   | 'article_detail'
@@ -105,16 +109,20 @@ const SLUG_TO_MY_LIBRARY_TAB: Record<string, OpacMyLibraryTabType> = {
 const HOME_SUB_TO_SLUG: Record<string, string> = {
   home_overview: '',
   home_opac: 'opac',
+  home_rules: 'rules',
   home_attendance: 'attendance',
   home_computer: 'computer',
+  home_computer_report: 'computer-report',
 };
 
 const SLUG_TO_HOME_SUB: Record<string, string> = {
   '': 'home_overview',
   overview: 'home_overview',
   opac: 'home_opac',
+  rules: 'home_rules',
   attendance: 'home_attendance',
   computer: 'home_computer',
+  'computer-report': 'home_computer_report',
 };
 
 const MEMBER_SECTION_SUB_IDS = new Set([
@@ -414,6 +422,26 @@ export function parseAppPath(
     if (section === 'analytics') {
       return { ...base, routeMode: 'opac', publicOpacView: 'opac_analytics' };
     }
+    if (section === 'services') {
+      if (sub === 'rules') {
+        return { ...base, routeMode: 'opac', publicOpacView: 'home_rules' };
+      }
+      if (sub === 'computer') {
+        return { ...base, routeMode: 'opac', publicOpacView: 'home_computer' };
+      }
+      if (sub === 'computer-report') {
+        return { ...base, routeMode: 'opac', publicOpacView: 'home_computer_report' };
+      }
+      if (sub === 'attendance') {
+        return { ...base, routeMode: 'opac', publicOpacView: 'home_attendance' };
+      }
+      return {
+        ...base,
+        routeMode: 'opac',
+        publicOpacView: 'home_rules',
+        shouldCanonicalize: true,
+      };
+    }
     if (section === 'book' && segments[2]) {
       return {
         ...base,
@@ -667,6 +695,18 @@ export function buildAppPath(state: BuildAppPathState): string {
     }
     if (state.publicOpacView === 'opac_analytics') {
       return '/opac/analytics';
+    }
+    if (state.publicOpacView === 'home_rules') {
+      return '/opac/services/rules';
+    }
+    if (state.publicOpacView === 'home_computer') {
+      return '/opac/services/computer';
+    }
+    if (state.publicOpacView === 'home_computer_report') {
+      return '/opac/services/computer-report';
+    }
+    if (state.publicOpacView === 'home_attendance') {
+      return '/opac/services/attendance';
     }
     if (state.publicOpacView === 'member_profile') {
       if (!state.isOpacMemberLoggedIn) {

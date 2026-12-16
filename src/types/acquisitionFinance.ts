@@ -477,6 +477,10 @@ export interface BillingNoticeInvoice {
   dueDate: string;
   receiptNo?: string;
   backendFineId?: string;
+  roundDate?: string;
+  paidAmount?: number;
+  remainingAmount?: number;
+  linkedAccountKeys?: string[];
   waiverReason?: string;
   approvedBy?: string;
 }

@@ -9,6 +9,7 @@ export interface SystemAdminFullData {
   gradesPositions: any[];
   holidays: any[];
   holidayTypes: string[];
+  holidayTypeColors?: Record<string, string>;
   resourceTypes: any[];
   storageLocations: any[];
   branches: any[];
@@ -2888,6 +2889,9 @@ export async function syncSystemAdminToSupabase(data: SystemAdminFullData): Prom
       { config_key: 'grades_positions', config_value: data.gradesPositions, updated_at: nowIso },
       { config_key: 'holidays', config_value: data.holidays, updated_at: nowIso },
       { config_key: 'holiday_types', config_value: data.holidayTypes, updated_at: nowIso },
+      ...(data.holidayTypeColors
+        ? [{ config_key: 'holiday_type_colors', config_value: data.holidayTypeColors, updated_at: nowIso }]
+        : []),
       { config_key: 'resource_types', config_value: data.resourceTypes, updated_at: nowIso },
       { config_key: 'storage_locations', config_value: data.storageLocations, updated_at: nowIso },
       { config_key: 'branches', config_value: data.branches, updated_at: nowIso },
@@ -3731,6 +3735,7 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
   librarySettings?: any;
   holidays?: any[];
   holidayTypes?: string[];
+  holidayTypeColors?: Record<string, string>;
   barcodeConfig?: any;
   auditLogs?: any[];
 }> {
@@ -3748,6 +3753,7 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
     librarySettings?: any;
     holidays?: any[];
     holidayTypes?: string[];
+    holidayTypeColors?: Record<string, string>;
     barcodeConfig?: any;
     auditLogs?: any[];
   } = {};
@@ -4099,7 +4105,7 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
       supabase
         .from('system_admin_configs')
         .select('config_key, config_value')
-        .in('config_key', ['library_settings', 'holidays', 'holiday_types', 'barcode_config', 'system_admin_audit_logs']),
+        .in('config_key', ['library_settings', 'holidays', 'holiday_types', 'holiday_type_colors', 'barcode_config', 'system_admin_audit_logs']),
       supabase.from('settings').select('*').eq('id', 1).maybeSingle(),
       supabase.from('calendar').select('*').order('cldrid', { ascending: true }),
       supabase.from('calendar_dm').select('*').order('code', { ascending: true }),
@@ -4184,6 +4190,10 @@ export async function fetchMasterTablesFromDatabase(): Promise<{
       if (dmTypes.length > 0) {
         result.holidayTypes = dmTypes;
       }
+    }
+
+    if (cfgMap.has('holiday_type_colors') && cfgMap.get('holiday_type_colors') && typeof cfgMap.get('holiday_type_colors') === 'object') {
+      result.holidayTypeColors = cfgMap.get('holiday_type_colors');
     }
 
     if (cfgMap.has('barcode_config') && typeof cfgMap.get('barcode_config') === 'object') {

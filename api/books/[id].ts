@@ -2,6 +2,11 @@ import crypto from 'crypto';
 import { supabase } from '../../supabaseClient.js';
 import fs from 'fs';
 import path from 'path';
+import { getBangkokTodayYmd } from '../../src/utils/lostBookBillingRules.js';
+import {
+  ensureLostBookProcessingFeeForMember,
+  upsertLostBookBillingNotice,
+} from '../../server/fineBillingSyncService.js';
 
 function applySafeCors(req: any, res: any, methods: string) {
   const origin = String(req?.headers?.origin || '').trim();
@@ -626,6 +631,8 @@ export default async function handler(req: any, res: any) {
         }),
       ]);
 
+      let processingFeeAdded = 0;
+      let syncedBillingNotice: any = null;
       if (resolvedMbrid && Number(fineAmount || 0) > 0) {
         const { data: maxTx } = await supabase
           .from('member_account')
@@ -641,11 +648,59 @@ export default async function handler(req: any, res: any) {
           create_userid: 1,
           transaction_type_cd: '+c',
           amount: Number(fineAmount),
-          description: `${isLost ? 'ค่าชดใช้หนังสือสูญหาย' : 'ค่าซ่อมหนังสือชำรุด'}: ${bk.title || accFmt}`,
+          description: `${isLost ? 'แจ้งหนังสือหาย' : 'ค่าซ่อมหนังสือชำรุด'}: ${bk.title || accFmt} (barcode=${accFmt || bk.barcode || bk.id})`,
         });
+
+        if (isLost) {
+          const todayYmd = getBangkokTodayYmd();
+          try {
+            const procRes = await ensureLostBookProcessingFeeForMember({
+              supabase,
+              mbrid: resolvedMbrid,
+              targetRoundDate: todayYmd,
+              createUserId: 1,
+              forceForTargetDate: true,
+            });
+            processingFeeAdded = procRes.insertedRows.reduce(
+              (sum, row) => Number((sum + Math.abs(Number(row.amount || 0))).toFixed(2)),
+              0
+            );
+          } catch {}
+          try {
+            const ntcRes = await upsertLostBookBillingNotice({
+              supabase,
+              mbrid: resolvedMbrid,
+              roundDate: todayYmd,
+              book: {
+                bookId: bk.id,
+                barcode: accFmt || bk.barcode || bk.id,
+                coverImage: bk.cover_image || '',
+                title: bk.title || '-',
+                author: bk.author || '',
+                isbn: bk.isbn || '',
+                publisher: bk.publisher || '',
+                publicationYear: bk.publication_year || '',
+                price: Number(fineAmount || 0),
+                dueDate: String(prevMeta.due_date || ''),
+                overdueDays: 0,
+                overdueFine: 0,
+              },
+              overdueDays: 0,
+              overdueFine: 0,
+              operatorName: String(operatorName || 'เจ้าหน้าที่ห้องสมุด').trim(),
+            });
+            syncedBillingNotice = ntcRes;
+          } catch {}
+        }
       }
 
-      return res.status(200).json({ success: true, book: { ...bk, status: newStatus, copy_detail: nextCopyDetail, updated_at: nowIso }, record: dmgRecord });
+      return res.status(200).json({
+        success: true,
+        book: { ...bk, status: newStatus, copy_detail: nextCopyDetail, updated_at: nowIso },
+        record: dmgRecord,
+        processingFeeAdded,
+        billingNotice: syncedBillingNotice,
+      });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถบันทึกแจ้งชำรุด/สูญหายได้' });
     }
@@ -782,7 +837,8 @@ export default async function handler(req: any, res: any) {
         bookData.fine_per_day !== undefined
       ) {
         const { copyMeta } = await loadCopyMetaAndConfigs([]);
-        const prev = copyMeta[String(id)] || (accFmt ? copyMeta[`acc_${accFmt}`] : {}) || {};
+        const prevRaw = copyMeta[String(id)] || (accFmt ? copyMeta[`acc_${accFmt}`] : {}) || {};
+        const { marc_tags: _ignoredMarc, ...prev } = prevRaw as Record<string, any>;
         const nextEntry = {
           ...prev,
           ...(bookData.show_in_opac !== undefined ? { show_in_opac: Boolean(bookData.show_in_opac) } : {}),

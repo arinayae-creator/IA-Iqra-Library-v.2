@@ -1,4 +1,5 @@
 import { formatAccessionNo } from '../components/Marc21Generator';
+import { broadcastRealtimeNotificationRefresh } from './chatSound';
 
 export interface OpacHoldsSummary {
   holdMaxDays: number;
@@ -156,7 +157,7 @@ export async function requestMemberSelfReserve(
       };
     }
     try {
-      window.dispatchEvent(new CustomEvent('iab_admin_notifications_refresh'));
+      broadcastRealtimeNotificationRefresh('all');
       window.dispatchEvent(new CustomEvent('iab_opac_holds_updated'));
     } catch {}
     return {

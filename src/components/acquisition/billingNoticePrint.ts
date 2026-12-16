@@ -13,6 +13,7 @@ import {
   resolvePdfFontStack
 } from '../../utils/libraryDocumentSettings';
 import { loadFinanceReportSettingsSync } from '../../types/financeReportSettings';
+import { getNoticeDisplayTypeLabel } from '../../utils/lostBookBillingRules';
 
 const THAI_DIGITS = ['๐', '๑', '๒', '๓', '๔', '๕', '๖', '๗', '๘', '๙'];
 
@@ -715,7 +716,7 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
   const createdIso = notice.createdAt || new Date().toISOString().slice(0, 10);
   const due14Days = notice.dueDate || addDaysIso(createdIso, 14);
   const librarian = notice.librarianName || 'บรรณารักษ์ห้องสมุด';
-  const categoryLabel = notice.accountCategory || 'ค่าชดใช้หนังสือชำรุด / สูญหาย';
+  const categoryLabel = getNoticeDisplayTypeLabel(notice);
 
   const rowsHtml = books
     .map((b, idx) => {
@@ -1629,7 +1630,7 @@ export function buildOfficialReceiptA4Html(
       <div>
         <div class="sig-line"></div>
         <div class="sig-name">( ${escapeHtml(receipt.issuedBy)} )</div>
-        <div class="sig-role">ผู้รับเงิน / เจ้าหน้าที่การเงิน (Authorized Collector)</div>
+        <div class="sig-role">ผู้รับเงิน</div>
         <div class="sig-role">วันที่ ${escapeHtml(formatThaiDateLong(receipt.issuedAt))}</div>
       </div>
     </div>

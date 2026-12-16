@@ -1,0 +1,1311 @@
+import type {
+  BillingNoticeBookItem,
+  BillingNoticeInvoice,
+  CashFlowEntry,
+  FinancialReceipt,
+  ReceiptLineItem,
+} from '../types/acquisitionFinance';
+
+export const DEFAULT_LOST_BOOK_PROCESSING_FEE = 50;
+
+export const COMBINED_OVERDUE_AND_LOST_LABEL = 'ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด';
+export const LOST_DAMAGED_FINE_LABEL = 'ค่าปรับหนังสือหาย/ชำรุด';
+export const OVERDUE_FINE_LABEL = 'ค่าปรับเกินกำหนด';
+
+export type UnifiedOpacFeeType =
+  | 'ค่าปรับ'
+  | 'เครดิต'
+  | 'ค่าปรับหนังสือหาย/ชำรุด'
+  | 'ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด';
+
+export function formatBahtCompact(val: number | string | null | undefined): string {
+  const num = Number(val || 0);
+  if (!Number.isFinite(num)) return '0';
+  return Number.isInteger(num) ? String(num) : num.toFixed(2);
+}
+
+export function roundMoney(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Number(val.toFixed(2));
+}
+
+export function extractYmdDate(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (m) return m[1];
+  const dt = new Date(s.replace(' ', 'T'));
+  if (Number.isNaN(dt.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(dt);
+}
+
+export function getBangkokTodayYmd(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+/**
+ * Format a Date or ISO timestamp into `YYYY-MM-DD HH:mm:ss` in Asia/Bangkok (UTC+7)
+ * suitable for PostgreSQL/MySQL `timestamp without time zone` columns.
+ * - Empty input -> current Bangkok wall-clock time (never raw UTC).
+ * - Date-only `YYYY-MM-DD` -> `YYYY-MM-DD 00:00:00`.
+ * - Timezone-less `YYYY-MM-DD[ T]HH:mm:ss` -> preserved as Bangkok wall-clock time.
+ * - ISO string with `Z` or `±HH:mm` offset -> converted accurately to Asia/Bangkok (UTC+7).
+ */
+export function formatBangkokDbDatetime(isoOrDate?: string | Date | null): string {
+  const formatDateInBangkok = (dt: Date): string => {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Bangkok',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(dt);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+    const hourRaw = get('hour');
+    const hour = hourRaw === '24' ? '00' : hourRaw;
+    return `${get('year')}-${get('month')}-${get('day')} ${hour}:${get('minute')}:${get('second')}`;
+  };
+
+  if (!isoOrDate) return formatDateInBangkok(new Date());
+  if (isoOrDate instanceof Date) {
+    return Number.isNaN(isoOrDate.getTime()) ? formatDateInBangkok(new Date()) : formatDateInBangkok(isoOrDate);
+  }
+  const s = String(isoOrDate).trim();
+  if (!s) return formatDateInBangkok(new Date());
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s} 00:00:00`;
+  // Already a timezone-less DB datetime string (no Z and no +HH:mm / -HH:mm after time part)
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)) {
+    return s.slice(0, 19).replace('T', ' ');
+  }
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    return formatDateInBangkok(parsed);
+  }
+  return s.slice(0, 19).replace('T', ' ');
+}
+
+export function extractBarcodeFromAccountDesc(desc?: string | null): string {
+  const s = String(desc || '');
+  const m = s.match(/barcode\s*=\s*([A-Za-z0-9_-]+)/i);
+  if (m?.[1]) return m[1].trim();
+  const m2 = s.match(/บาร์โค้ด\s*([A-Za-z0-9_-]+)/i);
+  if (m2?.[1]) return m2[1].trim();
+  return '';
+}
+
+export function extractOverdueDaysFromAccountDesc(desc?: string | null): number {
+  const s = String(desc || '');
+  const m = s.match(/เกินกำหนด\s*(\d+)\s*วัน/);
+  if (m?.[1]) return Math.max(0, parseInt(m[1], 10) || 0);
+  const m2 = s.match(/ล่าช้า\s*(\d+)\s*วัน/);
+  if (m2?.[1]) return Math.max(0, parseInt(m2[1], 10) || 0);
+  return 0;
+}
+
+export function extractLostBookTitleFromDesc(desc?: string | null): string {
+  let s = String(desc || '').trim();
+  if (!s) return 'หนังสือห้องสมุด';
+  // Remove leading prefixes like "แจ้งหนังสือหาย: " or "ค่าชดใช้หนังสือสูญหาย: " or "ค่าปรับเกินกำหนด X วัน (แจ้งหนังสือหาย): "
+  s = s.replace(/^ค่าปรับเกินกำหนด\s*\d*\s*วัน\s*\(แจ้งหนังสือหาย\)\s*:\s*/i, '');
+  s = s.replace(/^(?:แจ้งหนังสือหาย|แจ้งหนังสือชำรุด|ค่าชดใช้หนังสือสูญหาย|ค่าชดใช้หนังสือหาย|ค่าซ่อมหนังสือชำรุด|ค่าปรับหนังสือหาย\/ชำรุด)\s*:\s*/i, '');
+  // Remove trailing "(barcode=...)" and optional note after it
+  s = s.replace(/\s*\(\s*barcode\s*=[^)]*\).*$/i, '').trim();
+  return s || 'หนังสือห้องสมุด';
+}
+
+export function cleanBookTitleForCashflow(raw?: string | null): string {
+  let s = String(raw || '').trim();
+  if (!s) return 'หนังสือห้องสมุด';
+  s = s.replace(/^\d+\.\s*/, '');
+  s = s.replace(
+    /^(?:ชำระค่าปรับหนังสือหาย\/ชำรุด|ชำระค่าปรับหนังสือหาย|ชำระค่าปรับหนังสือชำรุด|ค่าปรับ\/ค่าชดใช้หนังสือหาย|ค่าปรับ\/ค่าซ่อมหนังสือชำรุด|ค่าชดใช้หนังสือสูญหาย|ค่าชดใช้หนังสือหาย|ค่าซ่อมหนังสือชำรุด|ค่าปรับหนังสือหาย\/ชำรุด|แจ้งหนังสือหาย|แจ้งหนังสือชำรุด)\s*:\s*/i,
+    ''
+  );
+  s = s.replace(/\s*\(\s*barcode\s*=[^)]*\).*$/i, '');
+  s = s.replace(/\s*\((?:เงินสด|โอนเงิน[^)]*|โอนผ่าน[^)]*|QR[^)]*|พร้อมเพย์[^)]*|เช็ค[^)]*)\)\s*$/i, '');
+  s = s.replace(/\s+\d+\s*เล่ม\s+[\d,]+(?:\.\d+)?\s*บาท\s*$/i, '');
+  s = s.replace(/\s+[\d,]+(?:\.\d+)?\s*บาท\s*$/i, '');
+  return s.trim() || 'หนังสือห้องสมุด';
+}
+
+export function parsePaymentDescriptionForSplit(
+  desc: string,
+  totalAmt: number
+): Array<{
+  description: string;
+  amount: number;
+  categoryTag: 'lost_fine' | 'processing_fee' | 'overdue_fine' | 'general';
+  bookTitle?: string;
+  overdueDays?: number;
+}> {
+  const raw = String(desc || '').trim();
+  if (!raw || !raw.includes('+')) return [];
+  // Strip trailing payment method e.g. "(เงินสด)"
+  const stripped = raw
+    .replace(/\s*\((?:เงินสด|โอนเงิน[^)]*|โอนผ่าน[^)]*|QR[^)]*|พร้อมเพย์[^)]*|เช็ค[^)]*)\)\s*$/i, '')
+    .trim();
+  const parts = stripped
+    .split(/\s*\+\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return [];
+
+  const parsed: Array<{
+    description: string;
+    amount: number;
+    categoryTag: 'lost_fine' | 'processing_fee' | 'overdue_fine' | 'general';
+    bookTitle?: string;
+    overdueDays?: number;
+  }> = [];
+
+  for (const part of parts) {
+    const amtMatch = part.match(/([\d,]+(?:\.\d+)?)\s*บาท\s*$/);
+    const amt = amtMatch ? roundMoney(parseFloat(amtMatch[1].replace(/,/g, ''))) : 0;
+    if (amt <= 0) continue;
+
+    if (/ค่าดำเนินการ/.test(part)) {
+      parsed.push({
+        description: `ค่าดำเนินการ ${formatBahtCompact(amt)} บาท`,
+        amount: amt,
+        categoryTag: 'processing_fee',
+      });
+    } else if (/ค่าปรับเกินกำหนด|เกินกำหนด|ค้างส่ง/.test(part) && !/ชำระค่าปรับหนังสือหาย|แจ้งหนังสือหาย/.test(part)) {
+      const days = extractOverdueDaysFromAccountDesc(part);
+      parsed.push({
+        description: part,
+        amount: amt,
+        categoryTag: 'overdue_fine',
+        overdueDays: days,
+      });
+    } else {
+      const cleanTitle = cleanBookTitleForCashflow(part);
+      parsed.push({
+        description: part,
+        amount: amt,
+        categoryTag: 'lost_fine',
+        bookTitle: cleanTitle,
+      });
+    }
+  }
+
+  if (parsed.length < 2) return [];
+  const sum = roundMoney(parsed.reduce((s, p) => s + p.amount, 0));
+  if (totalAmt > 0 && Math.abs(sum - roundMoney(totalAmt)) > 0.05) {
+    return [];
+  }
+  return parsed;
+}
+
+export function isProcessingFeeAccountRow(row: {
+  transaction_type_cd?: string;
+  description?: string;
+  amount?: number;
+}): boolean {
+  const amt = Number(row?.amount || 0);
+  const cd = String(row?.transaction_type_cd || '').trim().toLowerCase();
+  if (amt <= 0 && !cd.startsWith('+')) return false;
+  const desc = String(row?.description || '').trim();
+  return /ค่าดำเนินการ/.test(desc);
+}
+
+export function isOverdueChargeAccountRow(row: {
+  transaction_type_cd?: string;
+  description?: string;
+  amount?: number;
+}): boolean {
+  const amt = Number(row?.amount || 0);
+  const cd = String(row?.transaction_type_cd || '').trim().toLowerCase();
+  if (amt <= 0 && !cd.startsWith('+')) return false;
+  const desc = String(row?.description || '').trim();
+  if (/ค่าดำเนินการ/.test(desc)) return false;
+  if (/^ค่าปรับเกินกำหนด/.test(desc)) return true;
+  if (/เกินกำหนด|ค้างส่ง|ค่าปรับล่าสุด|ล่าช้า/.test(desc) && !/^แจ้งหนังสือหาย|^แจ้งหนังสือชำรุด|^ค่าชดใช้หนังสือ/.test(desc)) {
+    return true;
+  }
+  return false;
+}
+
+export function isLostBookChargeAccountRow(row: {
+  transaction_type_cd?: string;
+  description?: string;
+  amount?: number;
+}): boolean {
+  const amt = Number(row?.amount || 0);
+  const cd = String(row?.transaction_type_cd || '').trim().toLowerCase();
+  if (amt <= 0 && !cd.startsWith('+')) return false;
+  const desc = String(row?.description || '').trim();
+  if (/ค่าดำเนินการ/.test(desc)) return false;
+  if (/^ค่าปรับเกินกำหนด/.test(desc)) return false;
+  if (cd === '+n') return true;
+  return /แจ้งหนังสือหาย|แจ้งหนังสือชำรุด|หนังสือสูญหาย|ค่าชดใช้หนังสือ|หนังสือหาย|หนังสือชำรุด|lost|damaged/i.test(desc);
+}
+
+export function isOverdueFromLostReportAccountRow(row: {
+  transaction_type_cd?: string;
+  description?: string;
+  amount?: number;
+}): boolean {
+  if (!isOverdueChargeAccountRow(row)) return false;
+  const desc = String(row?.description || '').trim();
+  return /แจ้งหนังสือหาย|แจ้งหนังสือชำรุด|หนังสือหาย|สูญหาย/.test(desc);
+}
+
+export function resolveUnifiedFineCategory(params: {
+  hasLostOrDamaged: boolean;
+  hasOverdue: boolean;
+  fallbackCategory?: string;
+}): string {
+  if (params.hasLostOrDamaged && params.hasOverdue) {
+    return COMBINED_OVERDUE_AND_LOST_LABEL;
+  }
+  if (params.hasLostOrDamaged) {
+    return LOST_DAMAGED_FINE_LABEL;
+  }
+  if (params.hasOverdue) {
+    return OVERDUE_FINE_LABEL;
+  }
+  return params.fallbackCategory || OVERDUE_FINE_LABEL;
+}
+
+export function resolveUnifiedOpacFeeType(params: {
+  hasLostOrDamaged: boolean;
+  hasOverdue: boolean;
+  isCredit?: boolean;
+}): UnifiedOpacFeeType {
+  if (params.isCredit) return 'เครดิต';
+  if (params.hasLostOrDamaged && params.hasOverdue) {
+    return COMBINED_OVERDUE_AND_LOST_LABEL;
+  }
+  if (params.hasLostOrDamaged) {
+    return LOST_DAMAGED_FINE_LABEL;
+  }
+  return 'ค่าปรับ';
+}
+
+/**
+ * Determine whether a `transaction_type_dm` entry or `member_account` row represents a fine/fee payment
+ * (e.g. `-p` ชำระค่าปรับ, `-q` ชำระค่าดำเนินการห้องสมุด, `-r` ชำระค่าปรับหนังสือหาย/ชำรุด)
+ * as opposed to a charge (`+c`, `+n`) or non-cash credit/waiver (`-s` เครดิต, `-c`, `-r` ลดหนี้/ยกเว้น).
+ */
+export function isPaymentTransactionCodeOrDesc(
+  code?: string | null,
+  description?: string | null
+): boolean {
+  const cd = String(code || '').trim().toLowerCase();
+  const desc = String(description || '').trim();
+  if (cd.startsWith('+')) return false;
+  if (cd === '-p' || cd === '-q' || cd === '-p_lost') return true;
+  if (cd === '-c' || cd === '-s') return false;
+  if (cd.startsWith('-')) {
+    if (/ยกเว้น|ลดหนี้|เครดิต|waive|credit/i.test(desc)) return false;
+    if (/ชำระ/.test(desc)) return true;
+  }
+  return false;
+}
+
+export interface LostBookRoundBook {
+  transid: number;
+  title: string;
+  barcode: string;
+  price: number;
+  remaining: number;
+  createDt: string;
+}
+
+export interface LostBookRoundOverdue {
+  transid: number;
+  title: string;
+  barcode: string;
+  days: number;
+  amount: number;
+  remaining: number;
+  createDt: string;
+}
+
+export interface MemberLostBookRoundSummary {
+  roundDate: string; // YYYY-MM-DD (Bangkok calendar date)
+  books: LostBookRoundBook[];
+  booksTotal: number;
+  booksRemaining: number;
+  processingFeeTransid: number | null;
+  hasRecordedProcessingFee: boolean;
+  processingFee: number;
+  processingFeeRemaining: number;
+  overdueItems: LostBookRoundOverdue[];
+  overdueDays: number;
+  overdueTotal: number;
+  overdueRemaining: number;
+  lostPlusProcTotal: number;
+  lostPlusProcRemaining: number;
+  grandTotal: number;
+  grandRemaining: number;
+  paidAmount: number;
+  isFullyPaid: boolean;
+  autoPaymentNote: string;
+  autoFullPaymentNote: string;
+}
+
+export interface AccountRowLike {
+  mbrid?: number;
+  transid: number;
+  create_dt?: string;
+  transaction_type_cd?: string;
+  amount: number;
+  description?: string;
+}
+
+/**
+ * FIFO-reconcile a member's account rows and group all lost/damaged book charges by calendar day (roundDate).
+ * Enforces:
+ * - Same-day lost books share 1 round and 1 x 50 THB processing fee.
+ * - Different-day lost books are strictly separated into distinct rounds (separate invoice/receipt + separate 50 THB).
+ * - Overdue fines linked by `(แจ้งหนังสือหาย)` or same book barcode/same day attach to that lost-book round.
+ */
+export function analyzeMemberLostBookRounds(
+  accounts: AccountRowLike[],
+  defaultProcessingFee = DEFAULT_LOST_BOOK_PROCESSING_FEE
+): {
+  rounds: MemberLostBookRoundSummary[];
+  unpaidRounds: MemberLostBookRoundSummary[];
+  chargeRemainingMap: Map<number, { paid: number; remaining: number; lastPaidAt: string }>;
+} {
+  const asc = [...(accounts || [])].sort((a, b) => Number(a.transid || 0) - Number(b.transid || 0));
+
+  type ChargeSlot = {
+    tx: AccountRowLike;
+    transid: number;
+    kind: 'lost_book' | 'processing_fee' | 'overdue' | 'other';
+    ymd: string;
+    barcode: string;
+    original: number;
+    paid: number;
+    remaining: number;
+    lastPaidAt: string;
+  };
+
+  const chargeSlots: ChargeSlot[] = [];
+  for (const tx of asc) {
+    const amt = Number(tx.amount || 0);
+    const cd = String(tx.transaction_type_cd || '').trim().toLowerCase();
+    if (amt <= 0 || cd.startsWith('-')) continue;
+    const kind: ChargeSlot['kind'] = isProcessingFeeAccountRow(tx)
+      ? 'processing_fee'
+      : isLostBookChargeAccountRow(tx)
+        ? 'lost_book'
+        : isOverdueChargeAccountRow(tx)
+          ? 'overdue'
+          : 'other';
+    const orig = roundMoney(amt);
+    chargeSlots.push({
+      tx,
+      transid: Number(tx.transid),
+      kind,
+      ymd: extractYmdDate(tx.create_dt),
+      barcode: extractBarcodeFromAccountDesc(tx.description).toLowerCase(),
+      original: orig,
+      paid: 0,
+      remaining: orig,
+      lastPaidAt: '',
+    });
+  }
+
+  const paymentsPool = asc
+    .filter((tx) => {
+      const cd = String(tx.transaction_type_cd || '').trim().toLowerCase();
+      if (isPaymentTransactionCodeOrDesc(cd, tx.description)) return true;
+      return Number(tx.amount || 0) < 0 && cd !== '-c';
+    })
+    .map((tx) => ({
+      transid: Number(tx.transid || 0),
+      remaining: roundMoney(Math.abs(Number(tx.amount || 0))),
+      paidAt: String(tx.create_dt || ''),
+      ymd: extractYmdDate(tx.create_dt),
+      desc: String(tx.description || ''),
+      barcode: extractBarcodeFromAccountDesc(tx.description).toLowerCase(),
+    }));
+
+  // Scope-aware FIFO allocation:
+  // - Payments explicitly for lost/damaged book + processing fee (without overdue keywords)
+  //   settle lost_book & processing_fee charges FIRST before touching overdue charges.
+  // - Payments explicitly for overdue fines (without lost/processing keywords)
+  //   settle overdue charges FIRST before touching lost/processing charges.
+  // - General or combined payments settle chronologically by transid ASC.
+  const applyPaymentToPredicate = (
+    p: (typeof paymentsPool)[number],
+    predicate: (c: ChargeSlot) => boolean
+  ) => {
+    for (const c of chargeSlots) {
+      if (p.remaining <= 0.009) break;
+      if (c.remaining <= 0.009) continue;
+      if (!predicate(c)) continue;
+      const take = Math.min(p.remaining, c.remaining);
+      p.remaining = roundMoney(p.remaining - take);
+      c.remaining = roundMoney(c.remaining - take);
+      if (c.remaining <= 0.009) c.remaining = 0;
+      c.paid = roundMoney(c.paid + take);
+      c.lastPaidAt = p.paidAt;
+    }
+  };
+
+  for (const p of paymentsPool) {
+    if (p.remaining <= 0.009) continue;
+    const mentionsLostOrProc = /หาย|ชำรุด|ชดใช้|สูญหาย|ค่าดำเนินการ/.test(p.desc);
+    const mentionsOverdue = /เกินกำหนด|ค้างส่ง/.test(p.desc);
+
+    if (mentionsLostOrProc && !mentionsOverdue) {
+      // 1) Same-day lost books + processing fee
+      applyPaymentToPredicate(
+        p,
+        (c) => (c.kind === 'lost_book' || c.kind === 'processing_fee') && Boolean(p.ymd && c.ymd === p.ymd)
+      );
+      // 2) Any remaining lost books + processing fee
+      applyPaymentToPredicate(p, (c) => c.kind === 'lost_book' || c.kind === 'processing_fee');
+      // 3) Spillover to any remaining charges only if payment exceeded lost+proc
+      applyPaymentToPredicate(p, () => true);
+    } else if (mentionsOverdue && !mentionsLostOrProc) {
+      // 1) Overdue matching barcode or date
+      applyPaymentToPredicate(
+        p,
+        (c) =>
+          c.kind === 'overdue' &&
+          (Boolean(p.barcode && c.barcode === p.barcode) || Boolean(p.ymd && c.ymd === p.ymd))
+      );
+      // 2) Any remaining overdue charges
+      applyPaymentToPredicate(p, (c) => c.kind === 'overdue');
+      // 3) Spillover if payment exceeded overdue charges
+      applyPaymentToPredicate(p, () => true);
+    } else {
+      // Standard chronological FIFO
+      applyPaymentToPredicate(p, () => true);
+    }
+  }
+
+  const chargeRemainingMap = new Map<number, { paid: number; remaining: number; lastPaidAt: string }>();
+  for (const c of chargeSlots) {
+    chargeRemainingMap.set(c.transid, {
+      paid: c.paid,
+      remaining: c.remaining <= 0.009 ? 0 : c.remaining,
+      lastPaidAt: c.lastPaidAt,
+    });
+  }
+
+  // Pass 1: group lost book charges by calendar date
+  const roundMap = new Map<
+    string,
+    {
+      roundDate: string;
+      books: LostBookRoundBook[];
+      barcodes: Set<string>;
+      processingFeeTransid: number | null;
+      processingFee: number;
+      processingFeeRemaining: number;
+      overdueItems: LostBookRoundOverdue[];
+    }
+  >();
+
+  for (const tx of asc) {
+    if (!isLostBookChargeAccountRow(tx)) continue;
+    const roundDate = extractYmdDate(tx.create_dt) || getBangkokTodayYmd();
+    const state = chargeRemainingMap.get(Number(tx.transid)) || {
+      paid: 0,
+      remaining: roundMoney(Math.abs(Number(tx.amount || 0))),
+      lastPaidAt: '',
+    };
+    const barcode = extractBarcodeFromAccountDesc(tx.description);
+    const title = extractLostBookTitleFromDesc(tx.description);
+    const round = roundMap.get(roundDate) || {
+      roundDate,
+      books: [],
+      barcodes: new Set<string>(),
+      processingFeeTransid: null,
+      processingFee: 0,
+      processingFeeRemaining: 0,
+      overdueItems: [],
+    };
+    round.books.push({
+      transid: Number(tx.transid),
+      title,
+      barcode,
+      price: roundMoney(Math.abs(Number(tx.amount || 0))),
+      remaining: state.remaining,
+      createDt: String(tx.create_dt || ''),
+    });
+    if (barcode) round.barcodes.add(barcode.toLowerCase());
+    roundMap.set(roundDate, round);
+  }
+
+  // Pass 2: attach processing fee rows to their matching calendar date round
+  for (const tx of asc) {
+    if (!isProcessingFeeAccountRow(tx)) continue;
+    const txDate = extractYmdDate(tx.create_dt);
+    const descDateMatch = String(tx.description || '').match(/(\d{4}-\d{2}-\d{2})/);
+    const targetDate = (descDateMatch && roundMap.has(descDateMatch[1]) ? descDateMatch[1] : txDate) || '';
+    const round = targetDate ? roundMap.get(targetDate) : undefined;
+    if (!round) continue;
+    const state = chargeRemainingMap.get(Number(tx.transid)) || {
+      paid: 0,
+      remaining: roundMoney(Math.abs(Number(tx.amount || 0))),
+      lastPaidAt: '',
+    };
+    round.processingFeeTransid = Number(tx.transid);
+    round.processingFee = roundMoney(round.processingFee + Math.abs(Number(tx.amount || 0)));
+    round.processingFeeRemaining = roundMoney(round.processingFeeRemaining + state.remaining);
+  }
+
+  // Pass 3: attach overdue fine rows belonging to a lost book round (by same barcode or "(แจ้งหนังสือหาย)" + date)
+  for (const tx of asc) {
+    if (!isOverdueChargeAccountRow(tx)) continue;
+    const txDate = extractYmdDate(tx.create_dt);
+    const barcode = extractBarcodeFromAccountDesc(tx.description);
+    const isExplicitLostOverdue = isOverdueFromLostReportAccountRow(tx);
+
+    let matchedRound =
+      txDate && roundMap.has(txDate) && (isExplicitLostOverdue || (barcode && roundMap.get(txDate)!.barcodes.has(barcode.toLowerCase())))
+        ? roundMap.get(txDate)
+        : undefined;
+
+    if (!matchedRound && barcode) {
+      for (const r of roundMap.values()) {
+        if (r.barcodes.has(barcode.toLowerCase())) {
+          matchedRound = r;
+          break;
+        }
+      }
+    }
+    if (!matchedRound && isExplicitLostOverdue && txDate && roundMap.has(txDate)) {
+      matchedRound = roundMap.get(txDate);
+    }
+    if (!matchedRound) continue;
+
+    const state = chargeRemainingMap.get(Number(tx.transid)) || {
+      paid: 0,
+      remaining: roundMoney(Math.abs(Number(tx.amount || 0))),
+      lastPaidAt: '',
+    };
+    matchedRound.overdueItems.push({
+      transid: Number(tx.transid),
+      title: extractLostBookTitleFromDesc(tx.description),
+      barcode,
+      days: extractOverdueDaysFromAccountDesc(tx.description),
+      amount: roundMoney(Math.abs(Number(tx.amount || 0))),
+      remaining: state.remaining,
+      createDt: String(tx.create_dt || ''),
+    });
+  }
+
+  const rounds: MemberLostBookRoundSummary[] = Array.from(roundMap.values())
+    .sort((a, b) => a.roundDate.localeCompare(b.roundDate))
+    .map((r) => {
+      const booksTotal = roundMoney(r.books.reduce((s, b) => s + b.price, 0));
+      const booksRemaining = roundMoney(r.books.reduce((s, b) => s + b.remaining, 0));
+      const hasRecordedProcessingFee = r.processingFeeTransid !== null;
+      const overdueTotal = roundMoney(r.overdueItems.reduce((s, o) => s + o.amount, 0));
+      const overdueRemaining = roundMoney(r.overdueItems.reduce((s, o) => s + o.remaining, 0));
+      const overdueDays = r.overdueItems.reduce((s, o) => s + o.days, 0);
+
+      // If this round is already fully paid historically without a recorded 50 THB fee, don't invent unpaid fee.
+      // If it still has unpaid books and no 50 THB row yet, effective processing fee is defaultProcessingFee (50 THB).
+      const hasUnpaidCore = booksRemaining > 0.009 || r.processingFeeRemaining > 0.009 || overdueRemaining > 0.009;
+      const effectiveProcFee = hasRecordedProcessingFee
+        ? r.processingFee
+        : hasUnpaidCore
+          ? roundMoney(defaultProcessingFee)
+          : 0;
+      const effectiveProcRemaining = hasRecordedProcessingFee
+        ? r.processingFeeRemaining
+        : hasUnpaidCore
+          ? roundMoney(defaultProcessingFee)
+          : 0;
+
+      const lostPlusProcTotal = roundMoney(booksTotal + effectiveProcFee);
+      const lostPlusProcRemaining = roundMoney(booksRemaining + effectiveProcRemaining);
+      const grandTotal = roundMoney(booksTotal + effectiveProcFee + overdueTotal);
+      const grandRemaining = roundMoney(booksRemaining + effectiveProcRemaining + overdueRemaining);
+      const paidAmount = roundMoney(Math.max(0, grandTotal - grandRemaining));
+
+      const bookNoteParts = r.books.map(
+        (b) => `${b.title} ${formatBahtCompact(b.price)} บาท`
+      );
+      const procPart = effectiveProcFee > 0 ? ` + ค่าดำเนินการ ${formatBahtCompact(effectiveProcFee)} บาท` : '';
+      const autoPaymentNote = `ชำระค่าปรับหนังสือหาย: ${bookNoteParts.join(', ')}${procPart}`;
+      const overduePart =
+        overdueTotal > 0
+          ? ` + ค่าปรับเกินกำหนด${overdueDays > 0 ? ` ${overdueDays} วัน` : ''} ${formatBahtCompact(overdueTotal)} บาท`
+          : '';
+      const autoFullPaymentNote = `${autoPaymentNote}${overduePart}`;
+
+      return {
+        roundDate: r.roundDate,
+        books: r.books,
+        booksTotal,
+        booksRemaining,
+        processingFeeTransid: r.processingFeeTransid,
+        hasRecordedProcessingFee,
+        processingFee: effectiveProcFee,
+        processingFeeRemaining: effectiveProcRemaining,
+        overdueItems: r.overdueItems,
+        overdueDays,
+        overdueTotal,
+        overdueRemaining,
+        lostPlusProcTotal,
+        lostPlusProcRemaining,
+        grandTotal,
+        grandRemaining,
+        paidAmount,
+        isFullyPaid: grandRemaining <= 0.009,
+        autoPaymentNote,
+        autoFullPaymentNote,
+      };
+    });
+
+  const unpaidRounds = rounds.filter((r) => !r.isFullyPaid);
+  return { rounds, unpaidRounds, chargeRemainingMap };
+}
+
+/**
+ * Build an automatic human-readable Thai description & suggested amount for a member fine payment
+ * based on remaining unpaid charges in `member_account`.
+ * Examples:
+ * - Only overdue fine remains: "ชำระค่าปรับเกินกำหนด 5 วัน : เจาะๆ เน้นๆ Tense+Passive Voice"
+ * - Lost book + processing fee: "ชำระค่าปรับหนังสือหาย: เจาะๆ เน้นๆ Tense+Passive Voice 50 บาท + ค่าดำเนินการ 50 บาท"
+ * - Lost + processing + overdue: "ชำระค่าปรับหนังสือหาย: เจาะๆ เน้นๆ Tense+Passive Voice 50 บาท + ค่าดำเนินการ 50 บาท + ค่าปรับเกินกำหนด 5 วัน 5 บาท"
+ */
+export function buildAutoFinePaymentSuggestion(
+  accounts: AccountRowLike[],
+  options?: {
+    defaultProcessingFee?: number;
+    mode?: 'all' | 'lost_only' | 'processing_only';
+    roundDate?: string;
+    targetAmount?: number;
+  }
+): { amount: number; description: string } {
+  const defaultFee = options?.defaultProcessingFee ?? DEFAULT_LOST_BOOK_PROCESSING_FEE;
+  const mode = options?.mode || 'all';
+  const analysis = analyzeMemberLostBookRounds(accounts || [], defaultFee);
+  const asc = [...(accounts || [])].sort((a, b) => Number(a.transid || 0) - Number(b.transid || 0));
+
+  const targetRound = options?.roundDate
+    ? analysis.unpaidRounds.find((r) => r.roundDate === options.roundDate) || analysis.unpaidRounds[0]
+    : analysis.unpaidRounds[0];
+
+  if (mode === 'processing_only') {
+    const procAmt = targetRound && targetRound.processingFeeRemaining > 0.009
+      ? targetRound.processingFeeRemaining
+      : roundMoney(
+          asc
+            .filter((tx) => Number(tx.amount || 0) > 0 && isProcessingFeeAccountRow(tx))
+            .reduce((s, tx) => s + (analysis.chargeRemainingMap.get(Number(tx.transid))?.remaining ?? 0), 0)
+        ) || roundMoney(defaultFee);
+    return {
+      amount: procAmt,
+      description: `ชำระค่าดำเนินการแจ้งหนังสือหาย ${formatBahtCompact(procAmt)} บาท`,
+    };
+  }
+
+  if (mode === 'lost_only' && targetRound) {
+    const unpaidBooks = targetRound.books.filter((b) => b.remaining > 0.009);
+    const hasProcRem = targetRound.processingFeeRemaining > 0.009;
+    const lostAmt = roundMoney(
+      targetRound.lostPlusProcRemaining > 0.009 ? targetRound.lostPlusProcRemaining : targetRound.grandRemaining
+    );
+    if (unpaidBooks.length > 0 || hasProcRem) {
+      const parts: string[] = [];
+      if (unpaidBooks.length > 0) {
+        parts.push(
+          `ชำระค่าปรับหนังสือหาย: ${unpaidBooks
+            .map((b) => `${b.title} ${formatBahtCompact(b.remaining)} บาท`)
+            .join(', ')}`
+        );
+      }
+      if (hasProcRem) {
+        parts.push(
+          unpaidBooks.length > 0
+            ? `ค่าดำเนินการ ${formatBahtCompact(targetRound.processingFeeRemaining)} บาท`
+            : `ชำระค่าดำเนินการแจ้งหนังสือหาย ${formatBahtCompact(targetRound.processingFeeRemaining)} บาท`
+        );
+      }
+      return { amount: lostAmt, description: parts.join(' + ') };
+    }
+    // If lost book & processing fee are already paid and only overdue remains in this round, describe the overdue fine!
+    const unpaidOv = targetRound.overdueItems.filter((o) => o.remaining > 0.009);
+    if (unpaidOv.length > 0) {
+      const desc = unpaidOv
+        .map((o) => {
+          const dayTxt = o.days > 0 ? ` ${o.days} วัน` : '';
+          const titleTxt = o.title && o.title !== 'หนังสือห้องสมุด' ? ` : ${o.title}` : o.barcode ? ` (${o.barcode})` : '';
+          return `ชำระค่าปรับเกินกำหนด${dayTxt}${titleTxt}`;
+        })
+        .join(', ');
+      return { amount: targetRound.overdueRemaining, description: desc };
+    }
+  }
+
+  // Gather ALL unpaid positive charge rows in member_account
+  const unpaidLost: Array<{ title: string; remaining: number }> = [];
+  let unpaidProcTotal = 0;
+  const unpaidOverdue: Array<{ title: string; barcode: string; days: number; remaining: number; rawDesc: string }> = [];
+  const unpaidOther: Array<{ desc: string; remaining: number }> = [];
+
+  for (const tx of asc) {
+    const amt = Number(tx.amount || 0);
+    const cd = String(tx.transaction_type_cd || '').trim().toLowerCase();
+    if (amt <= 0 || cd.startsWith('-')) continue;
+    const st = analysis.chargeRemainingMap.get(Number(tx.transid));
+    const rem = st ? st.remaining : roundMoney(amt);
+    if (rem <= 0.009) continue;
+
+    if (isProcessingFeeAccountRow(tx)) {
+      unpaidProcTotal = roundMoney(unpaidProcTotal + rem);
+    } else if (isLostBookChargeAccountRow(tx)) {
+      unpaidLost.push({
+        title: extractLostBookTitleFromDesc(tx.description),
+        remaining: rem,
+      });
+    } else if (isOverdueChargeAccountRow(tx)) {
+      const rawDesc = String(tx.description || '').trim();
+      const barcode = extractBarcodeFromAccountDesc(rawDesc);
+      const days = extractOverdueDaysFromAccountDesc(rawDesc);
+      // Extract clean title for overdue rows (strip "ค่าปรับล่าสุด (barcode=...)", "ค่าปรับเกินกำหนด X วัน (แจ้งหนังสือหาย):", etc.)
+      let cleanTitle = extractLostBookTitleFromDesc(rawDesc)
+        .replace(/^ค่าปรับล่าสุด\s*/i, '')
+        .replace(/^ค่าปรับเกินกำหนด\s*\d*\s*วัน\s*(?::|-)?\s*/i, '')
+        .replace(/^เกินกำหนด\s*\d*\s*วัน\s*(?::|-)?\s*/i, '')
+        .replace(/\s*เกินกำหนด\s*\d*\s*วัน.*$/i, '')
+        .trim();
+      if (/^ค่าปรับ/i.test(cleanTitle)) cleanTitle = '';
+      unpaidOverdue.push({
+        title: cleanTitle && cleanTitle !== 'หนังสือห้องสมุด' ? cleanTitle : '',
+        barcode,
+        days,
+        remaining: rem,
+        rawDesc,
+      });
+    } else {
+      unpaidOther.push({
+        desc: String(tx.description || '').trim(),
+        remaining: rem,
+      });
+    }
+  }
+
+  const totalUnpaid = roundMoney(
+    unpaidLost.reduce((s, x) => s + x.remaining, 0) +
+      unpaidProcTotal +
+      unpaidOverdue.reduce((s, x) => s + x.remaining, 0) +
+      unpaidOther.reduce((s, x) => s + x.remaining, 0)
+  );
+
+  // Case 1: Only overdue fine(s) remain unpaid -> crisp, clear overdue description
+  if (unpaidLost.length === 0 && unpaidProcTotal <= 0.009 && unpaidOverdue.length > 0 && unpaidOther.length === 0) {
+    const desc = unpaidOverdue
+      .map((o) => {
+        const dayTxt = o.days > 0 ? ` ${o.days} วัน` : '';
+        if (o.title) return `ชำระค่าปรับเกินกำหนด${dayTxt} : ${o.title}`;
+        if (o.barcode) return `ชำระค่าปรับเกินกำหนด${dayTxt} (บาร์โค้ด ${o.barcode})`;
+        return `ชำระค่าปรับเกินกำหนด${dayTxt} ${formatBahtCompact(o.remaining)} บาท`;
+      })
+      .join(', ');
+    return { amount: totalUnpaid, description: desc };
+  }
+
+  // Case 2: Lost book / processing fee (+ optional overdue)
+  const sections: string[] = [];
+  if (unpaidLost.length > 0) {
+    sections.push(
+      `ชำระค่าปรับหนังสือหาย: ${unpaidLost
+        .map((b) => `${b.title} ${formatBahtCompact(b.remaining)} บาท`)
+        .join(', ')}`
+    );
+  }
+  if (unpaidProcTotal > 0.009) {
+    sections.push(
+      unpaidLost.length > 0
+        ? `ค่าดำเนินการ ${formatBahtCompact(unpaidProcTotal)} บาท`
+        : `ชำระค่าดำเนินการแจ้งหนังสือหาย ${formatBahtCompact(unpaidProcTotal)} บาท`
+    );
+  }
+  if (unpaidOverdue.length > 0) {
+    const ovTotal = roundMoney(unpaidOverdue.reduce((s, x) => s + x.remaining, 0));
+    const ovDays = unpaidOverdue.reduce((s, x) => s + x.days, 0);
+    const ovLabel =
+      unpaidOverdue.length === 1 && unpaidOverdue[0].title && sections.length === 0
+        ? `ชำระค่าปรับเกินกำหนด${ovDays > 0 ? ` ${ovDays} วัน` : ''} : ${unpaidOverdue[0].title}`
+        : `ค่าปรับเกินกำหนด${ovDays > 0 ? ` ${ovDays} วัน` : ''} ${formatBahtCompact(ovTotal)} บาท`;
+    sections.push(ovLabel);
+  }
+  if (unpaidOther.length > 0) {
+    for (const o of unpaidOther) {
+      if (o.desc) {
+        sections.push(
+          sections.length === 0
+            ? (o.desc.startsWith('ชำระ') ? o.desc : `ชำระ${o.desc}`)
+            : o.desc
+        );
+      }
+    }
+  }
+
+  if (sections.length > 0) {
+    return { amount: totalUnpaid, description: sections.join(' + ') };
+  }
+
+  const fallbackAmt = roundMoney(options?.targetAmount || totalUnpaid);
+  return {
+    amount: fallbackAmt,
+    description: fallbackAmt > 0 ? `ชำระค่าปรับ ${formatBahtCompact(fallbackAmt)} บาท` : '',
+  };
+}
+
+/**
+ * Build standardized itemized line items for Billing Notices, POS Receipts, and OPAC Fine Documents:
+ * 1. ค่าปรับ/ค่าชดใช้หนังสือหาย: [ชื่อหนังสือ 1] 1 เล่ม [ราคา] บาท
+ * 2. ค่าปรับ/ค่าชดใช้หนังสือหาย: [ชื่อหนังสือ 2] 1 เล่ม [ราคา] บาท
+ * 3. ค่าดำเนินการแจ้งหนังสือหาย 50 บาท
+ * 4. ค่าปรับเกินกำหนด [จำนวน] วัน [ยอด] บาท (ถ้ามี)
+ */
+export function buildConsolidatedLostNoticeItems(params: {
+  books?: BillingNoticeBookItem[];
+  bookTitle?: string;
+  bookReplacementAmount?: number;
+  processingFee?: number;
+  overdueDays?: number;
+  overdueFineAmount?: number;
+  incidentSubtype?: 'lost' | 'damaged';
+  fallbackDescription?: string;
+  fallbackAmount?: number;
+}): Array<ReceiptLineItem & { barcode?: string; bookTitle?: string; dueDate?: string; overdueDays?: number }> {
+  const incidentWord = params.incidentSubtype === 'damaged' ? 'ชำรุด' : 'หาย';
+  const items: Array<
+    ReceiptLineItem & { barcode?: string; bookTitle?: string; dueDate?: string; overdueDays?: number }
+  > = [];
+
+  const validBooks = Array.isArray(params.books) ? params.books.filter((b) => b && (b.title || b.barcode)) : [];
+  if (validBooks.length > 0) {
+    for (const bk of validBooks) {
+      const price = roundMoney(Number(bk.price || 0));
+      if (price <= 0) continue;
+      const title = String(bk.title || params.bookTitle || 'หนังสือห้องสมุด').trim();
+      items.push({
+        description: `ค่าปรับ/ค่าชดใช้หนังสือ${incidentWord}: ${title} 1 เล่ม ${formatBahtCompact(price)} บาท`,
+        amount: price,
+        quantity: 1,
+        unitPrice: price,
+        unitLabel: 'เล่ม',
+        categoryTag: 'lost_fine',
+        barcode: String(bk.barcode || '').trim() || undefined,
+        bookTitle: title,
+        dueDate: bk.dueDate ? String(bk.dueDate).slice(0, 10) : undefined,
+      });
+    }
+  } else if (Number(params.bookReplacementAmount || 0) > 0) {
+    const price = roundMoney(Number(params.bookReplacementAmount || 0));
+    const title = String(params.bookTitle || params.fallbackDescription || 'หนังสือห้องสมุด').trim();
+    items.push({
+      description: `ค่าปรับ/ค่าชดใช้หนังสือ${incidentWord}: ${title} 1 เล่ม ${formatBahtCompact(price)} บาท`,
+      amount: price,
+      quantity: 1,
+      unitPrice: price,
+      unitLabel: 'เล่ม',
+      categoryTag: 'lost_fine',
+      bookTitle: title,
+    });
+  }
+
+  const procFee = roundMoney(Number(params.processingFee || 0));
+  if (procFee > 0) {
+    items.push({
+      description: `ค่าดำเนินการแจ้งหนังสือ${incidentWord} ${formatBahtCompact(procFee)} บาท`,
+      amount: procFee,
+      quantity: 1,
+      unitPrice: procFee,
+      unitLabel: 'ฉบับ',
+      categoryTag: 'processing_fee',
+    });
+  }
+
+  const overdueAmt = roundMoney(Number(params.overdueFineAmount || 0));
+  const overdueDays = Math.max(0, Math.floor(Number(params.overdueDays || 0)));
+  if (overdueAmt > 0) {
+    items.push({
+      description: `ค่าปรับเกินกำหนด${overdueDays > 0 ? ` ${overdueDays} วัน` : ''} ${formatBahtCompact(overdueAmt)} บาท`,
+      amount: overdueAmt,
+      quantity: 1,
+      unitPrice: overdueAmt,
+      unitLabel: 'รายการ',
+      categoryTag: 'overdue_fine',
+      overdueDays,
+    });
+  }
+
+  if (items.length === 0) {
+    const amt = roundMoney(Number(params.fallbackAmount || 0));
+    items.push({
+      description: String(params.fallbackDescription || params.bookTitle || `ค่าปรับหนังสือ${incidentWord}`).trim(),
+      amount: amt,
+      quantity: 1,
+      unitPrice: amt,
+      unitLabel: 'รายการ',
+      categoryTag: 'lost_fine',
+    });
+  }
+
+  return items;
+}
+
+export function buildNoticeSummaryDescription(params: {
+  books?: BillingNoticeBookItem[];
+  bookTitle?: string;
+  processingFee?: number;
+  overdueDays?: number;
+  overdueFineAmount?: number;
+  incidentSubtype?: 'lost' | 'damaged';
+}): string {
+  const incidentWord = params.incidentSubtype === 'damaged' ? 'ชำรุด' : 'หาย';
+  const books = Array.isArray(params.books) ? params.books.filter((b) => b && b.title) : [];
+  const bookPart =
+    books.length > 0
+      ? books.map((b) => `${b.title} (${formatBahtCompact(b.price)} บาท)`).join(', ')
+      : params.bookTitle || '1 เล่ม';
+  const parts: string[] = [`แจ้งหนังสือ${incidentWord}: ${bookPart}`];
+  const procFee = roundMoney(Number(params.processingFee || 0));
+  if (procFee > 0) {
+    parts.push(`ค่าดำเนินการ ${formatBahtCompact(procFee)} บาท`);
+  }
+  const ovAmt = roundMoney(Number(params.overdueFineAmount || 0));
+  const ovDays = Math.max(0, Math.floor(Number(params.overdueDays || 0)));
+  if (ovAmt > 0) {
+    parts.push(`ค่าปรับเกินกำหนด${ovDays > 0 ? ` ${ovDays} วัน` : ''} ${formatBahtCompact(ovAmt)} บาท`);
+  }
+  return parts.join(' + ');
+}
+
+export interface SplitCashflowInput {
+  baseId: string;
+  date: string;
+  receiptNo: string;
+  linkedReceiptId?: string;
+  linkedMemberAccountKey?: string;
+  payerName: string;
+  payerCode?: string;
+  memberMbrid?: number;
+  memberBarcode?: string;
+  memberName?: string;
+  memberDepartment?: string;
+  paymentMethod: 'cash' | 'transfer' | 'qr';
+  paymentMethodLabel: string;
+  recordedBy: string;
+  items: Array<ReceiptLineItem & { bookTitle?: string; barcode?: string; overdueDays?: number }>;
+  totalAmount: number;
+  lostFineCategory?: string;
+  processingFeeCategory?: string;
+  overdueFineCategory?: string;
+  fallbackCategory?: string;
+  notes?: string;
+}
+
+/**
+ * Requirement 5: Split income into separate CashFlow sub-entries:
+ * - Each lost/damaged book separately
+ * - 50 THB processing fee (1 entry per receipt)
+ * - Overdue fine separately (only if > 0)
+ * Sum of sub-entries strictly equals `totalAmount`.
+ */
+export function buildSplitCashflowEntries(input: SplitCashflowInput): CashFlowEntry[] {
+  const lostCat = input.lostFineCategory || LOST_DAMAGED_FINE_LABEL;
+  const procCat = input.processingFeeCategory || 'ค่าดำเนินการห้องสมุด';
+  const overdueCat = input.overdueFineCategory || OVERDUE_FINE_LABEL;
+  const fallbackCat = input.fallbackCategory || OVERDUE_FINE_LABEL;
+
+  const validItems = (input.items || []).filter((it) => Number(it?.amount || 0) > 0.009);
+  const hasLostItems = validItems.some(
+    (it) =>
+      it.categoryTag === 'lost_fine' ||
+      (/หาย|ชำรุด|ชดใช้|สูญหาย/.test(String(it.description || '')) &&
+        !/ค่าดำเนินการ/.test(String(it.description || '')) &&
+        !/^ค่าปรับเกินกำหนด/.test(String(it.description || '').trim()))
+  );
+  const hasProcItems = validItems.some(
+    (it) => it.categoryTag === 'processing_fee' || /ค่าดำเนินการ/.test(String(it.description || ''))
+  );
+  const hasOverdueItems = validItems.some(
+    (it) =>
+      it.categoryTag === 'overdue_fine' ||
+      /^ค่าปรับเกินกำหนด/.test(String(it.description || '').trim())
+  );
+
+  const memberMeta = {
+    ...(input.memberMbrid ? { memberMbrid: input.memberMbrid } : {}),
+    ...(input.memberBarcode || input.payerCode
+      ? { memberBarcode: input.memberBarcode || input.payerCode }
+      : {}),
+    ...(input.memberName || input.payerName
+      ? { memberName: input.memberName || input.payerName }
+      : {}),
+    ...(input.memberDepartment ? { memberDepartment: input.memberDepartment } : {}),
+  };
+
+  const displayName = String(input.memberName || input.payerName || '').trim() || '-';
+  const displayCode = String(input.memberBarcode || input.payerCode || '').trim();
+  const memberDisplay =
+    displayCode && displayCode !== '-' ? `${displayName} (${displayCode})` : displayName;
+  const methodLabelTrim = String(input.paymentMethodLabel || '').trim();
+  const methodSuffix = methodLabelTrim ? ` (${methodLabelTrim})` : '';
+
+  const shouldSplit = validItems.length > 1 || hasLostItems || hasProcItems;
+  const targetTotal = roundMoney(Number(input.totalAmount || 0));
+
+  if (!shouldSplit || validItems.length === 0) {
+    const singleDesc = validItems[0]?.description || 'รับชำระค่าปรับห้องสมุด';
+    const singleCat = hasProcItems
+      ? procCat
+      : hasLostItems
+        ? lostCat
+        : hasOverdueItems
+          ? overdueCat
+          : fallbackCat;
+    return [
+      {
+        id: `cf_${input.baseId}`,
+        type: 'income',
+        date: input.date,
+        documentDate: input.date,
+        documentNo: input.receiptNo,
+        category: singleCat,
+        title: `รับชำระค่าปรับสมาชิก: ${memberDisplay} - ${singleDesc}`,
+        referenceNo: input.receiptNo,
+        paymentMethod: input.paymentMethod,
+        paymentMethodLabel: input.paymentMethodLabel,
+        amount: targetTotal,
+        ...(input.linkedReceiptId ? { linkedReceiptId: input.linkedReceiptId } : {}),
+        ...(input.linkedMemberAccountKey ? { linkedMemberAccountKey: input.linkedMemberAccountKey } : {}),
+        ...memberMeta,
+        recordedBy: input.recordedBy,
+        notes: input.notes || `ดึงอัตโนมัติจากบัญชีค่าปรับสมาชิก${methodSuffix}`,
+      },
+    ];
+  }
+
+  const entries: CashFlowEntry[] = [];
+  let bookIdx = 0;
+  let procSum = 0;
+  let overdueSum = 0;
+  let overdueDaysMax = 0;
+  const otherItems: typeof validItems = [];
+
+  for (const it of validItems) {
+    const desc = String(it.description || '').trim();
+    const amt = roundMoney(Number(it.amount || 0));
+    if (amt <= 0) continue;
+
+    if (it.categoryTag === 'processing_fee' || /ค่าดำเนินการ/.test(desc)) {
+      procSum = roundMoney(procSum + amt);
+    } else if (
+      it.categoryTag === 'overdue_fine' ||
+      /^ค่าปรับเกินกำหนด/.test(desc)
+    ) {
+      overdueSum = roundMoney(overdueSum + amt);
+      overdueDaysMax += Number(it.overdueDays || extractOverdueDaysFromAccountDesc(desc) || 0);
+    } else if (
+      it.categoryTag === 'lost_fine' ||
+      /หาย|ชำรุด|ชดใช้|สูญหาย/.test(desc)
+    ) {
+      bookIdx += 1;
+      const cleanTitle = cleanBookTitleForCashflow(it.bookTitle || extractLostBookTitleFromDesc(desc) || desc);
+      const isDamagedOnly = /ชำรุด|ซ่อม/.test(desc) && !/หาย|สูญหาย/.test(desc);
+      const actionPrefix = isDamagedOnly ? 'ชำระค่าปรับหนังสือชำรุด' : 'ชำระค่าปรับหนังสือหาย';
+      entries.push({
+        id: `cf_${input.baseId}_book_${bookIdx}`,
+        type: 'income',
+        date: input.date,
+        documentDate: input.date,
+        documentNo: input.receiptNo,
+        category: lostCat,
+        title: `รับชำระค่าปรับสมาชิก: ${memberDisplay} - ${actionPrefix}: ${cleanTitle} ${formatBahtCompact(amt)} บาท${methodSuffix}`,
+        referenceNo: input.receiptNo,
+        paymentMethod: input.paymentMethod,
+        paymentMethodLabel: input.paymentMethodLabel,
+        amount: amt,
+        ...(input.linkedReceiptId ? { linkedReceiptId: input.linkedReceiptId } : {}),
+        ...(input.linkedMemberAccountKey ? { linkedMemberAccountKey: input.linkedMemberAccountKey } : {}),
+        ...memberMeta,
+        recordedBy: input.recordedBy,
+        notes: input.notes || `แยกรายการค่าปรับหนังสือหาย/ชำรุด${methodSuffix}`,
+      });
+    } else {
+      otherItems.push(it);
+    }
+  }
+
+  if (procSum > 0) {
+    entries.push({
+      id: `cf_${input.baseId}_proc`,
+      type: 'income',
+      date: input.date,
+      documentDate: input.date,
+      documentNo: input.receiptNo,
+      category: procCat,
+      title: `รับชำระค่าปรับสมาชิก: ${memberDisplay} - ค่าดำเนินการ ${formatBahtCompact(procSum)} บาท${methodSuffix}`,
+      referenceNo: input.receiptNo,
+      paymentMethod: input.paymentMethod,
+      paymentMethodLabel: input.paymentMethodLabel,
+      amount: procSum,
+      ...(input.linkedReceiptId ? { linkedReceiptId: input.linkedReceiptId } : {}),
+      ...(input.linkedMemberAccountKey ? { linkedMemberAccountKey: input.linkedMemberAccountKey } : {}),
+      ...memberMeta,
+      recordedBy: input.recordedBy,
+      notes: input.notes || `แยกรายการค่าดำเนินการห้องสมุด${methodSuffix}`,
+    });
+  }
+
+  if (overdueSum > 0) {
+    entries.push({
+      id: `cf_${input.baseId}_overdue`,
+      type: 'income',
+      date: input.date,
+      documentDate: input.date,
+      documentNo: input.receiptNo,
+      category: overdueCat,
+      title: `รับชำระค่าปรับสมาชิก: ${memberDisplay} - ค่าปรับเกินกำหนด${overdueDaysMax > 0 ? ` ${overdueDaysMax} วัน` : ''} ${formatBahtCompact(overdueSum)} บาท${methodSuffix}`,
+      referenceNo: input.receiptNo,
+      paymentMethod: input.paymentMethod,
+      paymentMethodLabel: input.paymentMethodLabel,
+      amount: overdueSum,
+      ...(input.linkedReceiptId ? { linkedReceiptId: input.linkedReceiptId } : {}),
+      ...(input.linkedMemberAccountKey ? { linkedMemberAccountKey: input.linkedMemberAccountKey } : {}),
+      ...memberMeta,
+      recordedBy: input.recordedBy,
+      notes: input.notes || `แยกรายการค่าปรับเกินกำหนด${methodSuffix}`,
+    });
+  }
+
+  otherItems.forEach((it, idx) => {
+    entries.push({
+      id: `cf_${input.baseId}_item_${idx + 1}`,
+      type: 'income',
+      date: input.date,
+      documentDate: input.date,
+      documentNo: input.receiptNo,
+      category: fallbackCat,
+      title: `รับชำระค่าปรับสมาชิก: ${memberDisplay} - ${it.description}${methodSuffix}`,
+      referenceNo: input.receiptNo,
+      paymentMethod: input.paymentMethod,
+      paymentMethodLabel: input.paymentMethodLabel,
+      amount: roundMoney(Number(it.amount || 0)),
+      ...(input.linkedReceiptId ? { linkedReceiptId: input.linkedReceiptId } : {}),
+      ...(input.linkedMemberAccountKey ? { linkedMemberAccountKey: input.linkedMemberAccountKey } : {}),
+      ...memberMeta,
+      recordedBy: input.recordedBy,
+      notes: input.notes || `บันทึกรายรับจากใบเสร็จ ${input.receiptNo}`,
+    });
+  });
+
+  // Reconcile sum to strictly equal targetTotal (handles waivers/discounts cleanly)
+  const currentSum = roundMoney(entries.reduce((s, e) => s + Number(e.amount || 0), 0));
+  const diff = roundMoney(targetTotal - currentSum);
+  if (Math.abs(diff) >= 0.01 && entries.length > 0) {
+    if (diff > 0) {
+      // Extra amount beyond itemized lines -> adjust first entry or append adjustment
+      entries[0] = { ...entries[0], amount: roundMoney(entries[0].amount + diff) };
+    } else {
+      // Discount/waiver reduced net total -> deduct proportionally from end without going negative
+      let toReduce = Math.abs(diff);
+      for (let i = entries.length - 1; i >= 0 && toReduce > 0.009; i--) {
+        const take = Math.min(entries[i].amount, toReduce);
+        entries[i] = { ...entries[i], amount: roundMoney(entries[i].amount - take) };
+        toReduce = roundMoney(toReduce - take);
+      }
+    }
+  }
+
+  return entries.filter((e) => Number(e.amount || 0) > 0.009);
+}
+
+/**
+ * Helper to check if a BillingNoticeInvoice represents a combined overdue + lost/damaged notice.
+ */
+export function getNoticeDisplayTypeLabel(notice: BillingNoticeInvoice): string {
+  if (notice.reasonType === 'damaged_lost') {
+    const hasOverdue =
+      Number(notice.overdueFineAmount || 0) > 0 ||
+      /ค่าปรับเกินกำหนด/.test(String(notice.accountCategory || ''));
+    return hasOverdue ? COMBINED_OVERDUE_AND_LOST_LABEL : LOST_DAMAGED_FINE_LABEL;
+  }
+  if (notice.reasonType === 'overdue_fine') return 'ใบแจ้งค่าปรับค้างส่งเกินกำหนด';
+  if (notice.reasonType === 'membership_fee') return 'ค่าธรรมเนียมสมัคร/ต่ออายุสมาชิก';
+  if (notice.reasonType === 'printing_service') return 'ค่าบริการถ่ายเอกสาร/พิมพ์งาน';
+  return notice.accountCategory || 'ใบแจ้งหนี้ค่าบริการห้องสมุด';
+}
+
+export function buildReceiptItemsFromNotice(
+  notice: BillingNoticeInvoice
+): ReceiptLineItem[] {
+  if (notice.reasonType === 'damaged_lost') {
+    return buildConsolidatedLostNoticeItems({
+      books: notice.books,
+      bookTitle: notice.bookTitle,
+      bookReplacementAmount: notice.bookReplacementAmount,
+      processingFee: notice.processingFee,
+      overdueDays: notice.overdueDays,
+      overdueFineAmount: notice.overdueFineAmount,
+      incidentSubtype: notice.incidentSubtype,
+      fallbackDescription: notice.description,
+      fallbackAmount: notice.netAmount,
+    }).map(({ description, amount, quantity, unitPrice, unitLabel, categoryTag }) => ({
+      description,
+      amount,
+      quantity,
+      unitPrice,
+      unitLabel,
+      categoryTag,
+    }));
+  }
+
+  if (notice.reasonType === 'overdue_fine' && Array.isArray(notice.books) && notice.books.length > 0) {
+    return notice.books.map((bk) => {
+      const amt = roundMoney(
+        Number(bk.overdueFine || (notice.books!.length === 1 ? notice.netAmount : 0))
+      );
+      const days = Number(bk.overdueDays || notice.overdueDays || 0);
+      return {
+        description: `ค่าปรับเกินกำหนด${days > 0 ? ` ${days} วัน` : ''}: ${bk.title || notice.bookTitle || notice.description} ${formatBahtCompact(amt)} บาท`,
+        amount: amt,
+        quantity: 1,
+        unitPrice: amt,
+        unitLabel: 'รายการ',
+        categoryTag: 'overdue_fine' as const,
+      };
+    });
+  }
+
+  return [
+    {
+      description: `${notice.description}${notice.bookTitle && !notice.description.includes(notice.bookTitle) ? ` (${notice.bookTitle})` : ''}`,
+      amount: roundMoney(Number(notice.netAmount || notice.originalAmount || 0)),
+      quantity: 1,
+      unitPrice: roundMoney(Number(notice.netAmount || notice.originalAmount || 0)),
+      unitLabel: 'รายการ',
+      categoryTag: notice.reasonType === 'overdue_fine' ? 'overdue_fine' : 'general',
+    },
+  ];
+}
+
+export function normalizeReceiptTotal(receipt: FinancialReceipt): number {
+  if (Array.isArray(receipt.items) && receipt.items.length > 0) {
+    const sum = roundMoney(receipt.items.reduce((s, it) => s + Number(it.amount || 0), 0));
+    if (sum > 0) return sum;
+  }
+  return roundMoney(Number(receipt.totalAmount || 0));
+}

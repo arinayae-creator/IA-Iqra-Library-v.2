@@ -95,25 +95,42 @@ function toSqlDate(val: unknown): string | null {
   return d.toISOString().slice(0, 10);
 }
 
+function formatBangkokSqlDateTime(dt: Date): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Bangkok',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(dt);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+  const hour = get('hour') === '24' ? '00' : get('hour');
+  return `${get('year')}-${get('month')}-${get('day')} ${hour}:${get('minute')}:${get('second')}`;
+}
+
 function toSqlDateTime(val: unknown): string | null {
   if (!val) return null;
   const raw = String(val).trim();
   if (!raw) return null;
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)) {
-    const y = parseInt(raw.slice(0, 4), 10);
-    if (y > 2400) return `${y - 543}${raw.slice(4)}`;
-    return raw;
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)) {
+    const clean = raw.slice(0, 19).replace('T', ' ');
+    const y = parseInt(clean.slice(0, 4), 10);
+    if (y > 2400) return `${y - 543}${clean.slice(4)}`;
+    return clean;
   }
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) {
     const dateOnly = toSqlDate(raw);
     return dateOnly ? `${dateOnly} 00:00:00` : null;
   }
-  return d.toISOString().slice(0, 19).replace('T', ' ');
+  return formatBangkokSqlDateTime(d);
 }
 
 function nowSqlDateTime(): string {
-  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+  return formatBangkokSqlDateTime(new Date());
 }
 
 function num(val: unknown, fallback = 0): number {

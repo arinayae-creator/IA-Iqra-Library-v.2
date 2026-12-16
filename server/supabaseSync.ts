@@ -1027,6 +1027,7 @@ export async function supabaseSaveConfigAndSync(configKey: string, value: unknow
           pushIfDefined('grades_positions', d.gradesPositions);
           pushIfDefined('holidays', d.holidays);
           pushIfDefined('holiday_types', d.holidayTypes);
+          pushIfDefined('holiday_type_colors', d.holidayTypeColors);
           pushIfDefined('resource_types', d.resourceTypes);
           pushIfDefined('storage_locations', d.storageLocations);
           pushIfDefined('branches', d.branches);

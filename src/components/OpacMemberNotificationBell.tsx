@@ -27,6 +27,11 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { RoundedPagination } from './RoundedPagination';
+import {
+  initChatSoundUnlock,
+  playBellNotificationSound,
+  REALTIME_NOTIF_CHANNEL,
+} from '../utils/chatSound';
 
 export type MemberNotificationType =
   | 'due_soon'
@@ -330,6 +335,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   const [mobileNotifPage, setMobileNotifPage] = useState(1);
   const [mobileNotifPageSize, setMobileNotifPageSize] = useState(10);
   const [showMobilePushPanel, setShowMobilePushPanel] = useState(false);
+  const [liveToast, setLiveToast] = useState<MemberNotificationItem | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const mobilePortalRef = useRef<HTMLDivElement>(null);
@@ -340,12 +346,28 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
   const pushEnabledRef = useRef(pushEnabled);
   const inFlightRef = useRef(false);
   const lastFetchedAtRef = useRef(0);
+  const initializedKnownRef = useRef(false);
+  const knownUnreadIdsRef = useRef<Set<string>>(new Set());
+  const toastTimerRef = useRef<number | null>(null);
+  const autoSubscribedRef = useRef(false);
+
+  useEffect(() => {
+    initChatSoundUnlock();
+  }, []);
 
   useEffect(() => {
     onOpenMyLibraryRef.current = onOpenMyLibrary;
     onUnauthorizedRef.current = onUnauthorized;
     pushEnabledRef.current = pushEnabled;
   }, [onOpenMyLibrary, onUnauthorized, pushEnabled]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const ensureServiceWorker = useCallback(async (): Promise<ServiceWorkerRegistration | null> => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
@@ -368,8 +390,8 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
           await reg.showNotification(title, {
             body,
             tag,
-            icon: '/favicon.ico',
-            badge: '/favicon.ico',
+            icon: '/pwa-192x192.png',
+            badge: '/favicon-32x32.png',
             data: { url: '/opac' },
           });
           return true;
@@ -378,7 +400,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         // Fallback to window.Notification
       }
       try {
-        const n = new Notification(title, { body, tag, icon: '/favicon.ico' });
+        const n = new Notification(title, { body, tag, icon: '/pwa-192x192.png' });
         n.onclick = () => {
           window.focus();
           onOpenMyLibraryRef.current?.();
@@ -392,22 +414,33 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
     [ensureServiceWorker]
   );
 
+  const triggerLiveToast = useCallback((item: MemberNotificationItem) => {
+    setLiveToast(item);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setLiveToast(null);
+    }, 6500);
+  }, []);
+
   const fetchNotifications = useCallback(
-    async (allowBrowserAlert = true, force = false) => {
+    async (allowBrowserAlert = true, force = false, silent = false) => {
       if (!memberToken) return;
       if (inFlightRef.current) return;
       const now = Date.now();
-      if (!force && now - lastFetchedAtRef.current < 30_000) return;
+      if (!force && now - lastFetchedAtRef.current < 2_000) return;
 
       inFlightRef.current = true;
       lastFetchedAtRef.current = now;
-      setLoading(true);
+      if (!silent) setLoading(true);
       try {
         const res = await fetch('/api/auth/admin/member-notifications', {
           headers: {
             Authorization: `Bearer ${memberToken}`,
             Accept: 'application/json',
           },
+          cache: 'no-store',
         });
         if (res.status === 401) {
           onUnauthorizedRef.current?.();
@@ -424,6 +457,19 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
           setVapidPublicKey(json.vapidPublicKey);
         }
 
+        const unreadItems = list.filter((item) => !item.read);
+        if (!initializedKnownRef.current) {
+          initializedKnownRef.current = true;
+          knownUnreadIdsRef.current = new Set(unreadItems.map((item) => item.id));
+        } else {
+          const newlyArrived = unreadItems.filter((item) => !knownUnreadIdsRef.current.has(item.id));
+          knownUnreadIdsRef.current = new Set(unreadItems.map((item) => item.id));
+          if (newlyArrived.length > 0 && allowBrowserAlert) {
+            playBellNotificationSound();
+            triggerLiveToast(newlyArrived[0]);
+          }
+        }
+
         // Dispatch browser/mobile OS notifications for newly discovered unread items
         if (
           allowBrowserAlert &&
@@ -431,7 +477,7 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
           getNotificationPermissionSafe() === 'granted'
         ) {
           const seen = readSeenPushIds();
-          const newUnread = list.filter((item) => !item.read && !seen.has(item.id));
+          const newUnread = unreadItems.filter((item) => !seen.has(item.id));
           if (newUnread.length > 0) {
             for (const item of newUnread.slice(0, 2)) {
               void showBrowserNotification(item.title, item.message, item.id);
@@ -444,21 +490,113 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
         // Non-fatal network error
       } finally {
         inFlightRef.current = false;
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
-    [memberToken, showBrowserNotification]
+    [memberToken, showBrowserNotification, triggerLiveToast]
   );
 
-  // Fetch once on sign-in or explicit refreshNonce change, then poll gently every 5 minutes only while tab is visible
+  // Auto-sync PushManager subscription in background if user already granted permission & turned push on
+  useEffect(() => {
+    if (!memberToken || !pushEnabled || !vapidPublicKey || autoSubscribedRef.current) return;
+    if (getNotificationPermissionSafe() !== 'granted') return;
+    autoSubscribedRef.current = true;
+    void (async () => {
+      try {
+        const reg = await ensureServiceWorker();
+        if (!reg || !('PushManager' in window)) return;
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+          });
+        }
+        const subJson = sub.toJSON();
+        if (subJson?.endpoint && subJson?.keys?.p256dh && subJson?.keys?.auth) {
+          await fetch('/api/auth/admin/member-push-subscribe', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${memberToken}`,
+            },
+            body: JSON.stringify({
+              action: 'subscribe',
+              subscription: {
+                endpoint: subJson.endpoint,
+                keys: {
+                  p256dh: subJson.keys.p256dh,
+                  auth: subJson.keys.auth,
+                },
+              },
+              deviceLabel: navigator.userAgent.slice(0, 60),
+            }),
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    })();
+  }, [memberToken, pushEnabled, vapidPublicKey, ensureServiceWorker]);
+
+  // Reset known set when member changes
+  useEffect(() => {
+    initializedKnownRef.current = false;
+    knownUnreadIdsRef.current = new Set();
+    autoSubscribedRef.current = false;
+  }, [memberToken]);
+
+  // Real-time notification sync: fast polling (4s visible / 15s hidden) + focus/visibility + BroadcastChannel
   useEffect(() => {
     if (!memberToken) return;
-    void fetchNotifications(true, refreshNonce > 0);
+    void fetchNotifications(true, refreshNonce > 0, refreshNonce > 0);
+
     const interval = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      void fetchNotifications(true, false);
-    }, 300_000);
-    return () => window.clearInterval(interval);
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      if (hidden && Date.now() - lastFetchedAtRef.current < 14_000) return;
+      void fetchNotifications(true, false, true);
+    }, 4_000);
+
+    const handleInstantRefresh = () => {
+      void fetchNotifications(true, true, true);
+    };
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void fetchNotifications(true, true, true);
+      }
+    };
+    window.addEventListener('iab_member_notifications_refresh', handleInstantRefresh);
+    window.addEventListener('focus', handleInstantRefresh);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel(REALTIME_NOTIF_CHANNEL);
+        bc.onmessage = (ev) => {
+          const target = ev?.data?.target;
+          if (target === 'member' || target === 'all') {
+            void fetchNotifications(true, true, true);
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('iab_member_notifications_refresh', handleInstantRefresh);
+      window.removeEventListener('focus', handleInstantRefresh);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
   }, [memberToken, fetchNotifications, refreshNonce]);
 
   useEffect(() => {
@@ -1688,6 +1826,57 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
                       {isEn ? 'Close' : 'ปิด'}
                     </button>
                   </div>
+                </div>
+              </div>
+            );
+          })(),
+          document.body
+        )}
+
+      {/* Real-time Floating Notification Toast */}
+      {liveToast &&
+        typeof document !== 'undefined' &&
+        Boolean(document.body) &&
+        createPortal(
+          (() => {
+            const { Icon, iconBg, iconColor } = getNotificationMeta(liveToast.type);
+            return (
+              <div className="fixed top-4 right-4 z-[160] w-[340px] max-w-[calc(100vw-2rem)] animate-in fade-in slide-in-from-top-3 duration-200">
+                <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-700 shadow-2xl p-3.5 flex items-start gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const item = liveToast;
+                      setLiveToast(null);
+                      handleNotificationClick(item);
+                    }}
+                    className="flex-1 min-w-0 flex items-start gap-3 text-left cursor-pointer"
+                  >
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${iconBg} ${iconColor}`}
+                    >
+                      <Icon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[11px] font-bold uppercase tracking-wide text-indigo-600 dark:text-indigo-400">
+                        {isEn ? 'New Library Alert' : 'การแจ้งเตือนใหม่'}
+                      </p>
+                      <p className="text-xs font-bold text-slate-900 dark:text-white line-clamp-1 mt-0.5">
+                        {liveToast.title}
+                      </p>
+                      <p className="text-[11.5px] text-slate-600 dark:text-slate-300 line-clamp-2 mt-0.5 leading-snug">
+                        {liveToast.message}
+                      </p>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLiveToast(null)}
+                    aria-label={isEn ? 'Dismiss' : 'ปิด'}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
             );
