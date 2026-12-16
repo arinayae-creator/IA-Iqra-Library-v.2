@@ -441,6 +441,10 @@ export interface BillingNoticeBookItem {
   publisher?: string;
   publicationYear?: string;
   price: number;
+  originalPrice?: number;
+  waived?: boolean;
+  waivedReason?: string;
+  incidentId?: string;
   dueDate?: string;
   overdueDays?: number;
   overdueFine?: number;
@@ -462,7 +466,10 @@ export interface BillingNoticeInvoice {
   overdueFineAmount?: number;
   bookReplacementAmount?: number;
   processingFee?: number;
-  compensationOption?: 'pay_money' | 'replace_book' | 'undecided';
+  processingFeeWaived?: boolean;
+  processingFeeWaivedReason?: string;
+  incidentIds?: string[];
+  compensationOption?: 'pay_money' | 'replace_book' | 'found_book' | 'undecided';
   librarianName?: string;
   serviceQuantity?: number;
   serviceUnitPrice?: number;
@@ -483,6 +490,35 @@ export interface BillingNoticeInvoice {
   linkedAccountKeys?: string[];
   waiverReason?: string;
   approvedBy?: string;
+}
+
+export interface MemberLostItemRecord {
+  id: string;
+  mbrid: number;
+  book_id?: string;
+  barcode: string;
+  title: string;
+  noticeNo: string;
+  bookPrice: number;
+  processingFee: number;
+  overdueFine: number;
+  totalWithProcessingFee: number;
+  status:
+    | 'ชำระแล้ว'
+    | 'ค้างชำระ'
+    | 'ชำระบางส่วน'
+    | 'ลดหย่อน (พบหนังสือ)'
+    | 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)'
+    | 'ลบค่าปรับแล้ว';
+  resolutionType?: 'pay_money' | 'replace_book' | 'found_book' | null;
+  reportedAt: string;
+  paidAt?: string;
+  paymentMethod?: string;
+  operatorName: string;
+  roundDate?: string;
+  voidedReceiptNo?: string;
+  linkedNotice?: BillingNoticeInvoice | null;
+  linkedReceipt?: FinancialReceipt | null;
 }
 
 export interface ReceiptLineItem {

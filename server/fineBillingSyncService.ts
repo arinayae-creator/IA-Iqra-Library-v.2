@@ -16,6 +16,7 @@ import {
   buildReceiptItemsFromNotice,
   buildSplitCashflowEntries,
   cleanBookTitleForCashflow,
+  enrichReceiptItemsWithLinkedNotice,
   extractBarcodeFromAccountDesc,
   extractLostBookTitleFromDesc,
   extractOverdueDaysFromAccountDesc,
@@ -267,9 +268,10 @@ export async function upsertLostBookBillingNotice(params: {
   book: BillingNoticeBookItem;
   overdueDays: number;
   overdueFine: number;
+  incidentId?: string;
   operatorName?: string;
 }): Promise<BillingNoticeInvoice | null> {
-  const { supabase, mbrid, roundDate, book, overdueDays, overdueFine, operatorName } = params;
+  const { supabase, mbrid, roundDate, book, overdueDays, overdueFine, incidentId, operatorName } = params;
   try {
     const [memberInfo, finCfg, posCfgRes] = await Promise.all([
       fetchMemberInfoBrief(supabase, mbrid),
@@ -293,14 +295,31 @@ export async function upsertLostBookBillingNotice(params: {
       : [];
 
     const memberBarLower = memberInfo.barcode.toLowerCase();
+    const bkBarLower = String(book.barcode || '').trim().toLowerCase();
+    const bkIdStr = String(book.bookId || '').trim();
+    const bookWithIncident: BillingNoticeBookItem = incidentId
+      ? { ...book, incidentId }
+      : { ...book };
+
+    // Only merge into an existing unpaid same-day notice if:
+    // 1) It has NOT had any Case 2/3 waiver/resolution applied, AND
+    // 2) It does NOT already contain this same book (same barcode/bookId) -> re-loaning & re-losing the same book creates a brand-new noticeNo!
     const sameDayNoticeIdx = existingNotices.findIndex((n) => {
       if (!n || n.status !== 'unpaid' || n.reasonType !== 'damaged_lost') return false;
+      if (isPreservedResolvedLostNotice(n)) return false;
       const nRound = extractYmdDate(n.roundDate || n.createdAt);
       if (nRound !== roundDate) return false;
-      return (
+      const belongs =
         Number(n.memberMbrid || 0) === mbrid ||
-        (memberBarLower && String(n.memberBarcode || '').trim().toLowerCase() === memberBarLower)
+        (memberBarLower && String(n.memberBarcode || '').trim().toLowerCase() === memberBarLower);
+      if (!belongs) return false;
+      const nBooks = Array.isArray(n.books) ? n.books : [];
+      const alreadyHasSameBook = nBooks.some(
+        (b) =>
+          (bkIdStr && String(b.bookId || '').trim() === bkIdStr) ||
+          (bkBarLower && bkBarLower !== '-' && barcodesMatchLoose(b.barcode, bkBarLower))
       );
+      return !alreadyHasSameBook;
     });
 
     const procFee = finCfg.fee;
@@ -309,17 +328,8 @@ export async function upsertLostBookBillingNotice(params: {
     if (sameDayNoticeIdx >= 0) {
       const prev = existingNotices[sameDayNoticeIdx];
       const prevBooks: BillingNoticeBookItem[] = Array.isArray(prev.books) ? [...prev.books] : [];
-      const bkBarLower = String(book.barcode || '').trim().toLowerCase();
-      const bkIdStr = String(book.bookId || '').trim();
-      const alreadyHasBook = prevBooks.some(
-        (b) =>
-          (bkIdStr && String(b.bookId || '').trim() === bkIdStr) ||
-          (bkBarLower && bkBarLower !== '-' && String(b.barcode || '').trim().toLowerCase() === bkBarLower)
-      );
-      if (!alreadyHasBook) {
-        prevBooks.push(book);
-      }
-      const nextBookSum = roundMoney(prevBooks.reduce((s, b) => s + Number(b.price || 0), 0));
+      prevBooks.push(bookWithIncident);
+      const nextBookSum = roundMoney(prevBooks.reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0));
       const nextOverdueFine = roundMoney(Number(prev.overdueFineAmount || 0) + Number(overdueFine || 0));
       const nextOverdueDays = Math.max(0, Number(prev.overdueDays || 0) + Number(overdueDays || 0));
       const nextProcFee = Number(prev.processingFee || 0) > 0 ? Number(prev.processingFee) : procFee;
@@ -327,6 +337,9 @@ export async function upsertLostBookBillingNotice(params: {
       const waived = Math.min(nextOriginal, Number(prev.waivedAmount || 0));
       const nextNet = roundMoney(Math.max(0, nextOriginal - waived));
       const paidSoFar = roundMoney(Number(prev.paidAmount || 0));
+      const nextIncidentIds = Array.from(
+        new Set([...(Array.isArray(prev.incidentIds) ? prev.incidentIds : []), ...(incidentId ? [incidentId] : [])])
+      );
 
       savedNotice = {
         ...prev,
@@ -338,6 +351,7 @@ export async function upsertLostBookBillingNotice(params: {
         incidentSubtype: 'lost',
         roundDate,
         books: prevBooks,
+        incidentIds: nextIncidentIds.length > 0 ? nextIncidentIds : prev.incidentIds,
         bookTitle: prevBooks.map((b) => b.title).filter(Boolean).join(', '),
         bookReplacementAmount: nextBookSum,
         overdueDays: nextOverdueDays,
@@ -351,6 +365,8 @@ export async function upsertLostBookBillingNotice(params: {
           books: prevBooks,
           bookTitle: prevBooks.map((b) => b.title).join(', '),
           processingFee: nextProcFee,
+          processingFeeWaived: prev.processingFeeWaived,
+          processingFeeWaivedReason: prev.processingFeeWaivedReason || prev.waiverReason,
           overdueDays: nextOverdueDays,
           overdueFineAmount: nextOverdueFine,
           incidentSubtype: 'lost',
@@ -360,7 +376,7 @@ export async function upsertLostBookBillingNotice(params: {
         netAmount: nextNet,
         paidAmount: paidSoFar,
         remainingAmount: roundMoney(Math.max(0, nextNet - paidSoFar)),
-        backendFineId: `lost_round_${mbrid}_${roundDate}`,
+        backendFineId: prev.backendFineId || `lost_round_${mbrid}_${roundDate}`,
       };
       existingNotices[sameDayNoticeIdx] = savedNotice;
     } else {
@@ -368,11 +384,18 @@ export async function upsertLostBookBillingNotice(params: {
         finCfg.lostPrefix,
         existingNotices.map((n) => n.noticeNo)
       );
-      const bookPrice = roundMoney(Number(book.price || 0));
+      const bookPrice = roundMoney(Number(bookWithIncident.price || 0));
       const ovFine = roundMoney(Number(overdueFine || 0));
       const totalAmt = roundMoney(bookPrice + ovFine + procFee);
+      const hasOtherSameDay = existingNotices.some(
+        (n) =>
+          n &&
+          n.reasonType === 'damaged_lost' &&
+          Number(n.memberMbrid || 0) === mbrid &&
+          extractYmdDate(n.roundDate || n.createdAt) === roundDate
+      );
       savedNotice = {
-        id: `ntc_lost_${mbrid}_${roundDate.replace(/-/g, '')}_${Date.now().toString().slice(-4)}`,
+        id: `ntc_lost_${mbrid}_${roundDate.replace(/-/g, '')}_${Date.now().toString().slice(-5)}`,
         noticeNo,
         memberMbrid: mbrid,
         memberBarcode: memberInfo.barcode,
@@ -381,12 +404,13 @@ export async function upsertLostBookBillingNotice(params: {
         reasonType: 'damaged_lost',
         incidentSubtype: 'lost',
         roundDate,
+        incidentIds: incidentId ? [incidentId] : undefined,
         accountCategory: resolveUnifiedFineCategory({
           hasLostOrDamaged: true,
           hasOverdue: ovFine > 0,
         }),
-        bookTitle: book.title,
-        books: [book],
+        bookTitle: bookWithIncident.title,
+        books: [bookWithIncident],
         bookReplacementAmount: bookPrice,
         overdueDays: Math.max(0, Number(overdueDays || 0)),
         overdueFineAmount: ovFine,
@@ -394,8 +418,8 @@ export async function upsertLostBookBillingNotice(params: {
         compensationOption: 'pay_money',
         librarianName: String(operatorName || 'บรรณารักษ์ห้องสมุด').trim(),
         description: buildNoticeSummaryDescription({
-          books: [book],
-          bookTitle: book.title,
+          books: [bookWithIncident],
+          bookTitle: bookWithIncident.title,
           processingFee: procFee,
           overdueDays,
           overdueFineAmount: ovFine,
@@ -409,7 +433,9 @@ export async function upsertLostBookBillingNotice(params: {
         status: 'unpaid',
         createdAt: roundDate,
         dueDate: addDaysToYmd(roundDate, finCfg.defaultDueDays),
-        backendFineId: `lost_round_${mbrid}_${roundDate}`,
+        backendFineId: hasOtherSameDay && incidentId
+          ? `lost_round_${mbrid}_${roundDate}_${incidentId}`
+          : `lost_round_${mbrid}_${roundDate}`,
       };
       existingNotices.unshift(savedNotice);
     }
@@ -449,6 +475,18 @@ function noticeBelongsToMember(
   const nName = String(notice.memberName || '').trim().toLowerCase();
   if (nName && (nName === fullNameLower || (plainNameLower && nName.includes(plainNameLower)))) return true;
   return false;
+}
+
+function isPreservedResolvedLostNotice(notice: BillingNoticeInvoice | null | undefined): boolean {
+  if (!notice || notice.reasonType !== 'damaged_lost') return false;
+  return Boolean(
+    notice.status === 'waived' ||
+      notice.compensationOption === 'replace_book' ||
+      notice.compensationOption === 'found_book' ||
+      notice.processingFeeWaived ||
+      (Array.isArray(notice.books) && notice.books.some((b) => Boolean(b?.waived))) ||
+      Number(notice.waivedAmount || 0) > 0.009
+  );
 }
 
 /**
@@ -621,18 +659,38 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
       });
     }
 
-    // If staff paid a separate overdue fine for a book that belongs to an existing lost-book notice (even already paid!)
+    // If staff paid a separate overdue fine for a book that belongs to an existing lost-book notice (prefer unpaid/preserved-waived notice first!)
     if (linkedLostNoticeIdx < 0 && (descMentionsOverdueOnly || settledOverdueRows.length > 0)) {
-      linkedLostNoticeIdx = existingNotices.findIndex((n) => {
+      const matchesOverdueLostNotice = (n: BillingNoticeInvoice) => {
         if (!n || n.status === 'voided' || n.reasonType !== 'damaged_lost') return false;
         if (!noticeBelongsToMember(n, mbrid, memberBarLower, fullNameLower, plainNameLower)) return false;
         const nBars = (Array.isArray(n.books) ? n.books : [])
           .map((b) => String(b.barcode || '').trim().toLowerCase())
           .filter(Boolean);
-        if (nBars.some((b) => settledOverdueBarcodes.has(b))) return true;
+        if (nBars.some((b) => settledOverdueBarcodes.has(b) || Array.from(settledOverdueBarcodes).some((sb) => barcodesMatchLoose(b, sb)))) {
+          return true;
+        }
         const nRound = extractYmdDate(n.roundDate || n.createdAt);
-        return settledOverdueRows.some((ov) => extractYmdDate(ov.create_dt) === nRound);
-      });
+        if (settledOverdueRows.some((ov) => extractYmdDate(ov.create_dt) === nRound)) {
+          return true;
+        }
+        // Fallback for preserved cleared lost-book notices whose overdue fine is still unpaid
+        if (isPreservedResolvedLostNotice(n) && n.status === 'unpaid' && Number(n.overdueFineAmount || 0) > 0.009) {
+          const remTarget = Number(n.remainingAmount ?? n.netAmount ?? n.overdueFineAmount ?? 0);
+          if (
+            Math.abs(Number(n.overdueFineAmount || 0) - absAmt) < 0.02 ||
+            Math.abs(remTarget - absAmt) < 0.02 ||
+            settledOverdueRows.some((ov) => Math.abs(Math.abs(Number(ov.amount || 0)) - Number(n.overdueFineAmount || 0)) < 0.02)
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      linkedLostNoticeIdx = existingNotices.findIndex((n) => matchesOverdueLostNotice(n) && n.status === 'unpaid');
+      if (linkedLostNoticeIdx < 0) {
+        linkedLostNoticeIdx = existingNotices.findIndex((n) => matchesOverdueLostNotice(n));
+      }
     }
 
     const isLostRoundWorkflow = Boolean(targetRound || linkedLostNoticeIdx >= 0 || descMentionsLost);
@@ -640,41 +698,59 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
     if (!skipBillingSync) {
       if (isLostRoundWorkflow) {
         // Build/update the consolidated lost-book notice for this round
+        const existingNotice = linkedLostNoticeIdx >= 0 ? existingNotices[linkedLostNoticeIdx] : null;
+        const preservedWaiver = isPreservedResolvedLostNotice(existingNotice);
         const effectiveRoundDate =
           targetRound?.roundDate ||
-          (linkedLostNoticeIdx >= 0
-            ? extractYmdDate(existingNotices[linkedLostNoticeIdx].roundDate || existingNotices[linkedLostNoticeIdx].createdAt)
+          (existingNotice
+            ? extractYmdDate(existingNotice.roundDate || existingNotice.createdAt)
             : '') ||
           isoDate;
 
-        const roundBooks: BillingNoticeBookItem[] = targetRound
-          ? targetRound.books.map((b) => ({
-              barcode: b.barcode || '-',
-              title: b.title,
-              price: b.price,
-            }))
-          : linkedLostNoticeIdx >= 0 && Array.isArray(existingNotices[linkedLostNoticeIdx].books)
-            ? [...existingNotices[linkedLostNoticeIdx].books!]
-            : [];
+        const roundBooks: BillingNoticeBookItem[] =
+          preservedWaiver && existingNotice && Array.isArray(existingNotice.books) && existingNotice.books.length > 0
+            ? [...existingNotice.books]
+            : targetRound
+              ? targetRound.books.map((b) => {
+                  const prevBk = existingNotice?.books?.find((pb) => barcodesMatchLoose(pb.barcode, b.barcode));
+                  return {
+                    ...(prevBk || {}),
+                    barcode: b.barcode || '-',
+                    title: b.title,
+                    price: b.price,
+                  };
+                })
+              : existingNotice && Array.isArray(existingNotice.books)
+                ? [...existingNotice.books]
+                : [];
 
-        const existingNotice = linkedLostNoticeIdx >= 0 ? existingNotices[linkedLostNoticeIdx] : null;
         const roundBookSum =
           roundBooks.length > 0
-            ? roundMoney(roundBooks.reduce((s, b) => s + Number(b.price || 0), 0))
+            ? roundMoney(roundBooks.reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0))
             : roundMoney(Number(existingNotice?.bookReplacementAmount || 0));
 
         const roundProcFee =
-          targetRound && targetRound.processingFee > 0
-            ? targetRound.processingFee
-            : Number(existingNotice?.processingFee || 0) > 0
-              ? Number(existingNotice!.processingFee)
-              : finCfg.fee;
+          preservedWaiver && Number(existingNotice?.processingFee || 0) > 0
+            ? Number(existingNotice!.processingFee)
+            : targetRound && targetRound.processingFee > 0
+              ? targetRound.processingFee
+              : Number(existingNotice?.processingFee || 0) > 0
+                ? Number(existingNotice!.processingFee)
+                : finCfg.fee;
 
         // Overdue fine attached to this round (avoid double counting if already recorded on notice)
-        let roundOverdueFine = targetRound ? targetRound.overdueTotal : Number(existingNotice?.overdueFineAmount || 0);
-        let roundOverdueDays = targetRound ? targetRound.overdueDays : Number(existingNotice?.overdueDays || 0);
+        let roundOverdueFine = preservedWaiver
+          ? roundMoney(Number(existingNotice?.overdueFineAmount || 0))
+          : targetRound
+            ? targetRound.overdueTotal
+            : Number(existingNotice?.overdueFineAmount || 0);
+        let roundOverdueDays = preservedWaiver
+          ? Number(existingNotice?.overdueDays || 0)
+          : targetRound
+            ? targetRound.overdueDays
+            : Number(existingNotice?.overdueDays || 0);
 
-        // If this payment was a separate overdue fine payment not already in targetRound.overdueTotal:
+        // If this payment was a separate overdue fine payment not already in roundOverdueFine:
         const separateOverdueAmt =
           descMentionsOverdueOnly && (!targetRound || targetRound.overdueTotal <= 0)
             ? absAmt
@@ -684,12 +760,19 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
               }, 0);
         if (separateOverdueAmt > 0.009) {
           const prevNoticeOv = Number(existingNotice?.overdueFineAmount || 0);
-          if (prevNoticeOv < separateOverdueAmt + roundOverdueFine - 0.01) {
+          if (!preservedWaiver && prevNoticeOv < separateOverdueAmt + roundOverdueFine - 0.01) {
             roundOverdueFine = roundMoney(roundOverdueFine + separateOverdueAmt);
             const extraDays =
               extractOverdueDaysFromAccountDesc(finalDesc) ||
               settledOverdueRows.reduce((s, r) => s + extractOverdueDaysFromAccountDesc(r.description), 0);
             roundOverdueDays = Math.max(roundOverdueDays, roundOverdueDays + extraDays);
+          } else if (preservedWaiver && roundOverdueFine <= 0.009) {
+            roundOverdueFine = separateOverdueAmt;
+            roundOverdueDays = Math.max(
+              roundOverdueDays,
+              extractOverdueDaysFromAccountDesc(finalDesc) ||
+                settledOverdueRows.reduce((s, r) => s + extractOverdueDaysFromAccountDesc(r.description), 0)
+            );
           }
         }
 
@@ -699,12 +782,13 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
 
         // Calculate cumulative paid amount accurately from authoritative member_account ledger
         const prevPaid = roundMoney(Number(existingNotice?.paidAmount || (existingNotice?.status === 'paid' ? existingNotice.netAmount : 0)));
-        const cumulativePaid = targetRound
-          ? roundMoney(
-              targetRound.paidAmount +
-                (separateOverdueAmt > 0.009 ? Math.min(absAmt, separateOverdueAmt) : 0)
-            )
-          : roundMoney(prevPaid + absAmt);
+        const cumulativePaid =
+          preservedWaiver || !targetRound
+            ? roundMoney(prevPaid + absAmt)
+            : roundMoney(
+                targetRound.paidAmount +
+                  (separateOverdueAmt > 0.009 ? Math.min(absAmt, separateOverdueAmt) : 0)
+              );
         const clampedPaid = roundMoney(Math.min(totalNet, cumulativePaid));
         const remaining = roundMoney(Math.max(0, totalNet - clampedPaid));
         const isPaidInFull = remaining <= 0.009;
@@ -737,12 +821,16 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
                   : existingNotice.bookTitle,
               bookReplacementAmount: roundBookSum,
               processingFee: roundProcFee,
+              processingFeeWaived: existingNotice.processingFeeWaived,
+              processingFeeWaivedReason: existingNotice.processingFeeWaivedReason,
               overdueDays: roundOverdueDays,
               overdueFineAmount: roundOverdueFine,
               description: buildNoticeSummaryDescription({
                 books: roundBooks,
                 bookTitle: roundBooks.map((b) => b.title).join(', ') || existingNotice.bookTitle,
                 processingFee: roundProcFee,
+                processingFeeWaived: existingNotice.processingFeeWaived,
+                processingFeeWaivedReason: existingNotice.processingFeeWaivedReason || existingNotice.waiverReason,
                 overdueDays: roundOverdueDays,
                 overdueFineAmount: roundOverdueFine,
                 incidentSubtype: existingNotice.incidentSubtype || 'lost',
@@ -754,7 +842,7 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
               remainingAmount: remaining,
               status: isPaidInFull ? 'paid' : 'unpaid',
               linkedAccountKeys: linkedKeys,
-              backendFineId: `lost_round_${mbrid}_${effectiveRoundDate}`,
+              backendFineId: existingNotice.backendFineId || `lost_round_${mbrid}_${effectiveRoundDate}`,
             }
           : {
               id: `ntc_lost_${mbrid}_${effectiveRoundDate.replace(/-/g, '')}_${Date.now().toString().slice(-4)}`,
@@ -918,6 +1006,8 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
               bookTitle: noticeObj.bookTitle,
               bookReplacementAmount: noticeObj.bookReplacementAmount,
               processingFee: noticeObj.processingFee,
+              processingFeeWaived: noticeObj.processingFeeWaived,
+              processingFeeWaivedReason: noticeObj.processingFeeWaivedReason || noticeObj.waiverReason,
               overdueDays: noticeObj.overdueDays,
               overdueFineAmount: noticeObj.overdueFineAmount,
               incidentSubtype: noticeObj.incidentSubtype,
@@ -1480,19 +1570,16 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
         incidentSubtype: 'lost',
       });
 
-      // Match existing notice for this member + round
+      // Match existing notice for this member + round (skip notices already fully waived so new incidents stay isolated)
       const matchIdx = notices.findIndex((n) => {
         if (!n || n.status === 'voided' || n.reasonType !== 'damaged_lost') return false;
         if (!noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)) return false;
+        if (isPreservedResolvedLostNotice(n) && Array.isArray(n.books) && n.books.length > 0 && n.books.every((b) => Boolean(b.waived))) {
+          return false;
+        }
         if (n.backendFineId === `lost_round_${mbrid}_${round.roundDate}`) return true;
         const nRound = extractYmdDate(n.roundDate || n.createdAt);
         if (nRound && nRound === round.roundDate) return true;
-        // Match by book title or barcode in description
-        const nDescLower = `${n.description || ''} ${n.bookTitle || ''}`.toLowerCase();
-        const titleHit = round.books.some(
-          (b) => b.title && b.title.length >= 4 && nDescLower.includes(b.title.toLowerCase().slice(0, 14))
-        );
-        if (titleHit) return true;
         // Match stale mbr_bal_ notice when unpaid
         if (!round.isFullyPaid && n.status === 'unpaid' && n.backendFineId === `mbr_bal_${mbrid}`) return true;
         return false;
@@ -1500,6 +1587,10 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
 
       if (matchIdx >= 0) {
         const prev = notices[matchIdx];
+        if (isPreservedResolvedLostNotice(prev)) {
+          // Keep waived books & waivedAmount intact on partially-waived notices
+          continue;
+        }
         const needsUpdate =
           Math.abs(Number(prev.netAmount || 0) - round.grandTotal) >= 0.01 ||
           Math.abs(Number(prev.paidAmount || 0) - round.paidAmount) >= 0.01 ||
@@ -1576,7 +1667,7 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
             remainingAmount: round.grandRemaining,
             status: round.isFullyPaid ? 'paid' : 'unpaid',
             receiptNo,
-            backendFineId: `lost_round_${mbrid}_${round.roundDate}`,
+            backendFineId: prev.backendFineId || `lost_round_${mbrid}_${round.roundDate}`,
           };
           updatedCount += 1;
           changed = true;
@@ -1676,6 +1767,68 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
       const txYmd = extractYmdDate(tx.create_dt) || getBangkokTodayYmd();
       const desc = String(tx.description || '').trim() || `ค่าปรับห้องสมุด ${formatBahtCompact(amt)} บาท`;
       const ovDays = extractOverdueDaysFromAccountDesc(desc);
+
+      // If this overdue charge is already covered by a preserved Case 2/3 waived damaged_lost notice, sync that notice in-place instead of creating a duplicate INV- notice!
+      const txBarcode = extractBarcodeFromAccountDesc(desc);
+      const preservedIdx = notices.findIndex((n) => {
+        if (!isPreservedResolvedLostNotice(n) || n.status === 'voided') return false;
+        if (!noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)) return false;
+        const nOv = roundMoney(Number(n.overdueFineAmount || 0));
+        if (nOv <= 0.009) return false;
+        const nRound = extractYmdDate(n.roundDate || n.createdAt);
+        const barHit =
+          txBarcode &&
+          Array.isArray(n.books) &&
+          n.books.some((b) => barcodesMatchLoose(b.barcode, txBarcode));
+        const dateAmtHit = nRound === txYmd && Math.abs(nOv - amt) < 0.02;
+        return Boolean((barHit && (nRound === txYmd || Math.abs(nOv - amt) < 0.02)) || dateAmtHit);
+      });
+      if (preservedIdx >= 0) {
+        const prev = notices[preservedIdx];
+        const targetStatus: 'paid' | 'unpaid' = isPaid ? 'paid' : 'unpaid';
+        if (
+          prev.status !== targetStatus ||
+          Math.abs(Number(prev.paidAmount || 0) - chargeState.paid) >= 0.01 ||
+          Math.abs(Number(prev.remainingAmount ?? 0) - chargeState.remaining) >= 0.01
+        ) {
+          let rNo = prev.receiptNo;
+          if (isPaid && !rNo) {
+            rNo = nextDocNumber(
+              finCfg.receiptPrefix,
+              receipts.map((r) => r.receiptNo)
+            );
+            receipts.unshift({
+              id: makeUniqueReceiptId(`rcp_${prev.id}`, rNo, receipts),
+              receiptNo: rNo,
+              noticeId: prev.id,
+              noticeNo: prev.noticeNo,
+              payerName: mem.fullName,
+              payerCode: mem.barcode,
+              payerClass: mem.memberClass || prev.memberClass,
+              accountCategory: prev.accountCategory || COMBINED_OVERDUE_AND_LOST_LABEL,
+              items: buildReceiptItemsFromNotice(prev),
+              totalAmount: roundMoney(Number(prev.netAmount || amt)),
+              paymentMethod: 'cash',
+              paymentMethodLabel: 'เงินสด',
+              format: 'e_receipt',
+              issuedAt: chargeState.lastPaidAt ? chargeState.lastPaidAt.replace(' ', 'T') : new Date().toISOString(),
+              issuedBy: operatorName,
+              status: 'issued',
+              notes: `ออกใบเสร็จรับเงินค่าปรับเกินกำหนดหลังลดหย่อนหนังสือหาย (${prev.noticeNo})`,
+            });
+          }
+          notices[preservedIdx] = {
+            ...prev,
+            paidAmount: chargeState.paid,
+            remainingAmount: chargeState.remaining,
+            status: targetStatus,
+            receiptNo: isPaid ? rNo : undefined,
+          };
+          updatedCount += 1;
+          changed = true;
+        }
+        continue;
+      }
 
       const matchIdx = notices.findIndex((n) => {
         if (!n || n.status === 'voided' || n.reasonType === 'damaged_lost') return false;
@@ -1836,21 +1989,25 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
     const bfid = String(n.backendFineId || '');
     let isOrphan = false;
 
-    if (bfid.startsWith('acc_')) {
-      if (!validAccTransIds.has(bfid)) isOrphan = true;
-    } else if (bfid.startsWith('lost_round_')) {
-      if (!validLostRoundKeys.has(bfid)) isOrphan = true;
-    } else if (bfid.startsWith('mbr_bal_')) {
-      const mId = Number(n.memberMbrid || bfid.replace(/^mbr_bal_/, '')) || 0;
-      if (mId > 0 && !membersWithPositiveCharges.has(mId)) isOrphan = true;
-    } else if (nId.startsWith('ntc_acc_')) {
-      const m = nId.match(/^ntc_acc_(\d+)_(\d+)/);
-      if (m && !validAccTransIds.has(`acc_${m[2]}`)) isOrphan = true;
-    } else if (nId.startsWith('ntc_lost_')) {
-      const m = nId.match(/^ntc_lost_(\d+)_(\d{4})(\d{2})(\d{2})/);
-      if (m) {
-        const rk = `lost_round_${m[1]}_${m[2]}-${m[3]}-${m[4]}`;
-        if (!validLostRoundKeys.has(rk)) isOrphan = true;
+    // NEVER orphan-delete a preserved Case 2/3 waived lost-book notice!
+    if (!isPreservedResolvedLostNotice(n)) {
+      if (bfid.startsWith('acc_')) {
+        if (!validAccTransIds.has(bfid)) isOrphan = true;
+      } else if (bfid.startsWith('lost_round_')) {
+        const baseKey = bfid.match(/^(lost_round_\d+_\d{4}-\d{2}-\d{2})/)?.[1] || bfid;
+        if (!validLostRoundKeys.has(bfid) && !validLostRoundKeys.has(baseKey)) isOrphan = true;
+      } else if (bfid.startsWith('mbr_bal_')) {
+        const mId = Number(n.memberMbrid || bfid.replace(/^mbr_bal_/, '')) || 0;
+        if (mId > 0 && !membersWithPositiveCharges.has(mId)) isOrphan = true;
+      } else if (nId.startsWith('ntc_acc_')) {
+        const m = nId.match(/^ntc_acc_(\d+)_(\d+)/);
+        if (m && !validAccTransIds.has(`acc_${m[2]}`)) isOrphan = true;
+      } else if (nId.startsWith('ntc_lost_')) {
+        const m = nId.match(/^ntc_lost_(\d+)_(\d{4})(\d{2})(\d{2})/);
+        if (m) {
+          const rk = `lost_round_${m[1]}_${m[2]}-${m[3]}-${m[4]}`;
+          if (!validLostRoundKeys.has(rk)) isOrphan = true;
+        }
       }
     }
 
@@ -1905,7 +2062,7 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
       isOrphan = true;
     }
     const lostRcpMatch = rId.match(/^rcp_ntc_lost_(\d+)_(\d{4})(\d{2})(\d{2})/);
-    if (lostRcpMatch) {
+    if (lostRcpMatch && !(rNid && survivingNoticeIds.has(rNid))) {
       const rk = `lost_round_${lostRcpMatch[1]}_${lostRcpMatch[2]}-${lostRcpMatch[3]}-${lostRcpMatch[4]}`;
       if (!validLostRoundKeys.has(rk)) isOrphan = true;
     }
@@ -2033,7 +2190,7 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
   const deletedDesc = String(deletedRow?.description || '').trim();
   const deletedRoundDate = extractYmdDate(deletedRow?.create_dt);
 
-  const [remainingAccRes, cfCfgRes, posCfgRes, finesCfgRes, memRes] = await Promise.all([
+  const [remainingAccRes, cfCfgRes, posCfgRes, finesCfgRes, dmgCfgRes, memRes] = await Promise.all([
     supabase
       .from('member_account')
       .select('*')
@@ -2053,6 +2210,11 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
       .from('system_admin_configs')
       .select('config_value')
       .eq('config_key', 'member_fines')
+      .maybeSingle(),
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'member_damage_lost')
       .maybeSingle(),
     supabase
       .from('member')
@@ -2289,6 +2451,67 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
         },
         { onConflict: 'config_key' }
       );
+    }
+  }
+
+  // 3b. Preserve `member_damage_lost` history permanently when a lost-book charge is deleted from `member_account`
+  // (annotate with `fine_deleted: true` instead of removing the historical lost-report record)
+  if (
+    deletedWasCharge &&
+    (isLostBookChargeAccountRow(deletedRow || {}) || remainingPositive.length === 0) &&
+    dmgCfgRes.data?.config_value
+  ) {
+    const rawDmg = dmgCfgRes.data.config_value as any;
+    const prevDmg: any[] = Array.isArray(rawDmg)
+      ? rawDmg
+      : Array.isArray(rawDmg?.records)
+        ? rawDmg.records
+        : [];
+    if (prevDmg.length > 0) {
+      const deletedBarcode = extractBarcodeFromAccountDesc(deletedDesc);
+      const deletedTitleLower = extractLostBookTitleFromDesc(deletedDesc).toLowerCase();
+      let markedAny = false;
+      let markedOneUnresolved = false;
+      const nowIso = new Date().toISOString();
+      const nextDmg = prevDmg.map((rec: any) => {
+        if (!rec || Number(rec.mbrid || 0) !== mbrid) return rec;
+        if (rec.resolution_type) return rec;
+        const matchesRemovedNotice =
+          (rec.notice_id && removedNoticeIds.has(String(rec.notice_id))) ||
+          (rec.notice_no && removedNoticeNos.has(String(rec.notice_no)));
+        const recYmd = extractYmdDate(rec.round_date || rec.reported_at);
+        const recBar = String(rec.barcode || '').trim();
+        const recTitle = String(rec.title || '').trim().toLowerCase();
+        const matchesBar = deletedBarcode && barcodesMatchLoose(recBar, deletedBarcode);
+        const matchesTitle =
+          deletedTitleLower &&
+          recTitle &&
+          (recTitle === deletedTitleLower || recTitle.includes(deletedTitleLower));
+        if (
+          matchesRemovedNotice ||
+          ((matchesBar || matchesTitle) && (!deletedRoundDate || recYmd === deletedRoundDate) && !markedOneUnresolved)
+        ) {
+          if (!matchesRemovedNotice) markedOneUnresolved = true;
+          markedAny = true;
+          return {
+            ...rec,
+            fine_deleted: true,
+            fine_deleted_at: nowIso,
+            unpaid_amount: 0,
+          };
+        }
+        return rec;
+      });
+      if (markedAny) {
+        await supabase.from('system_admin_configs').upsert(
+          {
+            config_key: 'member_damage_lost',
+            config_value: nextDmg,
+            updated_at: nowIso,
+          },
+          { onConflict: 'config_key' }
+        );
+      }
     }
   }
 
@@ -2785,7 +3008,24 @@ export function buildUnifiedMemberOverdueHistory(params: {
     const isPaid = isCredit || chargeState.remaining <= 0.009;
     const paymentStatus: 'ชำระแล้ว' | 'ค้างชำระ' = isPaid ? 'ชำระแล้ว' : 'ค้างชำระ';
 
+    const matchedPreservedLostNotice =
+      !isCredit
+        ? memberNotices.find((n) => {
+            if (usedNoticeIds.has(n.id) || !isPreservedResolvedLostNotice(n) || n.status === 'voided') return false;
+            const nOv = roundMoney(Number(n.overdueFineAmount || 0));
+            if (nOv <= 0.009) return false;
+            const nRound = extractYmdDate(n.roundDate || n.createdAt);
+            const barHit =
+              resolvedBarcode &&
+              Array.isArray(n.books) &&
+              n.books.some((b) => barcodesMatchLoose(b.barcode, resolvedBarcode));
+            const amtClose = Math.abs(nOv - fineAbs) < 0.02;
+            return Boolean((barHit && (nRound === txYmd || amtClose)) || (nRound === txYmd && amtClose) || amtClose);
+          }) || null
+        : null;
+
     const matchedNotice =
+      matchedPreservedLostNotice ||
       memberNotices.find((n) => {
         if (usedNoticeIds.has(n.id) || n.reasonType === 'damaged_lost') return false;
         if (n.backendFineId === `acc_${tid}`) return true;
@@ -2797,7 +3037,8 @@ export function buildUnifiedMemberOverdueHistory(params: {
           (desc && nDesc && nDesc.includes(desc.toLowerCase().slice(0, 12))) ||
           extractYmdDate(n.createdAt) === txYmd
         );
-      }) || null;
+      }) ||
+      null;
     if (matchedNotice) usedNoticeIds.add(matchedNotice.id);
 
     const linkedRcp = findReceiptForNotice(matchedNotice);
@@ -2808,11 +3049,54 @@ export function buildUnifiedMemberOverdueHistory(params: {
       ovDays > 0
         ? `ค่าปรับเกินกำหนด ${ovDays} วัน: ${resolvedTitle} ${formatBahtCompact(fineAbs)} บาท`
         : `${resolvedTitle} ${formatBahtCompact(fineAbs)} บาท`;
-    const invoiceItems = [{ description: itemDesc, amount: fineAbs, barcode: resolvedBarcode || undefined, dueDate: effectiveDueDate, overdueDays: ovDays }];
+
+    const invoiceItems = matchedPreservedLostNotice
+      ? buildConsolidatedLostNoticeItems({
+          books: matchedPreservedLostNotice.books,
+          bookTitle: matchedPreservedLostNotice.bookTitle,
+          bookReplacementAmount: matchedPreservedLostNotice.bookReplacementAmount,
+          processingFee: matchedPreservedLostNotice.processingFee,
+          overdueDays: matchedPreservedLostNotice.overdueDays || ovDays,
+          overdueFineAmount: matchedPreservedLostNotice.overdueFineAmount || fineAbs,
+          incidentSubtype: matchedPreservedLostNotice.incidentSubtype || 'lost',
+          fallbackAmount: matchedPreservedLostNotice.originalAmount || fineAbs,
+          preserveOriginalAmounts: true,
+        }).map((it) => ({
+          description: it.description,
+          amount: it.amount,
+          barcode: it.barcode,
+          dueDate: it.dueDate,
+          overdueDays: it.overdueDays,
+        }))
+      : [{ description: itemDesc, amount: fineAbs, barcode: resolvedBarcode || undefined, dueDate: effectiveDueDate, overdueDays: ovDays }];
+
+    const receiptItemsForPreserved = matchedPreservedLostNotice
+      ? buildReceiptItemsFromNotice(matchedPreservedLostNotice).map((it) => ({
+          description: it.description,
+          amount: Number(it.amount || 0),
+          quantity: it.quantity,
+          unitPrice: it.unitPrice,
+          unitLabel: it.unitLabel,
+        }))
+      : invoiceItems;
 
     const paymentHistory: any[] = [];
     if (isPaid && fineAbs > 0) {
       if (linkedRcp) {
+        const snap = formatReceiptSnap(linkedRcp, effectiveDueDate, effectiveNoticeNo, receiptItemsForPreserved);
+        if (matchedPreservedLostNotice) {
+          snap.items = enrichReceiptItemsWithLinkedNotice(
+            linkedRcp.items,
+            Number(linkedRcp.totalAmount || fineAbs),
+            matchedPreservedLostNotice
+          ).map((it) => ({
+            description: it.description,
+            amount: Number(it.amount || 0),
+            quantity: it.quantity,
+            unitPrice: it.unitPrice,
+            unitLabel: it.unitLabel,
+          }));
+        }
         paymentHistory.push({
           id: linkedRcp.id,
           paid_at: linkedRcp.issuedAt || chargeState.lastPaidAt,
@@ -2821,7 +3105,7 @@ export function buildUnifiedMemberOverdueHistory(params: {
           payment_method_label: linkedRcp.paymentMethodLabel,
           receipt_no: linkedRcp.receiptNo,
           can_view_receipt: true,
-          receipt: formatReceiptSnap(linkedRcp, effectiveDueDate, effectiveNoticeNo, invoiceItems),
+          receipt: snap,
         });
       } else {
         const payYmd = (extractYmdDate(chargeState.lastPaidAt) || txYmd).replace(/-/g, '');
@@ -2842,7 +3126,7 @@ export function buildUnifiedMemberOverdueHistory(params: {
             payerCode: member.barcode_nmbr,
             payerClass: memberClassDisplay,
             accountCategory: matchedNotice?.accountCategory || OVERDUE_FINE_LABEL,
-            items: invoiceItems,
+            items: receiptItemsForPreserved,
             totalAmount: fineAbs,
             paymentMethod: 'cash',
             paymentMethodLabel: isCredit ? 'เครดิต / ลดหย่อน' : 'ชำระที่เคาน์เตอร์ห้องสมุด',
@@ -2857,18 +3141,30 @@ export function buildUnifiedMemberOverdueHistory(params: {
 
     if (matchedBook) recordedFineBookKeys.add(`${matchedBook.id}_${txYmd}`);
 
+    const origInvoiceTotal = matchedPreservedLostNotice
+      ? roundMoney(
+          Number(
+            matchedPreservedLostNotice.originalAmount ||
+              invoiceItems.reduce((s, it) => s + Number(it.amount || 0), 0) ||
+              fineAbs
+          )
+        )
+      : fineAbs;
+
     overdueHistory.push({
       id: `acc_${tid}`,
       transid: tid,
       source: 'fine_record',
       book_id: matchedBook ? String(matchedBook.id) : '',
-      book_barcode: resolvedBarcode,
+      book_barcode: resolvedBarcode || matchedPreservedLostNotice?.books?.[0]?.barcode || '',
       paid_at: isPaid ? chargeState.lastPaidAt || linkedRcp?.issuedAt || '' : '',
-      fee_type: feeType,
-      book_title: resolvedTitle,
+      fee_type: matchedPreservedLostNotice
+        ? resolveUnifiedOpacFeeType({ hasLostOrDamaged: true, hasOverdue: true })
+        : feeType,
+      book_title: matchedPreservedLostNotice?.books?.[0]?.title || resolvedTitle,
       book_detail: desc,
       due_date: effectiveDueDate,
-      overdue_days: ovDays,
+      overdue_days: ovDays || Number(matchedPreservedLostNotice?.overdueDays || 0),
       fine_amount: fineAbs,
       paid_amount: isPaid ? fineAbs : chargeState.paid,
       remaining_amount: isPaid ? 0 : chargeState.remaining,
@@ -2881,9 +3177,9 @@ export function buildUnifiedMemberOverdueHistory(params: {
         accountCategory: matchedNotice?.accountCategory || OVERDUE_FINE_LABEL,
         description: matchedNotice?.description || desc || resolvedTitle,
         items: invoiceItems,
-        originalAmount: fineAbs,
-        waivedAmount: Number(matchedNotice?.waivedAmount || 0),
-        netAmount: fineAbs,
+        originalAmount: origInvoiceTotal,
+        waivedAmount: matchedPreservedLostNotice ? 0 : Number(matchedNotice?.waivedAmount || 0),
+        netAmount: origInvoiceTotal,
         createdAt: matchedNotice?.createdAt || String(tx.create_dt || ''),
         dueDate: effectiveDueDate,
         librarianName: matchedNotice?.librarianName || 'บรรณารักษ์ห้องสมุด',
@@ -3291,3 +3587,1386 @@ export function buildNormalizedMemberAccountPaymentEntries(params: {
 
   return { entries, paymentRecords, memberDirectory };
 }
+
+function normalizeBarcodeKey(raw?: string | null): string {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s || s === '-') return '';
+  return s.replace(/^0+/, '') || s;
+}
+
+function barcodesMatchLoose(a?: string | null, b?: string | null): boolean {
+  const na = normalizeBarcodeKey(a);
+  const nb = normalizeBarcodeKey(b);
+  return Boolean(na && nb && na === nb);
+}
+
+/**
+ * Resolve a lost-book case under:
+ * - Case 2 (`replace_book`): ซื้อหนังสือเล่มใหม่มาทดแทนด้วยตนเอง -> book status becomes 'ยังไม่พร้อมให้บริการ'
+ * - Case 3 (`found_book`): พบหนังสือ (manual or via return-book scan) -> book status becomes 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ' (crt)
+ *
+ * Automatically clears the lost-book charge and 50 THB processing fee across member_account,
+ * billing notices, cashflow, and member_damage_lost while preserving any overdue fine;
+ * auto-voids any prior auto-generated receipt with the corresponding reason;
+ * and updates the book copy status in books / book_customizations / biblio_status_hist.
+ */
+export async function resolveLostBookCase(params: {
+  supabase: SupabaseClient;
+  mbrid?: number | null;
+  bookId?: string;
+  barcode?: string;
+  title?: string;
+  roundDate?: string;
+  lostRecordId?: string;
+  noticeId?: string;
+  resolutionType: 'replace_book' | 'found_book';
+  operatorName?: string;
+  statuses?: Array<{ code: string; description: string }>;
+  onDeletedAccountRow?: (mbrid: number, transid: number) => Promise<void> | void;
+  onUpdatedAccountRow?: (row: any) => Promise<void> | void;
+}): Promise<{
+  success: boolean;
+  mbrid: number | null;
+  resolutionType: 'replace_book' | 'found_book';
+  resolutionReason: string;
+  resolutionStatusLabel: 'ลดหย่อน (พบหนังสือ)' | 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)';
+  targetBookStatus: string;
+  targetStatusCd: string;
+  clearedTransIds: number[];
+  clearedAmount: number;
+  remainingOverdueAmount: number;
+  voidedReceiptNos: string[];
+  updatedNoticeIds: string[];
+  removedCashflowCount: number;
+  resolvedBookIds: string[];
+  resolvedBarcodes: string[];
+  accounts: any[];
+  fineBalance: number;
+}> {
+  const {
+    supabase,
+    bookId,
+    barcode,
+    title,
+    roundDate,
+    lostRecordId,
+    noticeId,
+    resolutionType,
+    operatorName = 'เจ้าหน้าที่ห้องสมุด',
+    onDeletedAccountRow,
+    onUpdatedAccountRow,
+  } = params;
+
+  const nowIso = new Date().toISOString();
+  const resolutionReason =
+    resolutionType === 'found_book' ? 'พบหนังสือ' : 'ซื้อหนังสือเล่มใหม่มาทดแทนด้วยตนเอง';
+  const resolutionStatusLabel: 'ลดหย่อน (พบหนังสือ)' | 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)' =
+    resolutionType === 'found_book'
+      ? 'ลดหย่อน (พบหนังสือ)'
+      : 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)';
+
+  // 1. Load statuses + configs in parallel
+  const [statusesRes, cfgRowsRes] = await Promise.all([
+    params.statuses && params.statuses.length > 0
+      ? Promise.resolve({ data: params.statuses })
+      : supabase.from('biblio_status_dm').select('code, description'),
+    supabase
+      .from('system_admin_configs')
+      .select('config_key, config_value')
+      .in('config_key', ['acq_billing_pos_data', 'acq_cashflow_data', 'member_damage_lost', 'member_fines']),
+  ]);
+
+  const statuses: Array<{ code: string; description: string }> = Array.isArray(statusesRes.data)
+    ? statusesRes.data
+    : [];
+  const cfgMap: Record<string, any> = {};
+  for (const r of cfgRowsRes.data || []) cfgMap[String(r.config_key)] = r.config_value;
+
+  const crtRow = statuses.find((s) => String(s.code || '').trim().toLowerCase() === 'crt');
+  const notReadyRow = statuses.find((s) =>
+    String(s.description || '').trim().includes('ยังไม่พร้อมให้บริการ')
+  );
+  const fallbackNotReadyCode =
+    notReadyRow?.code ||
+    statuses.find((s) => ['ord', 'mnd', 'ln'].includes(String(s.code || '').trim().toLowerCase()))?.code ||
+    'ord';
+
+  const targetBookStatus =
+    resolutionType === 'found_book'
+      ? String(crtRow?.description || 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ').trim()
+      : String(notReadyRow?.description || 'ยังไม่พร้อมให้บริการ').trim();
+  const targetStatusCd =
+    resolutionType === 'found_book' ? 'crt' : String(fallbackNotReadyCode).trim();
+
+  const currentPos =
+    cfgMap.acq_billing_pos_data && typeof cfgMap.acq_billing_pos_data === 'object'
+      ? (cfgMap.acq_billing_pos_data as {
+          notices?: BillingNoticeInvoice[];
+          receipts?: FinancialReceipt[];
+          auditLogs?: any[];
+        })
+      : { notices: [], receipts: [], auditLogs: [] };
+  const notices: BillingNoticeInvoice[] = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
+  const receipts: FinancialReceipt[] = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
+  const auditLogs: any[] = Array.isArray(currentPos.auditLogs) ? [...currentPos.auditLogs] : [];
+
+  const currentCf =
+    cfgMap.acq_cashflow_data && typeof cfgMap.acq_cashflow_data === 'object'
+      ? (cfgMap.acq_cashflow_data as { entries?: CashFlowEntry[]; closings?: any[]; fineSummaryArchives?: any[] })
+      : { entries: [], closings: [] };
+  const cfEntries: CashFlowEntry[] = Array.isArray(currentCf.entries) ? [...currentCf.entries] : [];
+
+  const rawDmgVal = cfgMap.member_damage_lost;
+  const dmgList: any[] = Array.isArray(rawDmgVal)
+    ? [...rawDmgVal]
+    : Array.isArray(rawDmgVal?.records)
+      ? [...rawDmgVal.records]
+      : [];
+
+  // 2. Discover mbrid if not passed (e.g. from Return Book scan)
+  let resolvedMbrid: number | null =
+    params.mbrid && Number(params.mbrid) > 0 ? Number(params.mbrid) : null;
+
+  const targetBookIdStr = String(bookId || '').trim();
+  const targetBarcodeStr = String(barcode || '').trim();
+  const targetTitleLower = String(title || '').trim().toLowerCase();
+
+  if (!resolvedMbrid && (targetBookIdStr || targetBarcodeStr)) {
+    // 2a) Check member_damage_lost (prefer unresolved record first)
+    const matchingDmg = dmgList.filter((rec) => {
+      if (!rec) return false;
+      const recBookId = String(rec.book_id || '').trim();
+      const recBar = String(rec.barcode || '').trim();
+      return (
+        (targetBookIdStr && recBookId && recBookId === targetBookIdStr) ||
+        (targetBarcodeStr && barcodesMatchLoose(recBar, targetBarcodeStr))
+      );
+    });
+    const activeDmg = matchingDmg.find((r) => !r.resolution_type) || matchingDmg[0];
+    if (activeDmg && Number(activeDmg.mbrid || 0) > 0) {
+      resolvedMbrid = Number(activeDmg.mbrid);
+    }
+
+    // 2b) Fallback: check damaged_lost billing notices
+    if (!resolvedMbrid) {
+      const matchingNotice = notices.find((n) => {
+        if (!n || n.reasonType !== 'damaged_lost' || n.status === 'voided') return false;
+        const bks = Array.isArray(n.books) ? n.books : [];
+        return bks.some(
+          (b) =>
+            (targetBookIdStr && String(b.bookId || '').trim() === targetBookIdStr) ||
+            (targetBarcodeStr && barcodesMatchLoose(b.barcode, targetBarcodeStr))
+        );
+      });
+      if (matchingNotice) {
+        if (Number(matchingNotice.memberMbrid || 0) > 0) {
+          resolvedMbrid = Number(matchingNotice.memberMbrid);
+        } else if (matchingNotice.memberBarcode) {
+          const { data: mRow } = await supabase
+            .from('member')
+            .select('mbrid')
+            .eq('barcode_nmbr', matchingNotice.memberBarcode)
+            .maybeSingle();
+          if (mRow?.mbrid) resolvedMbrid = Number(mRow.mbrid);
+        }
+      }
+    }
+
+    // 2c) Fallback: search member_account descriptions for targetBarcodeStr
+    if (!resolvedMbrid && targetBarcodeStr) {
+      const { data: accMatches } = await supabase
+        .from('member_account')
+        .select('mbrid, description, amount, transaction_type_cd')
+        .ilike('description', `%${targetBarcodeStr}%`)
+        .order('transid', { ascending: false })
+        .limit(10);
+      const lostAcc = (accMatches || []).find((a: any) => isLostBookChargeAccountRow(a));
+      if (lostAcc?.mbrid) resolvedMbrid = Number(lostAcc.mbrid);
+    }
+  }
+
+  const clearedTransIds: number[] = [];
+  let clearedAmount = 0;
+  let remainingOverdueAmount = 0;
+  const voidedReceiptNos: string[] = [];
+  const voidedReceiptIds = new Set<string>();
+  const updatedNoticeIds: string[] = [];
+  const resolvedBookIdSet = new Set<string>();
+  const resolvedBarcodeSet = new Set<string>();
+  const affectedRoundDates = new Set<string>();
+  const deletedMaKeys = new Set<string>();
+
+  if (targetBookIdStr) resolvedBookIdSet.add(targetBookIdStr);
+  if (targetBarcodeStr) resolvedBarcodeSet.add(targetBarcodeStr);
+  if (roundDate) affectedRoundDates.add(roundDate);
+
+  const finCfg = await resolveDefaultProcessingFee(supabase);
+  let finalAccounts: any[] = [];
+  let finalFineBalance = 0;
+
+  // 3. Clear lost-book charge + 50 THB processing fee (and any prior lost-only payment) in member_account
+  if (resolvedMbrid) {
+    const memberInfo = await fetchMemberInfoBrief(supabase, resolvedMbrid);
+    const barLower = memberInfo.barcode.toLowerCase();
+    const fullLower = memberInfo.fullName.toLowerCase();
+    const plainLower = memberInfo.plainName.toLowerCase();
+
+    const { data: accRowsRaw } = await supabase
+      .from('member_account')
+      .select('*')
+      .eq('mbrid', resolvedMbrid)
+      .order('transid', { ascending: true });
+    let accRows: any[] = Array.isArray(accRowsRaw) ? [...accRowsRaw] : [];
+
+    // Identify lost-book charge rows matching target book AND target round (never wipe an older separate incident!)
+    const allCandidateLostCharges = accRows.filter((row) => {
+      if (!isLostBookChargeAccountRow(row)) return false;
+      const rowBar = extractBarcodeFromAccountDesc(row.description);
+      const rowTitle = extractLostBookTitleFromDesc(row.description).toLowerCase();
+      const rowYmd = extractYmdDate(row.create_dt);
+
+      if (targetBarcodeStr && rowBar && barcodesMatchLoose(rowBar, targetBarcodeStr)) {
+        return !roundDate || !rowYmd || rowYmd === roundDate;
+      }
+      if (targetTitleLower && rowTitle && (rowTitle === targetTitleLower || rowTitle.includes(targetTitleLower) || targetTitleLower.includes(rowTitle))) {
+        return !roundDate || !rowYmd || rowYmd === roundDate;
+      }
+      if (!targetBarcodeStr && !targetTitleLower && roundDate && rowYmd === roundDate) return true;
+      return false;
+    });
+
+    // If roundDate filter yielded nothing (e.g. timezone offset), pick ONLY the newest matching lost-book charge
+    let matchedLostChargeRows = allCandidateLostCharges;
+    if (matchedLostChargeRows.length === 0 && (targetBarcodeStr || targetTitleLower)) {
+      const fallbackMatches = accRows.filter((row) => {
+        if (!isLostBookChargeAccountRow(row)) return false;
+        const rowBar = extractBarcodeFromAccountDesc(row.description);
+        const rowTitle = extractLostBookTitleFromDesc(row.description).toLowerCase();
+        if (targetBarcodeStr && rowBar && barcodesMatchLoose(rowBar, targetBarcodeStr)) return true;
+        if (targetTitleLower && rowTitle && (rowTitle === targetTitleLower || rowTitle.includes(targetTitleLower))) return true;
+        return false;
+      });
+      if (fallbackMatches.length > 0) {
+        matchedLostChargeRows = [fallbackMatches[fallbackMatches.length - 1]];
+      }
+    } else if (matchedLostChargeRows.length > 1 && (targetBarcodeStr || targetTitleLower)) {
+      // Same barcode lost twice on the same day -> clear ONLY the newest matching charge row!
+      matchedLostChargeRows = [matchedLostChargeRows[matchedLostChargeRows.length - 1]];
+    }
+
+    for (const r of matchedLostChargeRows) {
+      const tid = Number(r.transid);
+      clearedTransIds.push(tid);
+      clearedAmount = roundMoney(clearedAmount + Math.abs(Number(r.amount || 0)));
+      const ymd = extractYmdDate(r.create_dt);
+      if (ymd) affectedRoundDates.add(ymd);
+      const b = extractBarcodeFromAccountDesc(r.description);
+      if (b) resolvedBarcodeSet.add(b);
+    }
+
+    const clearedIdSet = new Set(clearedTransIds);
+
+    // For each affected roundDate, if NO OTHER lost-book charge remains on that roundDate, also clear the 50 THB processing fee row
+    for (const rd of Array.from(affectedRoundDates)) {
+      const otherLostRemaining = accRows.some(
+        (r) =>
+          !clearedIdSet.has(Number(r.transid)) &&
+          isLostBookChargeAccountRow(r) &&
+          extractYmdDate(r.create_dt) === rd
+      );
+      if (!otherLostRemaining) {
+        const procRows = accRows.filter(
+          (r) =>
+            !clearedIdSet.has(Number(r.transid)) &&
+            isProcessingFeeAccountRow(r) &&
+            (extractYmdDate(r.create_dt) === rd || String(r.description || '').includes(rd))
+        );
+        for (const pr of procRows) {
+          const tid = Number(pr.transid);
+          clearedIdSet.add(tid);
+          clearedTransIds.push(tid);
+          clearedAmount = roundMoney(clearedAmount + Math.abs(Number(pr.amount || 0)));
+        }
+      }
+    }
+
+    // Delete matched charge rows (lost book + processing fee) from member_account
+    for (const tid of clearedTransIds) {
+      await supabase.from('member_account').delete().eq('mbrid', resolvedMbrid).eq('transid', tid);
+      if (onDeletedAccountRow) await onDeletedAccountRow(resolvedMbrid, tid);
+    }
+    accRows = accRows.filter((r) => !clearedIdSet.has(Number(r.transid)));
+
+    // Handle any prior payment rows in member_account that had already paid for these cleared lost/processing charges
+    // so member doesn't end up with negative credit balance & cashflow stays accurate
+    const remainingOverdueRows = accRows.filter((r) => isOverdueChargeAccountRow(r));
+    const remainingOverdueChargeSum = roundMoney(
+      remainingOverdueRows.reduce((s, r) => s + Math.abs(Number(r.amount || 0)), 0)
+    );
+
+    const candidatePaymentRows = accRows.filter((r) => {
+      const cd = String(r.transaction_type_cd || '').trim().toLowerCase();
+      const amt = Number(r.amount || 0);
+      if (!(amt < 0 && (isPaymentTransactionCodeOrDesc(cd, r.description) || cd.startsWith('-')))) return false;
+      const desc = String(r.description || '');
+      const mentionsLostOrProc = /หาย|ชำรุด|ชดใช้|สูญหาย|ค่าดำเนินการ/.test(desc);
+      if (!mentionsLostOrProc) return false;
+      // Check if it relates to target book/title or affected roundDate
+      const pYmd = extractYmdDate(r.create_dt);
+      const matchesTitle = targetTitleLower && desc.toLowerCase().includes(targetTitleLower);
+      const matchesBar = targetBarcodeStr && desc.toLowerCase().includes(targetBarcodeStr.toLowerCase());
+      const matchesRound = pYmd && affectedRoundDates.has(pYmd);
+      const matchesNoticeKey = notices.some(
+        (n) =>
+          n &&
+          n.reasonType === 'damaged_lost' &&
+          noticeBelongsToMember(n, resolvedMbrid!, barLower, fullLower, plainLower) &&
+          Array.isArray(n.linkedAccountKeys) &&
+          n.linkedAccountKeys.includes(`ma_${resolvedMbrid}_${r.transid}`)
+      );
+      return Boolean(matchesTitle || matchesBar || matchesRound || matchesNoticeKey);
+    });
+
+    const clearedLostAndProcAmt = clearedAmount;
+    let toOffsetPaid = clearedLostAndProcAmt;
+
+    for (const payRow of candidatePaymentRows) {
+      if (toOffsetPaid <= 0.009) break;
+      const payTid = Number(payRow.transid);
+      const payAbs = roundMoney(Math.abs(Number(payRow.amount || 0)));
+      const payDesc = String(payRow.description || '');
+      const mentionsOverdue = /เกินกำหนด|ค้างส่ง/.test(payDesc);
+
+      if (!mentionsOverdue || payAbs <= toOffsetPaid + 0.01) {
+        // Pure lost/proc payment (or fully covered by cleared lost+proc) -> delete this payment row
+        await supabase.from('member_account').delete().eq('mbrid', resolvedMbrid).eq('transid', payTid);
+        if (onDeletedAccountRow) await onDeletedAccountRow(resolvedMbrid, payTid);
+        deletedMaKeys.add(`ma_${resolvedMbrid}_${payTid}`);
+        toOffsetPaid = roundMoney(Math.max(0, toOffsetPaid - payAbs));
+        accRows = accRows.filter((r) => Number(r.transid) !== payTid);
+      } else {
+        // Combined lost+proc+overdue payment -> keep ONLY the overdue portion!
+        const keepOverdueAmt = roundMoney(Math.max(0, payAbs - toOffsetPaid));
+        if (keepOverdueAmt > 0.009 && remainingOverdueChargeSum > 0.009) {
+          const finalKeep = roundMoney(Math.min(keepOverdueAmt, remainingOverdueChargeSum));
+          const updatedDesc = `ชำระค่าปรับเกินกำหนด ${formatBahtCompact(finalKeep)} บาท (ปรับปรุงหลัง${resolutionReason})`;
+          const updatedRow = {
+            ...payRow,
+            amount: -Math.abs(finalKeep),
+            description: updatedDesc,
+          };
+          await supabase
+            .from('member_account')
+            .update({ amount: -Math.abs(finalKeep), description: updatedDesc })
+            .eq('mbrid', resolvedMbrid)
+            .eq('transid', payTid);
+          if (onUpdatedAccountRow) await onUpdatedAccountRow(updatedRow);
+          accRows = accRows.map((r) => (Number(r.transid) === payTid ? updatedRow : r));
+          deletedMaKeys.add(`ma_${resolvedMbrid}_${payTid}`);
+          toOffsetPaid = 0;
+        }
+      }
+    }
+
+    // Recompute remaining overdue & balance from updated member_account
+    const postAnalysis = analyzeMemberLostBookRounds(accRows, finCfg.fee);
+    remainingOverdueAmount = roundMoney(
+      accRows
+        .filter((r) => isOverdueChargeAccountRow(r))
+        .reduce((s, r) => s + (postAnalysis.chargeRemainingMap.get(Number(r.transid))?.remaining ?? 0), 0)
+    );
+    finalAccounts = [...accRows].sort((a, b) => Number(b.transid || 0) - Number(a.transid || 0));
+    finalFineBalance = roundMoney(accRows.reduce((s, r) => s + Number(r.amount || 0), 0));
+
+    // 4. Update Billing Notices + Auto-Void any issued receipts for the cleared lost book(s)
+    // IMPORTANT: Keep the original Billing Notice intact (same noticeNo, reasonType='damaged_lost', accountCategory, books[])
+    // and mark the cleared book(s) + processing fee as `waived: true` (0.00 THB) while preserving any remaining overdue fine!
+    let posChanged = false;
+    const preservedNoticeByBook = new Map<string, { id: string; noticeNo: string }>();
+    const clearedNoticeNos = new Set<string>();
+    const targetNoticeIdStr = String(noticeId || '').trim();
+    const targetLostRecIdStr = String(lostRecordId || '').trim();
+
+    // Pick ONLY the exact target notice (by noticeId -> incidentId -> roundDate + unwaived matching book)
+    const candidateNoticeIndices: number[] = [];
+    for (let ni = 0; ni < notices.length; ni++) {
+      const n = notices[ni];
+      if (!n || n.reasonType !== 'damaged_lost' || n.status === 'voided') continue;
+      if (!noticeBelongsToMember(n, resolvedMbrid, barLower, fullLower, plainLower)) continue;
+      if (targetNoticeIdStr) {
+        if (n.id === targetNoticeIdStr) candidateNoticeIndices.push(ni);
+        continue;
+      }
+      if (targetLostRecIdStr) {
+        const hasInc =
+          (Array.isArray(n.incidentIds) && n.incidentIds.includes(targetLostRecIdStr)) ||
+          (Array.isArray(n.books) && n.books.some((b) => b.incidentId === targetLostRecIdStr));
+        if (hasInc) {
+          candidateNoticeIndices.push(ni);
+          continue;
+        }
+      }
+      const nRound = extractYmdDate(n.roundDate || n.createdAt);
+      const nBooks = Array.isArray(n.books) ? n.books : [];
+      const bookMatchesUnwaived = (b: BillingNoticeBookItem) => {
+        if (b.waived) return false;
+        if (targetBookIdStr && b.bookId && String(b.bookId).trim() === targetBookIdStr) return true;
+        if (targetBarcodeStr && barcodesMatchLoose(b.barcode, targetBarcodeStr)) return true;
+        if (
+          targetTitleLower &&
+          b.title &&
+          (b.title.toLowerCase() === targetTitleLower || b.title.toLowerCase().includes(targetTitleLower))
+        ) {
+          return true;
+        }
+        return false;
+      };
+      const hasMatchedUnwaived = nBooks.some(bookMatchesUnwaived);
+      const matchesRoundOnly =
+        !targetBookIdStr && !targetBarcodeStr && !targetTitleLower && Boolean(nRound && affectedRoundDates.has(nRound));
+      if (!hasMatchedUnwaived && !matchesRoundOnly) continue;
+      if (roundDate && nRound && nRound !== roundDate) continue;
+      candidateNoticeIndices.push(ni);
+    }
+
+    // If roundDate excluded all candidates (e.g. timezone drift), take the newest notice containing an unwaived matching book
+    if (candidateNoticeIndices.length === 0 && !targetNoticeIdStr && (targetBookIdStr || targetBarcodeStr || targetTitleLower)) {
+      for (let ni = 0; ni < notices.length; ni++) {
+        const n = notices[ni];
+        if (!n || n.reasonType !== 'damaged_lost' || n.status === 'voided') continue;
+        if (!noticeBelongsToMember(n, resolvedMbrid, barLower, fullLower, plainLower)) continue;
+        const nBooks = Array.isArray(n.books) ? n.books : [];
+        const hit = nBooks.some((b) => {
+          if (b.waived) return false;
+          if (targetBookIdStr && b.bookId && String(b.bookId).trim() === targetBookIdStr) return true;
+          if (targetBarcodeStr && barcodesMatchLoose(b.barcode, targetBarcodeStr)) return true;
+          if (targetTitleLower && b.title && b.title.toLowerCase().includes(targetTitleLower)) return true;
+          return false;
+        });
+        if (hit) {
+          candidateNoticeIndices.push(ni);
+          break;
+        }
+      }
+    }
+
+    // Restrict to the single most-specific notice when resolving a single lost book so separate incidents are never touched
+    const finalNoticeIndices =
+      (targetNoticeIdStr || targetLostRecIdStr || targetBookIdStr || targetBarcodeStr) && candidateNoticeIndices.length > 1
+        ? [candidateNoticeIndices[0]]
+        : candidateNoticeIndices;
+
+    for (const ni of finalNoticeIndices) {
+      const n = notices[ni];
+      const nBooks = Array.isArray(n.books) ? [...n.books] : [];
+
+      const bookMatchesTarget = (b: BillingNoticeBookItem) => {
+        if (targetLostRecIdStr && b.incidentId) return b.incidentId === targetLostRecIdStr;
+        if (targetBookIdStr && b.bookId && String(b.bookId).trim() === targetBookIdStr) return true;
+        if (targetBarcodeStr && barcodesMatchLoose(b.barcode, targetBarcodeStr)) return true;
+        if (
+          targetTitleLower &&
+          b.title &&
+          (b.title.toLowerCase() === targetTitleLower || b.title.toLowerCase().includes(targetTitleLower))
+        ) {
+          return true;
+        }
+        return false;
+      };
+
+      const matchesRoundOnly = !targetBookIdStr && !targetBarcodeStr && !targetTitleLower && !targetLostRecIdStr;
+      updatedNoticeIds.push(n.id);
+      if (n.noticeNo) clearedNoticeNos.add(String(n.noticeNo));
+
+      const matchedInNotice = matchesRoundOnly ? nBooks : nBooks.filter((b) => !b.waived && bookMatchesTarget(b));
+      for (const mb of matchedInNotice) {
+        if (mb.bookId) resolvedBookIdSet.add(String(mb.bookId).trim());
+        if (mb.barcode && mb.barcode !== '-') {
+          resolvedBarcodeSet.add(String(mb.barcode).trim());
+          preservedNoticeByBook.set(normalizeBarcodeKey(mb.barcode), { id: n.id, noticeNo: n.noticeNo });
+        }
+      }
+
+      // Auto-Void any non-voided receipt linked to this notice
+      for (let ri = 0; ri < receipts.length; ri++) {
+        const rcp = receipts[ri];
+        if (!rcp || rcp.status === 'voided') continue;
+        const linked =
+          (rcp.noticeId && rcp.noticeId === n.id) ||
+          (rcp.noticeNo && rcp.noticeNo === n.noticeNo) ||
+          (n.receiptNo && rcp.receiptNo === n.receiptNo);
+        if (!linked) continue;
+
+        receipts[ri] = {
+          ...rcp,
+          status: 'voided',
+          voidReason: resolutionReason,
+          voidedBy: operatorName,
+          voidedAt: nowIso,
+        };
+        voidedReceiptNos.push(rcp.receiptNo);
+        voidedReceiptIds.add(rcp.id);
+        auditLogs.unshift({
+          id: `audit_void_${Date.now()}_${ri}`,
+          actionType: 'void_receipt',
+          documentNo: rcp.receiptNo,
+          targetName: rcp.payerName || n.memberName,
+          originalAmount: Number(rcp.totalAmount || 0),
+          adjustedAmount: 0,
+          reason: resolutionReason,
+          approvedBy: operatorName,
+          timestamp: nowIso,
+        });
+        posChanged = true;
+      }
+
+      // Mark matched book(s) as waived (0.00 THB) while keeping them visible on the original notice!
+      let waivedOneBook = false;
+      const updatedBooks: BillingNoticeBookItem[] = nBooks.map((b) => {
+        if (b.waived) return b;
+        if (matchesRoundOnly || (!waivedOneBook && bookMatchesTarget(b))) {
+          waivedOneBook = true;
+          return {
+            ...b,
+            originalPrice: b.originalPrice ?? b.price,
+            waived: true,
+            waivedReason: resolutionReason,
+          };
+        }
+        return b;
+      });
+
+      const unwaivedBooks = updatedBooks.filter((b) => !b.waived);
+      const allBooksWaived = unwaivedBooks.length === 0;
+      const origBookSum = roundMoney(updatedBooks.reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0));
+      const waivedBookSum = roundMoney(
+        updatedBooks.filter((b) => b.waived).reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0)
+      );
+      const procFeeVal = roundMoney(Number(n.processingFee || 0));
+      const ovAmt = roundMoney(Number(n.overdueFineAmount || 0));
+      const nextProcWaived = allBooksWaived ? true : Boolean(n.processingFeeWaived);
+      const waivedTotal = roundMoney(waivedBookSum + (nextProcWaived ? procFeeVal : 0));
+      const origTotal = roundMoney(origBookSum + procFeeVal + ovAmt);
+      const nextNet = roundMoney(Math.max(0, origTotal - waivedTotal));
+      const nextRemaining = allBooksWaived
+        ? roundMoney(Math.min(nextNet, remainingOverdueAmount))
+        : nextNet;
+      const nextPaid = roundMoney(Math.max(0, nextNet - nextRemaining));
+      const nextStatus: BillingNoticeInvoice['status'] =
+        nextNet <= 0.009 ? 'waived' : nextRemaining <= 0.009 ? 'paid' : 'unpaid';
+
+      const updatedNoticeObj: BillingNoticeInvoice = {
+        ...n,
+        reasonType: 'damaged_lost',
+        accountCategory: resolveUnifiedFineCategory({
+          hasLostOrDamaged: true,
+          hasOverdue: ovAmt > 0,
+        }),
+        books: updatedBooks,
+        bookTitle: updatedBooks.map((b) => b.title).filter(Boolean).join(', ') || n.bookTitle,
+        bookReplacementAmount: origBookSum,
+        processingFee: procFeeVal,
+        processingFeeWaived: nextProcWaived,
+        processingFeeWaivedReason: nextProcWaived ? resolutionReason : n.processingFeeWaivedReason,
+        originalAmount: origTotal,
+        waivedAmount: waivedTotal,
+        netAmount: nextNet,
+        paidAmount: nextPaid,
+        remainingAmount: nextRemaining,
+        status: nextStatus,
+        receiptNo: undefined,
+        compensationOption: resolutionType,
+        waiverReason: resolutionReason,
+        approvedBy: operatorName,
+        description: buildNoticeSummaryDescription({
+          books: updatedBooks,
+          bookTitle: updatedBooks.map((b) => b.title).join(', ') || n.bookTitle,
+          processingFee: procFeeVal,
+          processingFeeWaived: nextProcWaived,
+          processingFeeWaivedReason: nextProcWaived ? resolutionReason : undefined,
+          overdueDays: Number(n.overdueDays || 0),
+          overdueFineAmount: ovAmt,
+          incidentSubtype: n.incidentSubtype || 'lost',
+        }),
+      };
+
+      // If overdue fine was already paid prior to clearing the lost book, immediately issue an updated receipt
+      // showing the waived book + processing fee as 0.00 THB (ลดหย่อน) alongside the paid overdue fine!
+      if (nextStatus === 'paid' && nextNet > 0.009) {
+        const newRcpNo = nextDocNumber(
+          finCfg.receiptPrefix,
+          receipts.map((r) => r.receiptNo)
+        );
+        updatedNoticeObj.receiptNo = newRcpNo;
+        receipts.unshift({
+          id: makeUniqueReceiptId(`rcp_${updatedNoticeObj.id}`, newRcpNo, receipts),
+          receiptNo: newRcpNo,
+          noticeId: updatedNoticeObj.id,
+          noticeNo: updatedNoticeObj.noticeNo,
+          payerName: updatedNoticeObj.memberName,
+          payerCode: updatedNoticeObj.memberBarcode,
+          payerClass: updatedNoticeObj.memberClass,
+          accountCategory: updatedNoticeObj.accountCategory,
+          items: buildReceiptItemsFromNotice(updatedNoticeObj),
+          totalAmount: nextNet,
+          paymentMethod: 'cash',
+          paymentMethodLabel: 'เงินสด',
+          format: 'e_receipt',
+          issuedAt: nowIso,
+          issuedBy: operatorName,
+          status: 'issued',
+          notes: `ออกใบเสร็จรับเงินค่าปรับเกินกำหนดหลังลดหย่อนหนังสือหาย (${updatedNoticeObj.noticeNo})`,
+        });
+      }
+
+      notices[ni] = updatedNoticeObj;
+      posChanged = true;
+    }
+
+    if (posChanged) {
+      await supabase.from('system_admin_configs').upsert(
+        {
+          config_key: 'acq_billing_pos_data',
+          config_value: {
+            ...currentPos,
+            notices,
+            receipts,
+            auditLogs,
+          },
+          updated_at: nowIso,
+        },
+        { onConflict: 'config_key' }
+      );
+    }
+
+    // 5. Remove/clean lost-book & processing-fee CashFlow entries linked to voided receipts or cleared payments
+    const voidedNoSet = new Set(voidedReceiptNos);
+    const nextCfEntries = cfEntries.filter((e) => {
+      if (!e) return false;
+      const isOverdueCf =
+        e.category === OVERDUE_FINE_LABEL &&
+        !/หาย|ชำรุด|ค่าดำเนินการ/.test(String(e.title || ''));
+
+      if (e.linkedReceiptId && voidedReceiptIds.has(String(e.linkedReceiptId))) {
+        return isOverdueCf && remainingOverdueAmount <= 0.009;
+      }
+      if (e.documentNo && voidedNoSet.has(String(e.documentNo))) {
+        return isOverdueCf && remainingOverdueAmount <= 0.009;
+      }
+      if (e.referenceNo && (voidedNoSet.has(String(e.referenceNo)) || clearedNoticeNos.has(String(e.referenceNo)))) {
+        return isOverdueCf && remainingOverdueAmount <= 0.009;
+      }
+      if (e.linkedMemberAccountKey && deletedMaKeys.has(String(e.linkedMemberAccountKey))) {
+        return isOverdueCf && remainingOverdueAmount <= 0.009;
+      }
+      return true;
+    });
+
+    const removedCashflowCount = cfEntries.length - nextCfEntries.length;
+    if (removedCashflowCount > 0) {
+      await supabase.from('system_admin_configs').upsert(
+        {
+          config_key: 'acq_cashflow_data',
+          config_value: {
+            ...currentCf,
+            entries: nextCfEntries,
+          },
+          updated_at: nowIso,
+        },
+        { onConflict: 'config_key' }
+      );
+    }
+
+    // 6. Update ONLY the targeted `member_damage_lost` incident record (NEVER overwrite earlier resolved incidents on the same barcode!)
+    let dmgChanged = false;
+    let targetDmgIdx = -1;
+
+    if (targetLostRecIdStr) {
+      targetDmgIdx = dmgList.findIndex(
+        (rec) => rec && Number(rec.mbrid || 0) === resolvedMbrid && String(rec.id || '').trim() === targetLostRecIdStr
+      );
+    }
+    if (targetDmgIdx < 0) {
+      // Find newest UNRESOLVED record matching book/barcode/title + roundDate
+      targetDmgIdx = dmgList.findIndex((rec) => {
+        if (!rec || Number(rec.mbrid || 0) !== resolvedMbrid) return false;
+        if (rec.resolution_type) return false;
+        const recBookId = String(rec.book_id || '').trim();
+        const recBar = String(rec.barcode || '').trim();
+        const recTitle = String(rec.title || '').trim().toLowerCase();
+        const recYmd = extractYmdDate(rec.round_date || rec.reported_at);
+        if (roundDate && recYmd && recYmd !== roundDate) return false;
+        return (
+          (targetBookIdStr && recBookId && recBookId === targetBookIdStr) ||
+          (targetBarcodeStr && barcodesMatchLoose(recBar, targetBarcodeStr)) ||
+          (resolvedBarcodeSet.size > 0 && Array.from(resolvedBarcodeSet).some((rb) => barcodesMatchLoose(recBar, rb))) ||
+          (targetTitleLower && recTitle && (recTitle === targetTitleLower || recTitle.includes(targetTitleLower))) ||
+          (!targetBookIdStr && !targetBarcodeStr && !targetTitleLower && Boolean(recYmd && affectedRoundDates.has(recYmd)))
+        );
+      });
+    }
+    if (targetDmgIdx < 0) {
+      // Fallback without roundDate filter, still strictly UNRESOLVED only
+      targetDmgIdx = dmgList.findIndex((rec) => {
+        if (!rec || Number(rec.mbrid || 0) !== resolvedMbrid) return false;
+        if (rec.resolution_type) return false;
+        const recBookId = String(rec.book_id || '').trim();
+        const recBar = String(rec.barcode || '').trim();
+        const recTitle = String(rec.title || '').trim().toLowerCase();
+        return (
+          (targetBookIdStr && recBookId && recBookId === targetBookIdStr) ||
+          (targetBarcodeStr && barcodesMatchLoose(recBar, targetBarcodeStr)) ||
+          (targetTitleLower && recTitle && (recTitle === targetTitleLower || recTitle.includes(targetTitleLower)))
+        );
+      });
+    }
+
+    const nextDmgList = [...dmgList];
+    const matchedAnyDmg = targetDmgIdx >= 0;
+    if (targetDmgIdx >= 0) {
+      const rec = nextDmgList[targetDmgIdx];
+      const recBookId = String(rec.book_id || '').trim();
+      const recBar = String(rec.barcode || '').trim();
+      if (recBookId) resolvedBookIdSet.add(recBookId);
+      if (recBar) resolvedBarcodeSet.add(recBar);
+      const preservedRef = preservedNoticeByBook.get(normalizeBarcodeKey(recBar));
+      const preservedNoticeId = rec.notice_id || preservedRef?.id || updatedNoticeIds[0] || '';
+      const preservedNoticeNo = rec.notice_no || preservedRef?.noticeNo || Array.from(clearedNoticeNos)[0] || '';
+
+      nextDmgList[targetDmgIdx] = {
+        ...rec,
+        resolution_type: resolutionType,
+        resolution_status: resolutionStatusLabel,
+        status: targetBookStatus,
+        resolved_at: nowIso,
+        resolved_by: operatorName,
+        notice_id: preservedNoticeId,
+        notice_no: preservedNoticeNo,
+        voided_receipt_no: voidedReceiptNos[0] || rec.voided_receipt_no || '',
+        unpaid_amount: remainingOverdueAmount,
+        note: `${resolutionReason} — เคลียร์ค่าปรับหนังสือหายและค่าดำเนินการอัตโนมัติ (สถานะหนังสือ: ${targetBookStatus})`,
+      };
+      dmgChanged = true;
+    }
+
+    if (!matchedAnyDmg && (targetBookIdStr || targetBarcodeStr || targetTitleLower)) {
+      const preservedRef = preservedNoticeByBook.get(normalizeBarcodeKey(targetBarcodeStr));
+      const preservedNoticeId = preservedRef?.id || updatedNoticeIds[0] || '';
+      const preservedNoticeNo = preservedRef?.noticeNo || Array.from(clearedNoticeNos)[0] || '';
+      nextDmgList.unshift({
+        id: `lost_res_${targetBookIdStr || targetBarcodeStr || Date.now()}_${Date.now()}`,
+        mbrid: resolvedMbrid,
+        borrower_name: memberInfo.fullName,
+        book_id: targetBookIdStr || '',
+        barcode: targetBarcodeStr || '-',
+        title: title || 'หนังสือห้องสมุด',
+        price: Math.max(0, roundMoney(clearedAmount - finCfg.fee)),
+        processing_fee: finCfg.fee,
+        overdue_fine: remainingOverdueAmount,
+        fine_amount: clearedAmount,
+        paid_amount: 0,
+        unpaid_amount: remainingOverdueAmount,
+        type: 'แจ้งหาย',
+        status: targetBookStatus,
+        resolution_type: resolutionType,
+        resolution_status: resolutionStatusLabel,
+        resolved_at: nowIso,
+        resolved_by: operatorName,
+        notice_id: preservedNoticeId,
+        notice_no: preservedNoticeNo,
+        round_date: roundDate || extractYmdDate(nowIso),
+        voided_receipt_no: voidedReceiptNos[0] || '',
+        reported_at: roundDate ? `${roundDate}T00:00:00.000Z` : nowIso,
+        operator_name: operatorName,
+        note: `${resolutionReason} — เคลียร์ค่าปรับหนังสือหายและค่าดำเนินการอัตโนมัติ`,
+      });
+      dmgChanged = true;
+    }
+
+    if (dmgChanged) {
+      await supabase.from('system_admin_configs').upsert(
+        {
+          config_key: 'member_damage_lost',
+          config_value: nextDmgList,
+          updated_at: nowIso,
+        },
+        { onConflict: 'config_key' }
+      );
+    }
+
+    // 7. Update Book Copy Status in Supabase (`books`, `book_customizations`, `biblio_status_hist`)
+    const bookIdsToUpdate = new Set<string>(Array.from(resolvedBookIdSet).filter(Boolean));
+    for (const bc of Array.from(resolvedBarcodeSet).filter(Boolean)) {
+      const stripped = bc.replace(/^0+/, '');
+      const { data: bMatches } = await supabase
+        .from('books')
+        .select('id, accession_no, barcode')
+        .or(`accession_no.eq.${bc},barcode.eq.${bc}${stripped && stripped !== bc ? `,accession_no.eq.${stripped},barcode.eq.${stripped}` : ''}`)
+        .limit(3);
+      for (const bm of bMatches || []) {
+        if (bm?.id) bookIdsToUpdate.add(String(bm.id));
+      }
+    }
+
+    for (const bId of Array.from(bookIdsToUpdate)) {
+      try {
+        await Promise.all([
+          supabase.from('books').update({ status: targetBookStatus, updated_at: nowIso }).eq('id', bId),
+          supabase.from('book_customizations').upsert(
+            { id: bId, status: targetBookStatus, updated_at: nowIso },
+            { onConflict: 'id' }
+          ),
+        ]);
+        const numericId = parseInt(String(bId).replace(/\D/g, ''), 10) || 1;
+        await supabase.from('biblio_status_hist').insert({
+          bibid: numericId,
+          copyid: numericId,
+          status_cd: targetStatusCd,
+          status_begin_dt: getBangkokDbDatetime(),
+          due_back_dt: null,
+          mbrid: resolvedMbrid || 0,
+        });
+      } catch (bkErr) {
+        console.warn('[resolveLostBookCase] Book status update note:', bkErr);
+      }
+    }
+
+    return {
+      success: true,
+      mbrid: resolvedMbrid,
+      resolutionType,
+      resolutionReason,
+      resolutionStatusLabel,
+      targetBookStatus,
+      targetStatusCd,
+      clearedTransIds,
+      clearedAmount,
+      remainingOverdueAmount,
+      voidedReceiptNos,
+      updatedNoticeIds,
+      removedCashflowCount,
+      resolvedBookIds: Array.from(bookIdsToUpdate),
+      resolvedBarcodes: Array.from(resolvedBarcodeSet),
+      accounts: finalAccounts,
+      fineBalance: finalFineBalance,
+    };
+  }
+
+  // Fallback when no member was linked, still update book status if bookId/barcode provided
+  const bookIdsToUpdate = new Set<string>(Array.from(resolvedBookIdSet).filter(Boolean));
+  for (const bId of Array.from(bookIdsToUpdate)) {
+    try {
+      await Promise.all([
+        supabase.from('books').update({ status: targetBookStatus, updated_at: nowIso }).eq('id', bId),
+        supabase.from('book_customizations').upsert(
+          { id: bId, status: targetBookStatus, updated_at: nowIso },
+          { onConflict: 'id' }
+        ),
+      ]);
+    } catch {}
+  }
+
+  return {
+    success: true,
+    mbrid: null,
+    resolutionType,
+    resolutionReason,
+    resolutionStatusLabel,
+    targetBookStatus,
+    targetStatusCd,
+    clearedTransIds,
+    clearedAmount,
+    remainingOverdueAmount: 0,
+    voidedReceiptNos,
+    updatedNoticeIds,
+    removedCashflowCount: 0,
+    resolvedBookIds: Array.from(bookIdsToUpdate),
+    resolvedBarcodes: Array.from(resolvedBarcodeSet),
+    accounts: [],
+    fineBalance: 0,
+  };
+}
+
+/**
+ * Assemble complete, deduplicated Lost Item records + member billing notices/receipts
+ * for the member detail sub-tab `รายการแจ้งหาย (Lost item)` and slip printing in `ค่าปรับ`.
+ */
+export async function buildMemberLostItemsData(params: {
+  supabase: SupabaseClient;
+  mbrid: number;
+  member: {
+    mbrid: number;
+    barcode_nmbr?: string;
+    pre_name?: string;
+    first_name?: string;
+    last_name?: string;
+    class?: string;
+    degree?: string;
+  };
+  accounts: any[];
+}): Promise<{
+  lostItems: any[];
+  billingNotices: BillingNoticeInvoice[];
+  billingReceipts: FinancialReceipt[];
+}> {
+  const { supabase, mbrid, member, accounts = [] } = params;
+  const finCfg = await resolveDefaultProcessingFee(supabase);
+  const [{ data: cfgRows }, { data: histLostRows }] = await Promise.all([
+    supabase
+      .from('system_admin_configs')
+      .select('config_key, config_value')
+      .in('config_key', ['acq_billing_pos_data', 'member_damage_lost']),
+    supabase
+      .from('biblio_status_hist')
+      .select('bibid, copyid, status_cd, status_begin_dt, due_back_dt, mbrid')
+      .eq('mbrid', mbrid)
+      .eq('status_cd', 'lst')
+      .order('status_begin_dt', { ascending: false }),
+  ]);
+
+  const cfgMap: Record<string, any> = {};
+  for (const r of cfgRows || []) cfgMap[String(r.config_key)] = r.config_value;
+
+  const currentPos =
+    cfgMap.acq_billing_pos_data && typeof cfgMap.acq_billing_pos_data === 'object'
+      ? (cfgMap.acq_billing_pos_data as { notices?: BillingNoticeInvoice[]; receipts?: FinancialReceipt[] })
+      : { notices: [], receipts: [] };
+  const allNotices: BillingNoticeInvoice[] = Array.isArray(currentPos.notices) ? currentPos.notices : [];
+  const allReceipts: FinancialReceipt[] = Array.isArray(currentPos.receipts) ? currentPos.receipts : [];
+
+  const pre = member.pre_name && String(member.pre_name).trim() !== 'ไม่ระบุ' ? String(member.pre_name).trim() : '';
+  const plainName = `${String(member.first_name || '').trim()} ${String(member.last_name || '').trim()}`.trim();
+  const fullName = `${pre}${plainName}`.trim() || plainName;
+  const barLower = String(member.barcode_nmbr || '').trim().toLowerCase();
+  const fullLower = fullName.toLowerCase();
+  const plainLower = plainName.toLowerCase();
+
+  const memberNotices = allNotices.filter((n) =>
+    noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)
+  );
+  const memberNoticeIds = new Set(memberNotices.map((n) => String(n.id || '')));
+  const memberNoticeNos = new Set(memberNotices.map((n) => String(n.noticeNo || '')).filter(Boolean));
+  const memberReceipts = allReceipts.filter((r) => {
+    if (!r) return false;
+    if (r.noticeId && memberNoticeIds.has(String(r.noticeId))) return true;
+    if (r.noticeNo && memberNoticeNos.has(String(r.noticeNo))) return true;
+    if (barLower && String(r.payerCode || '').trim().toLowerCase() === barLower) return true;
+    const rn = String(r.payerName || '').trim().toLowerCase();
+    return Boolean(rn && (rn === fullLower || (plainLower && rn.includes(plainLower))));
+  });
+
+  const findReceiptForNotice = (notice?: BillingNoticeInvoice | null, voidedNo?: string): FinancialReceipt | null => {
+    if (notice) {
+      const active = memberReceipts.find(
+        (r) =>
+          r.status !== 'voided' &&
+          ((notice.receiptNo && r.receiptNo === notice.receiptNo) ||
+            (r.noticeId && r.noticeId === notice.id) ||
+            (r.noticeNo && r.noticeNo === notice.noticeNo))
+      );
+      if (active) return active;
+      const anyLinked = memberReceipts.find(
+        (r) =>
+          (notice.receiptNo && r.receiptNo === notice.receiptNo) ||
+          (r.noticeId && r.noticeId === notice.id) ||
+          (r.noticeNo && r.noticeNo === notice.noticeNo)
+      );
+      if (anyLinked) return anyLinked;
+    }
+    if (voidedNo) {
+      return memberReceipts.find((r) => r.receiptNo === voidedNo) || null;
+    }
+    return null;
+  };
+
+  const analyzed = analyzeMemberLostBookRounds(accounts, finCfg.fee);
+  const rawDmgVal = cfgMap.member_damage_lost;
+  const dmgList: any[] = Array.isArray(rawDmgVal)
+    ? rawDmgVal
+    : Array.isArray(rawDmgVal?.records)
+      ? rawDmgVal.records
+      : [];
+
+  const lostItems: any[] = [];
+  const seenIncidentIds = new Set<string>();
+  const claimedRoundBookTransIds = new Set<number>();
+
+  // Helper to match a notice strictly by noticeId -> incidentId -> noticeNo -> (roundYmd + barcode) -> roundYmd
+  // NEVER fall back across different dates solely by barcode so repeat lost incidents stay strictly isolated!
+  const findMatchingNotice = (
+    barcode: string,
+    roundYmd: string,
+    explicitNoticeNo?: string,
+    explicitNoticeId?: string,
+    incidentId?: string
+  ): BillingNoticeInvoice | null => {
+    if (explicitNoticeId) {
+      const byId = memberNotices.find((n) => n.id === explicitNoticeId);
+      if (byId) return byId;
+    }
+    if (incidentId) {
+      const byInc = memberNotices.find(
+        (n) =>
+          (Array.isArray(n.incidentIds) && n.incidentIds.includes(incidentId)) ||
+          (Array.isArray(n.books) && n.books.some((b) => b.incidentId === incidentId))
+      );
+      if (byInc) return byInc;
+    }
+    if (explicitNoticeNo) {
+      const byNo = memberNotices.find((n) => n.noticeNo === explicitNoticeNo);
+      if (byNo) return byNo;
+    }
+    const lostNotices = memberNotices.filter(
+      (n) => n.status !== 'voided' && (n.reasonType === 'damaged_lost' || Boolean(n.compensationOption))
+    );
+    if (roundYmd && barcode && barcode !== '-') {
+      const byDateAndBar = lostNotices.find(
+        (n) =>
+          extractYmdDate(n.roundDate || n.createdAt) === roundYmd &&
+          Array.isArray(n.books) &&
+          n.books.some((b) => barcodesMatchLoose(b.barcode, barcode))
+      );
+      if (byDateAndBar) return byDateAndBar;
+    }
+    if (roundYmd) {
+      const byDate = lostNotices.find((n) => extractYmdDate(n.roundDate || n.createdAt) === roundYmd);
+      if (byDate) return byDate;
+    }
+    return null;
+  };
+
+  // A) From member_damage_lost records for this member (each incident has its own unique rec.id)
+  for (const rec of dmgList) {
+    if (!rec || Number(rec.mbrid || 0) !== mbrid) continue;
+    const isLostType =
+      !rec.type || /หาย|สูญหาย|lost/i.test(String(rec.type || '')) || /หาย|สูญหาย|lost/i.test(String(rec.status || '')) || Boolean(rec.resolution_type);
+    if (!isLostType) continue;
+
+    const bc = String(rec.barcode || '-').trim();
+    const roundYmd = extractYmdDate(rec.round_date || rec.reported_at);
+    const incidentId = String(rec.id || '').trim();
+    const dedupeKey = incidentId || `${normalizeBarcodeKey(bc) || String(rec.title || '').trim().toLowerCase()}_${roundYmd}`;
+    if (seenIncidentIds.has(dedupeKey)) continue;
+
+    const matchedNotice = findMatchingNotice(bc, roundYmd, rec.notice_no, rec.notice_id, incidentId);
+    const matchedReceipt = findReceiptForNotice(matchedNotice, rec.voided_receipt_no);
+    const matchedRound = analyzed.rounds.find(
+      (r) =>
+        r.roundDate === roundYmd &&
+        (bc === '-' || r.books.some((b) => barcodesMatchLoose(b.barcode, bc)))
+    );
+    const matchedRoundBook = matchedRound?.books.find(
+      (b) => !claimedRoundBookTransIds.has(b.transid) && barcodesMatchLoose(b.barcode, bc)
+    );
+
+    // Always preserve every lost-book report permanently in Lost item history (even if found, replaced, status reverted, or fine deleted)
+    seenIncidentIds.add(dedupeKey);
+    if (matchedRoundBook) claimedRoundBookTransIds.add(matchedRoundBook.transid);
+
+    const chargeState = matchedRoundBook
+      ? analyzed.chargeRemainingMap.get(matchedRoundBook.transid)
+      : undefined;
+
+    const matchedNoticeBook = matchedNotice?.books?.find(
+      (b) =>
+        (incidentId && b.incidentId === incidentId) ||
+        (bc !== '-' && barcodesMatchLoose(b.barcode, bc))
+    );
+
+    const bookPrice = roundMoney(
+      Number(rec.price ?? matchedNoticeBook?.originalPrice ?? matchedNoticeBook?.price ?? matchedRoundBook?.price ?? 0)
+    );
+    const procFee = roundMoney(
+      Number(rec.processing_fee || matchedNotice?.processingFee || matchedRound?.processingFee || finCfg.fee)
+    );
+    const overdueFine = roundMoney(Number(rec.overdue_fine ?? matchedNotice?.overdueFineAmount ?? 0));
+    const totalWithProc = roundMoney(bookPrice + procFee);
+
+    let status:
+      | 'ชำระแล้ว'
+      | 'ค้างชำระ'
+      | 'ชำระบางส่วน'
+      | 'ลดหย่อน (พบหนังสือ)'
+      | 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)'
+      | 'ลบค่าปรับแล้ว' = 'ค้างชำระ';
+
+    if (rec.resolution_type === 'found_book' || rec.resolution_status === 'ลดหย่อน (พบหนังสือ)') {
+      status = 'ลดหย่อน (พบหนังสือ)';
+    } else if (
+      rec.resolution_type === 'replace_book' ||
+      rec.resolution_status === 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)'
+    ) {
+      status = 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)';
+    } else if (matchedNoticeBook?.waived) {
+      status = /พบหนังสือ/.test(String(matchedNoticeBook.waivedReason || matchedNotice?.waiverReason || ''))
+        ? 'ลดหย่อน (พบหนังสือ)'
+        : 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)';
+    } else if (
+      (matchedNotice && matchedNotice.status === 'paid') ||
+      (matchedRound && matchedRound.isFullyPaid) ||
+      (chargeState && chargeState.remaining <= 0.009)
+    ) {
+      status = 'ชำระแล้ว';
+    } else if (
+      (matchedNotice && Number(matchedNotice.paidAmount || 0) > 0.009) ||
+      (matchedRound && matchedRound.paidAmount > 0.009)
+    ) {
+      status = 'ชำระบางส่วน';
+    } else if (rec.fine_deleted || (!matchedNotice && !matchedRoundBook)) {
+      status = 'ลบค่าปรับแล้ว';
+    }
+
+    const paidAt =
+      rec.resolved_at ||
+      (status === 'ชำระแล้ว'
+        ? matchedReceipt?.issuedAt || chargeState?.lastPaidAt || ''
+        : '');
+
+    const paymentMethod =
+      status === 'ลดหย่อน (พบหนังสือ)' || status === 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)'
+        ? '-'
+        : matchedReceipt?.paymentMethodLabel ||
+          (matchedReceipt?.paymentMethod
+            ? getThaiMethodLabel(matchedReceipt.paymentMethod)
+            : status === 'ชำระแล้ว'
+              ? 'เงินสด'
+              : '-');
+
+    lostItems.push({
+      id: incidentId || `lost_${dedupeKey}`,
+      mbrid,
+      book_id: String(rec.book_id || ''),
+      barcode: bc,
+      title: String(rec.title || '-').trim(),
+      noticeNo: String(rec.notice_no || matchedNotice?.noticeNo || '-').trim(),
+      bookPrice,
+      processingFee: procFee,
+      overdueFine,
+      totalWithProcessingFee: totalWithProc,
+      status,
+      resolutionType:
+        rec.resolution_type ||
+        (status === 'ลดหย่อน (พบหนังสือ)'
+          ? 'found_book'
+          : status === 'ลดหย่อน (ซื้อเล่มใหม่ชดใช้)'
+            ? 'replace_book'
+            : status === 'ชำระแล้ว'
+              ? 'pay_money'
+              : null),
+      reportedAt: String(rec.reported_at || matchedNotice?.createdAt || ''),
+      paidAt,
+      paymentMethod,
+      operatorName: String(rec.resolved_by || rec.operator_name || matchedReceipt?.issuedBy || matchedNotice?.librarianName || '-').trim(),
+      roundDate: roundYmd,
+      voidedReceiptNo: rec.voided_receipt_no || (matchedReceipt?.status === 'voided' ? matchedReceipt.receiptNo : ''),
+      linkedNotice: matchedNotice || null,
+      linkedReceipt: matchedReceipt || null,
+    });
+  }
+
+  // B) Also include any lost books present in member_account rounds that were not already covered by member_damage_lost
+  for (const round of analyzed.rounds) {
+    for (const bk of round.books) {
+      if (claimedRoundBookTransIds.has(bk.transid)) continue;
+      const bc = bk.barcode || '-';
+      const matchedNotice = findMatchingNotice(bc, round.roundDate);
+      const matchedReceipt = findReceiptForNotice(matchedNotice);
+
+      const chargeState = analyzed.chargeRemainingMap.get(bk.transid);
+      const status: 'ชำระแล้ว' | 'ค้างชำระ' | 'ชำระบางส่วน' =
+        round.isFullyPaid || bk.remaining <= 0.009
+          ? 'ชำระแล้ว'
+          : round.paidAmount > 0.009
+            ? 'ชำระบางส่วน'
+            : 'ค้างชำระ';
+
+      lostItems.push({
+        id: `lost_acc_${mbrid}_${bk.transid}`,
+        mbrid,
+        book_id: '',
+        barcode: bc,
+        title: bk.title,
+        noticeNo: matchedNotice?.noticeNo || '-',
+        bookPrice: bk.price,
+        processingFee: round.processingFee,
+        overdueFine: round.overdueTotal,
+        totalWithProcessingFee: roundMoney(bk.price + round.processingFee),
+        status,
+        resolutionType: status === 'ชำระแล้ว' ? 'pay_money' : null,
+        reportedAt: bk.createDt || round.roundDate,
+        paidAt: status === 'ชำระแล้ว' ? matchedReceipt?.issuedAt || chargeState?.lastPaidAt || '' : '',
+        paymentMethod:
+          matchedReceipt?.paymentMethodLabel ||
+          (matchedReceipt?.paymentMethod
+            ? getThaiMethodLabel(matchedReceipt.paymentMethod)
+            : status === 'ชำระแล้ว'
+              ? 'เงินสด'
+              : '-'),
+        operatorName: matchedReceipt?.issuedBy || matchedNotice?.librarianName || '-',
+        roundDate: round.roundDate,
+        voidedReceiptNo: matchedReceipt?.status === 'voided' ? matchedReceipt.receiptNo : '',
+        linkedNotice: matchedNotice || null,
+        linkedReceipt: matchedReceipt || null,
+      });
+    }
+  }
+
+  // C) Supplement with any historical `biblio_status_hist` (status_cd = 'lst') rows not already covered by member_damage_lost or member_account
+  if (Array.isArray(histLostRows) && histLostRows.length > 0) {
+    const hashStrToPosInt = (str: string): number => {
+      let hash = 2166136261;
+      for (let i = 0; i < str.length; i++) {
+        hash ^= str.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      return 100000000 + (Math.abs(hash) % 1900000000);
+    };
+    const resolveBookIds = (book: any): { bibid: number; copyid: number } => {
+      const accRaw = String(book?.accession_no || book?.barcode || '').trim();
+      const digits = accRaw.replace(/\D/g, '');
+      let copyid = 0;
+      if (digits.length > 0 && digits.length <= 8) {
+        copyid = parseInt(digits, 10);
+      }
+      if (!copyid || Number.isNaN(copyid) || copyid <= 0) {
+        copyid = hashStrToPosInt(String(book?.id || accRaw || '0'));
+      }
+      const bibKey = String(book?.isbn || book?.title || book?.id || copyid).trim().toLowerCase();
+      const bibid = book?.isbn || book?.title ? hashStrToPosInt(bibKey) : copyid;
+      return { bibid, copyid };
+    };
+
+    const histCopyIds = Array.from(
+      new Set(histLostRows.map((h: any) => Number(h.copyid || 0)).filter((n: number) => n > 0))
+    );
+    const copyMap = new Map<number, { barcode: string; title: string; price: number; book_id: string }>();
+    const bibMap = new Map<number, { barcode: string; title: string; price: number; book_id: string }>();
+    try {
+      const [{ data: copyRows }, { data: bookRows }] = await Promise.all([
+        histCopyIds.length > 0
+          ? supabase.from('biblio_copy').select('copyid, bibid, barcode_nmbr').in('copyid', histCopyIds)
+          : Promise.resolve({ data: [] as any[] }),
+        supabase.from('books').select('id, barcode, accession_no, isbn, title, price').limit(5000),
+      ]);
+      const bookByBar = new Map<string, any>();
+      for (const b of bookRows || []) {
+        const bc = String(b.barcode || b.accession_no || '').trim();
+        const nk = normalizeBarcodeKey(bc);
+        if (nk) bookByBar.set(nk, b);
+        const info = {
+          barcode: bc || '-',
+          title: String(b.title || 'หนังสือห้องสมุด').trim(),
+          price: roundMoney(Number(b.price || 0)),
+          book_id: String(b.id || ''),
+        };
+        const ids = resolveBookIds(b);
+        if (!copyMap.has(ids.copyid)) copyMap.set(ids.copyid, info);
+        if (!bibMap.has(ids.bibid)) bibMap.set(ids.bibid, info);
+      }
+      for (const c of copyRows || []) {
+        const bc = String(c.barcode_nmbr || '').trim();
+        const bk = bookByBar.get(normalizeBarcodeKey(bc));
+        copyMap.set(Number(c.copyid), {
+          barcode: bc || '-',
+          title: String(bk?.title || 'หนังสือห้องสมุด').trim(),
+          price: roundMoney(Number(bk?.price || 0)),
+          book_id: String(bk?.id || ''),
+        });
+      }
+    } catch {}
+
+    const parseFlexTs = (raw?: string): number[] => {
+      const s = String(raw || '').trim();
+      if (!s) return [];
+      const out: number[] = [];
+      const direct = Date.parse(s);
+      if (Number.isFinite(direct)) out.push(direct);
+      if (!/[zZ]|[+-]\d{2}:?\d{2}$/.test(s)) {
+        const asBkk = Date.parse(`${s.replace(' ', 'T')}+07:00`);
+        if (Number.isFinite(asBkk)) out.push(asBkk);
+        const asUtc = Date.parse(`${s.replace(' ', 'T')}Z`);
+        if (Number.isFinite(asUtc)) out.push(asUtc);
+      }
+      return out;
+    };
+
+    for (const h of histLostRows as any[]) {
+      const info = copyMap.get(Number(h.copyid || 0)) || bibMap.get(Number(h.bibid || 0));
+      const bc = info?.barcode || '-';
+      const hYmd = extractYmdDate(h.status_begin_dt);
+      const hTimestamps = parseFlexTs(h.status_begin_dt);
+      const alreadyCovered = lostItems.some((item) => {
+        const sameBar = bc !== '-' && barcodesMatchLoose(item.barcode, bc);
+        const sameTitle =
+          Boolean(info?.title) &&
+          String(item.title || '').trim().toLowerCase() === String(info!.title || '').trim().toLowerCase();
+        const itemYmd = extractYmdDate(item.roundDate || item.reportedAt);
+        const itemTimestamps = parseFlexTs(item.reportedAt);
+        const closeInTime =
+          hTimestamps.length > 0 &&
+          itemTimestamps.length > 0 &&
+          hTimestamps.some((ht) => itemTimestamps.some((it) => Math.abs(ht - it) <= 120 * 1000));
+        if ((sameBar || sameTitle || bc === '-') && closeInTime) return true;
+        if (sameBar && hYmd && itemYmd === hYmd) return true;
+        if (sameBar && hTimestamps.length > 0 && itemTimestamps.length > 0) {
+          if (hTimestamps.some((ht) => itemTimestamps.some((it) => Math.abs(ht - it) <= 12 * 3600 * 1000))) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (alreadyCovered) continue;
+
+      const matchedNotice = findMatchingNotice(bc, hYmd);
+      const matchedReceipt = findReceiptForNotice(matchedNotice);
+      const bookPrice = info?.price || 0;
+      const procFee = finCfg.fee;
+      const status:
+        | 'ชำระแล้ว'
+        | 'ค้างชำระ'
+        | 'ชำระบางส่วน'
+        | 'ลบค่าปรับแล้ว' =
+        matchedNotice?.status === 'paid'
+          ? 'ชำระแล้ว'
+          : matchedNotice && Number(matchedNotice.paidAmount || 0) > 0.009
+            ? 'ชำระบางส่วน'
+            : matchedNotice
+              ? 'ค้างชำระ'
+              : 'ลบค่าปรับแล้ว';
+
+      lostItems.push({
+        id: `lost_hist_${mbrid}_${h.copyid}_${String(h.status_begin_dt || '').replace(/[^0-9]/g, '')}`,
+        mbrid,
+        book_id: info?.book_id || '',
+        barcode: bc,
+        title: info?.title || 'หนังสือห้องสมุด',
+        noticeNo: matchedNotice?.noticeNo || '-',
+        bookPrice,
+        processingFee: procFee,
+        overdueFine: 0,
+        totalWithProcessingFee: roundMoney(bookPrice + procFee),
+        status,
+        resolutionType: status === 'ชำระแล้ว' ? 'pay_money' : null,
+        reportedAt: String(h.status_begin_dt || ''),
+        paidAt: status === 'ชำระแล้ว' ? matchedReceipt?.issuedAt || '' : '',
+        paymentMethod:
+          matchedReceipt?.paymentMethodLabel ||
+          (matchedReceipt?.paymentMethod ? getThaiMethodLabel(matchedReceipt.paymentMethod) : '-'),
+        operatorName: matchedReceipt?.issuedBy || matchedNotice?.librarianName || '-',
+        roundDate: hYmd,
+        voidedReceiptNo: matchedReceipt?.status === 'voided' ? matchedReceipt.receiptNo : '',
+        linkedNotice: matchedNotice || null,
+        linkedReceipt: matchedReceipt || null,
+      });
+    }
+  }
+
+  lostItems.sort((a, b) => String(b.reportedAt || '').localeCompare(String(a.reportedAt || '')));
+
+  return {
+    lostItems,
+    billingNotices: memberNotices,
+    billingReceipts: memberReceipts,
+  };
+}
+

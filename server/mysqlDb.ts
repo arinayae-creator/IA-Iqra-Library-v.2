@@ -892,8 +892,13 @@ async function syncBillingPosData(conn: PoolConnection, data: any): Promise<void
           num(n.overdueFineAmount),
           num(n.bookReplacementAmount),
           num(n.processingFee),
-          n.compensationOption === 'pay_money' || n.compensationOption === 'replace_book' || n.compensationOption === 'undecided'
-            ? n.compensationOption
+          n.compensationOption === 'pay_money' ||
+          n.compensationOption === 'replace_book' ||
+          n.compensationOption === 'found_book' ||
+          n.compensationOption === 'undecided'
+            ? n.compensationOption === 'found_book'
+              ? 'undecided'
+              : n.compensationOption
             : null,
           optStr(n.librarianName, 120),
           str(n.description || ''),

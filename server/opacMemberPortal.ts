@@ -1082,6 +1082,7 @@ export async function recordMemberNotification(
         supabase
       )
     );
+    invalidateMemberNotificationsCache(params.mbrid);
   } catch {
     // Non-fatal
   }
@@ -1103,6 +1104,23 @@ function formatThaiShortYmd(ymd?: string | null): string {
 const PAGED_BOOKS_CACHE_TTL_MS = 180_000;
 const pagedBooksCache = new Map<string, { ts: number; rows: any[] }>();
 const pagedBooksInFlight = new Map<string, Promise<any[]>>();
+
+const NOTIFICATIONS_CACHE_TTL_MS = 30_000;
+let adminNotificationsCache: { ts: number; payload: any } | null = null;
+const memberNotificationsCache = new Map<number, { ts: number; payload: any }>();
+let lastNotifPruneAt = 0;
+
+function invalidateAdminNotificationsCache(): void {
+  adminNotificationsCache = null;
+}
+
+function invalidateMemberNotificationsCache(mbrid?: number): void {
+  if (typeof mbrid === 'number' && mbrid > 0) {
+    memberNotificationsCache.delete(mbrid);
+  } else {
+    memberNotificationsCache.clear();
+  }
+}
 
 const OPAC_ANALYTICS_RAW_TTL_MS = 300_000;
 let expressOpacAnalyticsCache: { ts: number; data: any } | null = null;
@@ -3251,6 +3269,12 @@ export async function handleOpacMemberAndAnalyticsAction(
       return true;
     }
 
+    const forceRefresh = String(req.query?.force || '') === '1' || String(req.query?.force || '') === 'true';
+    if (!forceRefresh && adminNotificationsCache && Date.now() - adminNotificationsCache.ts < NOTIFICATIONS_CACHE_TTL_MS) {
+      res.json(adminNotificationsCache.payload);
+      return true;
+    }
+
     try {
       const [booksLite, configsRes, holdsRes, membersRes, adminStore] = await Promise.all([
         fetchPagedBooks(supabase, BOOKS_LITE_SELECT),
@@ -3304,7 +3328,10 @@ export async function handleOpacMemberAndAnalyticsAction(
       const adminOverdueMaxDays = resolveAdminMaxDays('admin_overdue_14plus');
       const adminReserveMaxDays = resolveAdminMaxDays('admin_self_reserve');
       const dbRetentionDays = Number(notifSettingsCfg?.databaseRetentionDays ?? 90);
-      void pruneExpiredNotificationsInDb(supabase, dbRetentionDays).catch(() => {});
+      if (Date.now() - lastNotifPruneAt > 30 * 60 * 1000) {
+        lastNotifPruneAt = Date.now();
+        void pruneExpiredNotificationsInDb(supabase, dbRetentionDays).catch(() => {});
+      }
 
       const todayYmd = getBangkokTodayYmd();
       const readSet = new Set<string>(Array.isArray(adminStore.readIds) ? adminStore.readIds : []);
@@ -3527,7 +3554,7 @@ export async function handleOpacMemberAndAnalyticsAction(
         loadAdminPushSubscriptions(supabase),
       ]);
 
-      res.json({
+      const payload = {
         success: true,
         overdueItems,
         selfReserveItems,
@@ -3546,7 +3573,9 @@ export async function handleOpacMemberAndAnalyticsAction(
         vapidPublicKey: vapid?.publicKey || null,
         hasPushSubscription: adminSubs.length > 0,
         generatedAt: new Date().toISOString(),
-      });
+      };
+      adminNotificationsCache = { ts: Date.now(), payload };
+      res.json(payload);
       return true;
     } catch {
       res.status(500).json({
@@ -3627,6 +3656,7 @@ export async function handleOpacMemberAndAnalyticsAction(
   // 5b5. POST /api/auth/admin/admin-notifications-read (Acknowledge / Mark read)
   // ==========================================================================
   if (cleanAction === 'admin-notifications-read' && method === 'POST') {
+    invalidateAdminNotificationsCache();
     const staff = verifyStaffSession(req, deps);
     if (!staff.ok) {
       res.status(staff.status).json({
@@ -3665,6 +3695,7 @@ export async function handleOpacMemberAndAnalyticsAction(
   // 5b6. POST /api/auth/admin/admin-notifications-clear (Dismiss / Clear alerts)
   // ==========================================================================
   if (cleanAction === 'admin-notifications-clear' && method === 'POST') {
+    invalidateAdminNotificationsCache();
     const staff = verifyStaffSession(req, deps);
     if (!staff.ok) {
       res.status(staff.status).json({
@@ -3714,6 +3745,13 @@ export async function handleOpacMemberAndAnalyticsAction(
         success: false,
         error: 'กรุณาเข้าสู่ระบบสมาชิกก่อนดูการแจ้งเตือน',
       });
+      return true;
+    }
+
+    const forceRefresh = String(req.query?.force || '') === '1' || String(req.query?.force || '') === 'true';
+    const cachedMem = memberNotificationsCache.get(session.mbrid);
+    if (!forceRefresh && cachedMem && Date.now() - cachedMem.ts < NOTIFICATIONS_CACHE_TTL_MS) {
+      res.json(cachedMem.payload);
       return true;
     }
 
@@ -4145,14 +4183,16 @@ export async function handleOpacMemberAndAnalyticsAction(
       const hasPushSubscription =
         Array.isArray(bucket.pushSubscriptions) && bucket.pushSubscriptions.length > 0;
 
-      res.json({
+      const memberPayload = {
         success: true,
         notifications,
         unreadCount,
         pushConfigured: Boolean(vapid),
         vapidPublicKey: vapid?.publicKey || null,
         hasPushSubscription,
-      });
+      };
+      memberNotificationsCache.set(session.mbrid, { ts: Date.now(), payload: memberPayload });
+      res.json(memberPayload);
       return true;
     } catch {
       res.status(500).json({
@@ -4186,6 +4226,7 @@ export async function handleOpacMemberAndAnalyticsAction(
 
     try {
       await markMemberNotificationsReadInStore(supabase, session.mbrid, cleanIds);
+      invalidateMemberNotificationsCache(session.mbrid);
       res.json({ success: true, readCount: cleanIds.length });
       return true;
     } catch {
@@ -4199,6 +4240,7 @@ export async function handleOpacMemberAndAnalyticsAction(
   // ==========================================================================
   if (cleanAction === 'member-notifications-clear' && method === 'POST') {
     const session = verifyMemberSession(req, deps);
+    if (session) invalidateMemberNotificationsCache(session.mbrid);
     if (!session) {
       res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบสมาชิกก่อนลบการแจ้งเตือน' });
       return true;

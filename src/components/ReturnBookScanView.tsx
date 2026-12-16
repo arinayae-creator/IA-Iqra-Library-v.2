@@ -28,6 +28,15 @@ export interface ReturnBookScanResult {
   operatorName?: string;
   remark?: string;
   logEntry?: any;
+  wasLostBook?: boolean;
+  lostResolution?: {
+    mbrid?: number | null;
+    clearedAmount?: number;
+    remainingOverdueAmount?: number;
+    voidedReceiptNos?: string[];
+    resolutionReason?: string;
+    targetBookStatus?: string;
+  };
   error?: string;
 }
 
@@ -340,7 +349,19 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
         const who = entry.borrowerName
           ? `${entry.borrowerName}${entry.borrowerGrade ? ' ' + entry.borrowerGrade : ''} `
           : '';
-        notify(`${who}คืนหนังสือ : ${res.book.title} (${bc}) สำเร็จ:เรียบร้อยแล้ว`, 'success');
+        if (res.wasLostBook) {
+          notify(
+            `พบหนังสือที่แจ้งหาย : ${res.book.title} (${bc}) — เคลียร์ค่าปรับหนังสือหายและค่าดำเนินการอัตโนมัติแล้ว`,
+            'success'
+          );
+          try {
+            window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
+            window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
+            window.dispatchEvent(new CustomEvent('iab-member-account-updated'));
+          } catch {}
+        } else {
+          notify(`${who}คืนหนังสือ : ${res.book.title} (${bc}) สำเร็จ:เรียบร้อยแล้ว`, 'success');
+        }
         setReturnBarcodeInput('');
         await onRefreshData?.();
       } else {
@@ -688,6 +709,35 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
                     </button>
                   )}
                 </div>
+
+                {lastReturnResult.wasLostBook && (
+                  <div className="p-3 bg-sky-50 dark:bg-sky-950/40 border border-sky-300 dark:border-sky-700/80 rounded-lg text-sky-950 dark:text-sky-100 space-y-1">
+                    <p className="font-bold text-xs">
+                      พบหนังสือที่แจ้งสูญหาย — ระบบดำเนินการเคลียร์ค่าปรับอัตโนมัติ (กรณีที่ 3: พบหนังสือ)
+                    </p>
+                    <p className="text-[11px] leading-relaxed">
+                      • เคลียร์ค่าปรับหนังสือหายและค่าดำเนินการแจ้งหนังสือหาย (50 บาท) ออกจากหน้าค่าปรับสมาชิก ใบแจ้งหนี้ และรายรับ-รายจ่ายเรียบร้อยแล้ว
+                      {Number(lastReturnResult.lostResolution?.clearedAmount || 0) > 0
+                        ? ` (รวมยอดที่เคลียร์ ฿${Number(lastReturnResult.lostResolution?.clearedAmount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+                        : ''}
+                    </p>
+                    {Array.isArray(lastReturnResult.lostResolution?.voidedReceiptNos) &&
+                      lastReturnResult.lostResolution!.voidedReceiptNos!.length > 0 && (
+                        <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                          • ยกเลิกใบเสร็จรับเงินเดิมอัตโนมัติ: {lastReturnResult.lostResolution!.voidedReceiptNos!.join(', ')} (เหตุผล: พบหนังสือ)
+                        </p>
+                      )}
+                    {Number(lastReturnResult.lostResolution?.remainingOverdueAmount || 0) > 0 && (
+                      <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                        • คงเหลือเฉพาะค่าปรับเกินกำหนด: ฿
+                        {Number(lastReturnResult.lostResolution?.remainingOverdueAmount || 0).toLocaleString('en-US', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {(lastReturnResult.fineAmount || 0) > 0 && (
                   <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700/80 rounded-lg text-rose-900 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">

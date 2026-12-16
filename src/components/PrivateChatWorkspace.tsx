@@ -368,7 +368,7 @@ export const PrivateChatWorkspace: React.FC<PrivateChatWorkspaceProps> = ({
       if (document.visibilityState === 'visible') {
         onRealtimeChat();
       }
-    }, 2500);
+    }, 15_000);
     return () => {
       window.removeEventListener('iab_chat_updated', onRealtimeChat);
       window.clearInterval(timer);

@@ -5,6 +5,7 @@ import path from 'path';
 import { getBangkokTodayYmd } from '../../src/utils/lostBookBillingRules.js';
 import {
   ensureLostBookProcessingFeeForMember,
+  resolveLostBookCase,
   upsertLostBookBillingNotice,
 } from '../../server/fineBillingSyncService.js';
 
@@ -278,6 +279,108 @@ export default async function handler(req: any, res: any) {
         {};
 
       const prevStatus = String(customRes?.data?.status || matchedBook.status || '').trim();
+      const lostStatusDesc = String(
+        statuses.find((st: any) => String(st.code || '').trim().toLowerCase() === 'lst')?.description || ''
+      ).trim();
+      const isCurrentlyLost = Boolean(
+        prevStatus &&
+          ((lostStatusDesc && prevStatus === lostStatusDesc) ||
+            /สูญหาย|หนังสือหาย|\blost\b|^lst$/i.test(prevStatus))
+      );
+
+      if (isCurrentlyLost) {
+        const nowIso = new Date().toISOString();
+        const operatorName = String(explicitOperatorName || operatorUsername || 'เจ้าหน้าที่ห้องสมุด').trim();
+        const resolution = await resolveLostBookCase({
+          supabase,
+          bookId: matchedBook.id,
+          barcode: accFmt || rawCode,
+          title: matchedBook.title || '',
+          resolutionType: 'found_book',
+          operatorName,
+          statuses,
+        });
+
+        const cleanedCopyDetail = String(meta.copy_detail || matchedBook.copy_detail || '')
+          .replace(/\s*\|\s*แจ้งหายโดย[^|]*/g, '')
+          .replace(/^แจ้งหายโดย[^|]*(\|\s*)?/g, '')
+          .trim();
+
+        const clearedEntry = {
+          ...meta,
+          copy_detail: cleanedCopyDetail,
+          borrower_name: '',
+          borrower_grade: '',
+          borrower_id: '',
+          due_date: '',
+          checkout_date: '',
+          checked_out_by: '',
+          renewal_count: 0,
+          returned_at: nowIso,
+          updated_at: nowIso,
+        };
+        copyMeta[matchedBook.id] = clearedEntry;
+        if (accFmt) copyMeta[`acc_${accFmt}`] = clearedEntry;
+        if (rawAcc && rawAcc !== accFmt) copyMeta[`acc_${rawAcc}`] = clearedEntry;
+
+        const remarkParts: string[] = ['พบหนังสือหาย — เคลียร์ค่าปรับหนังสือหายและค่าดำเนินการอัตโนมัติ'];
+        if (resolution.voidedReceiptNos.length > 0) {
+          remarkParts.push(`ยกเลิกใบเสร็จ ${resolution.voidedReceiptNos.join(', ')} (พบหนังสือ)`);
+        }
+        if (resolution.remainingOverdueAmount > 0) {
+          remarkParts.push(`คงเหลือค่าปรับเกินกำหนด ฿${resolution.remainingOverdueAmount.toFixed(2)}`);
+        }
+        const remark = remarkParts.join(' · ');
+
+        const existingLogs: any[] = Array.isArray(cfgMap.return_cart_logs) ? cfgMap.return_cart_logs : [];
+        const newLog = {
+          id: `rc_${Date.now()}`,
+          bookId: matchedBook.id,
+          barcode: accFmt || rawCode,
+          title: matchedBook.title || '',
+          author: matchedBook.author || '',
+          borrower_name: String(matchedBook.borrower_name || meta.borrower_name || '').trim(),
+          borrower_grade: String(matchedBook.borrower_grade || meta.borrower_grade || '').trim(),
+          borrower_id: String(matchedBook.borrower_id || meta.borrower_id || '').trim(),
+          due_date: String(matchedBook.due_date || meta.due_date || '').trim().slice(0, 10),
+          returned_at: nowIso,
+          overdue_days: 0,
+          fine_amount: resolution.remainingOverdueAmount,
+          operator_name: operatorName,
+          previous_status: prevStatus,
+          current_status: resolution.targetBookStatus,
+          remark,
+        };
+        const nextLogs = [newLog, ...existingLogs].slice(0, 300);
+
+        await supabase.from('system_admin_configs').upsert(
+          [
+            { config_key: 'copy_metadata', config_value: copyMeta, updated_at: nowIso },
+            { config_key: 'return_cart_logs', config_value: nextLogs, updated_at: nowIso },
+          ],
+          { onConflict: 'config_key' }
+        );
+
+        const updatedBook = {
+          ...matchedBook,
+          ...clearedEntry,
+          status: resolution.targetBookStatus,
+        };
+
+        return res.status(200).json({
+          success: true,
+          wasLostBook: true,
+          lostResolution: resolution,
+          book: updatedBook,
+          previousStatus: prevStatus,
+          newStatus: resolution.targetBookStatus,
+          fineAmount: resolution.remainingOverdueAmount,
+          operatorName,
+          remark,
+          logEntry: newLog,
+        });
+      }
+
       if (!isCheckedOutStatus(prevStatus, statuses)) {
         return res.json({
           success: false,
@@ -595,16 +698,19 @@ export default async function handler(req: any, res: any) {
       if (accFmt) copyMeta[`acc_${accFmt}`] = clearedMeta;
 
       const dmgList = Array.isArray(cfgMap.member_damage_lost) ? [...cfgMap.member_damage_lost] : [];
+      const lostIncidentId = `lost_${bk.id}_${Date.now()}`;
       const dmgRecord = {
-        id: `dmg_${Date.now()}`,
+        id: lostIncidentId,
         book_id: bk.id,
         barcode: accFmt || bk.barcode || bk.id,
         title: bk.title || '',
-        type: isLost ? 'lost' : 'damaged',
+        type: isLost ? 'แจ้งหาย' : 'แจ้งชำรุด',
         status: newStatus,
         mbrid: resolvedMbrid,
         borrower_name: prevMeta.borrower_name || resolvedReporterName || '',
+        price: Number(fineAmount || 0),
         fine_amount: Number(fineAmount || 0),
+        round_date: nowIso.slice(0, 10),
         note: String(note || '').trim(),
         operator_name: String(operatorName || 'เจ้าหน้าที่ห้องสมุด').trim(),
         reported_at: nowIso,

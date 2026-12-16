@@ -855,16 +855,22 @@ export default function App() {
         inFlight = false;
       }
     };
-    void fetchAdminUnread();
-    const onRefresh = () => void fetchAdminUnread();
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') void fetchAdminUnread();
+    let lastFetchedAt = 0;
+    const fetchAdminUnreadThrottled = (force = false) => {
+      if (!force && Date.now() - lastFetchedAt < 15_000) return;
+      lastFetchedAt = Date.now();
+      void fetchAdminUnread();
+    };
+    fetchAdminUnreadThrottled(true);
+    const onRefresh = () => fetchAdminUnreadThrottled(true);
+    const onFocusOrVisibility = () => {
+      if (document.visibilityState === 'visible') fetchAdminUnreadThrottled(false);
     };
     window.addEventListener('iab_chat_updated', onRefresh);
     window.addEventListener('iab_chat_read_sync', onRefresh);
-    window.addEventListener('focus', onRefresh);
-    window.addEventListener('pageshow', onRefresh);
-    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocusOrVisibility);
+    window.addEventListener('pageshow', onFocusOrVisibility);
+    document.addEventListener('visibilitychange', onFocusOrVisibility);
     let bc: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
       try {
@@ -876,16 +882,16 @@ export default function App() {
     }
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void fetchAdminUnread();
+        fetchAdminUnreadThrottled(true);
       }
-    }, 3000);
+    }, 45_000);
     return () => {
       active = false;
       window.removeEventListener('iab_chat_updated', onRefresh);
       window.removeEventListener('iab_chat_read_sync', onRefresh);
-      window.removeEventListener('focus', onRefresh);
-      window.removeEventListener('pageshow', onRefresh);
-      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocusOrVisibility);
+      window.removeEventListener('pageshow', onFocusOrVisibility);
+      document.removeEventListener('visibilitychange', onFocusOrVisibility);
       if (bc) {
         try {
           bc.close();
@@ -952,16 +958,22 @@ export default function App() {
         inFlight = false;
       }
     };
-    void fetchMemberUnread();
-    const onRefresh = () => void fetchMemberUnread();
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') void fetchMemberUnread();
+    let lastFetchedAt = 0;
+    const fetchMemberUnreadThrottled = (force = false) => {
+      if (!force && Date.now() - lastFetchedAt < 15_000) return;
+      lastFetchedAt = Date.now();
+      void fetchMemberUnread();
+    };
+    fetchMemberUnreadThrottled(true);
+    const onRefresh = () => fetchMemberUnreadThrottled(true);
+    const onFocusOrVisibility = () => {
+      if (document.visibilityState === 'visible') fetchMemberUnreadThrottled(false);
     };
     window.addEventListener('iab_chat_updated', onRefresh);
     window.addEventListener('iab_chat_read_sync', onRefresh);
-    window.addEventListener('focus', onRefresh);
-    window.addEventListener('pageshow', onRefresh);
-    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocusOrVisibility);
+    window.addEventListener('pageshow', onFocusOrVisibility);
+    document.addEventListener('visibilitychange', onFocusOrVisibility);
     let bc: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
       try {
@@ -973,16 +985,16 @@ export default function App() {
     }
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void fetchMemberUnread();
+        fetchMemberUnreadThrottled(true);
       }
-    }, 3000);
+    }, 45_000);
     return () => {
       active = false;
       window.removeEventListener('iab_chat_updated', onRefresh);
       window.removeEventListener('iab_chat_read_sync', onRefresh);
-      window.removeEventListener('focus', onRefresh);
-      window.removeEventListener('pageshow', onRefresh);
-      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocusOrVisibility);
+      window.removeEventListener('pageshow', onFocusOrVisibility);
+      document.removeEventListener('visibilitychange', onFocusOrVisibility);
       if (bc) {
         try {
           bc.close();

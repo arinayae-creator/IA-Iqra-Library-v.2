@@ -687,7 +687,7 @@ export function buildAutoFinePaymentSuggestion(
   accounts: AccountRowLike[],
   options?: {
     defaultProcessingFee?: number;
-    mode?: 'all' | 'lost_only' | 'processing_only';
+    mode?: 'all' | 'overdue_only' | 'lost_only' | 'processing_only';
     roundDate?: string;
     targetAmount?: number;
   }
@@ -700,6 +700,48 @@ export function buildAutoFinePaymentSuggestion(
   const targetRound = options?.roundDate
     ? analysis.unpaidRounds.find((r) => r.roundDate === options.roundDate) || analysis.unpaidRounds[0]
     : analysis.unpaidRounds[0];
+
+  if (mode === 'overdue_only') {
+    const unpaidOvRows: Array<{ title: string; barcode: string; days: number; remaining: number }> = [];
+    for (const tx of asc) {
+      const amt = Number(tx.amount || 0);
+      const cd = String(tx.transaction_type_cd || '').trim().toLowerCase();
+      if (amt <= 0 || cd.startsWith('-')) continue;
+      if (!isOverdueChargeAccountRow(tx)) continue;
+      const st = analysis.chargeRemainingMap.get(Number(tx.transid));
+      const rem = st ? st.remaining : roundMoney(amt);
+      if (rem <= 0.009) continue;
+      const rawDesc = String(tx.description || '').trim();
+      const barcode = extractBarcodeFromAccountDesc(rawDesc);
+      const days = extractOverdueDaysFromAccountDesc(rawDesc);
+      let cleanTitle = extractLostBookTitleFromDesc(rawDesc)
+        .replace(/^ค่าปรับล่าสุด\s*/i, '')
+        .replace(/^ค่าปรับเกินกำหนด\s*\d*\s*วัน\s*(?::|-)?\s*/i, '')
+        .replace(/^เกินกำหนด\s*\d*\s*วัน\s*(?::|-)?\s*/i, '')
+        .replace(/\s*เกินกำหนด\s*\d*\s*วัน.*$/i, '')
+        .trim();
+      if (/^ค่าปรับ/i.test(cleanTitle)) cleanTitle = '';
+      unpaidOvRows.push({
+        title: cleanTitle && cleanTitle !== 'หนังสือห้องสมุด' ? cleanTitle : '',
+        barcode,
+        days,
+        remaining: rem,
+      });
+    }
+    const ovTotal = roundMoney(unpaidOvRows.reduce((s, x) => s + x.remaining, 0));
+    if (unpaidOvRows.length === 0 || ovTotal <= 0.009) {
+      return { amount: 0, description: '' };
+    }
+    const desc = unpaidOvRows
+      .map((o) => {
+        const dayTxt = o.days > 0 ? ` ${o.days} วัน` : '';
+        if (o.title) return `ชำระค่าปรับเกินกำหนด${dayTxt} : ${o.title}`;
+        if (o.barcode) return `ชำระค่าปรับเกินกำหนด${dayTxt} (บาร์โค้ด ${o.barcode})`;
+        return `ชำระค่าปรับเกินกำหนด${dayTxt} ${formatBahtCompact(o.remaining)} บาท`;
+      })
+      .join(', ');
+    return { amount: ovTotal, description: desc };
+  }
 
   if (mode === 'processing_only') {
     const procAmt = targetRound && targetRound.processingFeeRemaining > 0.009
@@ -881,23 +923,46 @@ export function buildConsolidatedLostNoticeItems(params: {
   bookTitle?: string;
   bookReplacementAmount?: number;
   processingFee?: number;
+  processingFeeWaived?: boolean;
+  processingFeeWaivedReason?: string;
   overdueDays?: number;
   overdueFineAmount?: number;
   incidentSubtype?: 'lost' | 'damaged';
   fallbackDescription?: string;
   fallbackAmount?: number;
-}): Array<ReceiptLineItem & { barcode?: string; bookTitle?: string; dueDate?: string; overdueDays?: number }> {
+  preserveOriginalAmounts?: boolean;
+}): Array<ReceiptLineItem & { barcode?: string; bookTitle?: string; dueDate?: string; overdueDays?: number; waived?: boolean }> {
   const incidentWord = params.incidentSubtype === 'damaged' ? 'ชำรุด' : 'หาย';
+  const keepOriginal = Boolean(params.preserveOriginalAmounts);
   const items: Array<
-    ReceiptLineItem & { barcode?: string; bookTitle?: string; dueDate?: string; overdueDays?: number }
+    ReceiptLineItem & { barcode?: string; bookTitle?: string; dueDate?: string; overdueDays?: number; waived?: boolean }
   > = [];
 
   const validBooks = Array.isArray(params.books) ? params.books.filter((b) => b && (b.title || b.barcode)) : [];
   if (validBooks.length > 0) {
     for (const bk of validBooks) {
-      const price = roundMoney(Number(bk.price || 0));
-      if (price <= 0) continue;
       const title = String(bk.title || params.bookTitle || 'หนังสือห้องสมุด').trim();
+      const origPrice = roundMoney(Number(bk.originalPrice ?? bk.price ?? 0));
+      const barcodeSuffix = bk.barcode && bk.barcode !== '-' ? ` [บาร์โค้ด ${bk.barcode}]` : '';
+      if (bk.waived && !keepOriginal) {
+        const reasonTag = bk.waivedReason ? ` - ${bk.waivedReason}` : '';
+        const origPricePart = origPrice > 0 ? ` ${formatBahtCompact(origPrice)} บาท` : '';
+        items.push({
+          description: `ค่าปรับ/ค่าชดใช้หนังสือ${incidentWord}: ${title}${barcodeSuffix} 1 เล่ม${origPricePart} (ลดหย่อน${reasonTag})`,
+          amount: 0,
+          quantity: 1,
+          unitPrice: 0,
+          unitLabel: 'เล่ม',
+          categoryTag: 'lost_fine',
+          barcode: String(bk.barcode || '').trim() || undefined,
+          bookTitle: title,
+          dueDate: bk.dueDate ? String(bk.dueDate).slice(0, 10) : undefined,
+          waived: true,
+        });
+        continue;
+      }
+      const price = keepOriginal ? origPrice : roundMoney(Number(bk.price || 0));
+      if (price <= 0) continue;
       items.push({
         description: `ค่าปรับ/ค่าชดใช้หนังสือ${incidentWord}: ${title} 1 เล่ม ${formatBahtCompact(price)} บาท`,
         amount: price,
@@ -925,7 +990,19 @@ export function buildConsolidatedLostNoticeItems(params: {
   }
 
   const procFee = roundMoney(Number(params.processingFee || 0));
-  if (procFee > 0) {
+  if (params.processingFeeWaived && !keepOriginal) {
+    const reasonTag = params.processingFeeWaivedReason ? ` - ${params.processingFeeWaivedReason}` : '';
+    const procFeePart = procFee > 0 ? ` ${formatBahtCompact(procFee)} บาท` : '';
+    items.push({
+      description: `ค่าดำเนินการแจ้งหนังสือ${incidentWord}${procFeePart} (ลดหย่อน${reasonTag})`,
+      amount: 0,
+      quantity: 1,
+      unitPrice: 0,
+      unitLabel: 'ฉบับ',
+      categoryTag: 'processing_fee',
+      waived: true,
+    });
+  } else if (procFee > 0) {
     items.push({
       description: `ค่าดำเนินการแจ้งหนังสือ${incidentWord} ${formatBahtCompact(procFee)} บาท`,
       amount: procFee,
@@ -969,6 +1046,8 @@ export function buildNoticeSummaryDescription(params: {
   books?: BillingNoticeBookItem[];
   bookTitle?: string;
   processingFee?: number;
+  processingFeeWaived?: boolean;
+  processingFeeWaivedReason?: string;
   overdueDays?: number;
   overdueFineAmount?: number;
   incidentSubtype?: 'lost' | 'damaged';
@@ -977,11 +1056,19 @@ export function buildNoticeSummaryDescription(params: {
   const books = Array.isArray(params.books) ? params.books.filter((b) => b && b.title) : [];
   const bookPart =
     books.length > 0
-      ? books.map((b) => `${b.title} (${formatBahtCompact(b.price)} บาท)`).join(', ')
+      ? books
+          .map((b) =>
+            b.waived
+              ? `${b.title} (0.00 บาท - ลดหย่อน${b.waivedReason ? `: ${b.waivedReason}` : ''})`
+              : `${b.title} (${formatBahtCompact(b.price)} บาท)`
+          )
+          .join(', ')
       : params.bookTitle || '1 เล่ม';
   const parts: string[] = [`แจ้งหนังสือ${incidentWord}: ${bookPart}`];
   const procFee = roundMoney(Number(params.processingFee || 0));
-  if (procFee > 0) {
+  if (params.processingFeeWaived) {
+    parts.push(`ค่าดำเนินการ 0.00 บาท (ลดหย่อน)`);
+  } else if (procFee > 0) {
     parts.push(`ค่าดำเนินการ ${formatBahtCompact(procFee)} บาท`);
   }
   const ovAmt = roundMoney(Number(params.overdueFineAmount || 0));
@@ -1258,6 +1345,8 @@ export function buildReceiptItemsFromNotice(
       bookTitle: notice.bookTitle,
       bookReplacementAmount: notice.bookReplacementAmount,
       processingFee: notice.processingFee,
+      processingFeeWaived: notice.processingFeeWaived,
+      processingFeeWaivedReason: notice.processingFeeWaivedReason || notice.waiverReason,
       overdueDays: notice.overdueDays,
       overdueFineAmount: notice.overdueFineAmount,
       incidentSubtype: notice.incidentSubtype,
@@ -1300,6 +1389,101 @@ export function buildReceiptItemsFromNotice(
       categoryTag: notice.reasonType === 'overdue_fine' ? 'overdue_fine' : 'general',
     },
   ];
+}
+
+export function enrichReceiptItemsWithLinkedNotice(
+  receiptItems: ReceiptLineItem[] | undefined | null,
+  receiptTotal: number,
+  linkedNotice?: BillingNoticeInvoice | null
+): ReceiptLineItem[] {
+  const baseItems = Array.isArray(receiptItems) ? receiptItems : [];
+  if (!linkedNotice || linkedNotice.reasonType !== 'damaged_lost') {
+    return baseItems;
+  }
+  const hasWaivedItems =
+    Boolean(linkedNotice.processingFeeWaived) ||
+    (Array.isArray(linkedNotice.books) && linkedNotice.books.some((b) => Boolean(b.waived))) ||
+    linkedNotice.compensationOption === 'replace_book' ||
+    linkedNotice.compensationOption === 'found_book';
+  if (!hasWaivedItems) {
+    return baseItems;
+  }
+
+  const hasBookLine = baseItems.some(
+    (it) =>
+      it.categoryTag === 'lost_fine' ||
+      (/หาย|ชำรุด|ชดใช้|สูญหาย/.test(String(it.description || '')) &&
+        !/ค่าดำเนินการ/.test(String(it.description || '')) &&
+        !/^ค่าปรับเกินกำหนด/.test(String(it.description || '').trim()))
+  );
+  const hasProcLine = baseItems.some(
+    (it) =>
+      it.categoryTag === 'processing_fee' ||
+      /ค่าดำเนินการ/.test(String(it.description || ''))
+  );
+  // Also refresh legacy waived descriptions that wrote "0.00 บาท (ลดหย่อน" without full book/proc price info
+  const hasLegacyWaivedZeroText = baseItems.some(
+    (it) => Number(it.amount || 0) === 0 && /0\.00\s*บาท\s*\(ลดหย่อน/.test(String(it.description || ''))
+  );
+
+  if (hasBookLine && hasProcLine && !hasLegacyWaivedZeroText) {
+    return baseItems;
+  }
+
+  const normalizedNotice: BillingNoticeInvoice = {
+    ...linkedNotice,
+    books: Array.isArray(linkedNotice.books)
+      ? linkedNotice.books.map((b) => ({
+          ...b,
+          waived:
+            b.waived ||
+            linkedNotice.compensationOption === 'replace_book' ||
+            linkedNotice.compensationOption === 'found_book',
+          waivedReason: b.waivedReason || linkedNotice.waiverReason,
+        }))
+      : linkedNotice.books,
+    processingFeeWaived:
+      linkedNotice.processingFeeWaived ||
+      linkedNotice.compensationOption === 'replace_book' ||
+      linkedNotice.compensationOption === 'found_book',
+    processingFeeWaivedReason: linkedNotice.processingFeeWaivedReason || linkedNotice.waiverReason,
+  };
+
+  const rebuilt = buildReceiptItemsFromNotice(normalizedNotice);
+  if (rebuilt.length === 0) return baseItems;
+
+  const targetTotal = roundMoney(Number(receiptTotal || 0));
+  const rebuiltSum = roundMoney(rebuilt.reduce((s, it) => s + Number(it.amount || 0), 0));
+  if (Math.abs(rebuiltSum - targetTotal) >= 0.01 && targetTotal > 0) {
+    const overdueIdx = rebuilt.findIndex(
+      (it) => it.categoryTag === 'overdue_fine' || /^ค่าปรับเกินกำหนด/.test(String(it.description || '').trim())
+    );
+    if (overdueIdx >= 0) {
+      const otherSum = roundMoney(
+        rebuilt.reduce((s, it, i) => (i === overdueIdx ? s : s + Number(it.amount || 0)), 0)
+      );
+      const adjustedOverdue = roundMoney(Math.max(0, targetTotal - otherSum));
+      const days = Number(linkedNotice.overdueDays || 0);
+      rebuilt[overdueIdx] = {
+        ...rebuilt[overdueIdx],
+        description: `ค่าปรับเกินกำหนด${days > 0 ? ` ${days} วัน` : ''} ${formatBahtCompact(adjustedOverdue)} บาท`,
+        amount: adjustedOverdue,
+        unitPrice: adjustedOverdue,
+      };
+    } else if (rebuiltSum === 0) {
+      const days = Number(linkedNotice.overdueDays || 0);
+      rebuilt.push({
+        description: `ค่าปรับเกินกำหนด${days > 0 ? ` ${days} วัน` : ''} ${formatBahtCompact(targetTotal)} บาท`,
+        amount: targetTotal,
+        quantity: 1,
+        unitPrice: targetTotal,
+        unitLabel: 'รายการ',
+        categoryTag: 'overdue_fine',
+      });
+    }
+  }
+
+  return rebuilt;
 }
 
 export function normalizeReceiptTotal(receipt: FinancialReceipt): number {

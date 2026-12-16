@@ -98,8 +98,15 @@ function sanitizeChatText(raw: unknown): string {
     .slice(0, MAX_MESSAGE_LENGTH);
 }
 
+let cachedChatRuntimeSettings: { ts: number; data: ChatRuntimeSettings } | null = null;
+const CHAT_SETTINGS_CACHE_TTL_MS = 60_000;
+
 async function loadChatRuntimeSettings(supabase: SupabaseClient | null): Promise<ChatRuntimeSettings> {
   if (!supabase) return DEFAULT_CHAT_RUNTIME_SETTINGS;
+  const now = Date.now();
+  if (cachedChatRuntimeSettings && now - cachedChatRuntimeSettings.ts < CHAT_SETTINGS_CACHE_TTL_MS) {
+    return cachedChatRuntimeSettings.data;
+  }
   try {
     const { data, error } = await supabase
       .from('system_admin_configs')
@@ -108,7 +115,7 @@ async function loadChatRuntimeSettings(supabase: SupabaseClient | null): Promise
       .maybeSingle();
     if (!error && data?.config_value && typeof data.config_value === 'object') {
       const cfg = data.config_value as Record<string, any>;
-      return {
+      const resolved: ChatRuntimeSettings = {
         chatEnabled: cfg.chatEnabled !== false,
         chatWelcomeMessage:
           typeof cfg.chatWelcomeMessage === 'string' && cfg.chatWelcomeMessage.trim()
@@ -123,9 +130,11 @@ async function loadChatRuntimeSettings(supabase: SupabaseClient | null): Promise
         chatNotifyMemberOnReply: cfg.chatNotifyMemberOnReply !== false,
         chatSoundEnabled: cfg.chatSoundEnabled !== false,
       };
+      cachedChatRuntimeSettings = { ts: Date.now(), data: resolved };
+      return resolved;
     }
   } catch {}
-  return DEFAULT_CHAT_RUNTIME_SETTINGS;
+  return cachedChatRuntimeSettings?.data || DEFAULT_CHAT_RUNTIME_SETTINGS;
 }
 
 interface LoadedChatStore extends ChatStorePayload {
@@ -313,7 +322,11 @@ async function backfillNormalizedTablesIfNeeded(
   }
 }
 
-async function loadChatStore(supabase: SupabaseClient | null): Promise<LoadedChatStore> {
+let cachedChatStoreAt = 0;
+let chatStoreInFlight: Promise<LoadedChatStore> | null = null;
+const CHAT_STORE_CACHE_TTL_MS = 10_000;
+
+async function loadChatStore(supabase: SupabaseClient | null, force = false): Promise<LoadedChatStore> {
   if (!supabase) {
     return {
       conversations: [...inMemoryChatStore.conversations],
@@ -323,73 +336,94 @@ async function loadChatStore(supabase: SupabaseClient | null): Promise<LoadedCha
     };
   }
 
-  const sources: ChatStorePayload[] = [];
-  let anyDbReadSucceeded = false;
-  let normalizedTablesAvailable = false;
-  const dbConvIds = new Set<string>();
-  const dbMsgIds = new Set<string>();
-
-  try {
-    const [convRes, msgRes, cfgRes] = await Promise.all([
-      supabase.from('chat_conversations').select('*').limit(1000),
-      supabase
-        .from('chat_messages')
-        .select('*')
-        .order('created_at', { ascending: true })
-        .limit(5000),
-      supabase
-        .from('system_admin_configs')
-        .select('config_value, updated_at')
-        .eq('config_key', CHAT_STORE_KEY)
-        .maybeSingle(),
-    ]);
-
-    if (!convRes.error && !msgRes.error) {
-      anyDbReadSucceeded = true;
-      normalizedTablesAvailable = true;
-      const convs = Array.isArray(convRes.data) ? convRes.data.map(mapDbConversationRow) : [];
-      const msgs = Array.isArray(msgRes.data) ? msgRes.data.map(mapDbMessageRow) : [];
-      for (const c of convs) dbConvIds.add(c.id);
-      for (const m of msgs) dbMsgIds.add(m.id);
-      sources.push({
-        conversations: convs,
-        messages: msgs,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-
-    if (!cfgRes.error) {
-      anyDbReadSucceeded = true;
-      if (cfgRes.data?.config_value && typeof cfgRes.data.config_value === 'object') {
-        const val = cfgRes.data.config_value as Partial<ChatStorePayload>;
-        sources.push({
-          conversations: Array.isArray(val.conversations) ? val.conversations : [],
-          messages: Array.isArray(val.messages) ? val.messages : [],
-          updatedAt: String(cfgRes.data.updated_at || val.updatedAt || new Date().toISOString()),
-        });
-      }
-    }
-  } catch {
-    // Handled below via anyDbReadSucceeded flag
-  }
-
-  if (!anyDbReadSucceeded) {
+  if (!force && cachedChatStoreAt > 0 && Date.now() - cachedChatStoreAt < CHAT_STORE_CACHE_TTL_MS) {
     return {
       conversations: [...inMemoryChatStore.conversations],
       messages: [...inMemoryChatStore.messages],
       updatedAt: inMemoryChatStore.updatedAt,
-      loadedFromDb: false,
+      loadedFromDb: true,
     };
   }
 
-  const merged = mergeChatStores(sources);
-  inMemoryChatStore = merged;
-
-  if (normalizedTablesAvailable && (merged.conversations.length > 0 || merged.messages.length > 0)) {
-    void backfillNormalizedTablesIfNeeded(supabase, merged, dbConvIds, dbMsgIds);
+  if (!force && chatStoreInFlight) {
+    return chatStoreInFlight;
   }
 
-  return { ...merged, loadedFromDb: true };
+  const task = (async (): Promise<LoadedChatStore> => {
+    const sources: ChatStorePayload[] = [];
+    let anyDbReadSucceeded = false;
+    let normalizedTablesAvailable = false;
+    const dbConvIds = new Set<string>();
+    const dbMsgIds = new Set<string>();
+
+    try {
+      const [convRes, msgRes, cfgRes] = await Promise.all([
+        supabase.from('chat_conversations').select('*').limit(1000),
+        supabase
+          .from('chat_messages')
+          .select('*')
+          .order('created_at', { ascending: true })
+          .limit(5000),
+        supabase
+          .from('system_admin_configs')
+          .select('config_value, updated_at')
+          .eq('config_key', CHAT_STORE_KEY)
+          .maybeSingle(),
+      ]);
+
+      if (!convRes.error && !msgRes.error) {
+        anyDbReadSucceeded = true;
+        normalizedTablesAvailable = true;
+        const convs = Array.isArray(convRes.data) ? convRes.data.map(mapDbConversationRow) : [];
+        const msgs = Array.isArray(msgRes.data) ? msgRes.data.map(mapDbMessageRow) : [];
+        for (const c of convs) dbConvIds.add(c.id);
+        for (const m of msgs) dbMsgIds.add(m.id);
+        sources.push({
+          conversations: convs,
+          messages: msgs,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
+      if (!cfgRes.error) {
+        anyDbReadSucceeded = true;
+        if (cfgRes.data?.config_value && typeof cfgRes.data.config_value === 'object') {
+          const val = cfgRes.data.config_value as Partial<ChatStorePayload>;
+          sources.push({
+            conversations: Array.isArray(val.conversations) ? val.conversations : [],
+            messages: Array.isArray(val.messages) ? val.messages : [],
+            updatedAt: String(cfgRes.data.updated_at || val.updatedAt || new Date().toISOString()),
+          });
+        }
+      }
+    } catch {
+      // Handled below via anyDbReadSucceeded flag
+    }
+
+    if (!anyDbReadSucceeded) {
+      return {
+        conversations: [...inMemoryChatStore.conversations],
+        messages: [...inMemoryChatStore.messages],
+        updatedAt: inMemoryChatStore.updatedAt,
+        loadedFromDb: false,
+      };
+    }
+
+    const merged = mergeChatStores(sources);
+    inMemoryChatStore = merged;
+    cachedChatStoreAt = Date.now();
+
+    if (normalizedTablesAvailable && (merged.conversations.length > 0 || merged.messages.length > 0)) {
+      void backfillNormalizedTablesIfNeeded(supabase, merged, dbConvIds, dbMsgIds);
+    }
+
+    return { ...merged, loadedFromDb: true };
+  })().finally(() => {
+    chatStoreInFlight = null;
+  });
+
+  chatStoreInFlight = task;
+  return task;
 }
 
 async function saveChatStore(
@@ -406,6 +440,7 @@ async function saveChatStore(
     updatedAt: nowIso,
   };
   inMemoryChatStore = nextStore;
+  cachedChatStoreAt = Date.now();
   if (!supabase) return { persisted: true };
 
   let rowLevelPersisted = false;

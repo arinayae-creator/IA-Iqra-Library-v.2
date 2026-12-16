@@ -1253,12 +1253,14 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
 
   const handleSubmitReceipt = (e: React.FormEvent) => {
     e.preventDefault();
-    const validItems = posItems.filter(i => i.description.trim() !== '' && Number(i.amount) > 0);
-    if (!posPayerName.trim() || validItems.length === 0) {
+    const validItems = posItems.filter(
+      i => i.description.trim() !== '' && Number.isFinite(Number(i.amount)) && Number(i.amount) >= 0
+    );
+    const totalAmount = Number(validItems.reduce((s, i) => s + Number(i.amount), 0).toFixed(2));
+    if (!posPayerName.trim() || validItems.length === 0 || (totalAmount <= 0 && !validItems.some(i => /ลดหย่อน/.test(i.description)))) {
       onNotify('กรุณากรอกชื่อผู้ชำระและรายการรับเงินอย่างน้อย 1 รายการ');
       return;
     }
-    const totalAmount = Number(validItems.reduce((s, i) => s + Number(i.amount), 0).toFixed(2));
     const linkedNotice = billing.notices.find(n => n.id === selectedNoticeId);
     const paymentMethodLabel =
       posMethod === 'cash' ? 'เงินสด' : posMethod === 'qr' ? 'QR Payment' : 'โอนเงินธนาคาร';
@@ -1414,7 +1416,14 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   );
 
   const printingReceiptLinkedNotice = useMemo(
-    () => (printingReceipt?.noticeId ? billing.notices.find(n => n.id === printingReceipt.noticeId) : undefined),
+    () =>
+      printingReceipt
+        ? billing.notices.find(
+            n =>
+              (printingReceipt.noticeId && n.id === printingReceipt.noticeId) ||
+              (printingReceipt.noticeNo && n.noticeNo === printingReceipt.noticeNo)
+          )
+        : undefined,
     [printingReceipt, billing.notices]
   );
 
@@ -1555,13 +1564,15 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                               bookTitle: n.bookTitle,
                               bookReplacementAmount: n.bookReplacementAmount,
                               processingFee: n.processingFee,
+                              processingFeeWaived: n.processingFeeWaived,
+                              processingFeeWaivedReason: n.processingFeeWaivedReason || n.waiverReason,
                               overdueDays: n.overdueDays,
                               overdueFineAmount: n.overdueFineAmount,
                               incidentSubtype: n.incidentSubtype,
                               fallbackDescription: n.description,
                               fallbackAmount: n.netAmount
                             }).map((line, lIdx) => (
-                              <div key={lIdx} className="leading-snug">
+                              <div key={lIdx} className={`leading-snug ${line.waived ? 'text-emerald-700 dark:text-emerald-300' : ''}`}>
                                 <span className="font-mono text-slate-400 mr-1">{lIdx + 1}.</span>
                                 <span>{line.description}</span>
                               </div>
@@ -1806,7 +1817,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                   <input
                     type="number"
                     required
-                    min={1}
+                    min={0}
                     step="0.01"
                     placeholder="บาท"
                     value={it.amount}

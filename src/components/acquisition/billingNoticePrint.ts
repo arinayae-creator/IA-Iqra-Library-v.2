@@ -13,7 +13,10 @@ import {
   resolvePdfFontStack
 } from '../../utils/libraryDocumentSettings';
 import { loadFinanceReportSettingsSync } from '../../types/financeReportSettings';
-import { getNoticeDisplayTypeLabel } from '../../utils/lostBookBillingRules';
+import {
+  enrichReceiptItemsWithLinkedNotice,
+  getNoticeDisplayTypeLabel
+} from '../../utils/lostBookBillingRules';
 
 const THAI_DIGITS = ['๐', '๑', '๒', '๓', '๔', '๕', '๖', '๗', '๘', '๙'];
 
@@ -549,16 +552,16 @@ function getModernDocumentBaseCss(): string {
     }
     .options-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 9px;
       margin-top: 10px;
     }
     .option-card {
       border: 1px solid #cbd5e1;
       border-radius: 8px;
-      padding: 10px 12px;
+      padding: 9px 10px;
       background: #ffffff;
-      font-size: 11.8px;
+      font-size: 11.2px;
       line-height: 1.5;
     }
     .option-card-head {
@@ -703,15 +706,20 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
     notice.overdueFineAmount ?? books.reduce((s, b) => s + Number(b.overdueFine || 0), 0)
   );
   const bookPriceSum =
-    notice.bookReplacementAmount !== undefined
+    notice.bookReplacementAmount !== undefined && Number(notice.bookReplacementAmount) > 0
       ? Number(notice.bookReplacementAmount)
-      : Number(books.reduce((s, b) => s + Number(b.price || 0), 0).toFixed(2));
+      : Number(books.reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0).toFixed(2));
   const processingFee = notice.processingFee !== undefined ? Number(notice.processingFee) : 50;
-  const waived = Number(notice.waivedAmount || 0);
+  const isLostClearWaiver =
+    books.some((b) => Boolean(b.waived)) ||
+    Boolean(notice.processingFeeWaived) ||
+    notice.compensationOption === 'replace_book' ||
+    notice.compensationOption === 'found_book';
+  const waived = isLostClearWaiver ? 0 : Number(notice.waivedAmount || 0);
   const cashTotal =
-    bookPriceSum > 0 || processingFee > 0
+    bookPriceSum > 0 || processingFee > 0 || overdueFine > 0
       ? Number(Math.max(0, bookPriceSum + overdueFine + processingFee - waived).toFixed(2))
-      : Number(notice.netAmount || 0);
+      : Number(notice.originalAmount || notice.netAmount || 0);
 
   const createdIso = notice.createdAt || new Date().toISOString().slice(0, 10);
   const due14Days = notice.dueDate || addDaysIso(createdIso, 14);
@@ -732,17 +740,22 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
       ]
         .filter(Boolean)
         .join(' · ');
+      const origBookPrice = Number(b.originalPrice ?? b.price ?? 0);
       return `
         <tr>
           <td class="c mono">${idx + 1}</td>
           <td class="c">${thumb}</td>
           <td class="c mono" style="font-size:11px;">${escapeHtml(b.barcode || '-')}</td>
           <td class="l">
-            <div style="font-weight:700;color:#0f172a;">${escapeHtml(b.title)}</div>
+            <div style="font-weight:700;color:#0f172a;">
+              ${escapeHtml(b.title)}
+            </div>
             ${metaParts ? `<div style="font-size:10.5px;color:#64748b;margin-top:2px;">${escapeHtml(metaParts)}</div>` : ''}
           </td>
           <td class="c mono" style="font-size:11px;">${b.dueDate ? escapeHtml(formatSlashDate(b.dueDate, false)) : '-'}</td>
-          <td class="r mono" style="font-weight:700;">${formatThb(b.price)}</td>
+          <td class="r mono" style="font-weight:700;">
+            ${formatThb(origBookPrice)}
+          </td>
         </tr>
       `;
     })
@@ -839,36 +852,44 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
             : ''
         }
         <div class="tot-row tot-grand">
-          <span>ยอดชำระสุทธิ (กรณีชดใช้เป็นเงิน)</span>
+          <span>ยอดชำระสุทธิ</span>
           <span class="mono">฿${formatThb(cashTotal)}</span>
         </div>
       </div>
     </div>
 
     <div class="section-title">
-      <span>2. แนวทางการชดใช้ตามระเบียบห้องสมุด (โปรดทำเครื่องหมาย ✓ ในช่องที่เลือก)</span>
+      <span>2. แนวทางการชดใช้ตามระเบียบห้องสมุด</span>
     </div>
     <div class="options-grid">
       <div class="option-card">
         <div class="option-card-head">
-          <span class="chk-box">${notice.compensationOption === 'pay_money' ? '✓' : '&nbsp;'}</span>
-          <span>ทางเลือกที่ 1: ชำระเงินชดใช้ตามราคาหนังสือ</span>
+          <span>กรณีที่ 1: ชำระเงินชดใช้ตามราคาหนังสือ</span>
         </div>
         <div>
           ชำระค่าราคาทรัพยากร (${bookCount} เล่ม) รวมค่าปรับค้างส่งและค่าดำเนินการ ${formatThb(processingFee)} บาท
-          เป็นเงินรวมทั้งสิ้น <strong>฿${formatThb(cashTotal)}</strong>
+          เป็นเงินรวมทั้งสิ้น <strong>฿${formatThb(Number((bookPriceSum + overdueFine + processingFee).toFixed(2)))}</strong>
           ภายใน 14 วัน (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due14Days))}</strong>)
         </div>
       </div>
       <div class="option-card">
         <div class="option-card-head">
-          <span class="chk-box">${notice.compensationOption === 'replace_book' ? '✓' : '&nbsp;'}</span>
-          <span>ทางเลือกที่ 2: ซื้อหนังสือเล่มใหม่มาทดแทนด้วยตนเอง</span>
+          <span>กรณีที่ 2: ซื้อหนังสือเล่มใหม่มาทดแทนด้วยตนเอง</span>
         </div>
         <div>
           จัดหาหนังสือชื่อเรื่องเดิมในสภาพสมบูรณ์มาทดแทนจำนวน ${bookCount} เล่ม
-          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong> (ไม่เสียค่าดำเนินการ)
+          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong> (ยกเว้นราคาหนังสือและค่าดำเนินการ)
           ภายใน 14 วัน (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due14Days))}</strong>)
+        </div>
+      </div>
+      <div class="option-card">
+        <div class="option-card-head">
+          <span>กรณีที่ 3: พบหนังสือ</span>
+        </div>
+        <div>
+          นำหนังสือที่แจ้งหายมาส่งคืนห้องสมุดในสภาพสมบูรณ์
+          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong> (ยกเว้นราคาหนังสือและค่าดำเนินการ)
+          ห้องสมุดจะเคลียร์ค่าปรับหนังสือหายและปรับสถานะหนังสือเข้าระบบให้บริการ
         </div>
       </div>
     </div>
@@ -1476,28 +1497,38 @@ export function buildOfficialReceiptA4Html(
       ? 'QR Payment / พร้อมเพย์'
       : 'โอนเงินผ่านธนาคาร (Bank Transfer)');
 
-  const rowsHtml = receipt.items
+  const displayItems = enrichReceiptItemsWithLinkedNotice(
+    receipt.items,
+    receipt.totalAmount,
+    linkedNotice
+  );
+
+  const rowsHtml = displayItems
     .map((item, idx) => {
       const qty = Number(item.quantity || 1);
       const unitLabel = item.unitLabel || 'รายการ';
+      const amt = Number(item.amount || 0);
       const unitPrice =
-        item.unitPrice !== undefined && item.unitPrice > 0
-          ? Number(item.unitPrice)
-          : Number((Number(item.amount || 0) / Math.max(1, qty)).toFixed(2));
+        amt <= 0
+          ? 0
+          : item.unitPrice !== undefined && item.unitPrice > 0
+            ? Number(item.unitPrice)
+            : Number((amt / Math.max(1, qty)).toFixed(2));
+      const isWaivedZeroRow = amt <= 0 && /ลดหย่อน/.test(String(item.description || ''));
       return `
         <tr>
           <td class="c mono">${idx + 1}</td>
-          <td class="l" style="font-weight:600;color:#0f172a;">${escapeHtml(item.description)}</td>
+          <td class="l" style="font-weight:600;color:${isWaivedZeroRow ? '#047857' : '#0f172a'};">${escapeHtml(item.description)}</td>
           <td class="c mono">${qty} ${escapeHtml(unitLabel)}</td>
-          <td class="r mono">${formatThb(unitPrice)}</td>
-          <td class="r mono" style="font-weight:700;">${formatThb(item.amount)}</td>
+          <td class="r mono"${isWaivedZeroRow ? ' style="color:#047857;"' : ''}>${formatThb(unitPrice)}</td>
+          <td class="r mono" style="font-weight:700;${isWaivedZeroRow ? 'color:#047857;' : ''}">${formatThb(amt)}</td>
         </tr>
       `;
     })
     .join('');
 
   const subtotal = Number(
-    receipt.items.reduce((s, it) => s + Number(it.amount || 0), 0).toFixed(2)
+    displayItems.reduce((s, it) => s + Number(it.amount || 0), 0).toFixed(2)
   );
   const discount = Math.max(0, Number((subtotal - Number(receipt.totalAmount || 0)).toFixed(2)));
 
@@ -1559,7 +1590,7 @@ export function buildOfficialReceiptA4Html(
 
     <div class="section-title">
       <span>รายการรับชำระเงิน (Itemized Payment Details)</span>
-      <span class="section-title-sub">จำนวน ${receipt.items.length} รายการ · สกุลเงินบาท (THB)</span>
+      <span class="section-title-sub">จำนวน ${displayItems.length} รายการ · สกุลเงินบาท (THB)</span>
     </div>
     <table class="std-tbl">
       <thead>

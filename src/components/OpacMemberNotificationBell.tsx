@@ -546,28 +546,28 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
     autoSubscribedRef.current = false;
   }, [memberToken]);
 
-  // Real-time notification sync: fast polling (4s visible / 15s hidden) + focus/visibility + BroadcastChannel
+  // Real-time notification sync: throttled polling (60s visible only) + instant BroadcastChannel/event refresh
   useEffect(() => {
     if (!memberToken) return;
     void fetchNotifications(true, refreshNonce > 0, refreshNonce > 0);
 
     const interval = window.setInterval(() => {
       const hidden = typeof document !== 'undefined' && document.hidden;
-      if (hidden && Date.now() - lastFetchedAtRef.current < 14_000) return;
+      if (hidden) return;
       void fetchNotifications(true, false, true);
-    }, 4_000);
+    }, 60_000);
 
     const handleInstantRefresh = () => {
       void fetchNotifications(true, true, true);
     };
-    const handleVisibility = () => {
-      if (typeof document !== 'undefined' && !document.hidden) {
-        void fetchNotifications(true, true, true);
-      }
+    const handleFocusOrVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (Date.now() - lastFetchedAtRef.current < 20_000) return;
+      void fetchNotifications(true, false, true);
     };
     window.addEventListener('iab_member_notifications_refresh', handleInstantRefresh);
-    window.addEventListener('focus', handleInstantRefresh);
-    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocusOrVisibility);
+    document.addEventListener('visibilitychange', handleFocusOrVisibility);
 
     let bc: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
@@ -587,8 +587,8 @@ export const OpacMemberNotificationBell: React.FC<OpacMemberNotificationBellProp
     return () => {
       window.clearInterval(interval);
       window.removeEventListener('iab_member_notifications_refresh', handleInstantRefresh);
-      window.removeEventListener('focus', handleInstantRefresh);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocusOrVisibility);
+      document.removeEventListener('visibilitychange', handleFocusOrVisibility);
       if (bc) {
         try {
           bc.close();

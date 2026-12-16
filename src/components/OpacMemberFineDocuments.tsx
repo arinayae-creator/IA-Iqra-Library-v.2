@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Building2, ChevronRight, X } from 'lucide-react';
-import { getLibraryDocumentSettings } from '../utils/libraryDocumentSettings';
+import { ArrowLeft, Building2, ChevronRight, Printer, X } from 'lucide-react';
+import { buildPdfGoogleFontsLinks, getLibraryDocumentSettings } from '../utils/libraryDocumentSettings';
 
 export interface OpacDocumentSettings {
   institutionName?: string;
@@ -140,6 +140,287 @@ function resolveLetterhead(override?: OpacDocumentSettings | null) {
     phone: String(override?.phone ?? local.phone ?? '').trim(),
     address: String(override?.address ?? local.address ?? '').trim(),
   };
+}
+
+function escapeSlipHtml(raw?: string | null): string {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function triggerSlipHiddenIframePrint(html: string, frameId: string): void {
+  if (typeof document === 'undefined' || !document.body) return;
+  const existing = document.getElementById(frameId);
+  if (existing && existing.parentNode) {
+    existing.parentNode.removeChild(existing);
+  }
+  const iframe = document.createElement('iframe');
+  iframe.id = frameId;
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  document.body.appendChild(iframe);
+
+  const doc = iframe.contentWindow?.document;
+  if (!doc) return;
+  doc.open();
+  doc.write(html);
+  doc.close();
+
+  let printed = false;
+  const doPrint = () => {
+    if (printed) return;
+    printed = true;
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch {}
+  };
+
+  iframe.onload = () => setTimeout(doPrint, 320);
+  setTimeout(doPrint, 1100);
+}
+
+function getBaseSlipCss(): string {
+  return `
+    @page { size: 80mm auto; margin: 6mm; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: 'Sarabun', 'Noto Sans Thai', -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #0f172a;
+      background: #ffffff;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .slip-wrap {
+      width: 100%;
+      max-width: 380px;
+      margin: 0 auto;
+      padding: 14px 12px 18px;
+      background: #ffffff;
+    }
+    .center { text-align: center; }
+    .logo { width: 52px; height: 52px; object-fit: contain; margin: 0 auto 8px; display: block; }
+    .inst { font-size: 16px; font-weight: 700; line-height: 1.3; margin: 0; }
+    .sub { font-size: 11px; color: #475569; margin: 3px 0 0; }
+    .doc-title { font-size: 15px; font-weight: 700; margin: 12px 0 8px; text-align: center; }
+    .meta-right { font-size: 11.5px; margin-top: 8px; }
+    .meta-right-row { display: flex; justify-content: flex-end; gap: 10px; margin-bottom: 3px; }
+    .kv { display: grid; grid-template-columns: 104px 1fr; gap: 6px; font-size: 12px; margin-bottom: 4px; }
+    .kv-k { font-weight: 700; color: #1e293b; }
+    .kv-v { color: #334155; word-break: break-word; }
+    .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+    hr { border: 0; border-top: 1px solid #334155; margin: 11px 0; }
+    .sec-head { font-size: 13px; font-weight: 700; text-align: center; margin: 0 0 8px; }
+    .item-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; font-size: 12px; margin-bottom: 6px; }
+    .item-desc { flex: 1; line-height: 1.45; word-break: break-word; }
+    .item-amt { font-weight: 600; white-space: nowrap; }
+    .tot-row { display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: 700; margin: 4px 0; }
+    .pay-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 4px; }
+    .emerald { color: #059669; }
+    .rose { color: #e11d48; }
+    .amber { color: #d97706; }
+    .note-box { margin-top: 10px; padding: 7px 10px; border: 1px solid #fde68a; background: #fffbeb; border-radius: 8px; font-size: 11px; color: #92400e; text-align: center; }
+    .void-banner { margin: 8px 0; padding: 6px 10px; border: 1.5px solid #dc2626; background: #fef2f2; color: #b91c1c; font-weight: 700; font-size: 12px; text-align: center; border-radius: 6px; }
+    .due-line { margin-top: 10px; text-align: center; font-size: 11px; color: #64748b; }
+  `;
+}
+
+function buildSlipLetterheadHtml(settings?: OpacDocumentSettings | null, isEn = false): string {
+  const lh = resolveLetterhead(settings);
+  const subTitle =
+    lh.libraryNameEn && lh.libraryNameEn !== lh.institutionName
+      ? lh.libraryNameEn
+      : lh.libraryNameTh && lh.libraryNameTh !== lh.institutionName
+        ? lh.libraryNameTh
+        : '';
+  return `
+    <div class="center">
+      ${lh.logoUrl ? `<img src="${escapeSlipHtml(lh.logoUrl)}" alt="" class="logo" onerror="this.style.display='none'" />` : ''}
+      <h3 class="inst">${escapeSlipHtml(lh.institutionName)}</h3>
+      ${subTitle ? `<p class="sub">${escapeSlipHtml(subTitle)}</p>` : ''}
+      ${lh.taxId ? `<p class="sub mono">${isEn ? 'Tax ID:' : 'หมายเลขประจำตัวผู้เสียภาษี:'} ${escapeSlipHtml(lh.taxId)}</p>` : ''}
+      ${lh.phone ? `<p class="sub mono">${escapeSlipHtml(lh.phone)}</p>` : lh.address ? `<p class="sub">${escapeSlipHtml(lh.address)}</p>` : ''}
+    </div>
+  `;
+}
+
+export function printOpacFineReceiptSlip(
+  receipt: OpacFineReceiptSnapshot & { status?: 'issued' | 'voided'; voidReason?: string },
+  documentSettings?: OpacDocumentSettings | null,
+  isEn = false
+): void {
+  const lineItems =
+    Array.isArray(receipt.items) && receipt.items.length > 0
+      ? receipt.items
+      : [{ description: receipt.accountCategory || 'ชำระค่าปรับห้องสมุด', amount: receipt.totalAmount }];
+  const isVoided = receipt.status === 'voided';
+
+  const itemsHtml = lineItems
+    .map((ln, idx) => {
+      const desc = String(ln.description || (isEn ? 'Library Fine' : 'ค่าปรับห้องสมุด')).trim();
+      const prefix = lineItems.length > 1 && !/^\d+\.\s/.test(desc) ? `${idx + 1}. ` : '';
+      const isWaivedZero = Number(ln.amount || 0) <= 0 && /ลดหย่อน/.test(desc);
+      return `
+        <div class="item-row${isWaivedZero ? ' emerald' : ''}">
+          <div class="item-desc">${escapeSlipHtml(prefix + desc)}</div>
+          <div class="item-amt mono">${formatAmountNumber(ln.amount)}</div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <title>${isEn ? 'Receipt Slip' : 'สลิปใบเสร็จรับเงิน'} - ${escapeSlipHtml(receipt.receiptNo)}</title>
+  ${buildPdfGoogleFontsLinks()}
+  <style>${getBaseSlipCss()}</style>
+</head>
+<body>
+  <div class="slip-wrap">
+    ${buildSlipLetterheadHtml(documentSettings, isEn)}
+    <div class="doc-title">${isEn ? 'Receipt' : 'สลิปใบเสร็จรับเงิน (Receipt)'}</div>
+    ${isVoided ? `<div class="void-banner">ยกเลิกใบเสร็จ (VOID)${receipt.voidReason ? ` — ${escapeSlipHtml(receipt.voidReason)}` : ''}</div>` : ''}
+    <div class="meta-right">
+      <div class="meta-right-row">
+        <strong>${isEn ? 'Receipt No.' : 'เลขที่ใบเสร็จ'}</strong>
+        <span class="mono">${escapeSlipHtml(receipt.receiptNo || '-')}</span>
+      </div>
+      <div class="meta-right-row">
+        <strong>${isEn ? 'Date' : 'วันที่'}</strong>
+        <span class="mono">${escapeSlipHtml(formatSlashDateAD(receipt.issuedAt))}</span>
+      </div>
+    </div>
+    <hr />
+    <div class="kv"><span class="kv-k">${isEn ? 'Full Name' : 'ชื่อ-สกุล'}</span><span class="kv-v">${escapeSlipHtml(receipt.payerName || '-')}</span></div>
+    <div class="kv"><span class="kv-k">${isEn ? 'Member ID' : 'รหัสสมาชิก'}</span><span class="kv-v mono">${escapeSlipHtml(receipt.payerCode || '-')}</span></div>
+    <div class="kv"><span class="kv-k">${isEn ? 'Class / Group' : 'ระดับชั้น / สังกัด'}</span><span class="kv-v">${escapeSlipHtml(receipt.payerClass || '-')}</span></div>
+    ${receipt.accountCategory ? `<div class="kv"><span class="kv-k">${isEn ? 'Type' : 'ประเภท'}</span><span class="kv-v">${escapeSlipHtml(receipt.accountCategory)}</span></div>` : ''}
+    <div class="kv"><span class="kv-k">${isEn ? 'Payment Method' : 'ช่องทางชำระ'}</span><span class="kv-v">${escapeSlipHtml(receipt.paymentMethodLabel || (isEn ? 'Cash' : 'เงินสด'))}</span></div>
+    ${receipt.issuedBy ? `<div class="kv"><span class="kv-k">${isEn ? 'Received By' : 'ผู้รับเงิน'}</span><span class="kv-v">${escapeSlipHtml(receipt.issuedBy)}</span></div>` : ''}
+    <hr />
+    <div class="sec-head">${isEn ? 'Items' : 'รายการ'}</div>
+    ${itemsHtml}
+    <hr />
+    <div class="tot-row">
+      <span>${isEn ? 'Total' : 'ทั้งหมด'}</span>
+      <span class="mono ${isVoided ? 'rose' : 'emerald'}">${formatAmountNumber(receipt.totalAmount)}</span>
+    </div>
+    <div class="sec-head" style="margin-top:12px;">${isEn ? 'Payment History' : 'ประวัติการชำระเงิน'}</div>
+    <div class="pay-row">
+      <span class="mono">${escapeSlipHtml(formatSlashDateAD(receipt.issuedAt))}</span>
+      <span class="mono">${formatAmountNumber(receipt.totalAmount)}</span>
+      <span class="${isVoided ? 'rose' : 'emerald'}" style="font-weight:700;">${isVoided ? 'ยกเลิก (VOID)' : isEn ? 'Paid' : 'ชำระแล้ว'}</span>
+    </div>
+    <hr />
+    <div class="tot-row">
+      <span>${isEn ? 'Remaining Balance' : 'ยอดคงเหลือ'}</span>
+      <span class="mono emerald">0.00</span>
+    </div>
+    ${receipt.dueDate ? `<p class="due-line mono">${isEn ? 'Due Date:' : 'วันครบกำหนดชำระ:'} ${escapeSlipHtml(formatSlashDateAD(receipt.dueDate))}</p>` : ''}
+  </div>
+</body>
+</html>`;
+
+  triggerSlipHiddenIframePrint(html, 'iab-opac-receipt-slip-print-frame');
+}
+
+export function printOpacFineInvoiceSlip(
+  fine: OpacOverdueFineRecord,
+  member: OpacFineMemberSummary,
+  documentSettings?: OpacDocumentSettings | null,
+  isEn = false
+): void {
+  const isPaid = fine.payment_status === 'ชำระแล้ว';
+  const invoice = fine.invoice;
+  const lineItems: OpacFineInvoiceLineItem[] =
+    invoice && Array.isArray(invoice.items) && invoice.items.length > 0
+      ? invoice.items
+      : [
+          {
+            description: `${fine.fee_type}: ${fine.book_title}${
+              fine.overdue_days > 0 ? ` (${isEn ? `${fine.overdue_days}d overdue` : `เกินกำหนด ${fine.overdue_days} วัน`})` : ''
+            }`,
+            amount: fine.fine_amount,
+            barcode: fine.book_barcode,
+            dueDate: fine.due_date,
+            overdueDays: fine.overdue_days,
+          },
+        ];
+
+  const waivedAmount = Number(invoice?.waivedAmount || 0);
+  const netTotal = Number(invoice?.netAmount ?? fine.fine_amount ?? 0);
+  const remainingAmount =
+    fine.remaining_amount !== undefined ? Number(fine.remaining_amount) : isPaid ? 0 : netTotal;
+  const paidAmountValue = Number(fine.paid_amount ?? (isPaid ? netTotal : 0) ?? 0);
+  const isFullyPaid = isPaid && remainingAmount <= 0.009;
+  const isPartiallyPaid = !isFullyPaid && paidAmountValue > 0.009 && remainingAmount > 0.009;
+  const dueDateDisplay = invoice?.dueDate || fine.due_date || fine.created_at;
+  const memberClassDisplay = member?.class_name || member?.degree || member?.classifyDescription || '-';
+
+  const itemsHtml = lineItems
+    .map((ln, idx) => {
+      const desc = String(ln.description || '').trim();
+      const prefix = lineItems.length > 1 && !/^\d+\.\s/.test(desc) ? `${idx + 1}. ` : '';
+      return `
+        <div class="item-row">
+          <div class="item-desc">
+            <div>${escapeSlipHtml(prefix + desc)}</div>
+            ${ln.barcode && ln.barcode !== '-' ? `<div class="mono" style="font-size:10px;color:#64748b;">${isEn ? 'Barcode:' : 'บาร์โค้ด:'} ${escapeSlipHtml(ln.barcode)}</div>` : ''}
+          </div>
+          <div class="item-amt mono">${formatAmountNumber(ln.amount)}</div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <title>${isEn ? 'Library Fine Invoice' : 'สลิปใบแจ้งชำระค่าปรับ'} - ${escapeSlipHtml(invoice?.noticeNo || fine.id)}</title>
+  ${buildPdfGoogleFontsLinks()}
+  <style>${getBaseSlipCss()}</style>
+</head>
+<body>
+  <div class="slip-wrap">
+    ${buildSlipLetterheadHtml(documentSettings, isEn)}
+    <div class="doc-title">${isEn ? 'Library Fine Invoice' : 'ใบแจ้งชำระค่าปรับ'}</div>
+    ${invoice?.noticeNo ? `<div class="kv"><span class="kv-k">${isEn ? 'Invoice No.' : 'เลขที่ใบแจ้งหนี้'}</span><span class="kv-v mono">${escapeSlipHtml(invoice.noticeNo)}</span></div>` : ''}
+    <div class="kv"><span class="kv-k">${isEn ? 'Full Name' : 'ชื่อ-สกุล'}</span><span class="kv-v">${escapeSlipHtml(member.fullName || '-')}</span></div>
+    <div class="kv"><span class="kv-k">${isEn ? 'Member ID' : 'รหัสสมาชิก'}</span><span class="kv-v mono">${escapeSlipHtml(member.barcode_nmbr || '-')}</span></div>
+    <div class="kv"><span class="kv-k">${isEn ? 'Class / Group' : 'ระดับชั้น / สังกัด'}</span><span class="kv-v">${escapeSlipHtml(memberClassDisplay)}</span></div>
+    <div class="kv"><span class="kv-k">${isEn ? 'Type' : 'ประเภท'}</span><span class="kv-v">${escapeSlipHtml(invoice?.accountCategory || fine.fee_type)}</span></div>
+    <hr />
+    <div class="sec-head">${isEn ? 'Items' : 'รายการ'}</div>
+    ${itemsHtml}
+    ${waivedAmount > 0 ? `<div class="item-row emerald"><span>${isEn ? 'Discount / Waiver' : 'ส่วนลด / ลดหย่อนค่าปรับ'}</span><span class="mono">-${formatAmountNumber(waivedAmount)}</span></div>` : ''}
+    <hr />
+    <div class="tot-row">
+      <span>${isEn ? 'Total' : 'ทั้งหมด'}</span>
+      <span class="mono ${isFullyPaid ? 'emerald' : 'rose'}">${formatAmountNumber(netTotal)}</span>
+    </div>
+    ${isPartiallyPaid ? `<div class="pay-row amber" style="margin-top:6px;"><strong>${isEn ? 'Paid Amount' : 'ยอดชำระแล้ว'}</strong><strong class="mono">${formatAmountNumber(paidAmountValue)}</strong></div>` : ''}
+    <div class="tot-row">
+      <span>${isEn ? 'Remaining Balance' : 'ยอดคงเหลือ'}</span>
+      <span class="mono ${remainingAmount <= 0 ? 'emerald' : 'rose'}">${formatAmountNumber(remainingAmount)}</span>
+    </div>
+    ${dueDateDisplay ? `<p class="due-line mono">${isEn ? 'Payment Due Date:' : 'วันครบกำหนดชำระ:'} ${escapeSlipHtml(formatSlashDateAD(dueDateDisplay))}</p>` : ''}
+  </div>
+</body>
+</html>`;
+
+  triggerSlipHiddenIframePrint(html, 'iab-opac-invoice-slip-print-frame');
 }
 
 const DocumentLetterhead: React.FC<{
@@ -432,10 +713,11 @@ export const OpacMemberFineMobileList: React.FC<OpacMemberFineMobileListProps> =
 };
 
 interface OpacMemberFineReceiptModalProps {
-  receipt: OpacFineReceiptSnapshot | null;
+  receipt: (OpacFineReceiptSnapshot & { status?: 'issued' | 'voided'; voidReason?: string }) | null;
   documentSettings?: OpacDocumentSettings | null;
   resolvedAccent: string;
   isEn: boolean;
+  showPrintButton?: boolean;
   onClose: () => void;
 }
 
@@ -444,6 +726,7 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
   documentSettings,
   resolvedAccent,
   isEn,
+  showPrintButton = false,
   onClose,
 }) => {
   useEffect(() => {
@@ -577,12 +860,13 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
             {lineItems.map((ln, idx) => {
               const desc = String(ln.description || (isEn ? 'Library Fine' : 'ค่าปรับห้องสมุด')).trim();
               const prefix = lineItems.length > 1 && !/^\d+\.\s/.test(desc) ? `${idx + 1}. ` : '';
+              const isWaivedZero = Number(ln.amount || 0) <= 0 && /ลดหย่อน/.test(desc);
               return (
                 <div key={`${ln.description}_${idx}`} className="flex items-start justify-between gap-3">
-                  <span className="text-slate-700 dark:text-slate-200 leading-relaxed flex-1 break-words">
+                  <span className={`leading-relaxed flex-1 break-words ${isWaivedZero ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-700 dark:text-slate-200'}`}>
                     {prefix}{desc}
                   </span>
-                  <span className="font-medium text-slate-800 dark:text-slate-100 tabular-nums shrink-0">
+                  <span className={`font-medium tabular-nums shrink-0 ${isWaivedZero ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-800 dark:text-slate-100'}`}>
                     {formatAmountNumber(ln.amount)}
                   </span>
                 </div>
@@ -635,15 +919,25 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
           )}
         </div>
 
-        {/* Footer Close Action */}
-        <div className="shrink-0 px-5 py-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900">
+        {/* Footer Actions */}
+        <div className="shrink-0 px-5 py-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex items-center gap-2.5">
+          {showPrintButton && (
+            <button
+              type="button"
+              onClick={() => printOpacFineReceiptSlip(receipt, documentSettings, isEn)}
+              className="flex-1 h-11 rounded-xl text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
+            >
+              <Printer className="w-4 h-4" />
+              <span>{isEn ? 'Print Slip' : 'พิมพ์สลิปใบเสร็จ'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
-            className="w-full h-11 rounded-xl text-sm font-bold text-white transition-opacity active:opacity-90 cursor-pointer"
+            className={`${showPrintButton ? 'px-5' : 'w-full'} h-11 rounded-xl text-sm font-bold text-white transition-opacity active:opacity-90 cursor-pointer`}
             style={{ backgroundColor: resolvedAccent }}
           >
-            {isEn ? 'Close Receipt' : 'ปิดใบเสร็จ'}
+            {isEn ? 'Close' : 'ปิดใบเสร็จ'}
           </button>
         </div>
       </div>
@@ -658,6 +952,7 @@ interface OpacMemberFineInvoicePageProps {
   documentSettings?: OpacDocumentSettings | null;
   resolvedAccent: string;
   isEn: boolean;
+  showPrintButton?: boolean;
   onClose: () => void;
 }
 
@@ -667,6 +962,7 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
   documentSettings,
   resolvedAccent,
   isEn,
+  showPrintButton = false,
   onClose,
 }) => {
   const [selectedReceipt, setSelectedReceipt] = useState<OpacFineReceiptSnapshot | null>(null);
@@ -766,7 +1062,7 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
                   accountCategory: invoice?.accountCategory || fine.fee_type || 'ค่าปรับห้องสมุด',
                   items: lineItems.map((ln) => ({
                     description: ln.description,
-                    amount: Number(ln.amount || effectiveAmt),
+                    amount: ln.amount !== undefined && ln.amount !== null ? Number(ln.amount) : effectiveAmt,
                   })),
                   totalAmount: effectiveAmt,
                   paymentMethod: 'cash',
@@ -812,7 +1108,18 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
             >
               {isEn ? 'Library Fine Invoice' : 'ใบแจ้งชำระค่าปรับ'}
             </h2>
-            <span className="w-10 h-10 shrink-0" aria-hidden="true" />
+            {showPrintButton ? (
+              <button
+                type="button"
+                onClick={() => printOpacFineInvoiceSlip(fine, member, documentSettings, isEn)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer shrink-0"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{isEn ? 'Print Slip' : 'พิมพ์สลิป'}</span>
+              </button>
+            ) : (
+              <span className="w-10 h-10 shrink-0" aria-hidden="true" />
+            )}
           </div>
         </header>
 

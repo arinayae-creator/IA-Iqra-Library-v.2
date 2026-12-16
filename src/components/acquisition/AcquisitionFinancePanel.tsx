@@ -1705,6 +1705,8 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             bookTitle: linkedNotice.bookTitle,
             bookReplacementAmount: linkedNotice.bookReplacementAmount,
             processingFee: linkedNotice.processingFee,
+            processingFeeWaived: linkedNotice.processingFeeWaived,
+            processingFeeWaivedReason: linkedNotice.processingFeeWaivedReason || linkedNotice.waiverReason,
             overdueDays: linkedNotice.overdueDays,
             overdueFineAmount: linkedNotice.overdueFineAmount,
             incidentSubtype: linkedNotice.incidentSubtype,

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Book,
   Search,
@@ -133,6 +133,7 @@ export const MEMBER_DETAIL_SUB_IDS = [
   'mbr_edit',
   'mbr_delete',
   'mbr_account',
+  'mbr_lost_items',
   'mbr_history',
   'mbr_private_chat',
   'mbr_back'
@@ -349,6 +350,14 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
             actionType: 'circulation_action',
             payload: 'MEMBER_FINES',
             iconName: 'credit_card'
+          },
+          {
+            id: 'mbr_lost_items',
+            label: 'รายการแจ้งหาย (Lost item)',
+            mainTab: 'circulation',
+            actionType: 'circulation_action',
+            payload: 'MEMBER_LOST_ITEMS',
+            iconName: 'alert'
           },
           {
             id: 'mbr_history',
@@ -1385,6 +1394,82 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
   });
   const [reportSidebarSearch, setReportSidebarSearch] = useState('');
 
+  // Collapsed Two-Level Flyout state (supports both hover & click-to-pin)
+  const [flyoutState, setFlyoutState] = useState<{
+    itemId: string;
+    pinned: boolean;
+    left: number;
+    top: number;
+    anchorBottom?: number;
+  } | null>(null);
+  const flyoutCloseTimerRef = useRef<number | null>(null);
+  const collapsedAsideRef = useRef<HTMLElement | null>(null);
+  const flyoutPanelRef = useRef<HTMLDivElement | null>(null);
+
+  const clearFlyoutCloseTimer = useCallback(() => {
+    if (flyoutCloseTimerRef.current !== null) {
+      window.clearTimeout(flyoutCloseTimerRef.current);
+      flyoutCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleFlyoutClose = useCallback(() => {
+    clearFlyoutCloseTimer();
+    flyoutCloseTimerRef.current = window.setTimeout(() => {
+      setFlyoutState(prev => (prev && !prev.pinned ? null : prev));
+    }, 180);
+  }, [clearFlyoutCloseTimer]);
+
+  const computeFlyoutPosition = useCallback((el: HTMLElement, hasMultiItems: boolean) => {
+    const rect = el.getBoundingClientRect();
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const left = rect.right + 10;
+    if (hasMultiItems && rect.top > vh * 0.52) {
+      return {
+        left,
+        top: Math.max(16, rect.top),
+        anchorBottom: Math.max(16, vh - rect.bottom)
+      };
+    }
+    return {
+      left,
+      top: Math.max(16, Math.min(rect.top, vh - 80))
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!collapsed) {
+      clearFlyoutCloseTimer();
+      setFlyoutState(null);
+    }
+  }, [collapsed, activeTab, activeSystemAdminSubTab, clearFlyoutCloseTimer]);
+
+  useEffect(() => {
+    if (!collapsed || !flyoutState) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      if (!target) return;
+      if (collapsedAsideRef.current?.contains(target)) return;
+      if (flyoutPanelRef.current?.contains(target)) return;
+      clearFlyoutCloseTimer();
+      setFlyoutState(null);
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        clearFlyoutCloseTimer();
+        setFlyoutState(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [collapsed, flyoutState, clearFlyoutCloseTimer]);
+
+  useEffect(() => () => clearFlyoutCloseTimer(), [clearFlyoutCloseTimer]);
+
   useEffect(() => {
     const allNodes: MainMenuNode[] = [
       ...MULTI_LEVEL_MENU_TREE,
@@ -1492,72 +1577,399 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
     return true;
   };
 
-  // Collapsed Icon-Only Dark Sidebar
+  // Collapsed Icon-Only Dark Sidebar with Two-Level Hover / Click Flyout Navigation
   if (collapsed) {
-    const flatItems = currentTabNode.groups
-      .flatMap(g => g.items)
-      .filter(item => {
-        if (!isSidebarItemPermitted(item)) return false;
-        if (activeTab === 'admin' && SET_A_IDS.includes(item.id)) {
-          return isSetAActive;
-        }
-        if (activeTab === 'circulation' && MEMBER_DETAIL_SUB_IDS.includes(item.id)) {
-          return isMemberDetailActive;
-        }
-        if (activeTab === 'circulation' && MEMBER_MGMT_SUB_IDS.includes(item.id)) {
-          return isMemberMgmtActive;
-        }
-        return true;
+    const railEntries = currentTabNode.groups.flatMap(g =>
+      g.items
+        .filter(item => {
+          if (!isSidebarItemPermitted(item)) return false;
+          if (activeTab === 'admin' && SET_A_IDS.includes(item.id)) {
+            return isSetAActive;
+          }
+          if (activeTab === 'circulation' && MEMBER_DETAIL_SUB_IDS.includes(item.id)) {
+            return isMemberDetailActive;
+          }
+          if (activeTab === 'circulation' && MEMBER_MGMT_SUB_IDS.includes(item.id)) {
+            return isMemberMgmtActive;
+          }
+          return true;
+        })
+        .map(item => ({ item, groupLabel: g.label }))
+    );
+
+    const activeFlyoutEntry = flyoutState
+      ? railEntries.find(e => e.item.id === flyoutState.itemId) || null
+      : null;
+    const isDynamicStorageFlyout =
+      flyoutState?.itemId === 'cat_dynamic_storage' && activeTab === 'catalog' && categories.length > 0;
+
+    const openFlyoutForEl = (
+      itemId: string,
+      el: HTMLElement,
+      hasMultiItems: boolean,
+      pinned: boolean
+    ) => {
+      clearFlyoutCloseTimer();
+      const pos = computeFlyoutPosition(el, hasMultiItems);
+      setFlyoutState({
+        itemId,
+        pinned,
+        ...pos
       });
+    };
+
+    const handleSelectFromFlyout = (targetItem: SubMenuItem) => {
+      clearFlyoutCloseTimer();
+      setFlyoutState(null);
+      onSelectSubItem(targetItem);
+    };
+
     return (
-      <aside
-        className="w-[74px] shrink-0 text-white flex flex-col justify-between py-5 px-2.5 select-none z-20 min-h-[calc(100vh-4rem)] transition-colors"
-        style={{ backgroundColor: resolvedSidebarBg }}
-      >
-        <div className="flex flex-col items-center gap-4">
-          {/* Circular Logo + Expand trigger */}
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            title={`ขยายเมนู ${currentTabNode.label}`}
-            className="w-11 h-11 rounded-full text-white flex items-center justify-center font-bold text-lg shadow-md transition cursor-pointer hover:opacity-90"
-            style={{ backgroundColor: resolvedAccentColor }}
-          >
-            <PanelLeftOpen className="w-5 h-5" />
-          </button>
+      <>
+        <aside
+          ref={collapsedAsideRef}
+          className="w-[74px] shrink-0 text-white flex flex-col justify-between py-5 px-2.5 select-none z-20 min-h-[calc(100vh-4rem)] transition-colors relative"
+          style={{ backgroundColor: resolvedSidebarBg }}
+        >
+          <div className="flex flex-col items-center gap-4">
+            {/* Circular Logo + Expand trigger */}
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              title={`ขยายเมนู ${currentTabNode.label}`}
+              className="w-11 h-11 rounded-full text-white flex items-center justify-center font-bold text-lg shadow-md transition cursor-pointer hover:opacity-90"
+              style={{ backgroundColor: resolvedAccentColor }}
+            >
+              <PanelLeftOpen className="w-5 h-5" />
+            </button>
 
-          <div className="w-8 h-px bg-white/10" />
+            <div className="w-8 h-px bg-white/10" />
 
-          {/* Current Tab's Menu Icons Only */}
-          <div className="flex flex-col items-center gap-2 w-full">
-            {flatItems.map(item => {
-              const isItemActive =
-                !isProfileActive &&
-                (isPortalView
-                  ? activeSubItemId === item.id
-                  : (activeTab === 'system_admin' && item.payload === activeSystemAdminSubTab) ||
-                    activeSubItemId === item.id);
+            {/* Level-1 Icon Rail */}
+            <div className="flex flex-col items-center gap-2 w-full">
+              {railEntries.map(({ item }) => {
+                const hasChildren = Boolean(item.children && item.children.length > 0);
+                const isChildActive =
+                  hasChildren &&
+                  item.children!.some(
+                    c => c.id === activeSubItemId || (c.children || []).some(gc => gc.id === activeSubItemId)
+                  );
+                const isItemActive =
+                  !isProfileActive &&
+                  (isPortalView
+                    ? activeSubItemId === item.id || isChildActive
+                    : (activeTab === 'system_admin' && item.payload === activeSystemAdminSubTab) ||
+                      activeSubItemId === item.id ||
+                      isChildActive);
+                const isFlyoutOpenHere = flyoutState?.itemId === item.id;
 
-              return (
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseEnter={e => {
+                      openFlyoutForEl(
+                        item.id,
+                        e.currentTarget,
+                        hasChildren,
+                        Boolean(flyoutState?.pinned && flyoutState.itemId === item.id)
+                      );
+                    }}
+                    onMouseLeave={() => scheduleFlyoutClose()}
+                    onClick={e => {
+                      if (hasChildren) {
+                        if (flyoutState?.pinned && flyoutState.itemId === item.id) {
+                          clearFlyoutCloseTimer();
+                          setFlyoutState(null);
+                        } else {
+                          openFlyoutForEl(item.id, e.currentTarget, true, true);
+                        }
+                      } else {
+                        handleSelectFromFlyout(item);
+                      }
+                    }}
+                    aria-label={item.label}
+                    aria-expanded={hasChildren ? isFlyoutOpenHere : undefined}
+                    className={`relative w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
+                      isItemActive
+                        ? 'text-white shadow-sm'
+                        : isFlyoutOpenHere
+                          ? 'bg-white/15 text-white'
+                          : 'text-white/80 hover:bg-white/10 hover:text-white'
+                    }`}
+                    style={isItemActive ? { backgroundColor: resolvedAccentColor } : undefined}
+                  >
+                    {renderItemIcon(item.iconName, 'w-5 h-5')}
+                    {hasChildren && (
+                      <span
+                        className={`absolute right-1 bottom-1 w-1.5 h-1.5 rounded-full transition-opacity ${
+                          isItemActive || isFlyoutOpenHere ? 'bg-white/95' : 'bg-white/45'
+                        }`}
+                      />
+                    )}
+                  </button>
+                );
+              })}
+
+              {/* Dynamic Storage Locations icon on Catalog tab */}
+              {activeTab === 'catalog' && categories.length > 0 && (
                 <button
-                  key={item.id}
                   type="button"
-                  onClick={() => onSelectSubItem(item)}
-                  title={item.label}
-                  className={`w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
-                    isItemActive
+                  onMouseEnter={e => {
+                    openFlyoutForEl(
+                      'cat_dynamic_storage',
+                      e.currentTarget,
+                      true,
+                      Boolean(flyoutState?.pinned && flyoutState.itemId === 'cat_dynamic_storage')
+                    );
+                  }}
+                  onMouseLeave={() => scheduleFlyoutClose()}
+                  onClick={e => {
+                    if (flyoutState?.pinned && flyoutState.itemId === 'cat_dynamic_storage') {
+                      clearFlyoutCloseTimer();
+                      setFlyoutState(null);
+                    } else {
+                      openFlyoutForEl('cat_dynamic_storage', e.currentTarget, true, true);
+                    }
+                  }}
+                  aria-label={`สถานที่จัดเก็บ (${categories.length})`}
+                  aria-expanded={isDynamicStorageFlyout}
+                  className={`relative w-11 h-11 rounded-xl flex items-center justify-center transition cursor-pointer ${
+                    selectedCategory
                       ? 'text-white shadow-sm'
-                      : 'text-white/80 hover:bg-white/10 hover:text-white'
+                      : isDynamicStorageFlyout
+                        ? 'bg-white/15 text-white'
+                        : 'text-white/80 hover:bg-white/10 hover:text-white'
                   }`}
-                  style={isItemActive ? { backgroundColor: resolvedAccentColor } : undefined}
+                  style={selectedCategory ? { backgroundColor: resolvedAccentColor } : undefined}
                 >
-                  {renderItemIcon(item.iconName, 'w-5 h-5')}
+                  <MapPin className="w-5 h-5" />
+                  <span className="absolute right-1 bottom-1 w-1.5 h-1.5 rounded-full bg-white/55" />
                 </button>
-              );
-            })}
+              )}
+            </div>
           </div>
-        </div>
-      </aside>
+        </aside>
+
+        {/* Level-2 Floating Submenu Panel (Two-Level Navigation) */}
+        {flyoutState && (activeFlyoutEntry || isDynamicStorageFlyout) && (
+          <div
+            ref={flyoutPanelRef}
+            onMouseEnter={() => clearFlyoutCloseTimer()}
+            onMouseLeave={() => scheduleFlyoutClose()}
+            className="fixed z-[60] rounded-xl border border-white/15 shadow-2xl text-white flex flex-col overflow-visible animate-in fade-in duration-150"
+            style={{
+              backgroundColor: resolvedSidebarBg,
+              left: `${flyoutState.left}px`,
+              ...(flyoutState.anchorBottom !== undefined
+                ? { bottom: `${flyoutState.anchorBottom}px` }
+                : { top: `${flyoutState.top}px` }),
+              width:
+                isDynamicStorageFlyout || (activeFlyoutEntry?.item.children?.length || 0) > 0
+                  ? '292px'
+                  : 'auto',
+              minWidth: '210px',
+              maxWidth: '308px',
+              maxHeight: 'calc(100vh - 2rem)'
+            }}
+          >
+            {/* Invisible hover bridge between icon rail and Level-2 panel */}
+            <div className="absolute -left-3 inset-y-0 w-3" />
+
+            {isDynamicStorageFlyout ? (
+              <>
+                <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 text-white"
+                      style={{ backgroundColor: resolvedAccentColor }}
+                    >
+                      <MapPin className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-bold text-white truncate">สถานที่จัดเก็บ</div>
+                      <div className="text-[10.5px] text-slate-400">{categories.length} รายการ</div>
+                    </div>
+                  </div>
+                </div>
+                <div className="p-2 space-y-1 overflow-y-auto max-h-[calc(100vh-7.5rem)]">
+                  {categories.map(cat => {
+                    const isCatSelected = selectedCategory === cat.name;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => {
+                          clearFlyoutCloseTimer();
+                          setFlyoutState(null);
+                          onSelectMainTab('catalog');
+                          onSelectCategory?.(cat.name);
+                        }}
+                        className={`w-full text-left px-3 py-2 rounded-lg text-xs transition flex items-center justify-between cursor-pointer ${
+                          isCatSelected
+                            ? 'text-white font-semibold shadow-xs'
+                            : 'text-slate-200 hover:bg-white/10 hover:text-white'
+                        }`}
+                        style={isCatSelected ? { backgroundColor: resolvedAccentColor } : undefined}
+                      >
+                        <span className="truncate">{cat.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            ) : activeFlyoutEntry ? (
+              (() => {
+                const { item, groupLabel } = activeFlyoutEntry;
+                const children = item.children || [];
+                const hasChildren = children.length > 0;
+                const isLeafActive =
+                  !isProfileActive &&
+                  (isPortalView
+                    ? activeSubItemId === item.id
+                    : (activeTab === 'system_admin' && item.payload === activeSystemAdminSubTab) ||
+                      activeSubItemId === item.id);
+
+                if (!hasChildren) {
+                  return (
+                    <div className="p-2">
+                      <div className="px-2.5 pt-1 pb-1.5 text-[10.5px] font-medium text-slate-400 truncate">
+                        {groupLabel}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectFromFlyout(item)}
+                        className={`w-full text-left px-3 py-2 rounded-lg text-[13px] font-semibold transition flex items-center gap-2.5 cursor-pointer ${
+                          isLeafActive
+                            ? 'text-white shadow-xs'
+                            : 'text-slate-100 hover:bg-white/10 hover:text-white'
+                        }`}
+                        style={isLeafActive ? { backgroundColor: resolvedAccentColor } : undefined}
+                      >
+                        <span className="shrink-0 opacity-90">
+                          {renderItemIcon(item.iconName, 'w-4 h-4')}
+                        </span>
+                        <span className="leading-snug">{item.label}</span>
+                      </button>
+                    </div>
+                  );
+                }
+
+                return (
+                  <>
+                    {/* Level-2 Panel Header */}
+                    <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center gap-2.5 shrink-0">
+                      <span
+                        className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 text-white"
+                        style={{ backgroundColor: resolvedAccentColor }}
+                      >
+                        {renderItemIcon(item.iconName, 'w-4 h-4')}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-bold text-white leading-snug line-clamp-2">
+                          {item.label}
+                        </div>
+                        <div className="text-[10.5px] text-slate-400 truncate">{groupLabel}</div>
+                      </div>
+                    </div>
+
+                    {/* Level-2 Submenu Items (supports nested Level-3 sub-groups) */}
+                    <div className="p-2 space-y-1.5 overflow-y-auto max-h-[calc(100vh-8rem)]">
+                      {children.map(child => {
+                        const hasGrandChildren = Boolean(child.children && child.children.length > 0);
+                        if (hasGrandChildren) {
+                          const isSubGroupOpen = expandedParents[child.id] !== false;
+                          const isGrandChildActive = child.children!.some(gc => gc.id === activeSubItemId);
+
+                          return (
+                            <div key={child.id} className="space-y-1">
+                              <button
+                                type="button"
+                                onClick={() => toggleParent(child.id)}
+                                className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[12px] font-semibold transition cursor-pointer ${
+                                  isGrandChildActive
+                                    ? 'bg-white/15 text-amber-200'
+                                    : 'text-slate-200 hover:bg-white/10 hover:text-white'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2 min-w-0 text-left">
+                                  {child.iconName && (
+                                    <span className="shrink-0 opacity-90">
+                                      {renderItemIcon(child.iconName, 'w-3.5 h-3.5')}
+                                    </span>
+                                  )}
+                                  <span className="truncate">{child.label}</span>
+                                </span>
+                                <span className="text-slate-400 shrink-0 ml-1">
+                                  {isSubGroupOpen ? (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  )}
+                                </span>
+                              </button>
+
+                              {isSubGroupOpen && (
+                                <div className="pl-3 space-y-1 border-l border-white/15 ml-3">
+                                  {child.children!.map(gc => {
+                                    const isGcActive = activeSubItemId === gc.id;
+                                    return (
+                                      <button
+                                        key={gc.id}
+                                        type="button"
+                                        onClick={() => handleSelectFromFlyout(gc)}
+                                        className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12px] transition flex items-start gap-2 cursor-pointer leading-snug ${
+                                          isGcActive
+                                            ? 'text-white font-semibold shadow-xs'
+                                            : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                                        }`}
+                                        style={isGcActive ? { backgroundColor: resolvedAccentColor } : undefined}
+                                      >
+                                        {gc.iconName && (
+                                          <span className="shrink-0 mt-0.5 opacity-90">
+                                            {renderItemIcon(gc.iconName, 'w-3.5 h-3.5')}
+                                          </span>
+                                        )}
+                                        <span className="break-words">{gc.label}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        const isSubActive = activeSubItemId === child.id;
+                        return (
+                          <button
+                            key={child.id}
+                            type="button"
+                            onClick={() => handleSelectFromFlyout(child)}
+                            className={`w-full text-left px-3 py-2 rounded-lg text-[12.5px] transition flex items-start gap-2 cursor-pointer leading-snug ${
+                              isSubActive
+                                ? 'text-white font-semibold shadow-xs'
+                                : 'text-slate-200 hover:bg-white/10 hover:text-white'
+                            }`}
+                            style={isSubActive ? { backgroundColor: resolvedAccentColor } : undefined}
+                          >
+                            {child.iconName && (
+                              <span className="shrink-0 mt-0.5 opacity-90">
+                                {renderItemIcon(child.iconName, 'w-3.5 h-3.5')}
+                              </span>
+                            )}
+                            <span className="break-words">{child.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                );
+              })()
+            ) : null}
+          </div>
+        )}
+      </>
     );
   }
 

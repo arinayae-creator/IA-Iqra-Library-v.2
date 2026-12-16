@@ -3,11 +3,13 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as webpushModule from 'web-push';
 import { handlePrivateChatAction } from '../../../server/privateChatService.js';
 import {
+  buildMemberLostItemsData,
   buildNormalizedMemberAccountPaymentEntries,
   buildUnifiedMemberOverdueHistory,
   cascadeDeleteMemberAccountTransaction,
   ensureLostBookProcessingFeeForMember,
   reconcileAllBillingNoticesWithMemberAccounts,
+  resolveLostBookCase,
   syncMemberPaymentToBillingAndCashflow,
 } from '../../../server/fineBillingSyncService.js';
 import {
@@ -1927,6 +1929,123 @@ function opacDiffDays(fromYmd: string, toYmd: string): number {
   return Math.round((b - a) / 86_400_000);
 }
 
+interface OpacLibraryCalendarData {
+  settingsRow: any;
+  calRows: any[];
+  holidaysConfig: any[];
+  adminLibSettings: any;
+}
+
+async function opacFetchLibraryCalendar(
+  supabase: SupabaseClient,
+  prefetched?: { settingsRow?: any; holidaysConfig?: any[]; adminLibSettings?: any }
+): Promise<OpacLibraryCalendarData> {
+  const needSettings = prefetched?.settingsRow === undefined;
+  const needCfg = prefetched?.holidaysConfig === undefined || prefetched?.adminLibSettings === undefined;
+  const [setRes, calRes, cfgRes] = await Promise.all([
+    needSettings
+      ? supabase.from('settings').select('*').limit(1).then((r) => r, () => ({ data: [] as any[] }))
+      : Promise.resolve({ data: prefetched?.settingsRow ? [prefetched.settingsRow] : [] }),
+    supabase
+      .from('calendar')
+      .select('create_dt, skip_fine, branch')
+      .then((r) => r, () => ({ data: [] as any[] })),
+    needCfg
+      ? supabase
+          .from('system_admin_configs')
+          .select('config_key, config_value')
+          .in('config_key', ['holidays', 'library_settings'])
+          .then((r) => r, () => ({ data: [] as any[] }))
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  let holidaysConfig = Array.isArray(prefetched?.holidaysConfig) ? prefetched!.holidaysConfig : [];
+  let adminLibSettings = prefetched?.adminLibSettings ?? null;
+  for (const row of cfgRes.data || []) {
+    if (row.config_key === 'holidays' && Array.isArray(row.config_value)) {
+      holidaysConfig = row.config_value;
+    } else if (row.config_key === 'library_settings' && row.config_value && typeof row.config_value === 'object') {
+      adminLibSettings = row.config_value;
+    }
+  }
+  const settingsRow = Array.isArray(setRes.data) && setRes.data.length > 0 ? setRes.data[0] : null;
+  const calRows = Array.isArray(calRes.data) ? calRes.data : [];
+  return { settingsRow, calRows, holidaysConfig, adminLibSettings };
+}
+
+function opacCountOverdueFineDays(
+  dueYmd: string,
+  todayYmd: string,
+  cal: OpacLibraryCalendarData | null | undefined,
+  libraryBranch?: string | null
+): number {
+  if (!dueYmd || !todayYmd || todayYmd <= dueYmd) return 0;
+  if (!cal) return Math.max(0, opacDiffDays(dueYmd, todayYmd));
+
+  const bookBranch = String(libraryBranch || '').trim();
+  const fineHolidaySet = new Set<string>();
+
+  for (const h of cal.calRows || []) {
+    const hBranch = String(h?.branch || 'ทุกสาขา').trim();
+    if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
+    const ymd = opacNormalizeYmd(h?.create_dt);
+    if (!ymd) continue;
+    if (h?.skip_fine !== false) fineHolidaySet.add(ymd);
+  }
+  for (const h of cal.holidaysConfig || []) {
+    const hBranch = String(h?.branch || 'ทุกสาขา').trim();
+    if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
+    const ymd = opacNormalizeYmd(h?.date || h?.create_dt);
+    if (!ymd) continue;
+    if (h?.skipFine !== false && h?.skip_fine !== false) fineHolidaySet.add(ymd);
+  }
+
+  const closedWeekdays = new Set<number>();
+  const adminLibSettings = cal.adminLibSettings;
+  const settingsRow = cal.settingsRow;
+  if (adminLibSettings?.workingDays && typeof adminLibSettings.workingDays === 'object') {
+    const wd = adminLibSettings.workingDays;
+    if (wd.sunday === false) closedWeekdays.add(0);
+    if (wd.monday === false) closedWeekdays.add(1);
+    if (wd.tuesday === false) closedWeekdays.add(2);
+    if (wd.wednesday === false) closedWeekdays.add(3);
+    if (wd.thursday === false) closedWeekdays.add(4);
+    if (wd.friday === false) closedWeekdays.add(5);
+    if (wd.saturday === false) closedWeekdays.add(6);
+  } else if (settingsRow) {
+    if (String(settingsRow.opensunday || 'N').toUpperCase() === 'N') closedWeekdays.add(0);
+    if (String(settingsRow.openmonday || 'Y').toUpperCase() === 'N') closedWeekdays.add(1);
+    if (String(settingsRow.opentuesday || 'Y').toUpperCase() === 'N') closedWeekdays.add(2);
+    if (String(settingsRow.openwednesday || 'Y').toUpperCase() === 'N') closedWeekdays.add(3);
+    if (String(settingsRow.openthursday || 'Y').toUpperCase() === 'N') closedWeekdays.add(4);
+    if (String(settingsRow.openfriday || 'Y').toUpperCase() === 'N') closedWeekdays.add(5);
+    if (String(settingsRow.opensaturday || 'N').toUpperCase() === 'N') closedWeekdays.add(6);
+  }
+
+  const useHolidayForFine =
+    adminLibSettings?.useHolidayForFine !== undefined
+      ? Boolean(adminLibSettings.useHolidayForFine)
+      : settingsRow
+        ? String(settingsRow.is_holiday || 'Y').toUpperCase() !== 'N'
+        : true;
+
+  let overdueDays = 0;
+  const cursor = new Date(`${dueYmd}T00:00:00Z`);
+  const end = new Date(`${todayYmd}T00:00:00Z`);
+  if (Number.isNaN(cursor.getTime()) || Number.isNaN(end.getTime())) return 0;
+  cursor.setUTCDate(cursor.getUTCDate() + 1);
+  let safety = 0;
+  while (cursor <= end && safety < 3650) {
+    const curYmd = cursor.toISOString().slice(0, 10);
+    const dow = cursor.getUTCDay();
+    const skipThisDay = useHolidayForFine && (fineHolidaySet.has(curYmd) || closedWeekdays.has(dow));
+    if (!skipThisDay) overdueDays += 1;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    safety += 1;
+  }
+  return overdueDays;
+}
+
 function opacAddDays(baseYmd: string, days: number): string {
   const dt = new Date(`${baseYmd}T00:00:00Z`);
   if (Number.isNaN(dt.getTime())) return opacBangkokTodayYmd();
@@ -3754,7 +3873,7 @@ async function handleVercelOpacMemberAndAnalytics(
           supabase
             .from('system_admin_configs')
             .select('config_key, config_value')
-            .in('config_key', ['copy_metadata', 'library_attendance_logs', 'computer_usage_logs', 'biblio_statuses', 'library_settings', 'acq_billing_pos_data', 'ebook_loans_registry', 'member_reading_logs']),
+            .in('config_key', ['copy_metadata', 'library_attendance_logs', 'computer_usage_logs', 'biblio_statuses', 'library_settings', 'holidays', 'acq_billing_pos_data', 'ebook_loans_registry', 'member_reading_logs']),
           supabase
             .from('biblio_hold')
             .select('bibid, copyid, holdid, hold_begin_dt, mbrid')
@@ -3855,6 +3974,12 @@ async function handleVercelOpacMemberAndAnalytics(
         const cid = Number(h.copyid);
         if (cid && !latestHistByCopyId.has(cid)) latestHistByCopyId.set(cid, h);
       }
+      const libCalendar = await opacFetchLibraryCalendar(supabase, {
+        settingsRow: Array.isArray(settingsRes?.data) && settingsRes.data.length > 0 ? settingsRes.data[0] : null,
+        holidaysConfig: Array.isArray(configMap.holidays) ? configMap.holidays : [],
+        adminLibSettings: configMap.library_settings || null,
+      });
+
       const activeLoans = enrichedBooks
         .map(({ book, ids }) => {
           if (opacIsCheckedOut(book.status, biblioStatuses) && !opacLoanMatchesMember(book, member)) {
@@ -3882,7 +4007,10 @@ async function handleVercelOpacMemberAndAnalytics(
           const dueDateYmd = opacNormalizeYmd(book.due_date) || '';
           const checkoutDateYmd = opacNormalizeYmd(book.checkout_date) || '';
           const daysRemaining = dueDateYmd ? opacDiffDays(todayYmd, dueDateYmd) : 0;
-          const overdueDays = dueDateYmd && daysRemaining < 0 ? Math.abs(daysRemaining) : 0;
+          const overdueDays =
+            dueDateYmd && todayYmd > dueDateYmd
+              ? opacCountOverdueFineDays(dueDateYmd, todayYmd, libCalendar, book.library_branch)
+              : 0;
           const estimatedFine = Number((overdueDays * priv.dailyFineRate).toFixed(2));
           const renewalCount = Number(book.renewal_count || 0);
           const otherHolds = allHolds.filter(
@@ -5556,7 +5684,7 @@ async function handleVercelOpacMemberAndAnalytics(
           supabase
             .from('system_admin_configs')
             .select('config_key, config_value')
-            .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'notification_settings']),
+            .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'holidays', 'notification_settings']),
           supabase
             .from('biblio_hold')
             .select('bibid, copyid, holdid, hold_begin_dt, mbrid')
@@ -5688,11 +5816,19 @@ async function handleVercelOpacMemberAndAnalytics(
       const membershipExpiryTpl = findBoTemplate('membership_expiry');
       const fineNoticeTpl = findBoTemplate('fine_notice');
 
+      const notifLibCalendar = await opacFetchLibraryCalendar(supabase, {
+        holidaysConfig: Array.isArray(configMap.holidays) ? configMap.holidays : [],
+        adminLibSettings: configMap.library_settings || null,
+      });
+
       for (const { book } of enrichedBooks) {
         if (!opacIsCheckedOut(book.status, biblioStatuses) || !opacLoanMatchesMember(book, member)) continue;
         const dueDateYmd = opacNormalizeYmd(book.due_date) || '';
         const daysRemaining = dueDateYmd ? opacDiffDays(todayYmd, dueDateYmd) : 0;
-        const overdueDays = dueDateYmd && daysRemaining < 0 ? Math.abs(daysRemaining) : 0;
+        const overdueDays =
+          dueDateYmd && todayYmd > dueDateYmd
+            ? opacCountOverdueFineDays(dueDateYmd, todayYmd, notifLibCalendar, book.library_branch)
+            : 0;
         const renewalCount = Number(book.renewal_count || 0);
         const titleStr = String(book.title || 'หนังสือห้องสมุด');
         const priv = opacResolvePriv(member.classification, book, privRes.data || [], matRes.data || [], colRes.data || []);
@@ -7836,12 +7972,16 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         const safeMem = opacSafeMember(mData);
         const statuses = statusRes.data || [];
         const todayYmd = opacBangkokTodayYmd();
+        const billLibCal = await opacFetchLibraryCalendar(supabase);
         const activeOverdueLoans = booksRaw
           .map((b) => opacApplyCopyMeta(b, copyMeta))
           .filter((b) => opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem))
           .map((b) => {
             const dueYmd = opacNormalizeYmd(b.due_date) || '';
-            const overdueDays = dueYmd && todayYmd > dueYmd ? opacDiffDays(dueYmd, todayYmd) : 0;
+            const overdueDays =
+              dueYmd && todayYmd > dueYmd
+                ? opacCountOverdueFineDays(dueYmd, todayYmd, billLibCal, b.library_branch)
+                : 0;
             const rate = Number(b.fine_per_day ?? 1) || 1;
             return { ...b, overdue_days: overdueDays, daily_rate: rate, estimated_fine: Number((overdueDays * rate).toFixed(2)) };
           });
@@ -8503,7 +8643,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         const member = vercelNormalizeMemberRecord(mData);
         const safeMem = opacSafeMember(mData);
         await ensureLostBookProcessingFeeForMember({ supabase, mbrid }).catch(() => {});
-        const [booksRaw, copyMeta, statusRes, histRes, accRes, holdsRes, staffRes, privConfig] = await Promise.all([
+        const [booksRaw, copyMeta, statusRes, histRes, accRes, holdsRes, staffRes, privConfig, memberLibCal] = await Promise.all([
           opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, storage_location, cover_image'),
           vercelLoadCopyMetadata(supabase),
           supabase.from('biblio_status_dm').select('code, description'),
@@ -8512,6 +8652,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           supabase.from('biblio_hold').select('*').eq('mbrid', mbrid).order('hold_begin_dt', { ascending: false }),
           supabase.from('staff').select('userid, username, first_name, last_name'),
           vercelResolvePrivilege(supabase, member),
+          opacFetchLibraryCalendar(supabase),
         ]);
         const statuses = statusRes.data || [];
         const todayYmd = opacBangkokTodayYmd();
@@ -8542,7 +8683,10 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           if (!copyIdBookMap.has(copyid)) copyIdBookMap.set(copyid, b);
           if (opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem)) {
             const dueYmd = opacNormalizeYmd(b.due_date) || '';
-            const overdueDays = dueYmd && todayYmd > dueYmd ? opacDiffDays(dueYmd, todayYmd) : 0;
+            const overdueDays =
+              dueYmd && todayYmd > dueYmd
+                ? opacCountOverdueFineDays(dueYmd, todayYmd, memberLibCal, b.library_branch)
+                : 0;
             const dailyRate =
               b.fine_per_day !== null && b.fine_per_day !== undefined && !Number.isNaN(Number(b.fine_per_day))
                 ? Number(b.fine_per_day)
@@ -8610,6 +8754,21 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
             is_checked_out: b ? opacIsCheckedOut(b.status, statuses) : false,
           };
         });
+        let lostItems: any[] = [];
+        let billingNotices: any[] = [];
+        let billingReceipts: any[] = [];
+        try {
+          const lostData = await buildMemberLostItemsData({
+            supabase,
+            mbrid,
+            member,
+            accounts,
+          });
+          lostItems = lostData.lostItems;
+          billingNotices = lostData.billingNotices;
+          billingReceipts = lostData.billingReceipts;
+        } catch {}
+
         res.status(200).json({
           success: true,
           member: {
@@ -8625,6 +8784,9 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           privileges: privConfig,
           privilegeMatrix: privConfig.matrix || [],
           reservations,
+          lostItems,
+          billingNotices,
+          billingReceipts,
         });
         return;
       }
@@ -9140,6 +9302,63 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
           res.status(200).json({ success: true, accounts: accounts || [], fineBalance, cascade: cascadeSummary });
           return;
         }
+      }
+
+      // 11h. POST /api/members/:mbrid/resolve-lost-book
+      if (subAction === 'resolve-lost-book' && method === 'POST') {
+        const {
+          resolution_type,
+          book_id,
+          barcode,
+          title,
+          round_date,
+          lost_record_id,
+          notice_id,
+          operator_name,
+        } = req.body || {};
+
+        if (resolution_type !== 'replace_book' && resolution_type !== 'found_book') {
+          res.status(400).json({
+            success: false,
+            error: 'รูปแบบการชดใช้ต้องเป็น replace_book หรือ found_book',
+          });
+          return;
+        }
+
+        const staffName = String(operator_name || 'เจ้าหน้าที่ห้องสมุด').trim();
+        const resolution = await resolveLostBookCase({
+          supabase,
+          mbrid,
+          bookId: book_id ? String(book_id).trim() : undefined,
+          barcode: barcode ? String(barcode).trim() : undefined,
+          title: title ? String(title).trim() : undefined,
+          roundDate: round_date ? String(round_date).trim() : undefined,
+          lostRecordId: lost_record_id ? String(lost_record_id).trim() : undefined,
+          noticeId: notice_id ? String(notice_id).trim() : undefined,
+          resolutionType: resolution_type,
+          operatorName: staffName,
+        });
+
+        const { data: memberRow } = await supabase.from('member').select('*').eq('mbrid', mbrid).maybeSingle();
+        const lostData = memberRow
+          ? await buildMemberLostItemsData({
+              supabase,
+              mbrid,
+              member: memberRow,
+              accounts: resolution.accounts,
+            })
+          : { lostItems: [], billingNotices: [], billingReceipts: [] };
+
+        res.status(200).json({
+          success: true,
+          resolution,
+          accounts: resolution.accounts,
+          fineBalance: resolution.fineBalance,
+          lostItems: lostData.lostItems,
+          billingNotices: lostData.billingNotices,
+          billingReceipts: lostData.billingReceipts,
+        });
+        return;
       }
     }
 

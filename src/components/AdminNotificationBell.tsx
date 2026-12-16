@@ -489,28 +489,28 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
     })();
   }, [adminToken, pushEnabled, vapidPublicKey, ensureServiceWorker]);
 
-  // Real-time staff notification sync: fast polling (4s visible / 15s hidden) + focus/visibility + BroadcastChannel
+  // Real-time staff notification sync: throttled polling (60s visible only) + instant BroadcastChannel/event refresh
   useEffect(() => {
     if (!adminToken) return;
     void fetchAdminNotifications({ force: true, allowAlert: true });
 
     const interval = window.setInterval(() => {
       const hidden = typeof document !== 'undefined' && document.hidden;
-      if (hidden && Date.now() - lastFetchedAtRef.current < 14_000) return;
+      if (hidden) return;
       void fetchAdminNotifications({ silent: true, allowAlert: true });
-    }, 4_000);
+    }, 60_000);
 
     const onRefresh = () => {
       void fetchAdminNotifications({ silent: true, force: true, allowAlert: true });
     };
-    const onVisibility = () => {
-      if (typeof document !== 'undefined' && !document.hidden) {
-        void fetchAdminNotifications({ silent: true, force: true, allowAlert: true });
-      }
+    const onFocusOrVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (Date.now() - lastFetchedAtRef.current < 20_000) return;
+      void fetchAdminNotifications({ silent: true, force: false, allowAlert: true });
     };
     window.addEventListener('iab_admin_notifications_refresh', onRefresh);
-    window.addEventListener('focus', onRefresh);
-    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocusOrVisibility);
+    document.addEventListener('visibilitychange', onFocusOrVisibility);
 
     let bc: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== 'undefined') {
@@ -530,8 +530,8 @@ export const AdminNotificationBell: React.FC<AdminNotificationBellProps> = ({
     return () => {
       window.clearInterval(interval);
       window.removeEventListener('iab_admin_notifications_refresh', onRefresh);
-      window.removeEventListener('focus', onRefresh);
-      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocusOrVisibility);
+      document.removeEventListener('visibilitychange', onFocusOrVisibility);
       if (bc) {
         try {
           bc.close();
