@@ -48,11 +48,17 @@ import {
   buildSplitCashflowEntries,
   getNoticeDisplayTypeLabel
 } from '../../utils/lostBookBillingRules';
+import {
+  broadcastLibrarySync,
+  subscribeLibrarySync,
+  subscribeVisibilityRefresh
+} from '../../utils/crossTabSync';
 import { BillingPosModule } from './BillingPosModule';
 import { BudgetDocumentsModule } from './BudgetDocumentsModule';
 import { ProjectManagementModule } from './ProjectManagementModule';
 import { loadFinanceReportSettingsSync } from '../../types/financeReportSettings';
-import { CheckCircle2, Loader2 } from 'lucide-react';
+import { getLastPortalConfigSaveError, getPortalAdminAuthToken, invalidatePortalConfigCache } from '../../types/systemAdminPortal';
+import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, X } from 'lucide-react';
 
 interface AcquisitionFinancePanelProps {
   activeSubItemId: string;
@@ -60,6 +66,14 @@ interface AcquisitionFinancePanelProps {
   currentOperator: string;
   onOpenMemberProfile?: (target: { mbrid?: number; barcode?: string; name?: string }) => void | Promise<void>;
 }
+
+const FINANCE_CONFIG_KEYS = new Set([
+  'acq_procurement_data',
+  'acq_cashflow_data',
+  'acq_billing_pos_data',
+  'acq_budget_documents_data',
+  'acq_master_settings'
+]);
 
 export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = ({
   activeSubItemId,
@@ -81,6 +95,16 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     loadProcurementMasterSettingsSync()
   );
   const [toastMsg, setToastMsg] = useState<string>('');
+  const [toastVariant, setToastVariant] = useState<'success' | 'warning' | 'error'>('success');
+  const [dbSaveError, setDbSaveError] = useState<{
+    configKey: string;
+    label: string;
+    message: string;
+    retry: () => void;
+  } | null>(null);
+  const [isRetryingSave, setIsRetryingSave] = useState(false);
+  const [usingCacheFallback, setUsingCacheFallback] = useState(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cashflowRef = useRef<CashFlowBudgetState>(cashflow);
   const billingRef = useRef<BillingPosState>(billing);
 
@@ -92,21 +116,92 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     billingRef.current = billing;
   }, [billing]);
 
-  const notify = (msg: string) => {
+  const notify = useCallback((msg: string, variant?: 'success' | 'warning' | 'error') => {
+    const inferred: 'success' | 'warning' | 'error' =
+      variant ||
+      (/ไม่สำเร็จ|ผิดพลาด|ล้มเหลว|ยกเลิกการออกใบเสร็จ|ไม่สามารถ/.test(msg)
+        ? 'error'
+        : /คำเตือน|แคชชั่วคราว|บางส่วน/.test(msg)
+          ? 'warning'
+          : 'success');
+    setToastVariant(inferred);
     setToastMsg(msg);
-    setTimeout(() => setToastMsg(''), 4000);
-  };
-
-  const updateProcurement = (next: AcquisitionProcurementState) => {
-    setProcurement(next);
-    saveProcurementData(next);
-  };
-
-  const updateCashflow = useCallback((next: CashFlowBudgetState) => {
-    cashflowRef.current = next;
-    setCashflow(next);
-    saveCashFlowData(next);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), inferred === 'error' ? 7000 : 4500);
   }, []);
+
+  const persistWithVerification = useCallback(
+    async (
+      configKey: string,
+      label: string,
+      saveFn: () => Promise<boolean>
+    ): Promise<boolean> => {
+      try {
+        const ok = await saveFn();
+        if (ok) {
+          setDbSaveError(prev => (prev?.configKey === configKey ? null : prev));
+          setUsingCacheFallback(false);
+          if (configKey === 'acq_cashflow_data') broadcastLibrarySync('cashflow', { source: 'acquisition_finance' });
+          else if (configKey === 'acq_billing_pos_data') broadcastLibrarySync('billing_pos', { source: 'acquisition_finance' });
+          else if (configKey === 'acq_procurement_data') broadcastLibrarySync('procurement', { source: 'acquisition_finance' });
+          else if (configKey === 'acq_budget_documents_data') broadcastLibrarySync('budget_documents', { source: 'acquisition_finance' });
+          return true;
+        }
+        const reason =
+          getLastPortalConfigSaveError(configKey) || 'ไม่สามารถยืนยันการบันทึกลงฐานข้อมูลได้';
+        setDbSaveError({
+          configKey,
+          label,
+          message: reason,
+          retry: () => {
+            setIsRetryingSave(true);
+            void persistWithVerification(configKey, label, saveFn).finally(() =>
+              setIsRetryingSave(false)
+            );
+          }
+        });
+        notify(`บันทึกข้อมูล${label}ลงฐานข้อมูลไม่สำเร็จ: ${reason}`, 'error');
+        return false;
+      } catch (err: any) {
+        const reason = err?.message || 'เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูล';
+        setDbSaveError({
+          configKey,
+          label,
+          message: reason,
+          retry: () => {
+            setIsRetryingSave(true);
+            void persistWithVerification(configKey, label, saveFn).finally(() =>
+              setIsRetryingSave(false)
+            );
+          }
+        });
+        notify(`บันทึกข้อมูล${label}ลงฐานข้อมูลไม่สำเร็จ: ${reason}`, 'error');
+        return false;
+      }
+    },
+    [notify]
+  );
+
+  const updateProcurement = useCallback(
+    (next: AcquisitionProcurementState) => {
+      setProcurement(next);
+      return persistWithVerification('acq_procurement_data', 'จัดซื้อจัดจ้างและงบประมาณ', () =>
+        saveProcurementData(next)
+      );
+    },
+    [persistWithVerification]
+  );
+
+  const updateCashflow = useCallback(
+    (next: CashFlowBudgetState) => {
+      cashflowRef.current = next;
+      setCashflow(next);
+      return persistWithVerification('acq_cashflow_data', 'รายรับ-รายจ่าย', () =>
+        saveCashFlowData(next)
+      );
+    },
+    [persistWithVerification]
+  );
 
   const sanitizeUniqueBillingState = useCallback((state: BillingPosState): BillingPosState => {
     const seenNoticeIds = new Set<string>();
@@ -175,23 +270,43 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       const clean = sanitizeUniqueBillingState(next);
       billingRef.current = clean;
       setBilling(clean);
-      saveBillingPosData(clean);
+      return persistWithVerification('acq_billing_pos_data', 'ใบแจ้งหนี้และใบเสร็จ', () =>
+        saveBillingPosData(clean)
+      );
     },
-    [sanitizeUniqueBillingState]
+    [sanitizeUniqueBillingState, persistWithVerification]
   );
 
-  const updateBudgetDocs = (next: BudgetDocumentsState) => {
-    setBudgetDocs(next);
-    saveBudgetDocumentsData(next);
-  };
+  const updateBudgetDocs = useCallback(
+    (next: BudgetDocumentsState) => {
+      setBudgetDocs(next);
+      return persistWithVerification('acq_budget_documents_data', 'เอกสารงบประมาณ', () =>
+        saveBudgetDocumentsData(next)
+      );
+    },
+    [persistWithVerification]
+  );
 
   const syncMemberFinePayments = useCallback(
     async (baseState?: CashFlowBudgetState): Promise<number> => {
       try {
-        const resp = await fetch('/api/fines/member-account-payments');
-        if (!resp.ok) return 0;
+        const authToken = getPortalAdminAuthToken();
+        const headers: Record<string, string> = {};
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const resp = await fetch('/api/fines/member-account-payments', {
+          headers,
+          credentials: 'include',
+          cache: 'no-store'
+        });
+        if (!resp.ok) {
+          notify(`ไม่สามารถดึงข้อมูลชำระค่าปรับสมาชิกได้ (รหัส ${resp.status})`, 'error');
+          return 0;
+        }
         const data = await resp.json();
-        if (!data?.success || !Array.isArray(data.entries)) return 0;
+        if (!data?.success || !Array.isArray(data.entries)) {
+          notify(data?.error || 'ไม่สามารถอ่านข้อมูลการชำระค่าปรับจากฐานข้อมูลได้', 'error');
+          return 0;
+        }
 
         const targetState = baseState || cashflowRef.current;
         const serverEntries = data.entries as CashFlowEntry[];
@@ -343,28 +458,34 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             ...targetState,
             entries: [...missing, ...refreshedExisting]
           };
-          updateCashflow(nextState);
+          const saved = await updateCashflow(nextState);
+          if (!saved) return 0;
           return missing.length + upgradedMaKeys.size;
         }
         return 0;
-      } catch {
+      } catch (err: any) {
+        notify(`ซิงก์รายรับค่าปรับสมาชิกไม่สำเร็จ: ${err?.message || 'เชื่อมต่อฐานข้อมูลไม่สำเร็จ'}`, 'error');
         return 0;
       }
     },
-    [updateCashflow]
+    [updateCashflow, notify]
   );
 
   const reconcilePaidNoticesFromMemberAccounts = useCallback(
     async (baseBilling?: BillingPosState): Promise<number> => {
       try {
-        // Authoritative server-side reconciliation: fixes missing 50 THB fees, misclassified notices,
-        // consolidates same-day lost books, and syncs paid status & receipts with member_account
+        const authToken = getPortalAdminAuthToken();
+        const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken) authHeaders.Authorization = `Bearer ${authToken}`;
+
+        // Authoritative server-side reconciliation (invoked explicitly by operator sync button)
         const syncResp = await fetch('/api/fines/sync-billing-notices', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
+          credentials: 'include',
           body: JSON.stringify({ operatorName: currentOperator || 'บรรณารักษ์ห้องสมุด' })
-        }).catch(() => null);
-        if (syncResp && syncResp.ok) {
+        });
+        if (syncResp.ok) {
           const syncJson = await syncResp.json().catch(() => null);
           if (syncJson?.success && Array.isArray(syncJson.notices) && Array.isArray(syncJson.receipts)) {
             const current = baseBilling || billingRef.current;
@@ -375,20 +496,30 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             });
             billingRef.current = nextState;
             setBilling(nextState);
+            invalidatePortalConfigCache('acq_billing_pos_data');
             try {
               localStorage.setItem('iab_acq_billing_pos_data', JSON.stringify(nextState));
             } catch {}
             return Number(syncJson.updatedCount || 0) + Number(syncJson.createdCount || 0);
           }
+        } else {
+          const errJson = await syncResp.json().catch(() => null);
+          notify(
+            errJson?.error || `ซิงก์ใบแจ้งหนี้กับบัญชีสมาชิกไม่สำเร็จ (รหัส ${syncResp.status})`,
+            'error'
+          );
+          return 0;
         }
         const current = baseBilling || billingRef.current;
         if (!current || !Array.isArray(current.notices) || current.notices.length === 0) return 0;
         const hasUnpaid = current.notices.some(n => n.status === 'unpaid');
         if (!hasUnpaid) return 0;
 
+        const getHeaders: Record<string, string> = {};
+        if (authToken) getHeaders.Authorization = `Bearer ${authToken}`;
         const [payResp, candResp] = await Promise.all([
-          fetch('/api/fines/member-account-payments').catch(() => null),
-          fetch('/api/fines/member-billing-candidates').catch(() => null)
+          fetch('/api/fines/member-account-payments', { headers: getHeaders, credentials: 'include' }).catch(() => null),
+          fetch('/api/fines/member-billing-candidates', { headers: getHeaders, credentials: 'include' }).catch(() => null)
         ]);
         const payJson = payResp && payResp.ok ? await payResp.json().catch(() => null) : null;
         const candJson = candResp && candResp.ok ? await candResp.json().catch(() => null) : null;
@@ -547,24 +678,50 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         });
 
         if (reconciledCount > 0) {
-          updateBilling({
+          const saved = await updateBilling({
             ...current,
             notices: nextNotices,
             receipts: nextReceipts
           });
+          if (!saved) return 0;
         }
         return reconciledCount;
-      } catch {
+      } catch (err: any) {
+        notify(`ซิงก์ใบแจ้งหนี้กับบัญชีสมาชิกไม่สำเร็จ: ${err?.message || 'เชื่อมต่อฐานข้อมูลไม่สำเร็จ'}`, 'error');
         return 0;
       }
     },
-    [currentOperator, updateBilling]
+    [currentOperator, updateBilling, sanitizeUniqueBillingState, notify]
   );
+
+  const reloadFinanceDatasetsFromDb = useCallback(async () => {
+    invalidatePortalConfigCache('acq_procurement_data');
+    invalidatePortalConfigCache('acq_cashflow_data');
+    invalidatePortalConfigCache('acq_billing_pos_data');
+    invalidatePortalConfigCache('acq_budget_documents_data');
+    const [p, c, b, bd] = await Promise.all([
+      loadProcurementData({ forceRefresh: true }).catch(() => null),
+      loadCashFlowData({ forceRefresh: true }).catch(() => null),
+      loadBillingPosData({ forceRefresh: true }).catch(() => null),
+      loadBudgetDocumentsData({ forceRefresh: true }).catch(() => null)
+    ]);
+    if (p) setProcurement(p);
+    if (c) {
+      cashflowRef.current = c;
+      setCashflow(c);
+    }
+    if (b) {
+      const clean = sanitizeUniqueBillingState(b);
+      billingRef.current = clean;
+      setBilling(clean);
+    }
+    if (bd) setBudgetDocs(bd);
+  }, [sanitizeUniqueBillingState]);
 
   useEffect(() => {
     let mounted = true;
 
-    // Load each dataset independently so procurement data updates immediately from DB
+    // Read-only initial load from DB (no silent background mutations on mount)
     loadProcurementData()
       .then((p) => {
         if (!mounted) return;
@@ -576,23 +733,19 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       });
 
     loadCashFlowData()
-      .then(async (c) => {
+      .then((c) => {
         if (!mounted || !c) return;
         cashflowRef.current = c;
         setCashflow(c);
-        if (loadFinanceReportSettingsSync().autoSyncMemberFines) {
-          await syncMemberFinePayments(c);
-        }
       })
       .catch(() => {});
 
     loadBillingPosData()
-      .then(async (b) => {
+      .then((b) => {
         if (!mounted || !b) return;
         const clean = sanitizeUniqueBillingState(b);
         billingRef.current = clean;
         setBilling(clean);
-        await reconcilePaidNoticesFromMemberAccounts(clean);
       })
       .catch(() => {});
 
@@ -608,22 +761,26 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       })
       .catch(() => {});
 
-    const handleExternalUpdate = () => {
-      loadCashFlowData().then(c => {
-        if (!mounted || !c) return;
-        cashflowRef.current = c;
-        setCashflow(c);
-        syncMemberFinePayments(c);
-      });
+    const handleExternalUpdate = (evt?: Event) => {
+      if ((evt as CustomEvent)?.detail?.source === 'acquisition_finance') return;
+      invalidatePortalConfigCache('acq_cashflow_data');
+      loadCashFlowData({ forceRefresh: true })
+        .then(c => {
+          if (!mounted || !c) return;
+          cashflowRef.current = c;
+          setCashflow(c);
+        })
+        .catch(() => {});
     };
-    const handleBillingExternalUpdate = () => {
-      loadBillingPosData()
-        .then(async b => {
+    const handleBillingExternalUpdate = (evt?: Event) => {
+      if ((evt as CustomEvent)?.detail?.source === 'acquisition_finance') return;
+      invalidatePortalConfigCache('acq_billing_pos_data');
+      loadBillingPosData({ forceRefresh: true })
+        .then(b => {
           if (!mounted || !b) return;
           const clean = sanitizeUniqueBillingState(b);
           billingRef.current = clean;
           setBilling(clean);
-          await reconcilePaidNoticesFromMemberAccounts(clean);
         })
         .catch(() => {});
     };
@@ -635,30 +792,97 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         setMasterSettings(loadProcurementMasterSettingsSync());
       }
     };
+    const handleCacheFallback = (evt: Event) => {
+      const key = String((evt as CustomEvent)?.detail?.configKey || '');
+      if (FINANCE_CONFIG_KEYS.has(key)) {
+        setUsingCacheFallback(true);
+      }
+    };
+    const handleDbOnline = (evt: Event) => {
+      const key = String((evt as CustomEvent)?.detail?.configKey || '');
+      if (FINANCE_CONFIG_KEYS.has(key)) {
+        setUsingCacheFallback(false);
+      }
+    };
 
     window.addEventListener('iab-cashflow-updated', handleExternalUpdate);
     window.addEventListener('iab-billing-pos-updated', handleBillingExternalUpdate);
     window.addEventListener('iab-member-account-updated', handleBillingExternalUpdate);
     window.addEventListener('iab_acq_master_settings_updated', handleMasterSettingsUpdate);
     window.addEventListener('storage', handleMasterSettingsUpdate);
+    window.addEventListener('iab-portal-config-cache-fallback', handleCacheFallback);
+    window.addEventListener('iab-portal-config-db-online', handleDbOnline);
+
+    const refreshProcurementReadOnly = () => {
+      invalidatePortalConfigCache('acq_procurement_data');
+      loadProcurementData({ forceRefresh: true })
+        .then((p) => {
+          if (mounted && p) setProcurement(p);
+        })
+        .catch(() => {});
+    };
+    const refreshBudgetDocsReadOnly = () => {
+      invalidatePortalConfigCache('acq_budget_documents_data');
+      loadBudgetDocumentsData({ forceRefresh: true })
+        .then((bd) => {
+          if (mounted && bd) setBudgetDocs(bd);
+        })
+        .catch(() => {});
+    };
+
+    const unsubscribeCrossTab = subscribeLibrarySync((topic) => {
+      if (!mounted) return;
+      if (topic === 'cashflow') handleExternalUpdate();
+      else if (topic === 'billing_pos' || topic === 'member_account') {
+        handleBillingExternalUpdate();
+        handleExternalUpdate();
+      } else if (topic === 'procurement') {
+        refreshProcurementReadOnly();
+      } else if (topic === 'budget_documents') {
+        refreshBudgetDocsReadOnly();
+      }
+    });
+
+    const unsubscribeVisibility = subscribeVisibilityRefresh(() => {
+      if (!mounted) return;
+      handleExternalUpdate();
+      handleBillingExternalUpdate();
+      refreshProcurementReadOnly();
+    }, 15000);
 
     return () => {
       mounted = false;
+      unsubscribeCrossTab();
+      unsubscribeVisibility();
       window.removeEventListener('iab-cashflow-updated', handleExternalUpdate);
       window.removeEventListener('iab-billing-pos-updated', handleBillingExternalUpdate);
       window.removeEventListener('iab-member-account-updated', handleBillingExternalUpdate);
       window.removeEventListener('iab_acq_master_settings_updated', handleMasterSettingsUpdate);
       window.removeEventListener('storage', handleMasterSettingsUpdate);
+      window.removeEventListener('iab-portal-config-cache-fallback', handleCacheFallback);
+      window.removeEventListener('iab-portal-config-db-online', handleDbOnline);
     };
-  }, [syncMemberFinePayments, reconcilePaidNoticesFromMemberAccounts]);
+  }, [sanitizeUniqueBillingState]);
 
   useEffect(() => {
+    // Strictly read-only DB refresh on sub-tab navigation (no silent background mutations)
     if (
       activeSubItemId === 'fin_cashflow' ||
       activeSubItemId === 'fin_daily_closing' ||
       activeSubItemId === 'fin_history'
     ) {
-      syncMemberFinePayments();
+      let active = true;
+      invalidatePortalConfigCache('acq_cashflow_data');
+      loadCashFlowData({ forceRefresh: true })
+        .then(c => {
+          if (!active || !c) return;
+          cashflowRef.current = c;
+          setCashflow(c);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
     }
     if (
       activeSubItemId === 'pos_notices' ||
@@ -666,13 +890,13 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       activeSubItemId === 'pos_void_waiver'
     ) {
       let active = true;
-      loadBillingPosData()
-        .then(async b => {
+      invalidatePortalConfigCache('acq_billing_pos_data');
+      loadBillingPosData({ forceRefresh: true })
+        .then(b => {
           if (!active || !b) return;
           const clean = sanitizeUniqueBillingState(b);
           billingRef.current = clean;
           setBilling(clean);
-          await reconcilePaidNoticesFromMemberAccounts(clean);
         })
         .catch(() => {});
       return () => {
@@ -699,7 +923,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         active = false;
       };
     }
-  }, [activeSubItemId, syncMemberFinePayments]);
+  }, [activeSubItemId, sanitizeUniqueBillingState]);
 
   // --- Procurement & Budget Handlers ---
 
@@ -980,22 +1204,46 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   };
 
   const handleUpdatePaymentVoucher = (updatedPv: PaymentVoucher) => {
+    const oldPv = procurement.paymentVouchers.find(v => v.id === updatedPv.id);
+    const amountDiff = oldPv ? Number((updatedPv.amount - oldPv.amount).toFixed(2)) : 0;
+    const linkedPo = procurement.purchaseOrders.find(p => p.id === updatedPv.poId);
+    const nextFunds =
+      linkedPo && Math.abs(amountDiff) > 0.0001
+        ? procurement.funds.map(f =>
+            f.id === linkedPo.fundId
+              ? {
+                  ...f,
+                  spentAmount: Math.max(0, Number((f.spentAmount + amountDiff).toFixed(2))),
+                  committedAmount: Math.max(0, Number((f.committedAmount - amountDiff).toFixed(2)))
+                }
+              : f
+          )
+        : procurement.funds;
+
     updateProcurement({
       ...procurement,
+      funds: nextFunds,
       paymentVouchers: procurement.paymentVouchers.map(v => (v.id === updatedPv.id ? updatedPv : v))
     });
     updateCashflow({
       ...cashflow,
-      entries: cashflow.entries.map(e =>
-        e.referenceNo === updatedPv.voucherNo
-          ? {
-              ...e,
-              date: updatedPv.paymentDate,
-              paymentMethod:
-                updatedPv.method === 'cash' ? 'cash' : updatedPv.method === 'cheque' ? 'cheque' : 'transfer'
-            }
-          : e
-      )
+      entries: cashflow.entries.map(e => {
+        const isMatch =
+          e.id === `cf_pv_${updatedPv.id}` ||
+          e.referenceNo === updatedPv.voucherNo ||
+          (oldPv?.voucherNo && e.referenceNo === oldPv.voucherNo);
+        if (!isMatch) return e;
+        return {
+          ...e,
+          date: updatedPv.paymentDate,
+          documentDate: updatedPv.paymentDate,
+          documentNo: updatedPv.voucherNo,
+          referenceNo: updatedPv.voucherNo,
+          amount: updatedPv.amount,
+          paymentMethod:
+            updatedPv.method === 'cash' ? 'cash' : updatedPv.method === 'cheque' ? 'cheque' : 'transfer'
+        };
+      })
     });
   };
 
@@ -1224,13 +1472,10 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     }
   };
 
-  const handleUpdateCashFlowEntry = (updated: CashFlowEntry) => {
-    const oldEntry = cashflow.entries.find(e => e.id === updated.id);
-    updateCashflow({
-      ...cashflow,
-      entries: cashflow.entries.map(e => (e.id === updated.id ? updated : e))
-    });
+  const handleUpdateCashFlowEntry = async (updated: CashFlowEntry) => {
+    const oldEntry = cashflowRef.current.entries.find(e => e.id === updated.id);
 
+    // Sync procurement fund spentAmount delta for expense entries linked to a fund
     if (oldEntry) {
       const oldWasFundExpense = oldEntry.type === 'expense' && Boolean(oldEntry.fundId);
       const newIsFundExpense = updated.type === 'expense' && Boolean(updated.fundId);
@@ -1251,25 +1496,153 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         });
       }
     }
+
+    const isLinkedFineIncome =
+      updated.type === 'income' &&
+      (Boolean(updated.linkedReceiptId || oldEntry?.linkedReceiptId) ||
+        Boolean(updated.linkedMemberAccountKey || oldEntry?.linkedMemberAccountKey) ||
+        updated.id.startsWith('cf_ma_') ||
+        /^(RCP|RE)-/i.test(String(updated.documentNo || oldEntry?.documentNo || '')));
+
+    if (isLinkedFineIncome) {
+      try {
+        const authToken = getPortalAdminAuthToken();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const resp = await fetch('/api/fines/sync-update', {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify({
+            targetType: 'cashflow',
+            payload: updated,
+            operatorName: currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+          })
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data?.success) {
+          applyServerCascadeDeleteState(data);
+          if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+            notify(`บันทึกการแก้ไขแล้ว แต่มีคำเตือนการซิงก์: ${data.warnings.join(' | ')}`);
+          } else {
+            notify('แก้ไขรายการรายรับ-รายจ่าย และซิงก์ใบเสร็จ/บัญชีสมาชิกเรียบร้อยแล้ว');
+          }
+          return;
+        }
+        notify(`ไม่สามารถบันทึกการแก้ไขแบบเชื่อมโยงได้: ${data?.error || `รหัส ${resp.status}`}`);
+        return;
+      } catch (err: any) {
+        notify(`เชื่อมต่อเซิร์ฟเวอร์เพื่อแก้ไขรายการไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`);
+        return;
+      }
+    }
+
+    updateCashflow({
+      ...cashflowRef.current,
+      entries: cashflowRef.current.entries.map(e => (e.id === updated.id ? updated : e))
+    });
   };
 
-  const handleDeleteCashFlowEntry = (entryId: string) => {
-    const target = cashflow.entries.find(e => e.id === entryId);
-    if (!target) return;
-    updateCashflow({
-      ...cashflow,
-      entries: cashflow.entries.filter(e => e.id !== entryId)
-    });
+  const applyServerCascadeDeleteState = useCallback(
+    (data: any) => {
+      if (!data) return;
+      if (Array.isArray(data.notices) && Array.isArray(data.receipts)) {
+        const cleanBilling = sanitizeUniqueBillingState({
+          notices: data.notices,
+          receipts: data.receipts,
+          auditLogs: Array.isArray(data.auditLogs) ? data.auditLogs : billingRef.current.auditLogs
+        });
+        billingRef.current = cleanBilling;
+        setBilling(cleanBilling);
+        invalidatePortalConfigCache('acq_billing_pos_data');
+        try {
+          localStorage.setItem('iab_acq_billing_pos_data', JSON.stringify(cleanBilling));
+        } catch {}
+      }
+      if (Array.isArray(data.entries)) {
+        const nextCf: CashFlowBudgetState = {
+          ...cashflowRef.current,
+          entries: data.entries
+        };
+        cashflowRef.current = nextCf;
+        setCashflow(nextCf);
+        invalidatePortalConfigCache('acq_cashflow_data');
+        try {
+          localStorage.setItem('iab_acq_cashflow_data', JSON.stringify(nextCf));
+        } catch {}
+      }
+      const detail = {
+        source: 'acquisition_finance',
+        affectedMbrids: Array.isArray(data.affectedMbrids) ? data.affectedMbrids : []
+      };
+      window.dispatchEvent(new CustomEvent('iab-billing-pos-updated', { detail }));
+      window.dispatchEvent(new CustomEvent('iab-cashflow-updated', { detail }));
+      window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail }));
+      broadcastLibrarySync('billing_pos', detail);
+      broadcastLibrarySync('cashflow', detail);
+      broadcastLibrarySync('member_account', detail);
+    },
+    [sanitizeUniqueBillingState]
+  );
 
-    if (target.type === 'expense' && target.fundId) {
-      updateProcurement({
-        ...procurement,
-        funds: procurement.funds.map(f =>
-          f.id === target.fundId
-            ? { ...f, spentAmount: Math.max(0, Number((f.spentAmount - target.amount).toFixed(2))) }
-            : f
-        )
+  const handleDeleteCashFlowEntry = async (entryId: string) => {
+    const target = cashflowRef.current.entries.find(e => e.id === entryId);
+    if (!target) return;
+
+    try {
+      const authToken = getPortalAdminAuthToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const resp = await fetch('/api/fines/cascade-delete', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({
+          targetType: 'cashflow',
+          targetId: entryId,
+          operatorName: currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+        })
       });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        if (target.type === 'expense' && target.fundId) {
+          updateProcurement({
+            ...procurement,
+            funds: procurement.funds.map(f =>
+              f.id === target.fundId
+                ? { ...f, spentAmount: Math.max(0, Number((f.spentAmount - target.amount).toFixed(2))) }
+                : f
+            )
+          });
+        }
+        applyServerCascadeDeleteState(data);
+        const linkedSummary: string[] = [];
+        if (Array.isArray(data.deletedMemberAccounts) && data.deletedMemberAccounts.length > 0) {
+          linkedSummary.push('ลบรายการชำระค่าปรับในบัญชีสมาชิก');
+        }
+        if (Number(data.removedReceiptCount || 0) > 0) {
+          linkedSummary.push('ลบใบเสร็จที่เชื่อมโยง');
+        }
+        if (Number(data.revertedNoticeCount || 0) > 0) {
+          linkedSummary.push('ปรับใบแจ้งหนี้กลับเป็นค้างชำระ');
+        }
+        notify(
+          linkedSummary.length > 0
+            ? `ลบรายการรายรับ-รายจ่าย และ${linkedSummary.join(' / ')} เรียบร้อยแล้ว`
+            : 'ลบรายการรายรับ-รายจ่ายและบันทึกฐานข้อมูลเรียบร้อยแล้ว'
+        );
+        return;
+      }
+      const errMsg =
+        resp.status === 401
+          ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่ก่อนลบรายการ'
+          : data?.error || `เซิร์ฟเวอร์ตอบกลับรหัส ${resp.status}`;
+      notify(`ไม่สามารถลบรายการรายรับ-รายจ่ายได้: ${errMsg}`, 'error');
+    } catch (err: any) {
+      notify(
+        `เชื่อมต่อเซิร์ฟเวอร์เพื่อลบรายการรายรับ-รายจ่ายไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`,
+        'error'
+      );
     }
   };
 
@@ -1460,38 +1833,18 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   };
 
   const handleIssueReceipt = async (receipt: FinancialReceipt, noticeId?: string, backendFineId?: string) => {
-    const linkedNotice = noticeId ? billing.notices.find(n => n.id === noticeId) : undefined;
+    const linkedNotice = noticeId ? billingRef.current.notices.find(n => n.id === noticeId) : undefined;
     const normalizedReceipt: FinancialReceipt = linkedNotice
       ? {
           ...receipt,
           accountCategory: receipt.accountCategory || getNoticeDisplayTypeLabel(linkedNotice)
         }
       : receipt;
-    updateBilling({
-      ...billing,
-      receipts: [normalizedReceipt, ...billing.receipts],
-      notices: noticeId
-        ? billing.notices.map(n =>
-            n.id === noticeId
-              ? {
-                  ...n,
-                  status: 'paid',
-                  paidAmount: n.netAmount,
-                  remainingAmount: 0,
-                  receiptNo: normalizedReceipt.receiptNo
-                }
-              : n
-          )
-        : billing.notices
-    });
 
-    if (backendFineId) {
-      try {
-        await fetch(`/api/fines/${encodeURIComponent(backendFineId)}/pay`, { method: 'POST' });
-      } catch {}
-    }
+    const authToken = getPortalAdminAuthToken();
+    const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) authHeaders.Authorization = `Bearer ${authToken}`;
 
-    const activeMaster = masterSettings || DEFAULT_PROCUREMENT_MASTER_SETTINGS;
     const today = getTodayIsoDate();
 
     // Detect whether this receipt includes a lost/damaged book fine + processing fee split
@@ -1519,6 +1872,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     const shouldSplitLostBook = lostFineAmount > 0 && processingFeeAmount > 0;
 
     // Resolve member info (mbrid, barcode, name, department from class & degree) reliably
+    let memberLookupError = '';
     const resolveTargetMemberInfo = async (): Promise<
       { mbrid: number; barcode?: string; name?: string; department?: string } | undefined
     > => {
@@ -1531,7 +1885,10 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
       if (linkedNotice?.memberMbrid && linkedNotice.memberMbrid > 0) {
         try {
-          const resp = await fetch(`/api/members/${linkedNotice.memberMbrid}`);
+          const resp = await fetch(`/api/members/${linkedNotice.memberMbrid}`, {
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+            credentials: 'include'
+          });
           if (resp.ok) {
             const data = await resp.json();
             if (data?.member) {
@@ -1543,8 +1900,12 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
                 department: formatDept(m) || linkedNotice.memberClass
               };
             }
+          } else {
+            memberLookupError = `ดึงข้อมูลสมาชิกรหัส ${linkedNotice.memberMbrid} ตอบกลับ ${resp.status}`;
           }
-        } catch {}
+        } catch (lookupErr: any) {
+          memberLookupError = lookupErr?.message || 'เชื่อมต่อฐานข้อมูลสมาชิกไม่สำเร็จ';
+        }
         return {
           mbrid: linkedNotice.memberMbrid,
           barcode: linkedNotice.memberBarcode,
@@ -1565,8 +1926,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
       for (const q of queries) {
         try {
-          const resp = await fetch(`/api/members?q=${encodeURIComponent(q)}`);
-          if (!resp.ok) continue;
+          const resp = await fetch(`/api/members?q=${encodeURIComponent(q)}`, {
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+            credentials: 'include'
+          });
+          if (!resp.ok) {
+            memberLookupError = `ค้นหาสมาชิกตอบกลับรหัส ${resp.status}`;
+            continue;
+          }
           const data = await resp.json();
           const list = Array.isArray(data?.members) ? data.members : [];
           if (list.length === 0) continue;
@@ -1592,7 +1959,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
               department: formatDept(matched)
             };
           }
-        } catch {}
+        } catch (lookupErr: any) {
+          memberLookupError = lookupErr?.message || 'เชื่อมต่อฐานข้อมูลสมาชิกไม่สำเร็จ';
+        }
       }
       return undefined;
     };
@@ -1608,10 +1977,22 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       ) ||
       /ค่าปรับ|หาย|ชำรุด/.test(String(receipt.accountCategory || linkedNotice?.accountCategory || ''));
 
-    // Settle member_account in backend with FULL remaining amount (since member_account now includes the 50 THB processing fee)
+    // Step 1: Settle member_account FIRST so we never issue a dangling receipt when DB payment fails
     let linkedMemberAccountKey: string | undefined;
+    const issueWarnings: string[] = [];
     const resolvedMember = await resolveTargetMemberInfo();
     const targetMbrid = isFineRelatedPayment ? resolvedMember?.mbrid : undefined;
+
+    if (
+      isFineRelatedPayment &&
+      !targetMbrid &&
+      String(linkedNotice?.memberBarcode || receipt.payerCode || '').trim().toUpperCase() !== 'WALKIN'
+    ) {
+      issueWarnings.push(
+        `ไม่พบข้อมูลสมาชิกสำหรับตัดยอดบัญชีค่าปรับอัตโนมัติ${memberLookupError ? ` (${memberLookupError})` : ''}`
+      );
+    }
+
     if (targetMbrid) {
       try {
         const priorPaidOnNotice = linkedNotice ? Number(linkedNotice.paidAmount || 0) : 0;
@@ -1632,14 +2013,27 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           linkedNotice &&
           Number(linkedNotice.overdueFineAmount || 0) > 0 &&
           Math.abs(settleAmt - Number(linkedNotice.overdueFineAmount || 0)) < 0.02;
+        const isLostOrProcPayment =
+          !isSettlingRemainingOverdue &&
+          (linkedNotice?.reasonType === 'damaged_lost' ||
+            shouldSplitLostBook ||
+            receipt.items.some(
+              it =>
+                it.categoryTag === 'lost_fine' ||
+                it.categoryTag === 'processing_fee' ||
+                /หนังสือหาย|หนังสือชำรุด|สูญหาย|ชำรุด|ชดใช้|ค่าดำเนินการ/i.test(it.description)
+            ));
         const posAccountDesc = isSettlingRemainingOverdue
           ? `ชำระค่าปรับเกินกำหนด${Number(linkedNotice?.overdueDays || 0) > 0 ? ` ${linkedNotice!.overdueDays} วัน` : ''}${linkedNotice?.bookTitle ? ` : ${linkedNotice.bookTitle}` : ''} (${payLabel}) [${receipt.receiptNo}]`
-          : `ชำระค่าปรับ ${amtText} บาท (${payLabel}) [${receipt.receiptNo}]`;
+          : isLostOrProcPayment
+            ? `ชำระค่าปรับหนังสือหาย/ชำรุด ${amtText} บาท (${payLabel}) [${receipt.receiptNo}]`
+            : `ชำระค่าปรับเกินกำหนด ${amtText} บาท (${payLabel}) [${receipt.receiptNo}]`;
         const payResp = await fetch(`/api/members/${targetMbrid}/account`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
+          credentials: 'include',
           body: JSON.stringify({
-            transaction_type_cd: '-p',
+            transaction_type_cd: isLostOrProcPayment ? '-r' : '-p',
             amount: settleAmt,
             description: posAccountDesc,
             payment_method: receipt.paymentMethod,
@@ -1649,38 +2043,88 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             skip_billing_sync: true
           })
         });
-        if (payResp.ok) {
-          const payJson = await payResp.json();
-          if (payJson?.linkedMemberAccountKey) {
-            linkedMemberAccountKey = String(payJson.linkedMemberAccountKey);
-          }
-          window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { mbrid: targetMbrid } }));
+        const payJson = await payResp.json().catch(() => null);
+        if (!payResp.ok || !payJson?.success) {
+          const errMsg = payJson?.error || `เซิร์ฟเวอร์ตอบกลับสถานะ ${payResp.status}`;
+          notify(
+            `ไม่สามารถบันทึกรับชำระในบัญชีสมาชิกได้ (${errMsg}) — ยกเลิกการออกใบเสร็จเพื่อป้องกันข้อมูลไม่ตรงกัน`,
+            'error'
+          );
+          return false;
         }
-        if (noticeId && linkedNotice) {
-          const nextLinkedKeys = Array.from(
+        if (payJson?.linkedMemberAccountKey) {
+          linkedMemberAccountKey = String(payJson.linkedMemberAccountKey);
+        }
+        if (Array.isArray(payJson?.warnings) && payJson.warnings.length > 0) {
+          issueWarnings.push(...payJson.warnings);
+        }
+        window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { mbrid: targetMbrid } }));
+      } catch (payErr: any) {
+        notify(
+          `ไม่สามารถบันทึกรับชำระในบัญชีสมาชิกได้ (${payErr?.message || 'เชื่อมต่อฐานข้อมูลไม่สำเร็จ'}) — ยกเลิกการออกใบเสร็จเพื่อป้องกันข้อมูลไม่ตรงกัน`,
+          'error'
+        );
+        return false;
+      }
+    }
+
+    if (backendFineId) {
+      try {
+        const fineResp = await fetch(`/api/fines/${encodeURIComponent(backendFineId)}/pay`, {
+          method: 'POST',
+          headers: authHeaders,
+          credentials: 'include',
+          body: JSON.stringify({
+            skipMemberAccountSync: true,
+            operator_name: currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+          })
+        });
+        if (!fineResp.ok) {
+          const fineErrJson = await fineResp.json().catch(() => null);
+          issueWarnings.push(
+            `อัปเดตสถานะค่าปรับยืม-คืนไม่สำเร็จ: ${fineErrJson?.error || `รหัส ${fineResp.status}`}`
+          );
+        }
+      } catch (fineErr: any) {
+        issueWarnings.push(`อัปเดตสถานะค่าปรับยืม-คืนไม่สำเร็จ: ${fineErr?.message || 'เชื่อมต่อไม่สำเร็จ'}`);
+      }
+    }
+
+    // Step 2: Persist updated Billing Notice & Receipt
+    const nextLinkedKeys =
+      noticeId && linkedNotice
+        ? Array.from(
             new Set([
               ...(linkedNotice.linkedAccountKeys || []),
               ...(linkedMemberAccountKey ? [linkedMemberAccountKey] : [])
             ])
-          );
-          updateBilling({
-            ...billingRef.current,
-            notices: billingRef.current.notices.map(n =>
-              n.id === noticeId
-                ? {
-                    ...n,
-                    status: 'paid',
-                    paidAmount: n.netAmount,
-                    remainingAmount: 0,
-                    receiptNo: normalizedReceipt.receiptNo,
-                    memberMbrid: n.memberMbrid || targetMbrid,
-                    linkedAccountKeys: nextLinkedKeys
-                  }
-                : n
-            )
-          });
-        }
-      } catch {}
+          )
+        : undefined;
+
+    await updateBilling({
+      ...billingRef.current,
+      receipts: [normalizedReceipt, ...billingRef.current.receipts],
+      notices: noticeId
+        ? billingRef.current.notices.map(n =>
+            n.id === noticeId
+              ? {
+                  ...n,
+                  status: 'paid',
+                  paidAmount: n.netAmount,
+                  remainingAmount: 0,
+                  receiptNo: normalizedReceipt.receiptNo,
+                  ...(targetMbrid ? { memberMbrid: n.memberMbrid || targetMbrid } : {}),
+                  ...(nextLinkedKeys ? { linkedAccountKeys: nextLinkedKeys } : {})
+                }
+              : n
+          )
+        : billingRef.current.notices
+    });
+
+    if (issueWarnings.length > 0) {
+      notify(`ออกใบเสร็จ ${normalizedReceipt.receiptNo} แล้ว (คำเตือน: ${issueWarnings.join(' · ')})`, 'warning');
+    } else {
+      notify(`ออกใบเสร็จรับเงิน ${normalizedReceipt.receiptNo} เรียบร้อย และบันทึกเข้ารายรับประจำวันแล้ว`);
     }
 
     const baseCashflow = cashflowRef.current;
@@ -1816,157 +2260,328 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         entries: [cfEntry, ...baseCashflow.entries]
       });
     }
+    return true;
   };
 
-  const handleWaiveNotice = (noticeId: string, waiveAmount: number, reason: string, approvedBy: string) => {
-    const target = billing.notices.find(n => n.id === noticeId);
-    if (!target) return;
-    const newWaived = Math.min(target.originalAmount, target.waivedAmount + waiveAmount);
-    const newNet = Math.max(0, Number((target.originalAmount - newWaived).toFixed(2)));
-    const nextStatus = newNet === 0 ? 'waived' : 'unpaid';
-
-    updateBilling({
-      ...billing,
-      notices: billing.notices.map(n =>
-        n.id === noticeId
-          ? { ...n, waivedAmount: newWaived, netAmount: newNet, status: nextStatus, waiverReason: reason, approvedBy }
-          : n
-      ),
-      auditLogs: [
-        {
-          id: `aud_${Date.now()}`,
-          actionType: 'waive_fine',
-          documentNo: target.noticeNo,
-          targetName: target.memberName,
-          originalAmount: target.netAmount,
-          adjustedAmount: newNet,
+  const handleWaiveNotice = async (noticeId: string, waiveAmount: number, reason: string, approvedBy: string): Promise<boolean> => {
+    const target = billingRef.current.notices.find(n => n.id === noticeId);
+    if (!target) return false;
+    try {
+      const authToken = getPortalAdminAuthToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const resp = await fetch('/api/fines/waive-notice', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({
+          noticeId,
+          waiveAmount,
           reason,
           approvedBy,
-          timestamp: new Date().toISOString()
-        },
-        ...billing.auditLogs
-      ]
-    });
-  };
-
-  const handleUpdateReceipt = (updated: FinancialReceipt) => {
-    updateBilling({
-      ...billing,
-      receipts: billing.receipts.map(r => (r.id === updated.id ? updated : r)),
-      notices: updated.noticeId
-        ? billing.notices.map(n =>
-            n.id === updated.noticeId ? { ...n, receiptNo: updated.receiptNo } : n
-          )
-        : billing.notices
-    });
-
-    const baseCf = cashflowRef.current;
-    const hasLinkedCf = baseCf.entries.some(e => e.linkedReceiptId === updated.id);
-    if (hasLinkedCf) {
-      const updatedDate = String(updated.issuedAt || '').slice(0, 10) || getTodayIsoDate();
-      const linkedEntriesCount = baseCf.entries.filter(e => e.linkedReceiptId === updated.id).length;
-      updateCashflow({
-        ...baseCf,
-        entries: baseCf.entries.map(e => {
-          if (e.linkedReceiptId !== updated.id) return e;
-          return {
-            ...e,
-            date: updatedDate,
-            documentDate: updatedDate,
-            documentNo: updated.receiptNo,
-            referenceNo: updated.receiptNo,
-            paymentMethod: updated.paymentMethod,
-            paymentMethodLabel: updated.paymentMethodLabel,
-            category: updated.accountCategory || e.category,
-            memberName: updated.payerName || e.memberName,
-            memberBarcode: updated.payerCode || e.memberBarcode,
-            memberDepartment: updated.payerClass || e.memberDepartment,
-            ...(linkedEntriesCount === 1 ? { amount: updated.totalAmount } : {})
-          };
+          operatorName: currentOperator || approvedBy || 'เจ้าหน้าที่ห้องสมุด'
         })
       });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        applyServerCascadeDeleteState(data);
+        if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+          notify(`บันทึกลดหย่อนใบแจ้งหนี้ ${target.noticeNo} แล้ว แต่มีคำเตือน: ${data.warnings.join(' | ')}`, 'warning');
+        } else {
+          notify(`ลดหย่อนค่าปรับใบแจ้งหนี้ ${target.noticeNo} และปรับยอดบัญชีสมาชิกเรียบร้อยแล้ว`);
+        }
+        return true;
+      }
+      const errMsg =
+        resp.status === 401
+          ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่'
+          : data?.error || `รหัส ${resp.status}`;
+      notify(`ไม่สามารถบันทึกรายการลดหย่อนได้: ${errMsg}`, 'error');
+      return false;
+    } catch (err: any) {
+      notify(`เชื่อมต่อเซิร์ฟเวอร์เพื่อลดหย่อนค่าปรับไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`, 'error');
+      return false;
     }
   };
 
-  const handleVoidReceipt = (receiptId: string, reason: string, approvedBy: string) => {
-    const target = billing.receipts.find(r => r.id === receiptId);
-    if (!target || target.status === 'voided') return;
+  const handleUpdateReceipt = async (updated: FinancialReceipt): Promise<boolean> => {
+    try {
+      const authToken = getPortalAdminAuthToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const resp = await fetch('/api/fines/sync-update', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({
+          targetType: 'receipt',
+          payload: updated,
+          operatorName: currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+        })
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        applyServerCascadeDeleteState(data);
+        if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+          notify(`แก้ไขใบเสร็จ ${updated.receiptNo} แล้ว แต่มีคำเตือนการซิงก์: ${data.warnings.join(' | ')}`, 'warning');
+        } else {
+          notify(`แก้ไขใบเสร็จ ${updated.receiptNo} และซิงก์รายรับ-รายจ่าย/บัญชีสมาชิกเรียบร้อยแล้ว`);
+        }
+        return true;
+      }
+      const errMsg =
+        resp.status === 401
+          ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่'
+          : data?.error || `รหัส ${resp.status}`;
+      notify(`ไม่สามารถแก้ไขใบเสร็จแบบเชื่อมโยงได้: ${errMsg}`, 'error');
+      return false;
+    } catch (err: any) {
+      notify(`เชื่อมต่อเซิร์ฟเวอร์เพื่อแก้ไขใบเสร็จไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`, 'error');
+      return false;
+    }
+  };
 
-    updateBilling({
-      ...billing,
-      receipts: billing.receipts.map(r =>
-        r.id === receiptId
-          ? { ...r, status: 'voided', voidReason: reason, voidedBy: approvedBy, voidedAt: new Date().toISOString() }
-          : r
-      ),
-      notices: target.noticeId
-        ? billing.notices.map(n => (n.id === target.noticeId ? { ...n, status: 'unpaid', receiptNo: undefined } : n))
-        : billing.notices,
-      auditLogs: [
-        {
-          id: `aud_${Date.now()}`,
-          actionType: 'void_receipt',
-          documentNo: target.receiptNo,
-          targetName: target.payerName,
-          originalAmount: target.totalAmount,
-          adjustedAmount: 0,
+  const handleVoidReceipt = async (receiptId: string, reason: string, approvedBy: string): Promise<boolean> => {
+    const target = billingRef.current.receipts.find(r => r.id === receiptId);
+    if (!target || target.status === 'voided') return false;
+
+    try {
+      const authToken = getPortalAdminAuthToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const resp = await fetch('/api/fines/cascade-delete', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({
+          targetType: 'void_receipt',
+          targetId: receiptId,
           reason,
           approvedBy,
-          timestamp: new Date().toISOString()
-        },
-        ...billing.auditLogs
-      ]
-    });
-
-    updateCashflow({
-      ...cashflow,
-      entries: cashflow.entries.map(e => (e.linkedReceiptId === receiptId ? { ...e, isVoided: true } : e))
-    });
+          operatorName: currentOperator || approvedBy || 'เจ้าหน้าที่ห้องสมุด'
+        })
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        applyServerCascadeDeleteState(data);
+        notify(`ยกเลิกใบเสร็จรับเงิน ${target.receiptNo} และอัปเดตใบแจ้งหนี้/บัญชีสมาชิก/รายรับ-รายจ่ายเรียบร้อยแล้ว`);
+        return true;
+      }
+      const errMsg =
+        resp.status === 401
+          ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่ก่อนยกเลิกใบเสร็จ'
+          : data?.error || `เซิร์ฟเวอร์ตอบกลับรหัส ${resp.status}`;
+      notify(`ไม่สามารถยกเลิกใบเสร็จ ${target.receiptNo} ได้: ${errMsg}`, 'error');
+      return false;
+    } catch (err: any) {
+      notify(
+        `เชื่อมต่อเซิร์ฟเวอร์เพื่อยกเลิกใบเสร็จไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`,
+        'error'
+      );
+      return false;
+    }
   };
 
-  const handleDeleteReceipt = (receiptId: string) => {
-    const target = billing.receipts.find(r => r.id === receiptId);
-    if (!target) return;
+  const handleDeleteReceipt = async (receiptId: string): Promise<boolean> => {
+    const target = billingRef.current.receipts.find(r => r.id === receiptId);
+    if (!target) return false;
 
-    const nextReceipts = billing.receipts.filter(r => r.id !== receiptId);
-    const nextNotices = billing.notices.map(n => {
-      const matchesTarget =
-        (target.noticeId && n.id === target.noticeId) ||
-        (target.receiptNo && n.receiptNo === target.receiptNo);
-      if (!matchesTarget) return n;
-      const otherIssued = nextReceipts.find(
-        r => r.status === 'issued' && (r.noticeId === n.id || (n.noticeNo && r.noticeNo === n.noticeNo))
-      );
-      return {
-        ...n,
-        receiptNo: otherIssued?.receiptNo || undefined
-      };
-    });
-
-    updateBilling({
-      ...billing,
-      receipts: nextReceipts,
-      notices: nextNotices
-    });
-
-    const baseCf = cashflowRef.current;
-    const targetDocNo = String(target.receiptNo || '').trim().toLowerCase();
-    const filteredCf = baseCf.entries.filter(e => {
-      if (e.linkedReceiptId && e.linkedReceiptId === receiptId) return false;
-      if (targetDocNo && String(e.documentNo || '').trim().toLowerCase() === targetDocNo) return false;
-      if (targetDocNo && String(e.referenceNo || '').trim().toLowerCase() === targetDocNo) return false;
-      return true;
-    });
-    if (filteredCf.length !== baseCf.entries.length) {
-      updateCashflow({
-        ...baseCf,
-        entries: filteredCf
+    try {
+      const authToken = getPortalAdminAuthToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      const resp = await fetch('/api/fines/cascade-delete', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({
+          targetType: 'receipt',
+          targetId: receiptId,
+          operatorName: currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+        })
       });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        applyServerCascadeDeleteState(data);
+        notify(`ลบใบเสร็จรับเงิน ${target.receiptNo} และอัปเดตใบแจ้งหนี้/บัญชีสมาชิก/รายรับ-รายจ่ายเรียบร้อยแล้ว`);
+        return true;
+      }
+      const errMsg =
+        resp.status === 401
+          ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่ก่อนลบใบเสร็จ'
+          : data?.error || `เซิร์ฟเวอร์ตอบกลับรหัส ${resp.status}`;
+      notify(`ไม่สามารถลบใบเสร็จ ${target.receiptNo} ได้: ${errMsg}`, 'error');
+      return false;
+    } catch (err: any) {
+      notify(
+        `เชื่อมต่อเซิร์ฟเวอร์เพื่อลบใบเสร็จไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`,
+        'error'
+      );
+      return false;
+    }
+  };
+
+  const handleCreateNotice = async (notice: BillingNoticeInvoice): Promise<BillingNoticeInvoice | null> => {
+    const authToken = getPortalAdminAuthToken();
+    const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) authHeaders.Authorization = `Bearer ${authToken}`;
+
+    let targetMbrid: number | undefined =
+      notice.memberMbrid && notice.memberMbrid > 0 ? Number(notice.memberMbrid) : undefined;
+
+    // Try resolving member mbrid by barcode or name if not explicitly selected from dropdown
+    if (!targetMbrid) {
+      const bar = String(notice.memberBarcode || '').trim();
+      const name = String(notice.memberName || '').trim();
+      const cleanName = name.replace(/^(เด็กชาย|เด็กหญิง|นางสาว|นาย|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '').trim();
+      const queries: string[] = [];
+      if (bar && bar !== '-' && bar.toUpperCase() !== 'WALKIN') queries.push(bar);
+      if (cleanName) queries.push(cleanName);
+      for (const q of queries) {
+        try {
+          const resp = await fetch(`/api/members?q=${encodeURIComponent(q)}`, {
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+            credentials: 'include'
+          });
+          if (!resp.ok) continue;
+          const data = await resp.json().catch(() => null);
+          const list = Array.isArray(data?.members) ? data.members : [];
+          const hit =
+            (bar && bar !== '-'
+              ? list.find((m: any) => String(m.barcode_nmbr || '').trim().toLowerCase() === bar.toLowerCase())
+              : undefined) ||
+            list.find((m: any) => {
+              const full = `${m.pre_name || ''}${m.first_name || ''} ${m.last_name || ''}`.trim().toLowerCase();
+              const plain = `${m.first_name || ''} ${m.last_name || ''}`.trim().toLowerCase();
+              return full === name.toLowerCase() || plain === cleanName.toLowerCase();
+            }) ||
+            (list.length === 1 ? list[0] : undefined);
+          if (hit?.mbrid) {
+            targetMbrid = Number(hit.mbrid);
+            break;
+          }
+        } catch {
+          // ignore and try next query
+        }
+      }
     }
 
-    window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
-    window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
-    notify(`ลบใบเสร็จรับเงิน ${target.receiptNo} เรียบร้อยแล้ว`);
+    let enrichedNotice: BillingNoticeInvoice = {
+      ...notice,
+      ...(targetMbrid ? { memberMbrid: targetMbrid } : {})
+    };
+    let syncedToMemberAccount = false;
+
+    const netAmt = Number(notice.netAmount || notice.originalAmount || 0);
+    if (targetMbrid && netAmt > 0.009) {
+      try {
+        let currentMemberFineBalance = 0;
+        const mResp = await fetch(`/api/members/${targetMbrid}`, {
+          headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+          credentials: 'include'
+        });
+        if (mResp.ok) {
+          const mJson = await mResp.json().catch(() => null);
+          if (typeof mJson?.fineBalance === 'number') {
+            currentMemberFineBalance = Number(mJson.fineBalance);
+          } else if (Array.isArray(mJson?.accounts)) {
+            currentMemberFineBalance = Number(
+              mJson.accounts.reduce((s: number, r: any) => s + Number(r.amount || 0), 0).toFixed(2)
+            );
+          }
+        }
+
+        const existingUnpaidForMember = billingRef.current.notices
+          .filter(n => n.status === 'unpaid' && Number(n.memberMbrid || 0) === targetMbrid)
+          .reduce(
+            (sum, n) =>
+              sum +
+              Math.max(
+                0,
+                Number(n.remainingAmount ?? Math.max(0, Number(n.netAmount || 0) - Number(n.paidAmount || 0)))
+              ),
+            0
+          );
+
+        const uncoveredBalance = Math.max(0, Number((currentMemberFineBalance - existingUnpaidForMember).toFixed(2)));
+        const chargeToPost = Number((netAmt - uncoveredBalance).toFixed(2));
+
+        if (chargeToPost > 0.009) {
+          const baseDesc = String(notice.description || 'ค่าปรับห้องสมุด').trim();
+          const descWithNo =
+            notice.noticeNo && !baseDesc.includes(notice.noticeNo)
+              ? `${baseDesc} [${notice.noticeNo}]`
+              : baseDesc;
+          const isLostOrProcCharge =
+            notice.reasonType === 'damaged_lost' ||
+            Number(notice.processingFee || 0) > 0 ||
+            (/หนังสือหาย|หนังสือชำรุด|สูญหาย|ชำรุด|ชดใช้|ค่าดำเนินการ/i.test(baseDesc) &&
+              !/^(?:ค่าปรับ)?เกินกำหนด/.test(baseDesc));
+          const postResp = await fetch(`/api/members/${targetMbrid}/account`, {
+            method: 'POST',
+            headers: authHeaders,
+            credentials: 'include',
+            body: JSON.stringify({
+              transaction_type_cd: isLostOrProcCharge ? '+n' : '+c',
+              amount: chargeToPost,
+              description: descWithNo,
+              operator_name: currentOperator || 'เจ้าหน้าที่ห้องสมุด',
+              include_processing_fee: false,
+              skip_billing_sync: true
+            })
+          });
+          const postJson = await postResp.json().catch(() => null);
+          if (!postResp.ok || !postJson?.success) {
+            const errMsg =
+              postResp.status === 401
+                ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่'
+                : postJson?.error || `เซิร์ฟเวอร์ตอบกลับรหัส ${postResp.status}`;
+            notify(
+              `ไม่สามารถบันทึกรายการค่าปรับเข้าบัญชีสมาชิกได้ (${errMsg}) — ยกเลิกการสร้างใบแจ้งหนี้เพื่อป้องกันข้อมูลไม่ตรงกัน`,
+              'error'
+            );
+            return null;
+          }
+          const transid = postJson?.transaction?.transid;
+          const linkedKey = postJson?.linkedMemberAccountKey;
+          enrichedNotice = {
+            ...enrichedNotice,
+            backendFineId: transid ? `acc_${transid}` : `mbr_bal_${targetMbrid}`,
+            linkedAccountKeys: linkedKey
+              ? Array.from(new Set([...(enrichedNotice.linkedAccountKeys || []), String(linkedKey)]))
+              : enrichedNotice.linkedAccountKeys
+          };
+          syncedToMemberAccount = true;
+          window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { mbrid: targetMbrid } }));
+          broadcastLibrarySync('member_account', { mbrid: targetMbrid });
+        } else {
+          enrichedNotice = {
+            ...enrichedNotice,
+            backendFineId: enrichedNotice.backendFineId || `mbr_bal_${targetMbrid}`
+          };
+        }
+      } catch (err: any) {
+        notify(
+          `เชื่อมต่อเซิร์ฟเวอร์เพื่อบันทึกค่าปรับเข้าบัญชีสมาชิกไม่สำเร็จ (${err?.message || 'เครือข่ายขัดข้อง'}) — ยกเลิกการสร้างใบแจ้งหนี้เพื่อป้องกันข้อมูลไม่ตรงกัน`,
+          'error'
+        );
+        return null;
+      }
+    }
+
+    const saved = await updateBilling({
+      ...billingRef.current,
+      notices: [enrichedNotice, ...billingRef.current.notices]
+    });
+    if (!saved) return null;
+
+    broadcastLibrarySync('billing_pos', { noticeId: enrichedNotice.id });
+    notify(
+      syncedToMemberAccount
+        ? `ออกใบแจ้งหนี้เลขที่ ${enrichedNotice.noticeNo} และบันทึกรายการค่าปรับเข้าบัญชีสมาชิกเรียบร้อยแล้ว`
+        : `ออกใบแจ้งหนี้เลขที่ ${enrichedNotice.noticeNo} เรียบร้อยแล้ว`
+    );
+    return enrichedNotice;
   };
 
   const receiptsCountByDate = (dateStr: string) =>
@@ -1974,9 +2589,77 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
   return (
     <div className="space-y-4">
+      {dbSaveError && (
+        <div className="bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-100 px-4 py-3 rounded-xl text-xs flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">บันทึกข้อมูล{dbSaveError.label}ลงฐานข้อมูลไม่สำเร็จ</div>
+              <div className="text-rose-700 dark:text-rose-300 mt-0.5">{dbSaveError.message}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={dbSaveError.retry}
+              disabled={isRetryingSave}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white font-semibold transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRetryingSave ? 'animate-spin' : ''}`} />
+              <span>{isRetryingSave ? 'กำลังบันทึกซ้ำ...' : 'ลองบันทึกใหม่'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDbSaveError(null)}
+              className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors"
+              aria-label="ปิดการแจ้งเตือน"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {usingCacheFallback && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-100 px-4 py-2.5 rounded-xl text-xs flex flex-wrap items-center justify-between gap-3 print:hidden">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="font-medium">
+              กำลังแสดงข้อมูลแคชชั่วคราวในเครื่อง (ไม่สามารถเชื่อมต่อฐานข้อมูลได้ในขณะนี้)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void reloadFinanceDatasetsFromDb()}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold transition-colors"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>โหลดใหม่จากฐานข้อมูล</span>
+          </button>
+        </div>
+      )}
+
       {toastMsg && (
-        <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 print:hidden">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+        <div
+          className={`px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-2 print:hidden border ${
+            toastVariant === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/70 text-rose-900 dark:text-rose-200'
+              : toastVariant === 'warning'
+                ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-200'
+                : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200'
+          }`}
+        >
+          {toastVariant === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          ) : (
+            <AlertTriangle
+              className={`w-4 h-4 shrink-0 ${
+                toastVariant === 'error'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            />
+          )}
           <span>{toastMsg}</span>
         </div>
       )}
@@ -2081,49 +2764,76 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           masterSettings={masterSettings || DEFAULT_PROCUREMENT_MASTER_SETTINGS}
           activeFiscalYear={procurement.activeFiscalYear}
           currentOperator={currentOperator}
-          onCreateNotice={(n) => updateBilling({ ...billing, notices: [n, ...billing.notices] })}
-          onUpdateNotice={(updated) =>
-            updateBilling({
-              ...billing,
-              notices: billing.notices.map(n => (n.id === updated.id ? updated : n))
-            })
-          }
-          onDeleteNotice={(noticeId) => {
-            const targetNotice = billing.notices.find(n => n.id === noticeId);
-            const removedRcpIds = new Set<string>();
-            const removedRcpNos = new Set<string>();
-            if (targetNotice?.receiptNo) removedRcpNos.add(String(targetNotice.receiptNo));
-            const nextReceipts = billing.receipts.filter(r => {
-              const linked =
-                r.noticeId === noticeId ||
-                (targetNotice?.noticeNo && r.noticeNo === targetNotice.noticeNo) ||
-                (targetNotice?.receiptNo && r.receiptNo === targetNotice.receiptNo);
-              if (linked) {
-                removedRcpIds.add(r.id);
-                if (r.receiptNo) removedRcpNos.add(String(r.receiptNo));
-                return false;
-              }
-              return true;
-            });
-            updateBilling({
-              ...billing,
-              notices: billing.notices.filter(n => n.id !== noticeId),
-              receipts: nextReceipts
-            });
-            if (removedRcpIds.size > 0 || removedRcpNos.size > 0) {
-              const baseCf = cashflowRef.current;
-              const nextEntries = baseCf.entries.filter(e => {
-                if (e.linkedReceiptId && removedRcpIds.has(e.linkedReceiptId)) return false;
-                if (e.documentNo && removedRcpNos.has(String(e.documentNo))) return false;
-                if (e.referenceNo && removedRcpNos.has(String(e.referenceNo))) return false;
-                return true;
+          onCreateNotice={handleCreateNotice}
+          onUpdateNotice={async (updated) => {
+            try {
+              const authToken = getPortalAdminAuthToken();
+              const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+              if (authToken) headers.Authorization = `Bearer ${authToken}`;
+              const resp = await fetch('/api/fines/sync-update', {
+                method: 'POST',
+                headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                  targetType: 'notice',
+                  payload: updated,
+                  operatorName: currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+                })
               });
-              if (nextEntries.length !== baseCf.entries.length) {
-                updateCashflow({ ...baseCf, entries: nextEntries });
+              const data = await resp.json().catch(() => null);
+              if (resp.ok && data?.success) {
+                applyServerCascadeDeleteState(data);
+                notify(`บันทึกการแก้ไขใบแจ้งหนี้ ${updated.noticeNo} เรียบร้อยแล้ว`);
+                return true;
               }
+              const errMsg =
+                resp.status === 401
+                  ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่'
+                  : data?.error || `รหัส ${resp.status}`;
+              notify(`ไม่สามารถแก้ไขใบแจ้งหนี้ได้: ${errMsg}`, 'error');
+              return false;
+            } catch (err: any) {
+              notify(`เชื่อมต่อเซิร์ฟเวอร์เพื่อแก้ไขใบแจ้งหนี้ไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`, 'error');
+              return false;
             }
-            window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
-            window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
+          }}
+          onDeleteNotice={async (noticeId) => {
+            const targetNotice = billingRef.current.notices.find(n => n.id === noticeId);
+            try {
+              const authToken = getPortalAdminAuthToken();
+              const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+              if (authToken) headers.Authorization = `Bearer ${authToken}`;
+              const resp = await fetch('/api/fines/cascade-delete', {
+                method: 'POST',
+                headers,
+                credentials: 'include',
+                body: JSON.stringify({
+                  targetType: 'notice',
+                  targetId: noticeId,
+                  operatorName: currentOperator || 'เจ้าหน้าที่ห้องสมุด'
+                })
+              });
+              const data = await resp.json().catch(() => null);
+              if (resp.ok && data?.success) {
+                applyServerCascadeDeleteState(data);
+                notify(
+                  `ลบใบแจ้งหนี้ ${targetNotice?.noticeNo || ''} พร้อมอัปเดตบัญชีสมาชิก/ใบเสร็จ/รายรับ-รายจ่ายเรียบร้อยแล้ว`
+                );
+                return true;
+              }
+              const errMsg =
+                resp.status === 401
+                  ? 'เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่ก่อนลบใบแจ้งหนี้'
+                  : data?.error || `เซิร์ฟเวอร์ตอบกลับรหัส ${resp.status}`;
+              notify(`ไม่สามารถลบใบแจ้งหนี้ ${targetNotice?.noticeNo || ''} ได้: ${errMsg}`, 'error');
+              return false;
+            } catch (err: any) {
+              notify(
+                `เชื่อมต่อเซิร์ฟเวอร์เพื่อลบใบแจ้งหนี้ไม่สำเร็จ: ${err?.message || 'เครือข่ายขัดข้อง'}`,
+                'error'
+              );
+              return false;
+            }
           }}
           onSyncBackendFines={(list) => updateBilling({ ...billing, notices: [...list, ...billing.notices] })}
           onReconcilePaidNotices={() => reconcilePaidNoticesFromMemberAccounts()}

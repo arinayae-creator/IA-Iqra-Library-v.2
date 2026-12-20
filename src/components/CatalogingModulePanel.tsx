@@ -600,11 +600,11 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
   }, [activeSubItemId, onSelectSubItemId]);
 
   const [activeSearchMode, setActiveSearchMode] = useState<'none' | 'barcode' | 'keyword' | 'advanced'>('none');
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toastNotice, setToastNotice] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
 
-  const showNotice = (msg: string) => {
-    setToastMsg(msg);
-    setTimeout(() => setToastMsg(null), 3500);
+  const showNotice = (msg: string, type: 'success' | 'error' = 'success') => {
+    setToastNotice({ msg, type });
+    setTimeout(() => setToastNotice(prev => (prev?.msg === msg ? null : prev)), type === 'error' ? 5500 : 3500);
   };
 
   const handleAddConditionRow = () => {
@@ -4847,6 +4847,32 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     }
   }, [activeSubItemId, selectedBook?.id, editingCopyOriginal?.id, relatedCopies.length]);
 
+  useEffect(() => {
+    if (!editingCopyOriginal?.id || !books?.length) return;
+    const freshCopy = books.find(b => b.id === editingCopyOriginal.id);
+    if (freshCopy && freshCopy !== editingCopyOriginal) {
+      setEditingCopyOriginal(freshCopy);
+    }
+  }, [books, editingCopyOriginal]);
+
+  useEffect(() => {
+    const handleBookStatusUpdated = () => {
+      if (selectedBook?.id && (activeSubItemId === 'adm_bib_history' || activeSubItemId === 'adm_manage_bib' || activeSubItemId === 'adm_edit_copy')) {
+        void fetchBibHistory(selectedBook, relatedCopies);
+        if (activeSubItemId === 'adm_bib_history') {
+          void fetchBibEbookHistory(selectedBook, relatedCopies);
+        }
+      }
+      if (activeSubItemId === 'adm_return_book') {
+        void loadReturnCartLogs();
+      }
+    };
+    window.addEventListener('iab-book-status-updated', handleBookStatusUpdated as EventListener);
+    return () => {
+      window.removeEventListener('iab-book-status-updated', handleBookStatusUpdated as EventListener);
+    };
+  }, [activeSubItemId, selectedBook?.id, relatedCopies.length]);
+
   // Return Scan state ("สแกนคืนหนังสือ")
   const [returnBarcodeInput, setReturnBarcodeInput] = useState('');
   const [isReturningBook, setIsReturningBook] = useState(false);
@@ -5168,21 +5194,21 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
               logIds: targetItems.map(i => i.id)
             };
 
-      if (onShelveReturnBooks) {
-        const res = await onShelveReturnBooks(payload);
-        if (res && Array.isArray(res.logs)) {
-          setReturnSessionLog(res.logs.map(mapServerLogToUi));
-        } else {
-          const targetIdSet = new Set(targetItems.map(i => i.id));
-          setReturnSessionLog(prev =>
-            prev.map(item => (targetIdSet.has(item.id) ? { ...item, newStatus: inStatusDesc } : item))
-          );
-        }
+      if (!onShelveReturnBooks) {
+        showNotice('ไม่พบฟังก์ชันบันทึกสถานะขึ้นชั้นลงฐานข้อมูล', 'error');
+        return;
+      }
+
+      const res = await onShelveReturnBooks(payload);
+      if (!res || res.success === false) {
+        showNotice(res?.error || 'ไม่สามารถบันทึกสถานะขึ้นชั้นลงฐานข้อมูลได้', 'error');
+        return;
+      }
+
+      if (Array.isArray(res.logs)) {
+        setReturnSessionLog(res.logs.map(mapServerLogToUi));
       } else {
-        const targetIdSet = new Set(targetItems.map(i => i.id));
-        setReturnSessionLog(prev =>
-          prev.map(item => (targetIdSet.has(item.id) ? { ...item, newStatus: inStatusDesc } : item))
-        );
+        await loadReturnCartLogs();
       }
 
       setSelectedReturnLogIds(prev => {
@@ -5190,7 +5216,9 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
         targetItems.forEach(t => next.delete(t.id));
         return next;
       });
-      showNotice(`เปลี่ยนสถานะหนังสือจำนวน ${targetItems.length} รายการ เป็น "${inStatusDesc}" เรียบร้อยแล้ว`);
+      showNotice(`เปลี่ยนสถานะหนังสือจำนวน ${res.shelvedCount ?? targetItems.length} รายการ เป็น "${res.newStatus || inStatusDesc}" เรียบร้อยแล้ว`);
+    } catch (err: any) {
+      showNotice(err?.message || 'เกิดข้อผิดพลาดในการบันทึกสถานะขึ้นชั้นลงฐานข้อมูล', 'error');
     } finally {
       setIsShelvingBooks(false);
     }
@@ -5362,13 +5390,19 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       });
       window.dispatchEvent(new CustomEvent('iab-member-account-updated'));
       window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
+      window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'report_lost', bookId: book.id, status: data.newStatus || targetStatus } }));
 
       setLostPriceModal(null);
       setLostPriceInput('');
       setDamageBarcodeInput('');
       setDamageNoteInput('');
 
-      if (data.wasCheckedOut && data.resolvedMbrid) {
+      const lostWarnings: string[] = Array.isArray(data.warnings) ? data.warnings : [];
+      if (lostWarnings.length > 0) {
+        showNotice(
+          `บันทึกแจ้งหาย "${book.title}" แล้ว แต่พบคำเตือนการซิงก์: ${lostWarnings.join(' · ')}`
+        );
+      } else if (data.wasCheckedOut && data.resolvedMbrid) {
         showNotice(
           `แจ้งหาย "${book.title}" สำเร็จ — คืนหนังสือและบันทึกค่าปรับเข้าบัญชี ${data.borrowerName || 'ผู้ยืม'} รวม ฿${Number(
             data.totalRecordedFine || 0
@@ -5425,10 +5459,15 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     }
 
     if (isCheckedOutStatus(found.status, localBiblioStatuses) && damageTargetStatus.trim() !== String(found.status || '').trim()) {
-      showNotice(`ไม่สามารถเปลี่ยนสถานะ "${found.title}" ได้ เนื่องจากสถานะปัจจุบันเป็น "${found.status}" กรุณาสแกนคืนหนังสือก่อน (หรือเลือกสถานะสูญหายเพื่อแจ้งหาย)`);
+      showNotice(`ไม่สามารถเปลี่ยนสถานะ "${found.title}" ได้ เนื่องจากสถานะปัจจุบันเป็น "${found.status}" กรุณาสแกนคืนหนังสือก่อน (หรือเลือกสถานะสูญหายเพื่อแจ้งหาย)`, 'error');
       return;
     }
-    await onUpdateBookStatus(found.id, damageTargetStatus, damageNoteInput);
+    try {
+      await onUpdateBookStatus(found.id, damageTargetStatus, damageNoteInput);
+    } catch (err: any) {
+      showNotice(err?.message || 'ไม่สามารถบันทึกการเปลี่ยนสถานะหนังสือลงฐานข้อมูลได้', 'error');
+      return;
+    }
     const updatedNotes = {
       ...damageHistoryNotes,
       [found.id]: {
@@ -5440,13 +5479,26 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
     try {
       localStorage.setItem('iab_damaged_books_notes', JSON.stringify(updatedNotes));
     } catch {}
-    void fetch('/api/mysql/catalog/damaged-notes', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        notes: { [String(found.id)]: (updatedNotes as Record<string, { note?: string }>)[String(found.id)]?.note || '' }
-      })
-    }).catch(() => {});
+    try {
+      const noteRes = await fetch('/api/mysql/catalog/damaged-notes', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notes: { [String(found.id)]: (updatedNotes as Record<string, { note?: string }>)[String(found.id)]?.note || '' }
+        })
+      });
+      if (!noteRes.ok) {
+        showNotice(`เปลี่ยนสถานะ "${found.title}" เป็น "${damageTargetStatus}" แล้ว แต่ไม่สามารถบันทึกหมายเหตุลงฐานข้อมูลได้`, 'error');
+        setDamageBarcodeInput('');
+        setDamageNoteInput('');
+        return;
+      }
+    } catch {
+      showNotice(`เปลี่ยนสถานะ "${found.title}" เป็น "${damageTargetStatus}" แล้ว แต่ไม่สามารถบันทึกหมายเหตุลงฐานข้อมูลได้`, 'error');
+      setDamageBarcodeInput('');
+      setDamageNoteInput('');
+      return;
+    }
     showNotice(`เปลี่ยนสถานะหนังสือ "${found.title}" เป็น "${damageTargetStatus}" เรียบร้อยแล้ว`);
     setDamageBarcodeInput('');
     setDamageNoteInput('');
@@ -5455,10 +5507,20 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
   return (
     <div className="space-y-6">
       {/* Toast Notification */}
-      {toastMsg && (
-        <div className="fixed bottom-5 right-5 z-50 bg-slate-900 dark:bg-slate-700 text-white px-4 py-3 rounded-xl shadow-xl border border-slate-700 flex items-center gap-2.5 text-xs font-bold animate-fade-in">
-          <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>{toastMsg}</span>
+      {toastNotice && (
+        <div
+          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl shadow-xl border flex items-center gap-2.5 text-xs font-bold animate-fade-in max-w-md ${
+            toastNotice.type === 'error'
+              ? 'bg-rose-700 text-white border-rose-500'
+              : 'bg-slate-900 dark:bg-slate-700 text-white border-slate-700'
+          }`}
+        >
+          {toastNotice.type === 'error' ? (
+            <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0" />
+          ) : (
+            <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+          )}
+          <span>{toastNotice.msg}</span>
         </div>
       )}
 
@@ -9131,6 +9193,8 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                   setEditingCopyOriginal(updatedCopy);
                   showNotice(`บันทึกการแก้ไขรายการตัวเล่ม "${formattedAcc}" ลงฐานข้อมูลเรียบร้อยแล้ว`);
                   onSelectSubItemId('adm_manage_bib');
+                } catch (err: any) {
+                  showNotice(err?.message || 'ไม่สามารถบันทึกการแก้ไขรายการตัวเล่มลงฐานข้อมูลได้', 'error');
                 } finally {
                   setIsSavingEditCopy(false);
                 }
@@ -12612,9 +12676,13 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                                 <div className="inline-flex items-center gap-1">
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      onUpdateBookStatus(b.id, mndDesc);
-                                      showNotice(`ตั้งสถานภาพ "${b.title}" เป็น ${mndDesc}`);
+                                    onClick={async () => {
+                                      try {
+                                        await onUpdateBookStatus(b.id, mndDesc);
+                                        showNotice(`ตั้งสถานภาพ "${b.title}" เป็น ${mndDesc} เรียบร้อยแล้ว`);
+                                      } catch (err: any) {
+                                        showNotice(err?.message || 'ไม่สามารถบันทึกสถานะลงฐานข้อมูลได้', 'error');
+                                      }
                                     }}
                                     className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded text-[11px] font-bold cursor-pointer whitespace-nowrap"
                                   >
@@ -12630,9 +12698,13 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      onUpdateBookStatus(b.id, defaultStatusDesc);
-                                      showNotice(`คืนสถานภาพ "${b.title}" เป็น ${defaultStatusDesc}`);
+                                    onClick={async () => {
+                                      try {
+                                        await onUpdateBookStatus(b.id, defaultStatusDesc);
+                                        showNotice(`คืนสถานภาพ "${b.title}" เป็น ${defaultStatusDesc} เรียบร้อยแล้ว`);
+                                      } catch (err: any) {
+                                        showNotice(err?.message || 'ไม่สามารถบันทึกสถานะลงฐานข้อมูลได้', 'error');
+                                      }
                                     }}
                                     className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-bold cursor-pointer whitespace-nowrap"
                                   >

@@ -53,6 +53,15 @@ import { SystemScreenSettingsView } from './system-admin/SystemScreenSettingsVie
 import { NotificationManagerView } from './system-admin/NotificationManagerView';
 import { ProcurementMasterSettingsView } from './system-admin/ProcurementMasterSettingsView';
 import { ReportFinanceSettingsView } from './system-admin/ReportFinanceSettingsView';
+import {
+  DEFAULT_FINANCE_REPORT_SETTINGS,
+  FINANCE_REPORT_SETTINGS_EVENT,
+  FinanceReportSettings,
+  loadFinanceReportSettings,
+  loadFinanceReportSettingsSync,
+  saveFinanceReportSettings
+} from '../types/financeReportSettings';
+import { subscribeLibrarySync } from '../utils/crossTabSync';
 import { HolidayCalendarWorkspace, HolidayItem } from './HolidayCalendarWorkspace';
 import {
   adToBeIso,
@@ -684,6 +693,35 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
       return DEFAULT_LIBRARY_SETTINGS;
     }
   });
+  const [financeReportSettings, setFinanceReportSettings] = useState<FinanceReportSettings>(() =>
+    loadFinanceReportSettingsSync()
+  );
+
+  useEffect(() => {
+    let mounted = true;
+    loadFinanceReportSettings({ forceRefresh: true })
+      .then((loaded) => {
+        if (mounted) setFinanceReportSettings(loaded);
+      })
+      .catch(() => {});
+    const onFinanceUpdated = () => {
+      if (mounted) setFinanceReportSettings(loadFinanceReportSettingsSync());
+    };
+    window.addEventListener(FINANCE_REPORT_SETTINGS_EVENT, onFinanceUpdated);
+    const unsubCrossTab = subscribeLibrarySync((topic) => {
+      if (topic !== 'finance_settings') return;
+      loadFinanceReportSettings({ forceRefresh: true })
+        .then((loaded) => {
+          if (mounted) setFinanceReportSettings(loaded);
+        })
+        .catch(() => {});
+    });
+    return () => {
+      mounted = false;
+      window.removeEventListener(FINANCE_REPORT_SETTINGS_EVENT, onFinanceUpdated);
+      unsubCrossTab();
+    };
+  }, []);
 
   const [userGroups, setUserGroups] = useState(() => {
     try {
@@ -2984,12 +3022,20 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                 onClick={async () => {
                   setLibrarySettings(DEFAULT_LIBRARY_SETTINGS);
                   onSettingsChange?.(DEFAULT_LIBRARY_SETTINGS);
-                  const syncRes = await syncNowToSupabase({ librarySettings: DEFAULT_LIBRARY_SETTINGS });
-                  if (!syncRes?.ok) {
-                    triggerToast('คืนค่าเริ่มต้นในเครื่องแล้ว แต่บันทึกลงฐานข้อมูล Supabase ไม่สำเร็จ', true);
+                  const resetFin: FinanceReportSettings = {
+                    ...financeReportSettings,
+                    defaultProcessingFee: DEFAULT_FINANCE_REPORT_SETTINGS.defaultProcessingFee
+                  };
+                  setFinanceReportSettings(resetFin);
+                  const [syncRes, finOk] = await Promise.all([
+                    syncNowToSupabase({ librarySettings: DEFAULT_LIBRARY_SETTINGS }),
+                    saveFinanceReportSettings(resetFin)
+                  ]);
+                  if (!syncRes?.ok || !finOk) {
+                    triggerToast('คืนค่าเริ่มต้นในเครื่องแล้ว แต่บันทึกลงฐานข้อมูล Supabase ไม่สำเร็จบางส่วน', true);
                     return;
                   }
-                  triggerToast('คืนค่าการตั้งค่าห้องสมุดเป็นค่าเริ่มต้นและบันทึกลงฐานข้อมูล Supabase เรียบร้อยแล้ว');
+                  triggerToast('คืนค่าการตั้งค่าห้องสมุดและค่าดำเนินการเป็นค่าเริ่มต้นเรียบร้อยแล้ว');
                 }}
                 className="px-3.5 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-60"
               >
@@ -3000,12 +3046,17 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                 disabled={isSyncingCloudConfig}
                 onClick={async () => {
                   onSettingsChange?.(librarySettings);
-                  const syncRes = await syncNowToSupabase({ librarySettings });
-                  if (!syncRes?.ok) {
-                    triggerToast('บันทึกการตั้งค่าห้องสมุดในเครื่องแล้ว แต่ซิงค์ฐานข้อมูล Supabase ไม่สำเร็จ', true);
+                  const [syncRes, finOk] = await Promise.all([
+                    syncNowToSupabase({ librarySettings }),
+                    saveFinanceReportSettings(financeReportSettings)
+                  ]);
+                  if (!syncRes?.ok || !finOk) {
+                    triggerToast('บันทึกการตั้งค่าห้องสมุดในเครื่องแล้ว แต่ซิงค์ฐานข้อมูล Supabase ไม่สำเร็จบางส่วน', true);
                     return;
                   }
-                  triggerToast('บันทึกการตั้งค่าห้องสมุดลงฐานข้อมูล Supabase และอัปเดตส่วนหัวของระบบเรียบร้อยแล้ว');
+                  triggerToast(
+                    `บันทึกการตั้งค่าห้องสมุดและอัปเดตค่าดำเนินการ (฿${Number(financeReportSettings.defaultProcessingFee || 0).toFixed(2)}) เชื่อมโยงทุกส่วนของระบบเรียบร้อยแล้ว`
+                  );
                 }}
                 className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer shadow-xs disabled:opacity-60"
               >
@@ -3630,6 +3681,37 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
                       onChange={e => setLibrarySettings({ ...librarySettings, blockLoanWhenFined: e.target.checked })}
                       className="w-4 h-4 accent-blue-600 rounded cursor-pointer"
                     />
+                  </td>
+                </tr>
+
+                {/* 10b. ค่าดำเนินการแจ้งหนังสือหาย (เชื่อมโยงทุกโมดูลแบบเรียลไทม์): */}
+                <tr>
+                  <td className="py-4 px-5 font-medium text-slate-800 dark:text-slate-100 bg-slate-50/40 dark:bg-slate-800/60 border-r border-slate-200 dark:border-slate-700/80 align-middle">
+                    ค่าดำเนินการแจ้งหนังสือหาย:
+                  </td>
+                  <td className="py-4 px-5 align-middle">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={financeReportSettings.defaultProcessingFee ?? 50}
+                          onChange={e => {
+                            const val = Math.max(0, Number(e.target.value || 0));
+                            setFinanceReportSettings(prev => ({
+                              ...prev,
+                              defaultProcessingFee: Number.isFinite(val) ? val : 0
+                            }));
+                          }}
+                          className="w-28 px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded text-slate-700 dark:text-slate-200 font-mono font-bold focus:outline-none focus:border-blue-600"
+                        />
+                        <span className="text-slate-700 dark:text-slate-200 font-medium">บาท / ใบแจ้งหนี้ (ต่อรอบวัน)</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        เชื่อมโยงอัตโนมัติกับการตั้งค่าเอกสารการเงิน (POS &amp; Billing), แจ้งหนังสือหาย, บัญชีค่าปรับสมาชิก, ใบแจ้งหนี้/ใบเสร็จ และ OPAC (ใส่ 0 หากไม่เก็บค่าดำเนินการ)
+                      </p>
+                    </div>
                   </td>
                 </tr>
 

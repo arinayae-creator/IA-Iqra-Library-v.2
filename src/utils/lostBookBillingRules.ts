@@ -316,6 +316,86 @@ export function isPaymentTransactionCodeOrDesc(
   return false;
 }
 
+export type MemberAccountCategoryKind = 'overdue' | 'lost_damaged' | 'credit';
+
+/**
+ * Classify a member_account row or form description into:
+ * - 'overdue'      -> ค่าปรับเกินกำหนด (+c) / ชำระค่าปรับเกินกำหนด (-p)
+ * - 'lost_damaged' -> ค่าปรับหนังสือหาย/ชำรุด (+n) / ชำระค่าปรับหนังสือหาย/ชำรุด (-r)
+ *                     (includes lost/damaged books AND processing fees ค่าดำเนินการ)
+ * - 'credit'       -> เครดิต / ลดหนี้ / ยกเว้น (-s)
+ */
+export function classifyMemberAccountCategory(params: {
+  code?: string | null;
+  description?: string | null;
+  amount?: number | null;
+}): MemberAccountCategoryKind {
+  const cd = String(params.code || '').trim().toLowerCase();
+  const desc = String(params.description || '').trim();
+  const amt = Number(params.amount ?? 0);
+  const isDebit = cd.startsWith('+') || (cd === '' && amt > 0);
+
+  if (
+    !isDebit &&
+    (cd === '-s' ||
+      cd === '-c' ||
+      (/ยกเว้น|ลดหนี้|เครดิต|waive|credit/i.test(desc) && !/ชำระ/.test(desc)))
+  ) {
+    return 'credit';
+  }
+
+  // 1. Overdue-specific descriptions (including "ค่าปรับเกินกำหนด X วัน (แจ้งหนังสือหาย): ...")
+  if (/^(?:ชำระ)?(?:ค่าปรับ)?เกินกำหนด|^ค่าปรับล่าสุด|^ชำระค่าปรับค้างส่ง|^ค่าปรับค้างส่ง/.test(desc)) {
+    return 'overdue';
+  }
+
+  // 2. Lost/damaged book OR processing fee -> lost_damaged
+  const hasProcFee = /ค่าดำเนินการ/.test(desc);
+  const hasLostDamaged =
+    /หนังสือหาย|หนังสือชำรุด|สูญหาย|ชำรุด|ชดใช้หนังสือ|แจ้งหนังสือหาย|แจ้งหนังสือชำรุด|ค่าซ่อมหนังสือ|lost|damaged/i.test(
+      desc
+    );
+  if (hasProcFee || hasLostDamaged) {
+    return 'lost_damaged';
+  }
+
+  // 3. Any other overdue/late keyword -> overdue
+  if (/เกินกำหนด|ค้างส่ง|ล่าช้า|overdue/i.test(desc)) {
+    return 'overdue';
+  }
+
+  // 4. Fallback to transaction code
+  if (cd === '+n' || cd === '-r' || cd === '-q' || cd === '-p_lost') {
+    return 'lost_damaged';
+  }
+  return 'overdue';
+}
+
+export function resolveMemberAccountDisplayLabel(params: {
+  code?: string | null;
+  description?: string | null;
+  amount?: number | null;
+  dbTypeDescription?: string | null;
+}): string {
+  const cd = String(params.code || '').trim().toLowerCase();
+  const amt = Number(params.amount ?? 0);
+  const isDebit = cd.startsWith('+') || amt > 0;
+  const isPay =
+    !isDebit && isPaymentTransactionCodeOrDesc(cd, params.dbTypeDescription || params.description);
+  const kind = classifyMemberAccountCategory(params);
+
+  if (isDebit) {
+    return kind === 'lost_damaged' ? 'ค่าปรับหนังสือหาย/ชำรุด' : 'ค่าปรับเกินกำหนด';
+  }
+  if (isPay) {
+    return kind === 'lost_damaged' ? 'ชำระค่าปรับหนังสือหาย/ชำรุด' : 'ชำระค่าปรับเกินกำหนด';
+  }
+  if (kind === 'credit') {
+    return String(params.dbTypeDescription || '').trim() || 'เครดิต';
+  }
+  return String(params.dbTypeDescription || '').trim() || 'รายการปรับปรุงบัญชี';
+}
+
 export interface LostBookRoundBook {
   transid: number;
   title: string;
@@ -342,6 +422,8 @@ export interface MemberLostBookRoundSummary {
   booksRemaining: number;
   processingFeeTransid: number | null;
   hasRecordedProcessingFee: boolean;
+  roundKey?: string;
+  roundSeq?: number;
   processingFee: number;
   processingFeeRemaining: number;
   overdueItems: LostBookRoundOverdue[];
@@ -368,11 +450,13 @@ export interface AccountRowLike {
 }
 
 /**
- * FIFO-reconcile a member's account rows and group all lost/damaged book charges by calendar day (roundDate).
+ * FIFO-reconcile a member's account rows and group lost/damaged book charges into billing rounds.
  * Enforces:
- * - Same-day lost books share 1 round and 1 x 50 THB processing fee.
- * - Different-day lost books are strictly separated into distinct rounds (separate invoice/receipt + separate 50 THB).
- * - Overdue fines linked by `(แจ้งหนังสือหาย)` or same book barcode/same day attach to that lost-book round.
+ * - Same-day UNPAID lost books share 1 round and 1 x 50 THB processing fee (combined invoice & receipt).
+ * - If an earlier round on the SAME day was ALREADY paid/settled before a newer lost/overdue charge occurred,
+ *   the newer charge starts a SEPARATE same-day round so Round 2 never pulls in Round 1's already-paid items.
+ * - Different-day lost books are strictly separated into distinct rounds.
+ * - Overdue fines linked by `(แจ้งหนังสือหาย)` or same book barcode attach ONLY to their chronologically matching round.
  */
 export function analyzeMemberLostBookRounds(
   accounts: AccountRowLike[],
@@ -380,7 +464,7 @@ export function analyzeMemberLostBookRounds(
 ): {
   rounds: MemberLostBookRoundSummary[];
   unpaidRounds: MemberLostBookRoundSummary[];
-  chargeRemainingMap: Map<number, { paid: number; remaining: number; lastPaidAt: string }>;
+  chargeRemainingMap: Map<number, { paid: number; remaining: number; lastPaidAt: string; lastPaidTransid: number }>;
 } {
   const asc = [...(accounts || [])].sort((a, b) => Number(a.transid || 0) - Number(b.transid || 0));
 
@@ -394,6 +478,7 @@ export function analyzeMemberLostBookRounds(
     paid: number;
     remaining: number;
     lastPaidAt: string;
+    lastPaidTransid: number;
   };
 
   const chargeSlots: ChargeSlot[] = [];
@@ -419,6 +504,7 @@ export function analyzeMemberLostBookRounds(
       paid: 0,
       remaining: orig,
       lastPaidAt: '',
+      lastPaidTransid: 0,
     });
   }
 
@@ -437,19 +523,18 @@ export function analyzeMemberLostBookRounds(
       barcode: extractBarcodeFromAccountDesc(tx.description).toLowerCase(),
     }));
 
-  // Scope-aware FIFO allocation:
-  // - Payments explicitly for lost/damaged book + processing fee (without overdue keywords)
-  //   settle lost_book & processing_fee charges FIRST before touching overdue charges.
-  // - Payments explicitly for overdue fines (without lost/processing keywords)
-  //   settle overdue charges FIRST before touching lost/processing charges.
-  // - General or combined payments settle chronologically by transid ASC.
+  // Scope-aware chronological FIFO allocation:
+  // Always prefer charges created AT OR BEFORE the payment transid (c.transid <= p.transid) first
+  // so an earlier payment (e.g. Round 1 at 01:41) can NEVER accidentally settle a later Round 2 charge (02:51).
   const applyPaymentToPredicate = (
     p: (typeof paymentsPool)[number],
-    predicate: (c: ChargeSlot) => boolean
+    predicate: (c: ChargeSlot) => boolean,
+    allowFutureCharges = false
   ) => {
     for (const c of chargeSlots) {
       if (p.remaining <= 0.009) break;
       if (c.remaining <= 0.009) continue;
+      if (!allowFutureCharges && p.transid > 0 && c.transid > p.transid) continue;
       if (!predicate(c)) continue;
       const take = Math.min(p.remaining, c.remaining);
       p.remaining = roundMoney(p.remaining - take);
@@ -457,6 +542,7 @@ export function analyzeMemberLostBookRounds(
       if (c.remaining <= 0.009) c.remaining = 0;
       c.paid = roundMoney(c.paid + take);
       c.lastPaidAt = p.paidAt;
+      if (p.transid > c.lastPaidTransid) c.lastPaidTransid = p.transid;
     }
   };
 
@@ -466,137 +552,229 @@ export function analyzeMemberLostBookRounds(
     const mentionsOverdue = /เกินกำหนด|ค้างส่ง/.test(p.desc);
 
     if (mentionsLostOrProc && !mentionsOverdue) {
-      // 1) Same-day lost books + processing fee
       applyPaymentToPredicate(
         p,
         (c) => (c.kind === 'lost_book' || c.kind === 'processing_fee') && Boolean(p.ymd && c.ymd === p.ymd)
       );
-      // 2) Any remaining lost books + processing fee
       applyPaymentToPredicate(p, (c) => c.kind === 'lost_book' || c.kind === 'processing_fee');
-      // 3) Spillover to any remaining charges only if payment exceeded lost+proc
       applyPaymentToPredicate(p, () => true);
+      if (p.remaining > 0.009) applyPaymentToPredicate(p, () => true, true);
     } else if (mentionsOverdue && !mentionsLostOrProc) {
-      // 1) Overdue matching barcode or date
       applyPaymentToPredicate(
         p,
         (c) =>
           c.kind === 'overdue' &&
           (Boolean(p.barcode && c.barcode === p.barcode) || Boolean(p.ymd && c.ymd === p.ymd))
       );
-      // 2) Any remaining overdue charges
       applyPaymentToPredicate(p, (c) => c.kind === 'overdue');
-      // 3) Spillover if payment exceeded overdue charges
       applyPaymentToPredicate(p, () => true);
+      if (p.remaining > 0.009) applyPaymentToPredicate(p, () => true, true);
     } else {
-      // Standard chronological FIFO
       applyPaymentToPredicate(p, () => true);
+      if (p.remaining > 0.009) applyPaymentToPredicate(p, () => true, true);
     }
   }
 
-  const chargeRemainingMap = new Map<number, { paid: number; remaining: number; lastPaidAt: string }>();
+  const chargeRemainingMap = new Map<
+    number,
+    { paid: number; remaining: number; lastPaidAt: string; lastPaidTransid: number }
+  >();
   for (const c of chargeSlots) {
     chargeRemainingMap.set(c.transid, {
       paid: c.paid,
       remaining: c.remaining <= 0.009 ? 0 : c.remaining,
       lastPaidAt: c.lastPaidAt,
+      lastPaidTransid: c.lastPaidTransid,
     });
   }
 
-  // Pass 1: group lost book charges by calendar date
-  const roundMap = new Map<
-    string,
-    {
-      roundDate: string;
-      books: LostBookRoundBook[];
-      barcodes: Set<string>;
-      processingFeeTransid: number | null;
-      processingFee: number;
-      processingFeeRemaining: number;
-      overdueItems: LostBookRoundOverdue[];
-    }
-  >();
+  type WorkingRound = {
+    roundKey: string;
+    roundDate: string;
+    roundSeq: number;
+    minTransid: number;
+    maxSettledTransid: number;
+    books: LostBookRoundBook[];
+    barcodes: Set<string>;
+    processingFeeTransid: number | null;
+    processingFee: number;
+    processingFeeRemaining: number;
+    overdueItems: LostBookRoundOverdue[];
+  };
+
+  // Pass 1: group lost book charges by calendar date, splitting into a new same-day round
+  // whenever the previous round on that date was ALREADY fully settled before this charge was created
+  // (or already contains the exact same book barcode).
+  const roundsByDate = new Map<string, WorkingRound[]>();
+  const allWorkingRounds: WorkingRound[] = [];
 
   for (const tx of asc) {
     if (!isLostBookChargeAccountRow(tx)) continue;
     const roundDate = extractYmdDate(tx.create_dt) || getBangkokTodayYmd();
-    const state = chargeRemainingMap.get(Number(tx.transid)) || {
+    const tid = Number(tx.transid);
+    const state = chargeRemainingMap.get(tid) || {
       paid: 0,
       remaining: roundMoney(Math.abs(Number(tx.amount || 0))),
       lastPaidAt: '',
+      lastPaidTransid: 0,
     };
     const barcode = extractBarcodeFromAccountDesc(tx.description);
+    const barcodeLower = barcode.toLowerCase();
     const title = extractLostBookTitleFromDesc(tx.description);
-    const round = roundMap.get(roundDate) || {
-      roundDate,
-      books: [],
-      barcodes: new Set<string>(),
-      processingFeeTransid: null,
-      processingFee: 0,
-      processingFeeRemaining: 0,
-      overdueItems: [],
-    };
-    round.books.push({
-      transid: Number(tx.transid),
+
+    const dateList = roundsByDate.get(roundDate) || [];
+    const latestRound = dateList.length > 0 ? dateList[dateList.length - 1] : null;
+
+    const latestWasAlreadySettledBeforeThisTx = Boolean(
+      latestRound &&
+        latestRound.books.length > 0 &&
+        latestRound.books.every((b) => {
+          const bs = chargeRemainingMap.get(b.transid);
+          return Boolean(bs && bs.remaining <= 0.009 && bs.lastPaidTransid > 0 && bs.lastPaidTransid < tid);
+        })
+    );
+    const latestAlreadyHasSameBarcode = Boolean(
+      latestRound && barcodeLower && latestRound.barcodes.has(barcodeLower)
+    );
+
+    let targetRound: WorkingRound;
+    if (!latestRound || latestWasAlreadySettledBeforeThisTx || latestAlreadyHasSameBarcode) {
+      const seq = dateList.length + 1;
+      targetRound = {
+        roundKey: seq === 1 ? roundDate : `${roundDate}#${seq}`,
+        roundDate,
+        roundSeq: seq,
+        minTransid: tid,
+        maxSettledTransid: state.remaining <= 0.009 ? state.lastPaidTransid : 0,
+        books: [],
+        barcodes: new Set<string>(),
+        processingFeeTransid: null,
+        processingFee: 0,
+        processingFeeRemaining: 0,
+        overdueItems: [],
+      };
+      dateList.push(targetRound);
+      roundsByDate.set(roundDate, dateList);
+      allWorkingRounds.push(targetRound);
+    } else {
+      targetRound = latestRound;
+      if (tid < targetRound.minTransid) targetRound.minTransid = tid;
+      if (state.remaining <= 0.009 && state.lastPaidTransid > targetRound.maxSettledTransid) {
+        targetRound.maxSettledTransid = state.lastPaidTransid;
+      }
+    }
+
+    targetRound.books.push({
+      transid: tid,
       title,
       barcode,
       price: roundMoney(Math.abs(Number(tx.amount || 0))),
       remaining: state.remaining,
       createDt: String(tx.create_dt || ''),
     });
-    if (barcode) round.barcodes.add(barcode.toLowerCase());
-    roundMap.set(roundDate, round);
+    if (barcodeLower) targetRound.barcodes.add(barcodeLower);
   }
 
-  // Pass 2: attach processing fee rows to their matching calendar date round
+  // Pass 2: attach processing fee rows to their chronologically matching round on that date
   for (const tx of asc) {
     if (!isProcessingFeeAccountRow(tx)) continue;
+    const tid = Number(tx.transid);
     const txDate = extractYmdDate(tx.create_dt);
     const descDateMatch = String(tx.description || '').match(/(\d{4}-\d{2}-\d{2})/);
-    const targetDate = (descDateMatch && roundMap.has(descDateMatch[1]) ? descDateMatch[1] : txDate) || '';
-    const round = targetDate ? roundMap.get(targetDate) : undefined;
-    if (!round) continue;
-    const state = chargeRemainingMap.get(Number(tx.transid)) || {
+    const targetDate = (descDateMatch && roundsByDate.has(descDateMatch[1]) ? descDateMatch[1] : txDate) || '';
+    const dateRounds = targetDate ? roundsByDate.get(targetDate) : undefined;
+    if (!dateRounds || dateRounds.length === 0) continue;
+
+    const state = chargeRemainingMap.get(tid) || {
       paid: 0,
       remaining: roundMoney(Math.abs(Number(tx.amount || 0))),
       lastPaidAt: '',
+      lastPaidTransid: 0,
     };
-    round.processingFeeTransid = Number(tx.transid);
-    round.processingFee = roundMoney(round.processingFee + Math.abs(Number(tx.amount || 0)));
-    round.processingFeeRemaining = roundMoney(round.processingFeeRemaining + state.remaining);
+
+    // Match the round on targetDate that does not already have a processing fee (preferring minTransid <= tid, or unpaid if fee is unpaid)
+    let matchedRound: WorkingRound | undefined =
+      [...dateRounds]
+        .reverse()
+        .find((r) => r.processingFeeTransid === null && r.minTransid <= tid) ||
+      dateRounds.find((r) => r.processingFeeTransid === null) ||
+      dateRounds[dateRounds.length - 1];
+
+    if (!matchedRound) continue;
+    matchedRound.processingFeeTransid = tid;
+    matchedRound.processingFee = roundMoney(matchedRound.processingFee + Math.abs(Number(tx.amount || 0)));
+    matchedRound.processingFeeRemaining = roundMoney(matchedRound.processingFeeRemaining + state.remaining);
   }
 
-  // Pass 3: attach overdue fine rows belonging to a lost book round (by same barcode or "(แจ้งหนังสือหาย)" + date)
+  // Pass 3: attach overdue fine rows belonging to a lost book round
+  // CRITICAL: NEVER pull an already-paid overdue charge (settled BEFORE a newer round started)
+  // or a different book's already-paid overdue charge into a newer round!
   for (const tx of asc) {
     if (!isOverdueChargeAccountRow(tx)) continue;
+    const tid = Number(tx.transid);
     const txDate = extractYmdDate(tx.create_dt);
     const barcode = extractBarcodeFromAccountDesc(tx.description);
+    const barcodeLower = barcode.toLowerCase();
     const isExplicitLostOverdue = isOverdueFromLostReportAccountRow(tx);
-
-    let matchedRound =
-      txDate && roundMap.has(txDate) && (isExplicitLostOverdue || (barcode && roundMap.get(txDate)!.barcodes.has(barcode.toLowerCase())))
-        ? roundMap.get(txDate)
-        : undefined;
-
-    if (!matchedRound && barcode) {
-      for (const r of roundMap.values()) {
-        if (r.barcodes.has(barcode.toLowerCase())) {
-          matchedRound = r;
-          break;
-        }
-      }
-    }
-    if (!matchedRound && isExplicitLostOverdue && txDate && roundMap.has(txDate)) {
-      matchedRound = roundMap.get(txDate);
-    }
-    if (!matchedRound) continue;
-
-    const state = chargeRemainingMap.get(Number(tx.transid)) || {
+    const state = chargeRemainingMap.get(tid) || {
       paid: 0,
       remaining: roundMoney(Math.abs(Number(tx.amount || 0))),
       lastPaidAt: '',
+      lastPaidTransid: 0,
     };
+    const isAlreadySettled = state.remaining <= 0.009 && state.lastPaidTransid > 0;
+
+    const isCompatibleChronologically = (r: WorkingRound): boolean => {
+      // If this overdue charge was ALREADY completely paid BEFORE round r's first lost-book charge was even created,
+      // it belongs to an earlier already-settled round and MUST NOT bleed into round r!
+      if (isAlreadySettled && state.lastPaidTransid < r.minTransid) {
+        return false;
+      }
+      return true;
+    };
+
+    let matchedRound: WorkingRound | undefined;
+
+    // 1) Exact barcode match on the same date (prefer chronologically compatible round)
+    if (barcodeLower && txDate && roundsByDate.has(txDate)) {
+      const sameDateRounds = roundsByDate.get(txDate)!;
+      matchedRound =
+        [...sameDateRounds]
+          .reverse()
+          .find((r) => r.barcodes.has(barcodeLower) && isCompatibleChronologically(r)) ||
+        sameDateRounds.find((r) => r.barcodes.has(barcodeLower));
+    }
+
+    // 2) Exact barcode match across any date (e.g. overdue created at slightly different time)
+    if (!matchedRound && barcodeLower) {
+      matchedRound =
+        [...allWorkingRounds]
+          .reverse()
+          .find((r) => r.barcodes.has(barcodeLower) && isCompatibleChronologically(r));
+    }
+
+    // 3) Explicit "(แจ้งหนังสือหาย)" on the same date ONLY if NOT already paid before the round started
+    //    AND either has no conflicting barcode or is still unpaid with an unpaid round on the same day.
+    if (!matchedRound && isExplicitLostOverdue && txDate && roundsByDate.has(txDate)) {
+      const sameDateRounds = roundsByDate.get(txDate)!;
+      matchedRound = [...sameDateRounds]
+        .reverse()
+        .find((r) => {
+          if (!isCompatibleChronologically(r)) return false;
+          // If the overdue row specifies a barcode that doesn't match any book in round r,
+          // only merge if BOTH this overdue row and round r are still UNPAID (same-day unpaid merge rule).
+          if (barcodeLower && r.barcodes.size > 0 && !r.barcodes.has(barcodeLower)) {
+            const roundStillUnpaid = r.books.some((b) => b.remaining > 0.009) || r.processingFeeRemaining > 0.009;
+            return state.remaining > 0.009 && roundStillUnpaid;
+          }
+          return true;
+        });
+    }
+
+    if (!matchedRound) continue;
+
     matchedRound.overdueItems.push({
-      transid: Number(tx.transid),
+      transid: tid,
       title: extractLostBookTitleFromDesc(tx.description),
       barcode,
       days: extractOverdueDaysFromAccountDesc(tx.description),
@@ -606,8 +784,8 @@ export function analyzeMemberLostBookRounds(
     });
   }
 
-  const rounds: MemberLostBookRoundSummary[] = Array.from(roundMap.values())
-    .sort((a, b) => a.roundDate.localeCompare(b.roundDate))
+  const rounds: MemberLostBookRoundSummary[] = allWorkingRounds
+    .sort((a, b) => a.roundDate.localeCompare(b.roundDate) || a.minTransid - b.minTransid)
     .map((r) => {
       const booksTotal = roundMoney(r.books.reduce((s, b) => s + b.price, 0));
       const booksRemaining = roundMoney(r.books.reduce((s, b) => s + b.remaining, 0));
@@ -616,19 +794,10 @@ export function analyzeMemberLostBookRounds(
       const overdueRemaining = roundMoney(r.overdueItems.reduce((s, o) => s + o.remaining, 0));
       const overdueDays = r.overdueItems.reduce((s, o) => s + o.days, 0);
 
-      // If this round is already fully paid historically without a recorded 50 THB fee, don't invent unpaid fee.
-      // If it still has unpaid books and no 50 THB row yet, effective processing fee is defaultProcessingFee (50 THB).
-      const hasUnpaidCore = booksRemaining > 0.009 || r.processingFeeRemaining > 0.009 || overdueRemaining > 0.009;
-      const effectiveProcFee = hasRecordedProcessingFee
-        ? r.processingFee
-        : hasUnpaidCore
-          ? roundMoney(defaultProcessingFee)
-          : 0;
-      const effectiveProcRemaining = hasRecordedProcessingFee
-        ? r.processingFeeRemaining
-        : hasUnpaidCore
-          ? roundMoney(defaultProcessingFee)
-          : 0;
+      // Only count a processing fee when an actual processing-fee charge row exists in member_account.
+      // Manual lost-book charges where the operator opted out of the processing fee must NOT invent phantom debt.
+      const effectiveProcFee = hasRecordedProcessingFee ? r.processingFee : 0;
+      const effectiveProcRemaining = hasRecordedProcessingFee ? r.processingFeeRemaining : 0;
 
       const lostPlusProcTotal = roundMoney(booksTotal + effectiveProcFee);
       const lostPlusProcRemaining = roundMoney(booksRemaining + effectiveProcRemaining);
@@ -649,6 +818,8 @@ export function analyzeMemberLostBookRounds(
 
       return {
         roundDate: r.roundDate,
+        roundKey: r.roundKey,
+        roundSeq: r.roundSeq,
         books: r.books,
         booksTotal,
         booksRemaining,

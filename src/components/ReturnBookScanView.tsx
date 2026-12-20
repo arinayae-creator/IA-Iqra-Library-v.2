@@ -224,6 +224,13 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
 
   useEffect(() => {
     loadReturnCartLogs();
+    const onBookStatusUpdated = () => {
+      void loadReturnCartLogs();
+    };
+    window.addEventListener('iab-book-status-updated', onBookStatusUpdated);
+    return () => {
+      window.removeEventListener('iab-book-status-updated', onBookStatusUpdated);
+    };
   }, [loadReturnCartLogs]);
 
   const openMemberFinesModal = async (target: { borrowerName: string; borrowerGrade?: string; borrowerId?: string }) => {
@@ -410,7 +417,14 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
 
       if (onShelveReturnBooks) {
         const res = await onShelveReturnBooks(payload);
-        if (res && Array.isArray(res.logs)) {
+        if (!res || res.success === false) {
+          notify(
+            res?.error || `ไม่สามารถเปลี่ยนสถานะหนังสือเป็น "${inStatusDesc}" ลงฐานข้อมูลได้ กรุณาลองใหม่อีกครั้ง`,
+            'error'
+          );
+          return;
+        }
+        if (Array.isArray(res.logs)) {
           setReturnSessionLog(mode === 'all' ? [] : res.logs.map(mapServerLogToUi));
         } else {
           setReturnSessionLog(prev =>
@@ -420,11 +434,8 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
           );
         }
       } else {
-        setReturnSessionLog(prev =>
-          mode === 'all'
-            ? []
-            : prev.filter(item => !targetIdSet.has(item.id) && !targetBookIdSet.has(item.bookId))
-        );
+        notify('ไม่สามารถเชื่อมต่อระบบบันทึกสถานะขึ้นชั้นได้', 'error');
+        return;
       }
 
       if (mode === 'all') {
@@ -438,6 +449,8 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
       }
       notify(`เปลี่ยนสถานะหนังสือจำนวน ${targetItems.length} รายการ เป็น "${inStatusDesc}" เรียบร้อยแล้ว`, 'success');
       await onRefreshData?.();
+    } catch (err: any) {
+      notify(err?.message || 'เกิดข้อผิดพลาดในการบันทึกสถานะขึ้นชั้นลงฐานข้อมูล', 'error');
     } finally {
       setIsShelvingBooks(false);
     }
@@ -716,7 +729,7 @@ export const ReturnBookScanView: React.FC<ReturnBookScanViewProps> = ({
                       พบหนังสือที่แจ้งสูญหาย — ระบบดำเนินการเคลียร์ค่าปรับอัตโนมัติ (กรณีที่ 3: พบหนังสือ)
                     </p>
                     <p className="text-[11px] leading-relaxed">
-                      • เคลียร์ค่าปรับหนังสือหายและค่าดำเนินการแจ้งหนังสือหาย (50 บาท) ออกจากหน้าค่าปรับสมาชิก ใบแจ้งหนี้ และรายรับ-รายจ่ายเรียบร้อยแล้ว
+                      • เคลียร์ค่าปรับหนังสือหายและค่าดำเนินการแจ้งหนังสือหายออกจากหน้าค่าปรับสมาชิก ใบแจ้งหนี้ และรายรับ-รายจ่ายเรียบร้อยแล้ว
                       {Number(lastReturnResult.lostResolution?.clearedAmount || 0) > 0
                         ? ` (รวมยอดที่เคลียร์ ฿${Number(lastReturnResult.lostResolution?.clearedAmount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
                         : ''}

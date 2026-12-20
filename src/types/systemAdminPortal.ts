@@ -597,6 +597,12 @@ export function invalidatePortalConfigCache(configKey?: string): void {
   }
 }
 
+const lastPortalConfigSaveErrors = new Map<string, string>();
+
+export function getLastPortalConfigSaveError(configKey: string): string | null {
+  return lastPortalConfigSaveErrors.get(configKey) || null;
+}
+
 export async function loadPortalConfigFromDb<T>(
   configKey: string,
   localKey: string,
@@ -621,6 +627,7 @@ export async function loadPortalConfigFromDb<T>(
   } catch {}
 
   const task = (async (): Promise<T> => {
+    let dbLoadFailed = false;
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
@@ -636,19 +643,28 @@ export async function loadPortalConfigFromDb<T>(
         });
         if (dbRes.ok) {
           const dbJson = await dbRes.json();
-          if (dbJson?.success && dbJson?.value !== null && dbJson?.value !== undefined) {
-            const val = dbJson.value as T;
-            try {
-              localStorage.setItem(localKey, JSON.stringify(val));
-            } catch {}
-            portalConfigCache.set(configKey, { ts: Date.now(), value: val });
-            return val;
+          if (dbJson?.success) {
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('iab-portal-config-db-online', { detail: { configKey } }));
+            }
+            if (dbJson?.value !== null && dbJson?.value !== undefined) {
+              const val = dbJson.value as T;
+              try {
+                localStorage.setItem(localKey, JSON.stringify(val));
+              } catch {}
+              portalConfigCache.set(configKey, { ts: Date.now(), value: val });
+              return val;
+            }
           }
+        } else {
+          dbLoadFailed = true;
         }
       } finally {
         if (timer) clearTimeout(timer);
       }
-    } catch {}
+    } catch {
+      dbLoadFailed = true;
+    }
 
     try {
       if (supabase) {
@@ -657,16 +673,35 @@ export async function loadPortalConfigFromDb<T>(
           .select('config_value')
           .eq('config_key', configKey)
           .maybeSingle();
-        if (!error && data?.config_value !== undefined && data?.config_value !== null) {
-          const val = data.config_value as T;
-          try {
-            localStorage.setItem(localKey, JSON.stringify(val));
-          } catch {}
-          portalConfigCache.set(configKey, { ts: Date.now(), value: val });
-          return val;
+        if (!error) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('iab-portal-config-db-online', { detail: { configKey } }));
+          }
+          if (data?.config_value !== undefined && data?.config_value !== null) {
+            const val = data.config_value as T;
+            try {
+              localStorage.setItem(localKey, JSON.stringify(val));
+            } catch {}
+            portalConfigCache.set(configKey, { ts: Date.now(), value: val });
+            return val;
+          }
+          // Row genuinely does not exist in DB yet -> use fallback cleanly without warning
+          portalConfigCache.set(configKey, { ts: Date.now(), value: fallback });
+          return fallback;
         }
+        dbLoadFailed = true;
       }
-    } catch {}
+    } catch {
+      dbLoadFailed = true;
+    }
+
+    if (dbLoadFailed && typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('iab-portal-config-cache-fallback', {
+          detail: { configKey, localKey, hasLocalCache: localVal !== null }
+        })
+      );
+    }
 
     const resolved = localVal !== null ? localVal : fallback;
     portalConfigCache.set(configKey, { ts: Date.now(), value: resolved });
@@ -690,6 +725,8 @@ export async function savePortalConfigToDb<T>(configKey: string, localKey: strin
 
   let mysqlOk = false;
   let supabaseOk = false;
+  let apiErrorReason = '';
+  let supaErrorReason = '';
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (portalAdminAuthToken) {
@@ -703,9 +740,23 @@ export async function savePortalConfigToDb<T>(configKey: string, localKey: strin
       credentials: 'include',
       body: JSON.stringify({ value })
     }).then(async (res) => {
-      if (!res.ok) return false;
+      if (!res.ok) {
+        if (res.status === 413) {
+          apiErrorReason = 'ขนาดข้อมูลเกินขีดจำกัดของเซิร์ฟเวอร์ (4.5 MB) กรุณาลดขนาดไฟล์แนบ/รูปภาพ';
+        } else if (res.status === 401 || res.status === 403) {
+          apiErrorReason = 'เซสชันผู้ดูแลระบบหมดอายุ กรุณาเข้าสู่ระบบใหม่อีกครั้ง';
+        } else {
+          const errJson = await res.json().catch(() => null);
+          apiErrorReason = errJson?.error || `เซิร์ฟเวอร์ตอบกลับสถานะ ${res.status}`;
+        }
+        return false;
+      }
       const json = await res.json();
-      return Boolean(json?.synced || json?.supabaseSynced || json?.success);
+      const ok = Boolean(json?.synced || json?.supabaseSynced || json?.success);
+      if (!ok) {
+        apiErrorReason = json?.error || 'เซิร์ฟเวอร์ไม่สามารถยืนยันการบันทึกข้อมูลได้';
+      }
+      return ok;
     }),
     (async () => {
       if (!supabase) return false;
@@ -713,12 +764,44 @@ export async function savePortalConfigToDb<T>(configKey: string, localKey: strin
         [{ config_key: configKey, config_value: value, updated_at: new Date().toISOString() }],
         { onConflict: 'config_key' }
       );
-      return !error;
+      if (error) {
+        supaErrorReason = error.message || 'ไม่สามารถบันทึกลง Supabase ได้';
+        return false;
+      }
+      return true;
     })()
   ]);
 
-  if (mysqlResult.status === 'fulfilled') mysqlOk = mysqlResult.value;
-  if (supaResult.status === 'fulfilled') supabaseOk = supaResult.value;
+  if (mysqlResult.status === 'fulfilled') {
+    mysqlOk = mysqlResult.value;
+  } else {
+    apiErrorReason = apiErrorReason || (mysqlResult.reason?.message || 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
+  }
 
-  return mysqlOk || supabaseOk;
+  if (supaResult.status === 'fulfilled') {
+    supabaseOk = supaResult.value;
+  } else {
+    supaErrorReason = supaErrorReason || (supaResult.reason?.message || 'ไม่สามารถเชื่อมต่อ Supabase ได้');
+  }
+
+  const savedOk = mysqlOk || supabaseOk;
+  if (savedOk) {
+    lastPortalConfigSaveErrors.delete(configKey);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('iab-portal-config-db-online', { detail: { configKey } }));
+    }
+  } else {
+    const finalReason = apiErrorReason || supaErrorReason || 'ไม่สามารถบันทึกข้อมูลลงฐานข้อมูลได้';
+    lastPortalConfigSaveErrors.set(configKey, finalReason);
+    console.error(`[savePortalConfigToDb:${configKey}] Failed to persist to database:`, finalReason);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('iab-portal-config-save-error', {
+          detail: { configKey, message: finalReason }
+        })
+      );
+    }
+  }
+
+  return savedOk;
 }

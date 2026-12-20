@@ -858,11 +858,12 @@ export function loadProcurementDataSync(): AcquisitionProcurementState | null {
   }
 }
 
-export async function loadProcurementData(): Promise<AcquisitionProcurementState> {
+export async function loadProcurementData(options?: { forceRefresh?: boolean }): Promise<AcquisitionProcurementState> {
   const loaded = await loadPortalConfigFromDb<AcquisitionProcurementState>(
     'acq_procurement_data',
     'iab_acq_procurement_data',
-    DEFAULT_PROCUREMENT_STATE
+    DEFAULT_PROCUREMENT_STATE,
+    options
   );
   return normalizeLoadedProcurementState(loaded, false);
 }
@@ -871,11 +872,12 @@ export async function saveProcurementData(data: AcquisitionProcurementState): Pr
   return savePortalConfigToDb('acq_procurement_data', 'iab_acq_procurement_data', data);
 }
 
-export async function loadCashFlowData(): Promise<CashFlowBudgetState> {
+export async function loadCashFlowData(options?: { forceRefresh?: boolean }): Promise<CashFlowBudgetState> {
   const loaded = await loadPortalConfigFromDb<CashFlowBudgetState>(
     'acq_cashflow_data',
     'iab_acq_cashflow_data',
-    DEFAULT_CASHFLOW_STATE
+    DEFAULT_CASHFLOW_STATE,
+    options
   );
   return {
     entries: (Array.isArray(loaded?.entries) ? loaded.entries : []).filter(e => e && !LEGACY_SEED_CF_IDS.has(e.id)),
@@ -888,11 +890,12 @@ export async function saveCashFlowData(data: CashFlowBudgetState): Promise<boole
   return savePortalConfigToDb('acq_cashflow_data', 'iab_acq_cashflow_data', data);
 }
 
-export async function loadBillingPosData(): Promise<BillingPosState> {
+export async function loadBillingPosData(options?: { forceRefresh?: boolean }): Promise<BillingPosState> {
   const loaded = await loadPortalConfigFromDb<BillingPosState>(
     'acq_billing_pos_data',
     'iab_acq_billing_pos_data',
-    DEFAULT_BILLING_POS_STATE
+    DEFAULT_BILLING_POS_STATE,
+    options
   );
   return {
     notices: (Array.isArray(loaded?.notices) ? loaded.notices : []).filter(n => n && !LEGACY_SEED_NOTICE_IDS.has(n.id)),
@@ -907,11 +910,12 @@ export async function saveBillingPosData(data: BillingPosState): Promise<boolean
   return savePortalConfigToDb('acq_billing_pos_data', 'iab_acq_billing_pos_data', data);
 }
 
-export async function loadBudgetDocumentsData(): Promise<BudgetDocumentsState> {
+export async function loadBudgetDocumentsData(options?: { forceRefresh?: boolean }): Promise<BudgetDocumentsState> {
   const loaded = await loadPortalConfigFromDb<BudgetDocumentsState>(
     'acq_budget_documents',
     'iab_acq_budget_documents',
-    DEFAULT_BUDGET_DOCUMENTS_STATE
+    DEFAULT_BUDGET_DOCUMENTS_STATE,
+    options
   );
   return {
     documents: Array.isArray(loaded?.documents) ? loaded.documents : []

@@ -480,7 +480,15 @@ export const HomePortalView: React.FC<HomePortalViewProps> = ({
         : a
     );
     setArticles(updatedList);
-    await savePortalConfigToDb('articles_news', 'iab_sys_articles_news', updatedList, 'iab_articles_news_updated');
+    const savedOk = await savePortalConfigToDb(
+      'articles_news',
+      'iab_sys_articles_news',
+      updatedList,
+      'iab_articles_news_updated'
+    );
+    if (!savedOk) {
+      console.warn('[HomePortalView] บันทึกยอดเข้าชมบทความลงฐานข้อมูลไม่สำเร็จ (เก็บในเครื่องชั่วคราว)');
+    }
   };
 
   // -------------------------------------------------------------------------

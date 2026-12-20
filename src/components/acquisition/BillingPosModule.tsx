@@ -55,6 +55,7 @@ import {
   loadFinanceReportSettings,
   loadFinanceReportSettingsSync
 } from '../../types/financeReportSettings';
+import { subscribeLibrarySync } from '../../utils/crossTabSync';
 import { TablePagination, useTablePagination } from './TablePagination';
 
 interface BillingPosModuleProps {
@@ -63,16 +64,16 @@ interface BillingPosModuleProps {
   masterSettings?: ProcurementMasterSettings;
   activeFiscalYear: string;
   currentOperator: string;
-  onCreateNotice: (notice: BillingNoticeInvoice) => void;
-  onUpdateNotice: (notice: BillingNoticeInvoice) => void;
-  onDeleteNotice: (noticeId: string) => void;
+  onCreateNotice: (notice: BillingNoticeInvoice) => Promise<BillingNoticeInvoice | null | boolean> | void;
+  onUpdateNotice: (notice: BillingNoticeInvoice) => Promise<boolean> | void;
+  onDeleteNotice: (noticeId: string) => Promise<boolean> | void;
   onSyncBackendFines: (notices: BillingNoticeInvoice[]) => void;
   onReconcilePaidNotices?: () => Promise<number>;
-  onIssueReceipt: (receipt: FinancialReceipt, noticeId?: string, backendFineId?: string) => void;
-  onUpdateReceipt?: (receipt: FinancialReceipt) => void;
-  onDeleteReceipt?: (receiptId: string) => void;
-  onWaiveNotice: (noticeId: string, waiveAmount: number, reason: string, approvedBy: string) => void;
-  onVoidReceipt: (receiptId: string, reason: string, approvedBy: string) => void;
+  onIssueReceipt: (receipt: FinancialReceipt, noticeId?: string, backendFineId?: string) => Promise<boolean> | void;
+  onUpdateReceipt?: (receipt: FinancialReceipt) => Promise<boolean> | void;
+  onDeleteReceipt?: (receiptId: string) => Promise<boolean> | void;
+  onWaiveNotice: (noticeId: string, waiveAmount: number, reason: string, approvedBy: string) => Promise<boolean> | void;
+  onVoidReceipt: (receiptId: string, reason: string, approvedBy: string) => Promise<boolean> | void;
   onNavigateToReceipts: () => void;
   onOpenMemberProfile?: (target: { mbrid?: number; barcode?: string; name?: string }) => void | Promise<void>;
   onNotify: (msg: string) => void;
@@ -253,16 +254,30 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
 
   useEffect(() => {
     let mounted = true;
-    loadFinanceReportSettings().then(loaded => {
-      if (mounted) setFinanceSettings(loaded);
-    });
+    const refreshSettings = (forceRefresh = false) => {
+      loadFinanceReportSettings({ forceRefresh }).then(loaded => {
+        if (mounted) setFinanceSettings(loaded);
+      });
+    };
+    refreshSettings(true);
     const onSettingsUpdated = () => {
       setFinanceSettings(loadFinanceReportSettingsSync());
     };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === 'iab_finance_report_settings') {
+        setFinanceSettings(loadFinanceReportSettingsSync());
+      }
+    };
     window.addEventListener(FINANCE_REPORT_SETTINGS_EVENT, onSettingsUpdated);
+    window.addEventListener('storage', onStorage);
+    const unsubCrossTab = subscribeLibrarySync((topic) => {
+      if (topic === 'finance_settings') refreshSettings(true);
+    });
     return () => {
       mounted = false;
       window.removeEventListener(FINANCE_REPORT_SETTINGS_EVENT, onSettingsUpdated);
+      window.removeEventListener('storage', onStorage);
+      unsubCrossTab();
     };
   }, []);
 
@@ -349,9 +364,10 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       setNoticeReasonType(nextReason);
       const today = getTodayIsoDate();
       if (nextReason === 'damaged_lost') {
-        const fee = 50;
+        const fee = Number(financeSettings.defaultProcessingFee ?? 50);
+        const dueDays = Number(financeSettings.defaultDueDays || 14);
         setNoticeProcessingFee(fee);
-        setNoticeDueDate(addDaysIso(today, 14));
+        setNoticeDueDate(addDaysIso(today, dueDays));
         const booksToUse =
           detail && detail.lostDamagedBooks.length > 0
             ? detail.lostDamagedBooks
@@ -373,16 +389,16 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         setNoticeOverdueDays(ovDays);
         setNoticeOverdueFineAmount(ovFine);
         const total = recalcDamagedLostTotal(booksToUse, ovFine, fee);
-        setNoticeAmount(total > 0 ? total : detail?.fineBalance || 50);
+        setNoticeAmount(total > 0 ? total : detail?.fineBalance || fee);
         setNoticeDesc(
           `${subtype === 'lost' ? 'แจ้งหนังสือหาย' : 'แจ้งหนังสือชำรุด'} ${Math.max(1, booksToUse.length)} เล่ม${
             ovDays > 0 ? ` + ค่าปรับเกินกำหนด ${ovDays} วัน` : ''
-          } + ค่าดำเนินการ ${fee} บาท`
+          }${fee > 0 ? ` + ค่าดำเนินการ ${fee} บาท` : ''}`
         );
       } else if (nextReason === 'overdue_fine') {
         // กรณีค่าปรับเกินกำหนด ไม่ต้องมีค่าดำเนินการ
         setNoticeProcessingFee(0);
-        setNoticeDueDate(addDaysIso(today, 14));
+        setNoticeDueDate(addDaysIso(today, Number(financeSettings.defaultDueDays || 14)));
         const booksToUse =
           detail && detail.overdueBooks.length > 0
             ? detail.overdueBooks
@@ -430,6 +446,8 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       }
     },
     [
+      financeSettings.defaultDueDays,
+      financeSettings.defaultProcessingFee,
       noticeBooks,
       noticeIncidentSubtype,
       noticeMembershipPeriod,
@@ -518,8 +536,12 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         if (p?.memberBarcode) paidMemberKeys.add(String(p.memberBarcode).trim().toLowerCase());
         if (p?.memberName) paidMemberKeys.add(String(p.memberName).trim().toLowerCase());
       }
+      const knownMemberKeys = new Set<string>();
       const owingMemberKeys = new Set<string>();
       for (const c of liveCandidates) {
+        knownMemberKeys.add(String(c.mbrid).trim().toLowerCase());
+        if (c.barcode_nmbr) knownMemberKeys.add(c.barcode_nmbr.trim().toLowerCase());
+        if (c.full_name) knownMemberKeys.add(c.full_name.trim().toLowerCase());
         if (Number(c.fine_balance || 0) > 0.009) {
           owingMemberKeys.add(String(c.mbrid).trim().toLowerCase());
           if (c.barcode_nmbr) owingMemberKeys.add(c.barcode_nmbr.trim().toLowerCase());
@@ -531,13 +553,17 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       const unpaidFines = (Array.isArray(data?.fines) ? data.fines : []).filter((f: any) => {
         if (f.status !== 'unpaid' || existingBackendIds.has(f.id)) return false;
         const bIdKey = String(f.borrower_id || '').trim().toLowerCase();
+        const mKey = String(f.member_key || '').trim().toLowerCase();
         const bNameKey = String(f.borrower_name || '').trim().toLowerCase();
-        // Skip legacy member_fines item if member already paid in member_account and no longer owes balance
-        const isPaidAndZero =
-          ((bIdKey && paidMemberKeys.has(bIdKey)) || (bNameKey && paidMemberKeys.has(bNameKey))) &&
-          !(bIdKey && owingMemberKeys.has(bIdKey)) &&
-          !(bNameKey && owingMemberKeys.has(bNameKey));
-        return !isPaidAndZero;
+        const candidateKeys = [bIdKey, mKey, bNameKey].filter(Boolean);
+        const isOwing = candidateKeys.some(k => owingMemberKeys.has(k));
+        const isKnownMember = candidateKeys.some(k => knownMemberKeys.has(k));
+        const hasPaidHistory = candidateKeys.some(k => paidMemberKeys.has(k));
+        // Skip legacy member_fines item if member exists in authoritative member list (or paid history) and currently owes 0
+        if ((isKnownMember || hasPaidHistory) && !isOwing) {
+          return false;
+        }
+        return true;
       });
       const existingNums = billing.notices.map(n => n.noticeNo);
       const today = getTodayIsoDate();
@@ -550,11 +576,13 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         existingNums.push(noticeNo);
         const amt = Number(f.amount || 0);
         const days = Number(f.overdue_days || 0);
+        const resolvedBookTitle = String(f.title || f.book_title || '').trim();
         const matchedCand = memberCandidates.find(
           c =>
             (f.borrower_id &&
               (String(c.mbrid) === String(f.borrower_id) ||
                 c.barcode_nmbr.toLowerCase() === String(f.borrower_id).trim().toLowerCase())) ||
+            (f.member_key && String(c.mbrid) === String(f.member_key)) ||
             (f.borrower_name && c.full_name.toLowerCase() === String(f.borrower_name).trim().toLowerCase())
         );
         return {
@@ -565,13 +593,13 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
           memberClass: String(f.borrower_grade || matchedCand?.member_class || ''),
           memberMbrid: matchedCand?.mbrid,
           reasonType: 'overdue_fine',
-          bookTitle: String(f.book_title || ''),
+          bookTitle: resolvedBookTitle,
           books: [
             {
               bookId: String(f.book_id || ''),
               barcode: String(f.barcode || '-'),
               coverImage: String(f.cover_image || ''),
-              title: String(f.book_title || 'หนังสือห้องสมุด'),
+              title: resolvedBookTitle || 'หนังสือห้องสมุด',
               price: 0,
               dueDate: String(f.due_date || '').slice(0, 10),
               overdueDays: days,
@@ -582,7 +610,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
           overdueFineAmount: amt,
           processingFee: 0,
           librarianName: currentOperator || 'บรรณารักษ์ห้องสมุด',
-          description: `ค่าปรับเกินกำหนด ${days} วัน (${f.book_title || 'หนังสือห้องสมุด'})`,
+          description: `ค่าปรับเกินกำหนด ${days} วัน (${resolvedBookTitle || 'หนังสือห้องสมุด'})`,
           originalAmount: amt,
           waivedAmount: 0,
           netAmount: amt,
@@ -609,7 +637,8 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       );
 
       for (const c of liveCandidates) {
-        const dueAmt = Number((c.fine_balance > 0 ? c.fine_balance : c.overdue_estimated) || 0);
+        // Auto-sync strictly from actual posted fine_balance in member_account (never from unreturned overdue_estimated)
+        const dueAmt = Number(c.fine_balance || 0);
         if (dueAmt <= 0.009) continue;
         if (activeUnpaidMemberIds.has(c.mbrid) || (c.barcode_nmbr && activeUnpaidBarcodes.has(c.barcode_nmbr.toLowerCase()))) {
           continue;
@@ -686,8 +715,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     if (mode !== 'pos_notices' && mode !== 'pos_receipts') return;
     if (memberCandidates.length === 0) return;
     autoSyncedFinesRef.current = true;
+    // Only auto-create notices from actual posted member_account fine_balance (never from unreturned overdue_estimated)
     const unpaidCandidates = memberCandidates.filter(
-      c => Number(c.fine_balance || 0) > 0.009 || Number(c.overdue_estimated || 0) > 0.009
+      c => Number(c.fine_balance || 0) > 0.009
     );
     if (unpaidCandidates.length === 0) return;
 
@@ -708,7 +738,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     );
 
     for (const c of unpaidCandidates) {
-      const dueAmt = Number((c.fine_balance > 0 ? c.fine_balance : c.overdue_estimated) || 0);
+      const dueAmt = Number(c.fine_balance || 0);
       if (dueAmt <= 0.009) continue;
       if (
         activeUnpaidMemberIds.has(c.mbrid) ||
@@ -1007,12 +1037,12 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         netAmount: newNet,
         dueDate: noticeDueDate
       };
-      onUpdateNotice(updatedNotice);
+      const updatedOk = await onUpdateNotice(updatedNotice);
+      if (updatedOk === false) return;
       setShowNoticeModal(false);
       setEditingNoticeId(null);
       setNoticePreviewTab('notice');
       setPrintingNotice(updatedNotice);
-      onNotify(`บันทึกการแก้ไขเอกสารเลขที่ ${updatedNotice.noticeNo} เรียบร้อย`);
       return;
     }
 
@@ -1062,11 +1092,13 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       createdAt: getTodayIsoDate(),
       dueDate: noticeDueDate
     };
-    onCreateNotice(notice);
+    const createdRes = await onCreateNotice(notice);
+    if (createdRes === false || createdRes === null) return;
+    const savedNotice =
+      createdRes && typeof createdRes === 'object' ? createdRes : notice;
     setShowNoticeModal(false);
     setNoticePreviewTab('notice');
-    setPrintingNotice(notice);
-    onNotify(`ออก${NOTICE_TEMPLATE_META[noticeReasonType].shortLabel} และใบจ่าหน้าซอง เลขที่ ${noticeNo} เรียบร้อย`);
+    setPrintingNotice(savedNotice);
   };
 
   const filteredMemberCandidates = useMemo(() => {
@@ -1210,7 +1242,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     );
   };
 
-  const handleSaveEditedReceipt = (e: React.FormEvent) => {
+  const handleSaveEditedReceipt = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingReceipt || !onUpdateReceipt) return;
     const validItems = editRcpItems.filter(i => i.description.trim() !== '' && Number(i.amount) >= 0);
@@ -1246,12 +1278,12 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       })),
       totalAmount: newTotal
     };
-    onUpdateReceipt(updatedReceipt);
+    const savedOk = await onUpdateReceipt(updatedReceipt);
+    if (savedOk === false) return;
     setEditingReceipt(null);
-    onNotify(`บันทึกการแก้ไขใบเสร็จเลขที่ ${updatedReceipt.receiptNo} เรียบร้อยแล้ว`);
   };
 
-  const handleSubmitReceipt = (e: React.FormEvent) => {
+  const handleSubmitReceipt = async (e: React.FormEvent) => {
     e.preventDefault();
     const validItems = posItems.filter(
       i => i.description.trim() !== '' && Number.isFinite(Number(i.amount)) && Number(i.amount) >= 0
@@ -1290,7 +1322,8 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       status: 'issued'
     };
 
-    onIssueReceipt(newReceipt, linkedNotice?.id, linkedNotice?.backendFineId);
+    const issuedOk = await onIssueReceipt(newReceipt, linkedNotice?.id, linkedNotice?.backendFineId);
+    if (issuedOk === false) return;
     setPrintingReceipt(newReceipt);
     setSelectedNoticeId('');
     setSelectedPosMemberMbrid('');
@@ -1299,40 +1332,39 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     setPosPayerClass('');
     setPosAccountCategory('');
     setPosItems([{ description: '', amount: 0 }]);
-    onNotify(`ออกใบเสร็จรับเงิน ${newReceipt.receiptNo} เรียบร้อย และบันทึกเข้ารายรับประจำวันแล้ว`);
   };
 
-  const handleConfirmWaive = (e: React.FormEvent) => {
+  const handleConfirmWaive = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!waiveTarget) return;
     if (financeSettings.requireApproverForWaiverVoid && (!waiveReason.trim() || !waiveApprover.trim())) {
       onNotify('กรุณาระบุชื่อผู้อนุมัติและเหตุผลการลดหย่อน/ยกเว้นค่าปรับ');
       return;
     }
-    onWaiveNotice(
+    const ok = await onWaiveNotice(
       waiveTarget.id,
       waiveAmount,
       waiveReason.trim() || 'ลดหย่อนค่าปรับตามดุลยพินิจ',
       waiveApprover.trim() || currentOperator || 'เจ้าหน้าที่ห้องสมุด'
     );
+    if (ok === false) return;
     setWaiveTarget(null);
-    onNotify(`บันทึกลดหย่อนค่าปรับ ${waiveTarget.noticeNo} พร้อมบันทึกประวัติตรวจสอบแล้ว`);
   };
 
-  const handleConfirmVoid = (e: React.FormEvent) => {
+  const handleConfirmVoid = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!voidTarget) return;
     if (financeSettings.requireApproverForWaiverVoid && (!voidReason.trim() || !voidApprover.trim())) {
       onNotify('กรุณาระบุชื่อผู้อนุมัติและเหตุผลการยกเลิกใบเสร็จ');
       return;
     }
-    onVoidReceipt(
+    const ok = await onVoidReceipt(
       voidTarget.id,
       voidReason.trim() || 'ยกเลิกใบเสร็จตามคำขอ',
       voidApprover.trim() || currentOperator || 'เจ้าหน้าที่ห้องสมุด'
     );
+    if (ok === false) return;
     setVoidTarget(null);
-    onNotify(`ยกเลิกใบเสร็จ ${voidTarget.receiptNo} และกลับรายการรายรับเรียบร้อยแล้ว`);
   };
 
   const unpaidNotices = useMemo(() => billing.notices.filter(n => n.status === 'unpaid'), [billing.notices]);
@@ -1613,7 +1645,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                             ? 'ยกเลิกแล้ว'
                             : Number(n.paidAmount || 0) > 0.009
                               ? 'ชำระบางส่วน (รอชำระครบ)'
-                              : 'รอชำระเงิน'}
+                              : 'ค้างชำระ'}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right">
@@ -2402,7 +2434,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                   )}
                   <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">
                     {noticeReasonType === 'damaged_lost'
-                      ? 'รวมค่าดำเนินการ 50 บาท/ใบแจ้งหนี้'
+                      ? financeSettings.defaultProcessingFee > 0
+                        ? `รวมค่าดำเนินการ ${financeSettings.defaultProcessingFee} บาท/ใบแจ้งหนี้`
+                        : 'ค่าดำเนินการ 0 บาท (ตั้งค่าไว้ที่ 0 บาท)'
                       : 'ไม่มีค่าดำเนินการเพิ่มเติม'}
                   </span>
                 </div>
@@ -2693,7 +2727,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
               {noticeReasonType === 'overdue_fine' && (
                 <div className="space-y-3 p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/60">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-800 dark:text-slate-100">รายการหนังสือค้างส่งเกินกำหนด (ไม่มีค่าดำเนินการ 50 บาท)</span>
+                    <span className="font-bold text-slate-800 dark:text-slate-100">รายการหนังสือค้างส่งเกินกำหนด (ไม่มีค่าดำเนินการเพิ่มเติม)</span>
                     <button
                       type="button"
                       onClick={() =>
@@ -2954,7 +2988,11 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                   required
                   value={noticeDesc}
                   onChange={e => setNoticeDesc(e.target.value)}
-                  placeholder="เช่น แจ้งหนังสือหาย 1 เล่ม + ค่าปรับเกินกำหนด 9 วัน + ค่าดำเนินการ 50 บาท"
+                  placeholder={
+                    financeSettings.defaultProcessingFee > 0
+                      ? `เช่น แจ้งหนังสือหาย 1 เล่ม + ค่าปรับเกินกำหนด 9 วัน + ค่าดำเนินการ ${financeSettings.defaultProcessingFee} บาท`
+                      : 'เช่น แจ้งหนังสือหาย 1 เล่ม + ค่าปรับเกินกำหนด 9 วัน'
+                  }
                   className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
                 />
               </div>
@@ -3013,11 +3051,12 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const num = deletingNoticeTarget.noticeNo;
-                    onDeleteNotice(deletingNoticeTarget.id);
-                    setDeletingNoticeTarget(null);
-                    onNotify(`ลบใบแจ้งหนี้เลขที่ ${num} เรียบร้อยแล้ว`);
+                  onClick={async () => {
+                    const targetId = deletingNoticeTarget.id;
+                    const ok = await onDeleteNotice(targetId);
+                    if (ok !== false) {
+                      setDeletingNoticeTarget(null);
+                    }
                   }}
                   className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-semibold cursor-pointer"
                 >
@@ -3502,10 +3541,12 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const idToDelete = deletingReceiptTarget.id;
-                  setDeletingReceiptTarget(null);
-                  onDeleteReceipt(idToDelete);
+                  const ok = await onDeleteReceipt(idToDelete);
+                  if (ok !== false) {
+                    setDeletingReceiptTarget(null);
+                  }
                 }}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >

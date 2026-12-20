@@ -255,7 +255,7 @@ function getEffectiveBooks(notice: BillingNoticeInvoice): BillingNoticeBookItem[
             0,
             Number(notice.originalAmount || 0) -
               Number(notice.overdueFineAmount || 0) -
-              Number(notice.processingFee ?? 50)
+              Number(notice.processingFee ?? loadFinanceReportSettingsSync().defaultProcessingFee)
           )
         : 0;
     return [
@@ -709,7 +709,10 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
     notice.bookReplacementAmount !== undefined && Number(notice.bookReplacementAmount) > 0
       ? Number(notice.bookReplacementAmount)
       : Number(books.reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0).toFixed(2));
-  const processingFee = notice.processingFee !== undefined ? Number(notice.processingFee) : 50;
+  const processingFee =
+    notice.processingFee !== undefined
+      ? Number(notice.processingFee)
+      : loadFinanceReportSettingsSync().defaultProcessingFee;
   const isLostClearWaiver =
     books.some((b) => Boolean(b.waived)) ||
     Boolean(notice.processingFeeWaived) ||

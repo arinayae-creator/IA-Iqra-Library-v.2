@@ -253,6 +253,131 @@ function diffDaysYmd(fromYmd: string, toYmd: string): number {
   return Math.round((b - a) / 86_400_000);
 }
 
+interface OpacLibraryCalendarData {
+  settingsRow: any | null;
+  calRows: any[];
+  holidaysConfig: any[];
+  adminLibSettings: any | null;
+}
+
+async function fetchOpacLibraryCalendar(
+  supabase: any,
+  prefetched?: {
+    settingsRow?: any | null;
+    holidaysConfig?: any[];
+    adminLibSettings?: any | null;
+  }
+): Promise<OpacLibraryCalendarData> {
+  const needSettings = prefetched?.settingsRow === undefined;
+  const needConfigs = prefetched?.holidaysConfig === undefined || prefetched?.adminLibSettings === undefined;
+  const [setRes, calRes, cfgRes] = await Promise.all([
+    needSettings
+      ? supabase
+          .from('settings')
+          .select('*')
+          .limit(1)
+          .then((r: any) => r, () => ({ data: [] as any[] }))
+      : Promise.resolve({ data: prefetched?.settingsRow ? [prefetched.settingsRow] : [] }),
+    supabase
+      .from('library_calendar')
+      .select('create_dt, skip_fine, branch')
+      .then((r: any) => r, () => ({ data: [] as any[] })),
+    needConfigs
+      ? supabase
+          .from('system_admin_configs')
+          .select('config_key, config_value')
+          .in('config_key', ['holidays', 'library_settings'])
+          .then((r: any) => r, () => ({ data: [] as any[] }))
+      : Promise.resolve({ data: [] as any[] }),
+  ]);
+
+  let holidaysConfig = Array.isArray(prefetched?.holidaysConfig) ? prefetched!.holidaysConfig : [];
+  let adminLibSettings = prefetched?.adminLibSettings ?? null;
+  for (const row of cfgRes.data || []) {
+    if (row.config_key === 'holidays' && Array.isArray(row.config_value)) {
+      holidaysConfig = row.config_value;
+    } else if (row.config_key === 'library_settings' && row.config_value && typeof row.config_value === 'object') {
+      adminLibSettings = row.config_value;
+    }
+  }
+  const settingsRow = Array.isArray(setRes.data) && setRes.data.length > 0 ? setRes.data[0] : null;
+  const calRows = Array.isArray(calRes.data) ? calRes.data : [];
+  return { settingsRow, calRows, holidaysConfig, adminLibSettings };
+}
+
+function countOpacOverdueFineDays(
+  dueYmd: string,
+  todayYmd: string,
+  cal: OpacLibraryCalendarData | null | undefined,
+  libraryBranch?: string | null
+): number {
+  if (!dueYmd || !todayYmd || todayYmd <= dueYmd) return 0;
+  if (!cal) return Math.max(0, diffDaysYmd(dueYmd, todayYmd));
+
+  const bookBranch = String(libraryBranch || '').trim();
+  const fineHolidaySet = new Set<string>();
+
+  for (const h of cal.calRows || []) {
+    const hBranch = String(h?.branch || 'ทุกสาขา').trim();
+    if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
+    const ymd = normalizeDateToYmd(h?.create_dt);
+    if (!ymd) continue;
+    if (h?.skip_fine !== false) fineHolidaySet.add(ymd);
+  }
+  for (const h of cal.holidaysConfig || []) {
+    const hBranch = String(h?.branch || 'ทุกสาขา').trim();
+    if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
+    const ymd = normalizeDateToYmd(h?.date || h?.create_dt);
+    if (!ymd) continue;
+    if (h?.skipFine !== false && h?.skip_fine !== false) fineHolidaySet.add(ymd);
+  }
+
+  const closedWeekdays = new Set<number>();
+  const adminLibSettings = cal.adminLibSettings;
+  const settingsRow = cal.settingsRow;
+  if (adminLibSettings?.workingDays && typeof adminLibSettings.workingDays === 'object') {
+    const wd = adminLibSettings.workingDays;
+    if (wd.sunday === false) closedWeekdays.add(0);
+    if (wd.monday === false) closedWeekdays.add(1);
+    if (wd.tuesday === false) closedWeekdays.add(2);
+    if (wd.wednesday === false) closedWeekdays.add(3);
+    if (wd.thursday === false) closedWeekdays.add(4);
+    if (wd.friday === false) closedWeekdays.add(5);
+    if (wd.saturday === false) closedWeekdays.add(6);
+  } else if (settingsRow) {
+    if (String(settingsRow.opensunday || 'N').toUpperCase() === 'N') closedWeekdays.add(0);
+    if (String(settingsRow.openmonday || 'Y').toUpperCase() === 'N') closedWeekdays.add(1);
+    if (String(settingsRow.opentuesday || 'Y').toUpperCase() === 'N') closedWeekdays.add(2);
+    if (String(settingsRow.openwednesday || 'Y').toUpperCase() === 'N') closedWeekdays.add(3);
+    if (String(settingsRow.openthursday || 'Y').toUpperCase() === 'N') closedWeekdays.add(4);
+    if (String(settingsRow.openfriday || 'Y').toUpperCase() === 'N') closedWeekdays.add(5);
+    if (String(settingsRow.opensaturday || 'N').toUpperCase() === 'N') closedWeekdays.add(6);
+  }
+
+  const useHolidayForFine =
+    adminLibSettings?.useHolidayForFine !== undefined
+      ? Boolean(adminLibSettings.useHolidayForFine)
+      : settingsRow
+        ? String(settingsRow.is_holiday || 'Y').toUpperCase() !== 'N'
+        : true;
+
+  let overdueDays = 0;
+  const cursor = new Date(`${dueYmd}T00:00:00Z`);
+  const end = new Date(`${todayYmd}T00:00:00Z`);
+  if (Number.isNaN(cursor.getTime()) || Number.isNaN(end.getTime())) return 0;
+  cursor.setUTCDate(cursor.getUTCDate() + 1);
+  let safety = 0;
+  while (cursor <= end && safety < 3650) {
+    const curYmd = cursor.toISOString().slice(0, 10);
+    const dow = cursor.getUTCDay();
+    const skipThisDay = useHolidayForFine && (fineHolidaySet.has(curYmd) || closedWeekdays.has(dow));
+    if (!skipThisDay) overdueDays += 1;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    safety += 1;
+  }
+  return overdueDays;
+}
+
 function addDaysToYmd(baseYmd: string, days: number): string {
   const dt = new Date(`${baseYmd}T00:00:00Z`);
   if (Number.isNaN(dt.getTime())) return getBangkokTodayYmd();
@@ -1794,6 +1919,7 @@ export async function handleOpacMemberAndAnalyticsAction(
             'computer_usage_logs',
             'biblio_statuses',
             'library_settings',
+            'holidays',
             'acq_billing_pos_data',
             'finance_report_settings',
             'ebook_loans_registry',
@@ -1902,6 +2028,12 @@ export async function handleOpacMemberAndAnalyticsAction(
           latestHistByCopyId.set(cid, h);
         }
       }
+      const libCalendar = await fetchOpacLibraryCalendar(supabase, {
+        settingsRow: Array.isArray(settingsRes?.data) && settingsRes.data.length > 0 ? settingsRes.data[0] : null,
+        holidaysConfig: Array.isArray(configMap.holidays) ? configMap.holidays : [],
+        adminLibSettings: configMap.library_settings || null,
+      });
+
       const activeLoans = enrichedBooks
         .map(({ book, ids }) => {
           if (isCheckedOutStatus(book.status, biblioStatuses) && !isLoanBelongingToMember(book, member)) {
@@ -1938,7 +2070,10 @@ export async function handleOpacMemberAndAnalyticsAction(
           const dueDateYmd = normalizeDateToYmd(book.due_date) || '';
           const checkoutDateYmd = normalizeDateToYmd(book.checkout_date) || '';
           const daysRemaining = dueDateYmd ? diffDaysYmd(todayYmd, dueDateYmd) : 0;
-          const overdueDays = dueDateYmd && daysRemaining < 0 ? Math.abs(daysRemaining) : 0;
+          const overdueDays =
+            dueDateYmd && todayYmd > dueDateYmd
+              ? countOpacOverdueFineDays(dueDateYmd, todayYmd, libCalendar, book.library_branch)
+              : 0;
           const estimatedFine = Number((overdueDays * priv.dailyFineRate).toFixed(2));
           const renewalCount = Number(book.renewal_count || 0);
 
@@ -2304,7 +2439,12 @@ export async function handleOpacMemberAndAnalyticsAction(
         ...(Array.isArray(finReceiptsRes?.data) ? finReceiptsRes.data : []),
         ...(Array.isArray(billingPosCfg.receipts) ? billingPosCfg.receipts : []),
       ];
-      const defaultProcFee = Number(configMap.finance_report_settings?.defaultProcessingFee || 50) || 50;
+      const rawProcFeeVal = configMap.finance_report_settings?.defaultProcessingFee;
+      const parsedProcFee =
+        rawProcFeeVal !== undefined && rawProcFeeVal !== null && String(rawProcFeeVal).trim() !== ''
+          ? Number(rawProcFeeVal)
+          : NaN;
+      const defaultProcFee = Number.isFinite(parsedProcFee) && parsedProcFee >= 0 ? parsedProcFee : 50;
 
       const unifiedFines = buildUnifiedMemberOverdueHistory({
         member,
@@ -3284,7 +3424,7 @@ export async function handleOpacMemberAndAnalyticsAction(
         supabase
           .from('system_admin_configs')
           .select('config_key, config_value')
-          .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'notification_settings']),
+          .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'holidays', 'notification_settings']),
         supabase
           .from('biblio_hold')
           .select('holdid, bibid, copyid, mbrid, hold_begin_dt, user_id')
@@ -3376,6 +3516,11 @@ export async function handleOpacMemberAndAnalyticsAction(
         read: boolean;
       }> = [];
 
+      const adminLibCalendar = await fetchOpacLibraryCalendar(supabase, {
+        holidaysConfig: Array.isArray(configMap.holidays) ? configMap.holidays : [],
+        adminLibSettings: configMap.library_settings || null,
+      });
+
       for (const rawBk of booksLite || []) {
         const bk = applyCopyMetadata(rawBk, copyMetadata);
         const ids = resolveBookNumericIds(bk);
@@ -3385,7 +3530,8 @@ export async function handleOpacMemberAndAnalyticsAction(
         if (!isCheckedOutStatus(bk.status, biblioStatuses)) continue;
         const dueYmd = normalizeDateToYmd(bk.due_date);
         if (!dueYmd) continue;
-        const overdueDays = diffDaysYmd(dueYmd, todayYmd);
+        const overdueDays =
+          todayYmd > dueYmd ? countOpacOverdueFineDays(dueYmd, todayYmd, adminLibCalendar, bk.library_branch) : 0;
         if (overdueDays < 14) continue;
 
         const rawBorrowerId = String(bk.borrower_id || '').trim();
@@ -3776,10 +3922,10 @@ export async function handleOpacMemberAndAnalyticsAction(
         supabase
           .from('system_admin_configs')
           .select('config_key, config_value')
-          .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'notification_settings']),
+          .in('config_key', ['copy_metadata', 'biblio_statuses', 'library_settings', 'holidays', 'notification_settings']),
         supabase
           .from('settings')
-          .select('hold_max_days')
+          .select('*')
           .limit(1)
           .then((r) => r, () => ({ data: [] as any[] })),
         supabase
@@ -3900,6 +4046,12 @@ export async function handleOpacMemberAndAnalyticsAction(
       const membershipExpiryTpl = findBoTemplate('membership_expiry');
       const fineNoticeTpl = findBoTemplate('fine_notice');
 
+      const memberNotifCalendar = await fetchOpacLibraryCalendar(supabase, {
+        settingsRow: Array.isArray(settingsRes?.data) && settingsRes.data.length > 0 ? settingsRes.data[0] : null,
+        holidaysConfig: Array.isArray(configMap.holidays) ? configMap.holidays : [],
+        adminLibSettings: configMap.library_settings || null,
+      });
+
       // A. Live status alerts from active loans (due_soon, overdue, overdue_14, renewal_limit_3)
       for (const { book } of enrichedBooks) {
         if (!isCheckedOutStatus(book.status, biblioStatuses) || !isLoanBelongingToMember(book, member)) {
@@ -3907,7 +4059,10 @@ export async function handleOpacMemberAndAnalyticsAction(
         }
         const dueDateYmd = normalizeDateToYmd(book.due_date) || '';
         const daysRemaining = dueDateYmd ? diffDaysYmd(todayYmd, dueDateYmd) : 0;
-        const overdueDays = dueDateYmd && daysRemaining < 0 ? Math.abs(daysRemaining) : 0;
+        const overdueDays =
+          dueDateYmd && todayYmd > dueDateYmd
+            ? countOpacOverdueFineDays(dueDateYmd, todayYmd, memberNotifCalendar, book.library_branch)
+            : 0;
         const renewalCount = Number(book.renewal_count || 0);
         const titleStr = String(book.title || 'หนังสือห้องสมุด');
         const priv = resolvePrivilegeForLoan(

@@ -33,6 +33,12 @@ import {
   resolvePdfFontStack
 } from '../../utils/libraryDocumentSettings';
 import {
+  fetchSignedProofUrl,
+  isProofStoragePath,
+  prepareAcquisitionProofFile,
+  uploadPreparedAcquisitionProof
+} from '../../utils/acquisitionProofStorage';
+import {
   CashFlowBudgetState,
   CashFlowEntry,
   CashFlowType,
@@ -367,8 +373,54 @@ export const CashFlowBudgetModule: React.FC<CashFlowBudgetModuleProps> = ({
   const [entryAttachmentName, setEntryAttachmentName] = useState('');
   const [entryAttachmentMime, setEntryAttachmentMime] = useState('');
   const [entryAttachmentDataUrl, setEntryAttachmentDataUrl] = useState('');
+  const [uploadingEntryProof, setUploadingEntryProof] = useState(false);
   const [previewProofEntry, setPreviewProofEntry] = useState<CashFlowEntry | null>(null);
+  const [resolvedPreviewProofUrl, setResolvedPreviewProofUrl] = useState<string>('');
+  const [loadingPreviewProof, setLoadingPreviewProof] = useState(false);
   const entryFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const raw = String(previewProofEntry?.attachmentDataUrl || '').trim();
+    if (!raw) {
+      setResolvedPreviewProofUrl('');
+      setLoadingPreviewProof(false);
+      return;
+    }
+    if (!isProofStoragePath(raw)) {
+      const safeLegacy =
+        raw.startsWith('data:image/') ||
+        raw.startsWith('data:application/pdf') ||
+        raw.startsWith('https://') ||
+        raw.startsWith('http://') ||
+        raw.startsWith('/api/')
+          ? raw
+          : '';
+      setResolvedPreviewProofUrl(safeLegacy);
+      setLoadingPreviewProof(false);
+      return;
+    }
+    setLoadingPreviewProof(true);
+    setResolvedPreviewProofUrl('');
+    fetchSignedProofUrl(raw, currentOperator || 'staff', 120)
+      .then((res) => {
+        if (!cancelled) {
+          setResolvedPreviewProofUrl(res?.url || '');
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setResolvedPreviewProofUrl('');
+          onNotify(err?.message || 'ไม่สามารถเปิดไฟล์หลักฐานจากคลังเก็บไฟล์ได้');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPreviewProof(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewProofEntry, currentOperator, onNotify]);
 
   // Finance Report Settings (live synced from จัดการรายงาน)
   const [financeSettings, setFinanceSettings] = useState<FinanceReportSettings>(() =>
@@ -811,11 +863,32 @@ export const CashFlowBudgetModule: React.FC<CashFlowBudgetModuleProps> = ({
     setEntryAttachmentDataUrl(entry.attachmentDataUrl || '');
   };
 
-  const handleEntryFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleEntryFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const isSupportedProof = file.type === 'application/pdf' || file.type.startsWith('image/');
+    if (isSupportedProof) {
+      setUploadingEntryProof(true);
+      try {
+        const prepared = await prepareAcquisitionProofFile(file, 'receipt');
+        const uploaded = await uploadPreparedAcquisitionProof(prepared, currentOperator || 'staff');
+        const storedPath = uploaded.storagePath || uploaded.dataUrl;
+        setEntryAttachmentName(uploaded.fileName || prepared.fileName);
+        setEntryAttachmentMime(uploaded.mimeType || prepared.mimeType);
+        setEntryAttachmentDataUrl(storedPath);
+        const kb = Math.max(1, Math.round((uploaded.sizeBytes ?? prepared.compressedSizeBytes) / 1024));
+        onNotify(`อัปโหลดหลักฐาน ${uploaded.fileName || file.name} (${kb} KB) เรียบร้อยแล้ว`);
+      } catch (err: any) {
+        onNotify(err?.message || 'ไม่สามารถบีบอัดหรืออัปโหลดไฟล์หลักฐานได้');
+      } finally {
+        setUploadingEntryProof(false);
+        if (entryFileInputRef.current) entryFileInputRef.current.value = '';
+      }
+      return;
+    }
+
     if (file.size > MAX_PROOF_FILE_SIZE_BYTES) {
-      onNotify('ขนาดไฟล์แนบเกิน 5 MB กรุณาย่อไฟล์ก่อนอัปโหลด');
+      onNotify('ขนาดไฟล์แนบเกิน 5 MB กรุณาย่อไฟล์หรือแปลงเป็น PDF/รูปภาพก่อนอัปโหลด');
       return;
     }
     const reader = new FileReader();
@@ -2347,11 +2420,12 @@ ${buildPdfGoogleFontsLinks()}
                     </div>
                     <button
                       type="button"
+                      disabled={uploadingEntryProof}
                       onClick={() => entryFileInputRef.current?.click()}
-                      className="px-3 py-1.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      className="px-3 py-1.5 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60 disabled:cursor-wait"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      <span>เลือกไฟล์แนบ</span>
+                      <span>{uploadingEntryProof ? 'กำลังอัปโหลด...' : 'เลือกไฟล์แนบ'}</span>
                     </button>
                     <input
                       ref={entryFileInputRef}
@@ -2594,10 +2668,12 @@ ${buildPdfGoogleFontsLinks()}
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{previewProofEntry.attachmentName}</div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {previewProofEntry.attachmentDataUrl && (
+                {resolvedPreviewProofUrl && (
                   <a
-                    href={previewProofEntry.attachmentDataUrl}
+                    href={resolvedPreviewProofUrl}
                     download={previewProofEntry.attachmentName || `${previewProofEntry.documentNo || previewProofEntry.id}`}
+                    target={isProofStoragePath(previewProofEntry.attachmentDataUrl) ? '_blank' : undefined}
+                    rel="noopener noreferrer"
                     className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg inline-flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" /> ดาวน์โหลด
@@ -2613,19 +2689,27 @@ ${buildPdfGoogleFontsLinks()}
               </div>
             </div>
             <div className="p-4 flex-1 overflow-auto bg-slate-100 dark:bg-slate-800 flex items-center justify-center min-h-[380px]">
-              {previewProofEntry.attachmentDataUrl && previewProofEntry.attachmentMimeType === 'application/pdf' ? (
+              {loadingPreviewProof ? (
+                <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  กำลังโหลดไฟล์หลักฐานอย่างปลอดภัย...
+                </div>
+              ) : resolvedPreviewProofUrl && previewProofEntry.attachmentMimeType === 'application/pdf' ? (
                 <iframe
-                  src={previewProofEntry.attachmentDataUrl}
+                  src={resolvedPreviewProofUrl}
                   title={previewProofEntry.attachmentName || 'proof'}
                   className="w-full h-[68vh] rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900"
                 />
-              ) : previewProofEntry.attachmentDataUrl ? (
+              ) : resolvedPreviewProofUrl ? (
                 <img
-                  src={previewProofEntry.attachmentDataUrl}
+                  src={resolvedPreviewProofUrl}
                   alt={previewProofEntry.attachmentName || 'proof'}
                   className="max-w-full max-h-[68vh] rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm"
                 />
-              ) : null}
+              ) : (
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  ไม่พบไฟล์หลักฐาน หรือไฟล์หมดอายุการเข้าถึง
+                </div>
+              )}
             </div>
           </div>
         </div>

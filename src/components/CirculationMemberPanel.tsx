@@ -38,16 +38,27 @@ import {
 } from 'lucide-react';
 import { MEMBER_DETAIL_SUB_IDS } from './MultiLevelSidebar';
 import { isCheckedOutStatus, resolveBiblioStatusDescription, isAvailableBiblioStatus, BiblioStatusItem } from '../utils/systemAdminSqlGenerator';
+import {
+  broadcastLibrarySync,
+  subscribeLibrarySync,
+  subscribeVisibilityRefresh
+} from '../utils/crossTabSync';
 import { ReturnBookScanView } from './ReturnBookScanView';
 import {
   analyzeMemberLostBookRounds,
   buildAutoFinePaymentSuggestion,
   buildReceiptItemsFromNotice,
-  DEFAULT_LOST_BOOK_PROCESSING_FEE,
+  classifyMemberAccountCategory,
   enrichReceiptItemsWithLinkedNotice,
   formatBahtCompact,
-  isPaymentTransactionCodeOrDesc
+  isPaymentTransactionCodeOrDesc,
+  resolveMemberAccountDisplayLabel
 } from '../utils/lostBookBillingRules';
+import {
+  FINANCE_REPORT_SETTINGS_EVENT,
+  loadFinanceReportSettings,
+  loadFinanceReportSettingsSync
+} from '../types/financeReportSettings';
 import { PrivateChatWorkspace } from './PrivateChatWorkspace';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 import {
@@ -75,6 +86,7 @@ import {
 } from './OpacMemberFineDocuments';
 import { printOfficialReceiptA4 } from './acquisition/billingNoticePrint';
 import { printReportTableA4 } from '../utils/reportPdfExporter';
+import { invalidatePortalConfigCache } from '../types/systemAdminPortal';
 
 export interface MemberRecord {
   mbrid: number;
@@ -556,9 +568,11 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
   // Account / Fine transaction form (mbr_account)
   const [transactionTypes, setTransactionTypes] = useState<Array<{ code: string; description: string; default_flg?: string }>>([
-    { code: '-p', description: 'ชำระค่าปรับ', default_flg: 'Y' },
-    { code: '+c', description: 'ค่าปรับ', default_flg: 'N' },
-    { code: '-r', description: 'ลดหนี้ / ยกเว้นค่าปรับ', default_flg: 'N' }
+    { code: '-p', description: 'ชำระค่าปรับเกินกำหนด', default_flg: 'Y' },
+    { code: '+c', description: 'ค่าปรับเกินกำหนด', default_flg: 'N' },
+    { code: '+n', description: 'ค่าปรับหนังสือหาย/ชำรุด', default_flg: 'N' },
+    { code: '-r', description: 'ชำระค่าปรับหนังสือหาย/ชำรุด', default_flg: 'Y' },
+    { code: '-s', description: 'เครดิต', default_flg: 'N' }
   ]);
   const [dbPaymentMethods, setDbPaymentMethods] = useState<PaymentMethodOption[]>(
     () => loadProcurementMasterSettingsSync().paymentMethods
@@ -584,9 +598,52 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   >(null);
   const [slipPreviewInvoice, setSlipPreviewInvoice] = useState<OpacOverdueFineRecord | null>(null);
 
+  const [defaultProcessingFee, setDefaultProcessingFee] = useState<number>(
+    () => loadFinanceReportSettingsSync().defaultProcessingFee
+  );
+  const [includeProcessingFee, setIncludeProcessingFee] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const refreshFee = (forceRefresh = false) => {
+      loadFinanceReportSettings({ forceRefresh })
+        .then(cfg => {
+          if (active && cfg && typeof cfg.defaultProcessingFee === 'number') {
+            setDefaultProcessingFee(cfg.defaultProcessingFee);
+          }
+        })
+        .catch(() => {});
+    };
+    refreshFee(true);
+    const onCustomUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail && typeof detail.defaultProcessingFee === 'number') {
+        setDefaultProcessingFee(detail.defaultProcessingFee);
+      } else {
+        refreshFee(true);
+      }
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === 'iab_finance_report_settings') {
+        setDefaultProcessingFee(loadFinanceReportSettingsSync().defaultProcessingFee);
+      }
+    };
+    window.addEventListener(FINANCE_REPORT_SETTINGS_EVENT, onCustomUpdate);
+    window.addEventListener('storage', onStorage);
+    const unsubCrossTab = subscribeLibrarySync((topic) => {
+      if (topic === 'finance_settings') refreshFee(true);
+    });
+    return () => {
+      active = false;
+      window.removeEventListener(FINANCE_REPORT_SETTINGS_EVENT, onCustomUpdate);
+      window.removeEventListener('storage', onStorage);
+      unsubCrossTab();
+    };
+  }, []);
+
   const lostRoundAnalysis = useMemo(
-    () => analyzeMemberLostBookRounds(memberAccounts, DEFAULT_LOST_BOOK_PROCESSING_FEE),
-    [memberAccounts]
+    () => analyzeMemberLostBookRounds(memberAccounts, defaultProcessingFee),
+    [memberAccounts, defaultProcessingFee]
   );
 
   // Unpaid lost items ONLY — eligible for Case 2 (replace_book) or Case 3 (found_book) resolution
@@ -632,10 +689,10 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       const bookAmt = Number(item.bookPrice || 0);
       const procAmt = otherSameRoundUnpaid
         ? 0
-        : Number(item.processingFee || DEFAULT_LOST_BOOK_PROCESSING_FEE);
+        : Number(item.processingFee ?? defaultProcessingFee);
       return Number((bookAmt + procAmt).toFixed(2));
     },
-    [resolvableLostItems]
+    [resolvableLostItems, defaultProcessingFee]
   );
 
   useEffect(() => {
@@ -662,11 +719,13 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     const otherSameRoundUnpaid = resolvableLostItems.some(
       other => other.id !== target.id && Boolean(target.roundDate && other.roundDate === target.roundDate)
     );
-    const procSuffix = otherSameRoundUnpaid
-      ? ''
-      : ` + ค่าดำเนินการ ${formatBahtCompact(target.processingFee || DEFAULT_LOST_BOOK_PROCESSING_FEE)} บาท`;
+    const resolvedProcFee = Number(target.processingFee ?? defaultProcessingFee);
+    const procSuffix =
+      otherSameRoundUnpaid || resolvedProcFee <= 0
+        ? ''
+        : ` + ค่าดำเนินการ ${formatBahtCompact(resolvedProcFee)} บาท`;
     setTxDesc(`${reasonLabel}: ${target.title}${procSuffix}`);
-  }, [lostCompensationOption, selectedLostItemKey, resolvableLostItems, computeFullClearAmountForLostItem]);
+  }, [lostCompensationOption, selectedLostItemKey, resolvableLostItems, computeFullClearAmountForLostItem, defaultProcessingFee]);
 
   const activeLostRound = useMemo(() => {
     if (lostRoundAnalysis.unpaidRounds.length === 0) return null;
@@ -717,7 +776,19 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       { label: 'เครดิต / ปรับปรุงบัญชี', items: [] }
     ];
 
-    const sorted = [...transactionTypes].sort((a, b) => {
+    const normalizedTypes = transactionTypes.map(t => {
+      const code = String(t.code || '').trim().toLowerCase();
+      const desc = String(t.description || '').trim();
+      if (code === '-p' && (desc === 'ชำระค่าปรับ' || !desc)) {
+        return { ...t, description: 'ชำระค่าปรับเกินกำหนด' };
+      }
+      if (code === '+c' && (desc === 'ค่าปรับ' || !desc)) {
+        return { ...t, description: 'ค่าปรับเกินกำหนด' };
+      }
+      return t;
+    });
+
+    const sorted = [...normalizedTypes].sort((a, b) => {
       const ra = rankOf(a);
       const rb = rankOf(b);
       if (ra.group !== rb.group) return ra.group - rb.group;
@@ -736,23 +807,111 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   );
 
   const isSelectedTxPayment = isPaymentTransactionCodeOrDesc(txType, selectedTxMeta?.description);
-  const isSelectedTxLostPayment =
-    isSelectedTxPayment && /หาย|ชำรุด/.test(String(selectedTxMeta?.description || ''));
   const isSelectedTxProcPayment =
-    isSelectedTxPayment && /ดำเนินการ/.test(String(selectedTxMeta?.description || ''));
+    isSelectedTxPayment &&
+    (txType.toLowerCase() === '-q' ||
+      (/ดำเนินการ/.test(String(selectedTxMeta?.description || '')) &&
+        !/หาย|ชำรุด/.test(String(selectedTxMeta?.description || ''))));
+  const isSelectedTxLostPayment =
+    isSelectedTxPayment &&
+    !isSelectedTxProcPayment &&
+    (/หาย|ชำรุด/.test(String(selectedTxMeta?.description || '')) || txType.toLowerCase() === '-r');
   const isSelectedTxOverduePayment =
     isSelectedTxPayment && !isSelectedTxLostPayment && !isSelectedTxProcPayment;
 
-  const lostPayDbCode = useMemo(() => {
-    const matched = transactionTypes.find(
-      t => isPaymentTransactionCodeOrDesc(t.code, t.description) && /หาย|ชำรุด/.test(t.description)
-    );
-    return (
-      matched?.code ||
-      transactionTypes.find(t => t.code.toLowerCase() === '-p')?.code ||
-      '-p'
-    );
+  const overdueChargeDbCode = useMemo(() => {
+    const matched =
+      transactionTypes.find(t => t.code.toLowerCase() === '+c') ||
+      transactionTypes.find(
+        t =>
+          t.code.startsWith('+') &&
+          /เกินกำหนด|ค้างส่ง/.test(t.description) &&
+          !/หาย|ชำรุด/.test(t.description)
+      );
+    return matched?.code || '+c';
   }, [transactionTypes]);
+
+  const lostChargeDbCode = useMemo(() => {
+    const matched =
+      transactionTypes.find(t => t.code.toLowerCase() === '+n') ||
+      transactionTypes.find(t => t.code.startsWith('+') && /หาย|ชำรุด/.test(t.description));
+    return matched?.code || '+n';
+  }, [transactionTypes]);
+
+  const overduePayDbCode = useMemo(() => {
+    const matched =
+      transactionTypes.find(t => t.code.toLowerCase() === '-p') ||
+      transactionTypes.find(
+        t =>
+          isPaymentTransactionCodeOrDesc(t.code, t.description) &&
+          !/หาย|ชำรุด|ดำเนินการ/.test(t.description)
+      );
+    return matched?.code || '-p';
+  }, [transactionTypes]);
+
+  const lostPayDbCode = useMemo(() => {
+    const matched =
+      transactionTypes.find(
+        t => isPaymentTransactionCodeOrDesc(t.code, t.description) && /หาย|ชำรุด/.test(t.description)
+      ) || transactionTypes.find(t => t.code.toLowerCase() === '-r');
+    return matched?.code || overduePayDbCode;
+  }, [transactionTypes, overduePayDbCode]);
+
+  const inferTxCodeForText = useCallback(
+    (currentCode: string, text: string): string => {
+      const trimmed = String(text || '').trim();
+      if (!trimmed) return currentCode;
+      const curMeta = transactionTypes.find(
+        t => t.code === currentCode || t.code.toLowerCase() === currentCode.toLowerCase()
+      );
+      const curLower = String(currentCode || '').trim().toLowerCase();
+      const curIsCredit =
+        curLower === '-s' ||
+        curLower === '-c' ||
+        (/ยกเว้น|ลดหนี้|เครดิต/i.test(String(curMeta?.description || '')) && !/ชำระ/.test(String(curMeta?.description || '')));
+
+      const explicitPaymentText = /^ชำระ|รับชำระ/.test(trimmed);
+      const explicitChargeText =
+        /^ค่าปรับ|^แจ้งหนังสือหาย|^แจ้งหนังสือชำรุด|^ค่าซ่อมหนังสือ|^ค่าดำเนินการ|^ค่าชดใช้/.test(trimmed) &&
+        !explicitPaymentText;
+
+      if (curIsCredit && !explicitPaymentText && !explicitChargeText) {
+        return currentCode;
+      }
+
+      const isPaySide = explicitPaymentText
+        ? true
+        : explicitChargeText
+          ? false
+          : isPaymentTransactionCodeOrDesc(currentCode, curMeta?.description);
+
+      const hasExplicitOverdueKeyword =
+        /^(?:ชำระ)?(?:ค่าปรับ)?เกินกำหนด|^ค่าปรับล่าสุด|^ชำระค่าปรับค้างส่ง|^ค่าปรับค้างส่ง|เกินกำหนด|ค้างส่ง|ล่าช้า|overdue/i.test(
+          trimmed
+        );
+      const hasExplicitLostOrProcKeyword =
+        /หนังสือหาย|หนังสือชำรุด|สูญหาย|ชำรุด|ชดใช้หนังสือ|แจ้งหนังสือหาย|แจ้งหนังสือชำรุด|ค่าซ่อมหนังสือ|ค่าดำเนินการ|lost|damaged/i.test(
+          trimmed
+        );
+
+      if (!hasExplicitOverdueKeyword && !hasExplicitLostOrProcKeyword) {
+        return currentCode;
+      }
+
+      const kind = classifyMemberAccountCategory({
+        code: isPaySide ? '-p' : '+c',
+        description: trimmed
+      });
+      if (kind === 'lost_damaged') {
+        return isPaySide ? lostPayDbCode : lostChargeDbCode;
+      }
+      if (kind === 'overdue') {
+        return isPaySide ? overduePayDbCode : overdueChargeDbCode;
+      }
+      return currentCode;
+    },
+    [transactionTypes, overdueChargeDbCode, lostChargeDbCode, overduePayDbCode, lostPayDbCode]
+  );
 
   const autoPaymentMode: 'all' | 'overdue_only' | 'lost_only' | 'processing_only' = isSelectedTxProcPayment
     ? 'processing_only'
@@ -765,12 +924,12 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   const autoStandardPaymentSuggestion = useMemo(
     () =>
       buildAutoFinePaymentSuggestion(memberAccounts, {
-        defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+        defaultProcessingFee,
         mode: autoPaymentMode,
         roundDate: selectedLostRoundDate || undefined,
         targetAmount: fineBalance
       }),
-    [memberAccounts, autoPaymentMode, selectedLostRoundDate, fineBalance]
+    [memberAccounts, defaultProcessingFee, autoPaymentMode, selectedLostRoundDate, fineBalance]
   );
 
   const applyLostRoundAutoFill = useCallback(
@@ -787,7 +946,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       if (includeOverdue && round.overdueRemaining > 0.009) {
         if (round.lostPlusProcRemaining <= 0.009) {
           const ovSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
-            defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+            defaultProcessingFee,
             mode: 'all',
             roundDate: round.roundDate,
             targetAmount: round.overdueRemaining
@@ -801,10 +960,11 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           setTxDesc(`${round.autoPaymentNote}${overdueTag}`);
         }
       } else if (round.lostPlusProcRemaining <= 0.009 && round.overdueRemaining > 0.009) {
-        // Lost book + processing fee already settled -> describe remaining overdue fine!
+        // Lost book + processing fee already settled -> switch to overdue payment type & describe remaining overdue fine
+        setTxType(overduePayDbCode);
         const ovSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
-          defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
-          mode: 'lost_only',
+          defaultProcessingFee,
+          mode: 'overdue_only',
           roundDate: round.roundDate,
           targetAmount: round.overdueRemaining
         });
@@ -813,8 +973,42 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         setTxDesc(round.autoPaymentNote);
       }
     },
-    [memberAccounts]
+    [memberAccounts, defaultProcessingFee, overduePayDbCode]
   );
+
+  // Auto-select initial payment type when switching to a member with unpaid fines
+  const lastAutoSelectedTxKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!selectedMember?.mbrid || memberAccounts.length === 0) return;
+    const syncKey = `${selectedMember.mbrid}:${memberAccounts.length}:${fineBalance.toFixed(2)}`;
+    if (lastAutoSelectedTxKeyRef.current === syncKey) return;
+    lastAutoSelectedTxKeyRef.current = syncKey;
+    if (fineBalance <= 0.009) return;
+    if (!isSelectedTxPayment) return;
+
+    const ovCheck = buildAutoFinePaymentSuggestion(memberAccounts, {
+      defaultProcessingFee,
+      mode: 'overdue_only',
+      targetAmount: fineBalance
+    });
+    const hasUnpaidLostOrProc = Boolean(activeLostRound && activeLostRound.lostPlusProcRemaining > 0.009);
+    const hasUnpaidOverdue = ovCheck.amount > 0.009;
+
+    if (hasUnpaidLostOrProc && !hasUnpaidOverdue) {
+      setTxType(lostPayDbCode);
+    } else if (hasUnpaidOverdue && !hasUnpaidLostOrProc) {
+      setTxType(overduePayDbCode);
+    }
+  }, [
+    selectedMember?.mbrid,
+    memberAccounts,
+    fineBalance,
+    isSelectedTxPayment,
+    defaultProcessingFee,
+    activeLostRound,
+    lostPayDbCode,
+    overduePayDbCode
+  ]);
 
   useEffect(() => {
     if (lostRoundAnalysis.unpaidRounds.length > 0) {
@@ -827,13 +1021,19 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     }
   }, [lostRoundAnalysis.unpaidRounds, selectedLostRoundDate]);
 
+  const skipNextTxTypeAutoFillRef = useRef<boolean>(false);
+
   useEffect(() => {
+    if (skipNextTxTypeAutoFillRef.current) {
+      skipNextTxTypeAutoFillRef.current = false;
+      return;
+    }
     if (lostCompensationOption === 'replace_book' || lostCompensationOption === 'found_book') return;
-    if (isSelectedTxLostPayment && activeLostRound) {
-      applyLostRoundAutoFill(activeLostRound, false);
-    } else if (isSelectedTxProcPayment) {
+    if (isSelectedTxProcPayment) {
       setTxAmount(autoStandardPaymentSuggestion.amount > 0.009 ? autoStandardPaymentSuggestion.amount.toFixed(2) : '');
       setTxDesc(autoStandardPaymentSuggestion.description || '');
+    } else if (isSelectedTxLostPayment && activeLostRound) {
+      applyLostRoundAutoFill(activeLostRound, false);
     } else if (isSelectedTxOverduePayment) {
       if (autoStandardPaymentSuggestion.amount > 0.009) {
         setTxAmount(autoStandardPaymentSuggestion.amount.toFixed(2));
@@ -918,14 +1118,17 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       const matched = transactionTypes.find(
         t => t.code === normalized || t.code.toLowerCase() === normalized.toLowerCase()
       );
+      if (normalized.toLowerCase() === '-p') {
+        const d = String(matched?.description || '').trim();
+        return !d || d === 'ชำระค่าปรับ' ? 'ชำระค่าปรับเกินกำหนด' : d;
+      }
       if (matched?.description) return matched.description;
       if (normalized.toLowerCase() === '+c') return 'ค่าปรับเกินกำหนด';
       if (normalized.toLowerCase() === '+n') return 'ค่าปรับหนังสือหาย/ชำรุด';
-      if (normalized.toLowerCase() === '-p') return 'ชำระค่าปรับ';
-      if (normalized.toLowerCase() === '-q') return 'ชำระค่าดำเนินการห้องสมุด';
+      if (normalized.toLowerCase() === '-q') return 'ชำระค่าปรับหนังสือหาย/ชำรุด';
       if (normalized.toLowerCase() === '-r') return 'ชำระค่าปรับหนังสือหาย/ชำรุด';
       if (normalized.toLowerCase() === '-s') return 'เครดิต';
-      return normalized.startsWith('+') ? 'ค่าปรับ' : 'รายการปรับปรุงบัญชี';
+      return normalized.startsWith('+') ? 'ค่าปรับเกินกำหนด' : 'รายการปรับปรุงบัญชี';
     },
     [transactionTypes]
   );
@@ -1082,20 +1285,59 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         fetchMembersAndMeta();
       }, 300);
     };
+    const handleExternalAccountSync = (evt?: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      if (detail?.source === 'member_panel') return;
+      void fetchMembersAndMeta();
+      if (selectedMember?.mbrid) {
+        void loadMemberDetail(selectedMember.mbrid, { silent: true });
+      }
+    };
+    const handleBookStatusSync = () => {
+      void fetchMembersAndMeta();
+      void fetchReturnCartLogs();
+      if (selectedMember?.mbrid) {
+        void loadMemberDetail(selectedMember.mbrid, { silent: true });
+      }
+    };
+    const unsubscribeCrossTab = subscribeLibrarySync((topic) => {
+      if (topic === 'member_account' || topic === 'billing_pos' || topic === 'cashflow' || topic === 'books') {
+        void fetchMembersAndMeta();
+        if (topic === 'books') {
+          void fetchReturnCartLogs();
+        }
+        if (selectedMember?.mbrid) {
+          void loadMemberDetail(selectedMember.mbrid, { silent: true });
+        }
+      }
+    });
+    const unsubscribeVisibility = subscribeVisibilityRefresh(() => {
+      void fetchMembersAndMeta();
+      if (selectedMember?.mbrid) {
+        void loadMemberDetail(selectedMember.mbrid, { silent: true });
+      }
+    }, 15000);
+
     window.addEventListener('iab_member_types_updated', handleMemberTypesUpdate as EventListener);
     window.addEventListener('iab_grades_positions_updated', handleGradesUpdate as EventListener);
     window.addEventListener('iab_privileges_updated', handlePrivilegesUpdate as EventListener);
     window.addEventListener('iab_resource_types_updated', handlePrivilegesUpdate as EventListener);
     window.addEventListener('iab_storage_locations_updated', handlePrivilegesUpdate as EventListener);
     window.addEventListener('iab_system_users_updated', handleUsersUpdate as EventListener);
+    window.addEventListener('iab-member-account-updated', handleExternalAccountSync as EventListener);
+    window.addEventListener('iab-book-status-updated', handleBookStatusSync as EventListener);
     window.addEventListener('storage', handleStorage);
     return () => {
+      unsubscribeCrossTab();
+      unsubscribeVisibility();
       window.removeEventListener('iab_member_types_updated', handleMemberTypesUpdate as EventListener);
       window.removeEventListener('iab_grades_positions_updated', handleGradesUpdate as EventListener);
       window.removeEventListener('iab_privileges_updated', handlePrivilegesUpdate as EventListener);
       window.removeEventListener('iab_resource_types_updated', handlePrivilegesUpdate as EventListener);
       window.removeEventListener('iab_storage_locations_updated', handlePrivilegesUpdate as EventListener);
       window.removeEventListener('iab_system_users_updated', handleUsersUpdate as EventListener);
+      window.removeEventListener('iab-member-account-updated', handleExternalAccountSync as EventListener);
+      window.removeEventListener('iab-book-status-updated', handleBookStatusSync as EventListener);
       window.removeEventListener('storage', handleStorage);
     };
   }, [fetchMembersAndMeta, selectedMember?.mbrid]);
@@ -1800,6 +2042,8 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       // Silent background sync to reconcile full server state without blocking the next scan
       void loadMemberDetail(targetMbrid, { silent: true });
       void fetchMembersAndMeta();
+      window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'member_checkout', bookId: checkedOutBook?.id } }));
+      broadcastLibrarySync('books', { source: 'member_checkout', bookId: checkedOutBook?.id });
       onBookDataChanged?.();
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการยืมหนังสือ', 'error');
@@ -1966,6 +2210,8 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       ]);
       showNotice(`ต่ออายุการยืม "${book.title}" ถึงวันที่ ${formatThaiDate(data.dueDate)} เรียบร้อยแล้ว`);
       void loadMemberDetail(targetMbrid, { silent: true });
+      window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'member_renew', bookId: book.id } }));
+      broadcastLibrarySync('books', { source: 'member_renew', bookId: book.id });
       onBookDataChanged?.();
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการยืมต่อ', 'error');
@@ -1991,11 +2237,20 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
             operatorName: currentOperatorDisplayName
           })
         });
-        result = await resp.json();
+        result = await resp.json().catch(() => null);
+        if (!resp.ok && (!result || result.success !== false)) {
+          result = { success: false, error: `ไม่สามารถบันทึกการคืนหนังสือลงฐานข้อมูลได้ (HTTP ${resp.status})` };
+        }
       }
       if (!result?.success) {
         showNotice(result?.error || 'ไม่สามารถรับคืนหนังสือได้', 'error');
         return;
+      }
+      window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'member_return', bookId: book.id, status: result.newStatus || result.book?.status } }));
+      broadcastLibrarySync('books', { source: 'member_return', bookId: book.id, status: result.newStatus || result.book?.status });
+      if (Number(result.fineAmount || 0) > 0 || Boolean(result.wasLostBook)) {
+        broadcastLibrarySync('member_account', { source: 'member_return', mbrid: targetMbrid });
+        broadcastLibrarySync('billing_pos', { source: 'member_return', mbrid: targetMbrid });
       }
       memberDetailReqSeqRef.current += 1;
       setActiveLoans(prev => {
@@ -2011,7 +2266,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           bibid: 0,
           copyid: 0,
           status_cd: 'crt',
-          status_description: result.book?.status || 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ',
+          status_description: result.newStatus || result.book?.status || 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ',
           status_begin_dt: new Date().toISOString(),
           due_back_dt: book.due_date ? `${String(book.due_date).slice(0, 10)} 00:00:00` : null,
           mbrid: targetMbrid,
@@ -2439,11 +2694,16 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
       // Refresh cached POS/CashFlow listeners across the app
       try {
+        invalidatePortalConfigCache('acq_billing_pos_data');
+        invalidatePortalConfigCache('acq_cashflow_data');
         localStorage.removeItem('iab_acq_billing_pos_data');
         localStorage.removeItem('iab_acq_cashflow_data');
-        window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
-        window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
-        window.dispatchEvent(new CustomEvent('iab-member-account-updated'));
+        window.dispatchEvent(new CustomEvent('iab-billing-pos-updated', { detail: { source: 'member_panel' } }));
+        window.dispatchEvent(new CustomEvent('iab-cashflow-updated', { detail: { source: 'member_panel' } }));
+        window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { source: 'member_panel' } }));
+        broadcastLibrarySync('billing_pos', { source: 'member_panel' });
+        broadcastLibrarySync('cashflow', { source: 'member_panel' });
+        broadcastLibrarySync('member_account', { source: 'member_panel' });
       } catch {}
 
       const r = data.resolution || {};
@@ -2491,7 +2751,6 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       const isLostPayment = isSelectedTxLostPayment;
       const isProcPayment = isSelectedTxProcPayment;
       const isPayment = isSelectedTxPayment;
-      const apiTxCode = txType;
       const selectedPm = dbPaymentMethods.find(m => m.code === txPaymentMethod) || dbPaymentMethods[0];
       const normalizedChannel = mapPaymentMethodCodeToChannel(selectedPm?.code || txPaymentMethod, selectedPm?.label);
       const effectiveDesc =
@@ -2501,6 +2760,13 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           : isPayment && autoStandardPaymentSuggestion.description
             ? autoStandardPaymentSuggestion.description
             : '');
+      const inferredApiTxCode = inferTxCodeForText(txType, effectiveDesc);
+      const apiTxCode =
+        inferredApiTxCode.toLowerCase() === '-q' ? lostPayDbCode : inferredApiTxCode;
+      const effectiveIsLostPayment =
+        isPayment &&
+        (apiTxCode.toLowerCase() === lostPayDbCode.toLowerCase() ||
+          classifyMemberAccountCategory({ code: apiTxCode, description: effectiveDesc }) === 'lost_damaged');
       const res = await fetch(`/api/members/${selectedMember.mbrid}/account`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2510,8 +2776,12 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           description: effectiveDesc,
           payment_method: isPayment ? normalizedChannel : undefined,
           payment_method_label: isPayment ? selectedPm?.label || undefined : undefined,
-          payment_scope: isProcPayment ? 'processing_fee' : isLostPayment ? 'lost_damaged' : undefined,
-          round_date: isLostPayment && activeLostRound ? activeLostRound.roundDate : undefined,
+          payment_scope: isProcPayment ? 'processing_fee' : effectiveIsLostPayment ? 'lost_damaged' : undefined,
+          round_date: effectiveIsLostPayment && activeLostRound ? activeLostRound.roundDate : undefined,
+          include_processing_fee:
+            !isPayment && apiTxCode.startsWith('+')
+              ? Boolean(includeProcessingFee && defaultProcessingFee > 0)
+              : false,
           operator_name: currentOperatorUsername || 'เจ้าหน้าที่ห้องสมุด'
         })
       });
@@ -2606,7 +2876,14 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           );
         } catch {}
       }
-      window.dispatchEvent(new CustomEvent('iab-member-account-updated'));
+      try {
+        invalidatePortalConfigCache('acq_cashflow_data');
+        invalidatePortalConfigCache('acq_billing_pos_data');
+      } catch {}
+      window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { source: 'member_panel' } }));
+      broadcastLibrarySync('billing_pos', { source: 'member_panel' });
+      broadcastLibrarySync('cashflow', { source: 'member_panel' });
+      broadcastLibrarySync('member_account', { source: 'member_panel' });
       const nextAccList = data.accounts || [];
       const nextBal = Number(data.fineBalance || 0);
       setMemberAccounts(nextAccList);
@@ -2620,7 +2897,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
               ? 'overdue_only'
               : 'all';
         const nextAuto = buildAutoFinePaymentSuggestion(nextAccList, {
-          defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+          defaultProcessingFee,
           mode: nextMode,
           targetAmount: nextBal
         });
@@ -2635,16 +2912,22 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         setTxDesc('');
         setTxAmount('');
       }
+      setIncludeProcessingFee(false);
       const partialRem = Number(data.partialPaymentRemaining || 0);
-      showNotice(
-        isPayment
-          ? partialRem > 0.009
-            ? `บันทึกรับชำระบางส่วนแล้ว (คงเหลือ ฿${partialRem.toFixed(2)} · จะออกใบเสร็จเมื่อชำระครบยอด)`
-            : data.issuedReceipt?.receiptNo
-              ? `บันทึกรับชำระครบยอด ออกใบเสร็จ ${data.issuedReceipt.receiptNo} และแยกรายรับเข้ากระแสเงินสดอัตโนมัติเรียบร้อยแล้ว`
-              : 'บันทึกรับชำระค่าปรับและส่งเข้าบัญชีรายรับ (ค่าปรับหนังสือ) เรียบร้อยแล้ว'
-          : 'บันทึกรายการบัญชีค่าปรับลงฐานข้อมูลเรียบร้อยแล้ว'
-      );
+      const apiWarnings: string[] = Array.isArray(data.warnings) ? data.warnings : [];
+      if (apiWarnings.length > 0) {
+        showNotice(`บันทึกรายการฝั่งสมาชิกแล้ว แต่มีคำเตือนการซิงก์: ${apiWarnings.join(' · ')}`, 'error');
+      } else {
+        showNotice(
+          isPayment
+            ? partialRem > 0.009
+              ? `บันทึกรับชำระบางส่วนแล้ว (คงเหลือ ฿${partialRem.toFixed(2)} · จะออกใบเสร็จเมื่อชำระครบยอด)`
+              : data.issuedReceipt?.receiptNo
+                ? `บันทึกรับชำระครบยอด ออกใบเสร็จ ${data.issuedReceipt.receiptNo} และแยกรายรับเข้ากระแสเงินสดอัตโนมัติเรียบร้อยแล้ว`
+                : 'บันทึกรับชำระค่าปรับและส่งเข้าบัญชีรายรับ (ค่าปรับหนังสือ) เรียบร้อยแล้ว'
+            : 'บันทึกรายการบัญชีค่าปรับลงฐานข้อมูลเรียบร้อยแล้ว'
+        );
+      }
       await fetchMembersAndMeta();
       void loadMemberDetail(selectedMember.mbrid);
     } catch (err: any) {
@@ -2656,9 +2939,27 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
   const openEditAccountTx = (acc: MemberAccountRow) => {
     setEditingAccountTx(acc);
-    setEditTxType(String(acc.transaction_type_cd || '+c').trim());
+    const rawCode = String(acc.transaction_type_cd || '+c').trim();
+    const descText = String(acc.description || '');
+    const isDebit = rawCode.startsWith('+') || Number(acc.amount || 0) > 0;
+    const kind = classifyMemberAccountCategory({
+      code: rawCode,
+      description: descText,
+      amount: acc.amount
+    });
+    const normalizedEditCode =
+      kind === 'credit'
+        ? rawCode
+        : isDebit
+          ? kind === 'lost_damaged'
+            ? lostChargeDbCode
+            : overdueChargeDbCode
+          : kind === 'lost_damaged'
+            ? lostPayDbCode
+            : overduePayDbCode;
+    setEditTxType(normalizedEditCode);
     setEditTxAmount(String(Math.abs(Number(acc.amount || 0)).toFixed(2)));
-    setEditTxDesc(String(acc.description || ''));
+    setEditTxDesc(descText);
     const defaultPm =
       dbPaymentMethods[0]?.code || DEFAULT_PROCUREMENT_MASTER_SETTINGS.paymentMethods[0]?.code || 'cash';
     setEditTxPaymentMethod(defaultPm);
@@ -2701,9 +3002,26 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       setMemberAccounts(data.accounts || []);
       setFineBalance(Number(data.fineBalance || 0));
       setEditingAccountTx(null);
-      window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
-      showNotice(`แก้ไขรายการค่าปรับ #${editingAccountTx.transid} เรียบร้อยแล้ว`);
+      try {
+        invalidatePortalConfigCache('acq_cashflow_data');
+        invalidatePortalConfigCache('acq_billing_pos_data');
+        localStorage.removeItem('iab_acq_cashflow_data');
+        localStorage.removeItem('iab_acq_billing_pos_data');
+      } catch {}
+      window.dispatchEvent(new CustomEvent('iab-cashflow-updated', { detail: { source: 'member_panel' } }));
+      window.dispatchEvent(new CustomEvent('iab-billing-pos-updated', { detail: { source: 'member_panel' } }));
+      window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { source: 'member_panel' } }));
+      broadcastLibrarySync('cashflow', { source: 'member_panel' });
+      broadcastLibrarySync('billing_pos', { source: 'member_panel' });
+      broadcastLibrarySync('member_account', { source: 'member_panel' });
+      const editWarnings: string[] = Array.isArray(data.warnings) ? data.warnings : [];
+      if (editWarnings.length > 0) {
+        showNotice(`แก้ไขรายการค่าปรับ #${editingAccountTx.transid} แล้ว แต่มีคำเตือนการซิงก์: ${editWarnings.join(' · ')}`, 'error');
+      } else {
+        showNotice(`แก้ไขรายการค่าปรับ #${editingAccountTx.transid} เรียบร้อยแล้ว`);
+      }
       await fetchMembersAndMeta();
+      void loadMemberDetail(selectedMember.mbrid, { silent: true });
     } catch (err: any) {
       showNotice(err?.message || 'เกิดข้อผิดพลาดในการแก้ไขรายการค่าปรับ', 'error');
     } finally {
@@ -2728,9 +3046,18 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       setMemberAccounts(data.accounts || []);
       setFineBalance(Number(data.fineBalance || 0));
       setDeletingAccountTx(null);
-      window.dispatchEvent(new CustomEvent('iab-cashflow-updated'));
-      window.dispatchEvent(new CustomEvent('iab-billing-pos-updated'));
-      window.dispatchEvent(new CustomEvent('iab-member-account-updated'));
+      try {
+        invalidatePortalConfigCache('acq_cashflow_data');
+        invalidatePortalConfigCache('acq_billing_pos_data');
+        localStorage.removeItem('iab_acq_cashflow_data');
+        localStorage.removeItem('iab_acq_billing_pos_data');
+      } catch {}
+      window.dispatchEvent(new CustomEvent('iab-cashflow-updated', { detail: { source: 'member_panel' } }));
+      window.dispatchEvent(new CustomEvent('iab-billing-pos-updated', { detail: { source: 'member_panel' } }));
+      window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { source: 'member_panel' } }));
+      broadcastLibrarySync('cashflow', { source: 'member_panel' });
+      broadcastLibrarySync('billing_pos', { source: 'member_panel' });
+      broadcastLibrarySync('member_account', { source: 'member_panel' });
       showNotice(`ลบรายการค่าปรับ #${deletedId} และอัปเดตข้อมูลใบแจ้งหนี้/ใบเสร็จ/รายรับ-รายจ่ายเรียบร้อยแล้ว`);
       await fetchMembersAndMeta();
       void loadMemberDetail(selectedMember.mbrid);
@@ -2812,6 +3139,10 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       if (result?.success) {
         setReturnScanCode('');
         showNotice(`คืนหนังสือ "${result.book?.title}" สำเร็จ${result.fineAmount > 0 ? ` (ค่าปรับ ${Number(result.fineAmount).toFixed(2)} บาท)` : ''}`);
+        if (Number(result.fineAmount || 0) > 0 || Boolean(result.wasLostBook)) {
+          broadcastLibrarySync('member_account', { source: 'scan_return' });
+          broadcastLibrarySync('billing_pos', { source: 'scan_return' });
+        }
         await Promise.all([fetchMembersAndMeta(), fetchReturnCartLogs()]);
         onBookDataChanged?.();
       } else {
@@ -5067,10 +5398,10 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                 <span className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
                   หมวดหมู่บัญชีรายรับอัตโนมัติ:{' '}
                   <strong>
-                    {isSelectedTxLostPayment
-                      ? 'ค่าปรับหนังสือหาย/ชำรุด + ค่าดำเนินการห้องสมุด'
-                      : isSelectedTxProcPayment
-                        ? 'ค่าดำเนินการห้องสมุด'
+                    {isSelectedTxProcPayment
+                      ? 'ค่าปรับหนังสือหาย/ชำรุด (ค่าดำเนินการห้องสมุด)'
+                      : isSelectedTxLostPayment
+                        ? 'ค่าปรับหนังสือหาย/ชำรุด + ค่าดำเนินการห้องสมุด'
                         : 'ค่าปรับเกินกำหนด'}
                   </strong>
                 </span>
@@ -5106,7 +5437,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             รอบ {r.roundDate} (฿{r.grandRemaining.toFixed(2)})
                           </button>
                         ))}
-                      {!isSelectedTxLostPayment && (
+                      {!isSelectedTxLostPayment && activeLostRound.lostPlusProcRemaining > 0.009 && (
                         <button
                           type="button"
                           onClick={() => {
@@ -5119,13 +5450,36 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                         </button>
                       )}
                       {isSelectedTxLostPayment && activeLostRound.overdueRemaining > 0.009 && (
-                        <button
-                          type="button"
-                          onClick={() => applyLostRoundAutoFill(activeLostRound, true)}
-                          className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer"
-                        >
-                          รวมค่าปรับเกินกำหนดด้วย (+฿{activeLostRound.overdueRemaining.toFixed(2)} = ฿{activeLostRound.grandRemaining.toFixed(2)})
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTxType(overduePayDbCode);
+                              const ovSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
+                                defaultProcessingFee,
+                                mode: 'overdue_only',
+                                roundDate: activeLostRound.roundDate,
+                                targetAmount: activeLostRound.overdueRemaining
+                              });
+                              setTxAmount(
+                                ovSuggestion.amount > 0.009
+                                  ? ovSuggestion.amount.toFixed(2)
+                                  : activeLostRound.overdueRemaining.toFixed(2)
+                              );
+                              setTxDesc(ovSuggestion.description || '');
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer"
+                          >
+                            ชำระเฉพาะค่าปรับเกินกำหนด (฿{activeLostRound.overdueRemaining.toFixed(2)})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyLostRoundAutoFill(activeLostRound, true)}
+                            className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer"
+                          >
+                            รวมค่าปรับเกินกำหนดด้วย (+฿{activeLostRound.overdueRemaining.toFixed(2)} = ฿{activeLostRound.grandRemaining.toFixed(2)})
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -5135,12 +5489,14 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                         {idx + 1}. ค่าชดใช้หนังสือหาย: <strong>{bk.title}</strong> — ฿{bk.price.toFixed(2)}
                       </div>
                     ))}
-                    <div>
-                      {activeLostRound.books.length + 1}. ค่าดำเนินการแจ้งหนังสือหาย (คิด 1 ครั้ง/วัน/ใบเสร็จ) — <strong>฿{activeLostRound.processingFee.toFixed(2)}</strong>
-                    </div>
+                    {activeLostRound.processingFee > 0.009 && (
+                      <div>
+                        {activeLostRound.books.length + 1}. ค่าดำเนินการแจ้งหนังสือหาย (คิด 1 ครั้ง/วัน/ใบเสร็จ) — <strong>฿{activeLostRound.processingFee.toFixed(2)}</strong>
+                      </div>
+                    )}
                     {activeLostRound.overdueTotal > 0.009 && (
                       <div>
-                        {activeLostRound.books.length + 2}. ค่าปรับเกินกำหนด {activeLostRound.overdueDays > 0 ? `${activeLostRound.overdueDays} วัน` : ''} — <strong>฿{activeLostRound.overdueTotal.toFixed(2)}</strong>
+                        {activeLostRound.books.length + (activeLostRound.processingFee > 0.009 ? 2 : 1)}. ค่าปรับเกินกำหนด {activeLostRound.overdueDays > 0 ? `${activeLostRound.overdueDays} วัน` : ''} — <strong>฿{activeLostRound.overdueTotal.toFixed(2)}</strong>
                       </div>
                     )}
                   </div>
@@ -5173,7 +5529,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                   applyLostRoundAutoFill(activeLostRound, false);
                 } else if (isSelectedTxProcPayment) {
                   const procSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
-                    defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+                    defaultProcessingFee,
                     mode: 'processing_only',
                     roundDate: selectedLostRoundDate || undefined,
                     targetAmount: fineBalance
@@ -5182,7 +5538,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                   setTxDesc(procSuggestion.description || '');
                 } else if (isSelectedTxOverduePayment) {
                   const ovSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
-                    defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+                    defaultProcessingFee,
                     mode: 'overdue_only',
                     roundDate: selectedLostRoundDate || undefined,
                     targetAmount: fineBalance
@@ -5191,7 +5547,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                   setTxDesc(ovSuggestion.description || '');
                 } else if (isSelectedTxPayment && fineBalance > 0.009) {
                   const stdSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
-                    defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+                    defaultProcessingFee,
                     mode: 'all',
                     roundDate: selectedLostRoundDate || undefined,
                     targetAmount: fineBalance
@@ -5215,6 +5571,9 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                         onChange={e => {
                           const next = e.target.value;
                           setTxType(next);
+                          if (!next.startsWith('+')) {
+                            setIncludeProcessingFee(false);
+                          }
                           const nextMeta = transactionTypes.find(
                             t => t.code === next || t.code.toLowerCase() === next.toLowerCase()
                           );
@@ -5229,7 +5588,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             applyLostRoundAutoFill(activeLostRound, false);
                           } else if (nextIsProc) {
                             const procSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
-                              defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+                              defaultProcessingFee,
                               mode: 'processing_only',
                               roundDate: selectedLostRoundDate || undefined,
                               targetAmount: fineBalance
@@ -5238,7 +5597,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             setTxDesc(procSuggestion.description || '');
                           } else if (nextIsOverdue) {
                             const ovSuggestion = buildAutoFinePaymentSuggestion(memberAccounts, {
-                              defaultProcessingFee: DEFAULT_LOST_BOOK_PROCESSING_FEE,
+                              defaultProcessingFee,
                               mode: 'overdue_only',
                               roundDate: selectedLostRoundDate || undefined,
                               targetAmount: fineBalance
@@ -5385,12 +5744,22 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                       <input
                         type="text"
                         value={txDesc}
-                        onChange={e => setTxDesc(e.target.value)}
+                        onChange={e => {
+                          const nextVal = e.target.value;
+                          setTxDesc(nextVal);
+                          const inferred = inferTxCodeForText(txType, nextVal);
+                          if (inferred !== txType) {
+                            skipNextTxTypeAutoFillRef.current = true;
+                            setTxType(inferred);
+                          }
+                        }}
                         placeholder={
                           isNonCashClear
                             ? 'ระบบเติมรายละเอียดการลดหย่อนให้อัตโนมัติ'
                             : isSelectedTxLostPayment
-                              ? 'ระบบเติมชื่อหนังสือ + ราคา + ค่าดำเนินการ 50 บาทอัตโนมัติ (แก้ไขได้)'
+                              ? defaultProcessingFee > 0
+                                ? `ระบบเติมชื่อหนังสือ + ราคา + ค่าดำเนินการ ${formatBahtCompact(defaultProcessingFee)} บาทอัตโนมัติ (แก้ไขได้)`
+                                : 'ระบบเติมชื่อหนังสือ + ราคาอัตโนมัติ (แก้ไขได้)'
                               : isSelectedTxPayment
                                 ? 'ระบบเติมรายละเอียดค่าปรับให้อัตโนมัติ (แก้ไขได้)'
                                 : txType.startsWith('-')
@@ -5421,6 +5790,41 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {!isSelectedTxPayment && txType.startsWith('+') && (
+                    <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        className={`inline-flex items-center gap-2.5 text-xs select-none ${
+                          defaultProcessingFee > 0
+                            ? 'cursor-pointer text-slate-800 dark:text-slate-100 font-semibold'
+                            : 'cursor-not-allowed text-slate-400 dark:text-slate-500'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={defaultProcessingFee > 0 && includeProcessingFee}
+                          disabled={defaultProcessingFee <= 0}
+                          onChange={e => {
+                            const checked = e.target.checked;
+                            setIncludeProcessingFee(checked);
+                            if (checked && txType.toLowerCase() !== lostChargeDbCode.toLowerCase()) {
+                              skipNextTxTypeAutoFillRef.current = true;
+                              setTxType(lostChargeDbCode);
+                            }
+                          }}
+                          className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:cursor-not-allowed"
+                        />
+                        <span>
+                          {defaultProcessingFee > 0
+                            ? `คิดค่าดำเนินการแจ้งหนังสือหายเพิ่มอีก ฿${formatBahtCompact(defaultProcessingFee)} บาท (บันทึกแยกเป็นรายการค่าดำเนินการให้อัตโนมัติ)`
+                            : 'ค่าดำเนินการแจ้งหนังสือหายถูกตั้งค่าไว้ที่ 0 บาท (ไม่คิดค่าดำเนินการเพิ่มเติม)'}
+                        </span>
+                      </label>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        ปรับยอดได้ที่ การตั้งค่าส่วนดูแลระบบ
+                      </span>
+                    </div>
+                  )}
 
                   {isNonCashClear && (
                     <div className="rounded-lg bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 px-3 py-2 text-[11px] text-emerald-900 dark:text-emerald-200">
@@ -5520,9 +5924,15 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                         {filteredAccounts.map(acc => {
                           const runningTotal = runningBalanceMap.get(Number(acc.transid)) ?? 0;
                           const txCd = String(acc.transaction_type_cd || '').trim();
-                          const txLabel = resolveTxTypeDescription(txCd);
+                          const rawTypeDesc = resolveTxTypeDescription(txCd);
+                          const txLabel = resolveMemberAccountDisplayLabel({
+                            code: txCd,
+                            description: acc.description,
+                            amount: acc.amount,
+                            dbTypeDescription: rawTypeDesc
+                          });
                           const isDebit = txCd.startsWith('+') || Number(acc.amount) > 0;
-                          const isPayment = isPaymentTransactionCodeOrDesc(txCd, txLabel);
+                          const isPayment = isPaymentTransactionCodeOrDesc(txCd, rawTypeDesc);
                           return (
                             <tr key={`${acc.mbrid}_${acc.transid}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
                               <td className="py-2.5 px-3 font-mono text-slate-500 dark:text-slate-400">#{acc.transid}</td>
@@ -5708,7 +6118,14 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                     <input
                       type="text"
                       value={editTxDesc}
-                      onChange={e => setEditTxDesc(e.target.value)}
+                      onChange={e => {
+                        const nextVal = e.target.value;
+                        setEditTxDesc(nextVal);
+                        const inferred = inferTxCodeForText(editTxType, nextVal);
+                        if (inferred !== editTxType) {
+                          setEditTxType(inferred);
+                        }
+                      }}
                       className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg"
                     />
                   </div>
@@ -6329,11 +6746,15 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             <td className="py-2.5 px-3 font-bold">
                               <span
                                 className={
-                                  code === 'out'
+                                  code === 'in'
+                                    ? 'text-emerald-700 dark:text-emerald-300'
+                                    : code === 'crt'
                                     ? 'text-amber-700 dark:text-amber-300'
-                                    : code === 'rnw'
+                                    : code === 'out' || code === 'rnw'
                                     ? 'text-indigo-700 dark:text-indigo-300'
-                                    : 'text-emerald-700 dark:text-emerald-300'
+                                    : code === 'lst' || code === 'mnd'
+                                    ? 'text-rose-700 dark:text-rose-300'
+                                    : 'text-slate-700 dark:text-slate-300'
                                 }
                               >
                                 {statusLabel} ({h.status_cd})

@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { supabase as anonSupabase } from '../supabaseClient';
+import { supabase as anonSupabase } from '../supabaseClient.js';
 
 export const PROOFS_BUCKET =
   (process.env.SUPABASE_PROOFS_BUCKET || 'acquisition-proofs').trim() || 'acquisition-proofs';
@@ -20,7 +20,9 @@ const ALLOWED_UPLOAD_MIMES = new Set([
 const MAX_COMPRESSED_IMAGE_UPLOAD_BYTES = 150 * 1024; // 150 KB server safety ceiling (client targets <= 100 KB)
 const MAX_PDF_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 
-const VAULT_DIR = path.resolve(process.cwd(), '.private_proofs_vault');
+const VAULT_DIR = process.env.VERCEL
+  ? path.resolve('/tmp', '.private_proofs_vault')
+  : path.resolve(process.cwd(), '.private_proofs_vault');
 
 // In-memory CSPRNG fallback when PROOF_SIGNING_SECRET env is not set
 const IN_MEMORY_SIGNING_SECRET = crypto.randomBytes(32);
@@ -115,13 +117,18 @@ function resolveVaultFilePath(storagePath: string): string | null {
   return resolved;
 }
 
+function proofBlobConfigKey(storagePath: string): string {
+  const digest = crypto.createHash('sha256').update(storagePath).digest('hex').slice(0, 24);
+  return `acq_proof_blob_${digest}`;
+}
+
 export interface UploadProofResult {
   ok: boolean;
   path: string;
   mimeType: string;
   fileName: string;
   sizeBytes: number;
-  storageBackend: 'supabase-storage' | 'supabase-table' | 'server-vault';
+  storageBackend: 'supabase-storage' | 'supabase-table' | 'supabase-config' | 'server-vault';
   error?: string;
 }
 
@@ -237,6 +244,40 @@ export async function uploadProofObject(params: {
           fileName: cleanFileName,
           sizeBytes: buffer.length,
           storageBackend: 'supabase-table',
+        };
+      }
+    } catch {
+      // Fall through to persistent Supabase per-file config blob
+    }
+
+    // 2b. Persistent per-file Supabase fallback (system_admin_configs row per proof file)
+    // Prevents ephemeral /tmp loss on Vercel serverless when Storage bucket or acq_proof_files table isn't provisioned.
+    try {
+      const blobKey = proofBlobConfigKey(storagePath);
+      const { error: cfgErr } = await client.from('system_admin_configs').upsert(
+        {
+          config_key: blobKey,
+          config_value: {
+            storagePath,
+            mimeType: finalMime,
+            fileName: cleanFileName,
+            sizeBytes: buffer.length,
+            dataBase64: rawBase64,
+            uploadedBy: String(params.operatorName || 'staff').slice(0, 120),
+            createdAt: new Date().toISOString(),
+          },
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'config_key' }
+      );
+      if (!cfgErr) {
+        return {
+          ok: true,
+          path: storagePath,
+          mimeType: finalMime,
+          fileName: cleanFileName,
+          sizeBytes: buffer.length,
+          storageBackend: 'supabase-config',
         };
       }
     } catch {
@@ -415,6 +456,27 @@ export async function fetchProofObjectBytes(storagePath: string): Promise<{
           buffer: Buffer.from(String(data.data_base64), 'base64'),
           mimeType: String(data.mime_type || defaultMime),
           fileName: String(data.file_name || defaultName),
+        };
+      }
+    } catch {}
+
+    // Try persistent per-file Supabase config blob (acq_proof_blob_<hash>)
+    try {
+      const blobKey = proofBlobConfigKey(storagePath);
+      const { data, error } = await client
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', blobKey)
+        .maybeSingle();
+      const val = data?.config_value as
+        | { dataBase64?: string; mimeType?: string; fileName?: string }
+        | undefined;
+      if (!error && val?.dataBase64) {
+        return {
+          found: true,
+          buffer: Buffer.from(String(val.dataBase64), 'base64'),
+          mimeType: String(val.mimeType || defaultMime),
+          fileName: String(val.fileName || defaultName),
         };
       }
     } catch {}

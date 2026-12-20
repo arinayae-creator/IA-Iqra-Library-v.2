@@ -111,6 +111,30 @@
       "destination": "/api/auth/admin/members-proxy?__route=/api/books/:bookId/history"
     },
     {
+      "source": "/api/books/:id/search-cover",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/books/:id/search-cover"
+    },
+    {
+      "source": "/api/books/auto-enrich-covers",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/books/auto-enrich-covers"
+    },
+    {
+      "source": "/api/books/auto-enrich-status",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/books/auto-enrich-status"
+    },
+    {
+      "source": "/api/acquisition/proofs/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/acquisition/proofs/:path*"
+    },
+    {
+      "source": "/api/search-book-summary",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/search-book-summary"
+    },
+    {
+      "source": "/api/supabase/status",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/supabase/status"
+    },
+    {
       "source": "/((?!api/|manifest\\.json|sw\\.js|push-sw\\.js|workbox-|favicon|apple-touch-icon|pwa-|pdfjs/|assets/).*)",
       "destination": "/index.html"
     }

@@ -1,4 +1,9 @@
-import { loadPortalConfigFromDb, savePortalConfigToDb } from './systemAdminPortal';
+import {
+  invalidatePortalConfigCache,
+  loadPortalConfigFromDb,
+  savePortalConfigToDb
+} from './systemAdminPortal';
+import { broadcastLibrarySync } from '../utils/crossTabSync';
 
 export interface FinanceReportSettings {
   // กระแสเงินสดและปิดงบ (Cash Flow & Daily Closing)
@@ -148,11 +153,17 @@ export function loadFinanceReportSettingsSync(): FinanceReportSettings {
   }
 }
 
-export async function loadFinanceReportSettings(): Promise<FinanceReportSettings> {
+export async function loadFinanceReportSettings(options?: {
+  forceRefresh?: boolean;
+}): Promise<FinanceReportSettings> {
+  if (options?.forceRefresh) {
+    invalidatePortalConfigCache(FINANCE_REPORT_SETTINGS_DB_KEY);
+  }
   const loaded = await loadPortalConfigFromDb<FinanceReportSettings>(
     FINANCE_REPORT_SETTINGS_DB_KEY,
     FINANCE_REPORT_SETTINGS_LOCAL_KEY,
-    DEFAULT_FINANCE_REPORT_SETTINGS
+    DEFAULT_FINANCE_REPORT_SETTINGS,
+    options
   );
   return normalizeFinanceReportSettings(loaded);
 }
@@ -161,10 +172,14 @@ export async function saveFinanceReportSettings(
   settings: FinanceReportSettings
 ): Promise<boolean> {
   const normalized = normalizeFinanceReportSettings(settings);
-  return savePortalConfigToDb(
+  const ok = await savePortalConfigToDb(
     FINANCE_REPORT_SETTINGS_DB_KEY,
     FINANCE_REPORT_SETTINGS_LOCAL_KEY,
     normalized,
     FINANCE_REPORT_SETTINGS_EVENT
   );
+  broadcastLibrarySync('finance_settings', {
+    defaultProcessingFee: normalized.defaultProcessingFee
+  });
+  return ok;
 }

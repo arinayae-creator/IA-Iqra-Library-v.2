@@ -159,9 +159,40 @@ Return strictly valid JSON:
     const alternativeTitles = Array.isArray(result.alternative_titles) ? result.alternative_titles : [];
     const lensTags = Array.isArray(result.lens_tags) ? result.lens_tags : [];
 
+    // Match detected ISBN or title against Supabase books & persist scan_history
+    let matches: any[] = [];
+    const warnings: string[] = [];
+    try {
+      const { supabase } = await import('../supabaseClient.js');
+      const cleanIsbn = String(detectedIsbn || '').replace(/[^0-9X]/gi, '');
+      if (cleanIsbn.length >= 10) {
+        const { data } = await supabase.from('books').select('*').ilike('isbn', `%${cleanIsbn}%`).limit(5);
+        if (Array.isArray(data) && data.length > 0) matches = data;
+      }
+      if (matches.length === 0 && detectedTitle && detectedTitle.length >= 2) {
+        const { data } = await supabase.from('books').select('*').ilike('title', `%${detectedTitle}%`).limit(5);
+        if (Array.isArray(data) && data.length > 0) matches = data;
+      }
+      const { error: histErr } = await supabase.from('scan_history').insert({
+        detected_title: detectedTitle,
+        detected_author: detectedAuthor,
+        detected_isbn: detectedIsbn,
+        ocr_text: ocrText.slice(0, 500),
+        matched_book_id: matches[0]?.id || null,
+        created_at: new Date().toISOString(),
+      });
+      if (histErr) {
+        console.warn('[API /api/scan-cover] scan_history insert warning:', histErr.message);
+        warnings.push(`บันทึกประวัติการสแกนไม่สำเร็จ: ${histErr.message}`);
+      }
+    } catch (histEx: any) {
+      console.warn('[API /api/scan-cover] DB lookup/history warning:', histEx?.message || histEx);
+      warnings.push(`เชื่อมต่อฐานข้อมูลประวัติการสแกนไม่สำเร็จ: ${histEx?.message || String(histEx)}`);
+    }
+
     return res.status(200).json({
       success: true,
-      search_status: 'PROCESSING',
+      search_status: matches.length > 0 ? 'FOUND' : 'NOT_FOUND',
       status_message: 'วิเคราะห์ภาพหน้าปกด้วย AI สำเร็จ',
       confidence_percentage: 95,
       ocr_text: ocrText,
@@ -173,7 +204,8 @@ Return strictly valid JSON:
       detected_language: result.language || 'th',
       alternative_titles: alternativeTitles,
       lens_tags: lensTags,
-      matches: []
+      matches,
+      ...(warnings.length > 0 ? { warnings } : {}),
     });
   } catch (error: any) {
     console.error('API /api/scan-cover error:', error);

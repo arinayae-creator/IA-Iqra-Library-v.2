@@ -19,11 +19,13 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_FINANCE_REPORT_SETTINGS,
+  FINANCE_REPORT_SETTINGS_EVENT,
   FinanceReportSettings,
   loadFinanceReportSettings,
   loadFinanceReportSettingsSync,
   saveFinanceReportSettings
 } from '../../types/financeReportSettings';
+import { subscribeLibrarySync } from '../../utils/crossTabSync';
 import {
   DEFAULT_PROCUREMENT_MASTER_SETTINGS,
   PaymentChannel,
@@ -78,14 +80,26 @@ export const ReportFinanceSettingsView: React.FC<ReportFinanceSettingsViewProps>
 
   useEffect(() => {
     let mounted = true;
-    loadFinanceReportSettings().then(loaded => {
+    loadFinanceReportSettings({ forceRefresh: true }).then(loaded => {
       if (mounted) setSettings(loaded);
     });
     loadProcurementMasterSettings().then(loaded => {
       if (mounted) setMasterSettings(loaded);
     });
+    const onSettingsUpdated = () => {
+      if (mounted) setSettings(loadFinanceReportSettingsSync());
+    };
+    window.addEventListener(FINANCE_REPORT_SETTINGS_EVENT, onSettingsUpdated);
+    const unsubCrossTab = subscribeLibrarySync((topic) => {
+      if (topic !== 'finance_settings') return;
+      loadFinanceReportSettings({ forceRefresh: true }).then(loaded => {
+        if (mounted) setSettings(loaded);
+      });
+    });
     return () => {
       mounted = false;
+      window.removeEventListener(FINANCE_REPORT_SETTINGS_EVENT, onSettingsUpdated);
+      unsubCrossTab();
     };
   }, []);
 

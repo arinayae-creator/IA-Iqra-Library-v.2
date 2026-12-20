@@ -42,12 +42,15 @@ async function saveBatchBooksToSupabase(books: any[]) {
       description: b.description || null,
       '505 Contents': b['505 Contents'] || b.note_contents_505 || null,
       status: b.status || 'พร้อมให้บริการ',
+      resource_type: b.resource_type || null,
+      storage_location: b.storage_location || null,
+      library_branch: b.library_branch || null,
       source: b.source || 'Imported Excel/CSV',
       updated_at: b.updated_at || new Date().toISOString()
     }));
     let chunkToSave = chunk;
     let error: any = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       const resUp = await supabase.from('books').upsert(chunkToSave, { onConflict: 'id' });
       error = resUp.error;
       if (!error) break;
@@ -64,7 +67,7 @@ async function saveBatchBooksToSupabase(books: any[]) {
       break;
     }
     if (error) {
-      console.warn(`[Supabase Batch] Chunk upsert error:`, error.message);
+      throw new Error(`Supabase batch upsert failed: ${error.message}`);
     }
   }
 }
@@ -189,13 +192,15 @@ export default async function handler(req: any, res: any) {
 
     for (let i = 0; i < books.length; i++) {
       const b = books[i];
-      if (!b.title || !b.isbn) {
+      if (!b?.title || !String(b.title).trim()) {
         results.failed++;
         continue;
       }
 
       const cleanIsbn = String(b.isbn || '').replace(/[^a-zA-Z0-9]/g, '');
-      const bookId = b.id || `book_${cleanIsbn || `${Date.now()}_${i}`}`;
+      const rawAcc = String(b.accession_no || b.barcode || '').trim();
+      const accFmt = /^\d+$/.test(rawAcc) && rawAcc.length < 10 ? rawAcc.padStart(10, '0') : rawAcc;
+      const bookId = b.id || (accFmt ? `book_reg_${accFmt}` : `book_${cleanIsbn || `${Date.now()}_${i}`}`);
 
       const data = {
         id: bookId,
@@ -215,12 +220,15 @@ export default async function handler(req: any, res: any) {
         keywords: String(b.keywords || '').trim(),
         call_number: String(b.call_number || '000').trim(),
         ddc: String(b.ddc || '').trim(),
-        barcode: String(b.barcode || b.accession_no || `B${Math.random().toString().substring(2, 9)}`).trim(),
-        accession_no: String(b.accession_no || b.barcode || '').trim(),
+        barcode: accFmt || `B${Math.random().toString().substring(2, 9)}`,
+        accession_no: accFmt,
         cover_image: String(b.cover_image || 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&q=80&w=600').trim(),
         description: String(b.description || 'นำเข้าจากระบบพอร์ตไฟล์').trim(),
         '505 Contents': String(b['505 Contents'] || b.note_contents_505 || '').trim() || null,
-        status: b.status === 'ถูกยืมแล้ว' || b.status === 'ปรับปรุง' ? b.status : 'พร้อมให้บริการ',
+        status: String(b.status || '').trim() || 'พร้อมให้บริการ',
+        resource_type: String(b.resource_type || '').trim(),
+        storage_location: String(b.storage_location || '').trim(),
+        library_branch: String(b.library_branch || '').trim(),
         price: String(b.price || '').trim(),
         series: String(b.series || '').trim(),
         translator: String(b.translator || '').trim(),
@@ -238,6 +246,7 @@ export default async function handler(req: any, res: any) {
     await saveBatchBooksToSupabase(batchBooks);
 
     // Upsert categories in Supabase
+    const warnings: string[] = [];
     try {
       const categoriesSet = new Set<string>();
       batchBooks.forEach(b => {
@@ -249,11 +258,18 @@ export default async function handler(req: any, res: any) {
           name,
           description: `หมวดหมู่: ${name}`
         }));
-        await supabase.from('categories').upsert(catArray, { onConflict: 'name' });
+        const { error: catErr } = await supabase.from('categories').upsert(catArray, { onConflict: 'name' });
+        if (catErr) {
+          console.warn('[Batch API] categories upsert warning:', catErr.message);
+          warnings.push(`อัปเดตหมวดหมู่ไม่สำเร็จ: ${catErr.message}`);
+        }
       }
-    } catch {}
+    } catch (catEx: any) {
+      console.warn('[Batch API] categories upsert exception:', catEx?.message || catEx);
+      warnings.push(`อัปเดตหมวดหมู่ไม่สำเร็จ: ${catEx?.message || String(catEx)}`);
+    }
 
-    return res.status(200).json({ success: true, ...results });
+    return res.status(200).json({ success: true, ...results, ...(warnings.length > 0 ? { warnings } : {}) });
   } catch (err: any) {
     console.error('[Batch API Error]:', err);
     return res.status(500).json({ success: false, error: err.message });

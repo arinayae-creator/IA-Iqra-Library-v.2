@@ -473,6 +473,13 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   useEffect(() => {
     if (memberSession?.token) {
       fetchMemberLibrary();
+      const handleBookStatusRefresh = () => {
+        void fetchMemberLibrary();
+      };
+      window.addEventListener('iab-book-status-updated', handleBookStatusRefresh);
+      return () => {
+        window.removeEventListener('iab-book-status-updated', handleBookStatusRefresh);
+      };
     } else {
       setLibraryData(null);
       setActionBanner(null);
@@ -2717,10 +2724,23 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                               </td>
                               <td className="py-3 px-3 text-xs whitespace-nowrap tabular-nums">
                                 {row.returned_at ? (
-                                  <div className="flex flex-col">
+                                  <div className="flex flex-col gap-0.5">
                                     <span className="text-emerald-700 dark:text-emerald-400 font-medium">
                                       {formatDisplayDate(row.returned_at, isEn)}
                                     </span>
+                                    {!isEbook && row.status_label && (
+                                      <span
+                                        className={`text-[11px] font-semibold ${
+                                          row.status_cd === 'crt'
+                                            ? 'text-amber-700 dark:text-amber-400'
+                                            : row.status_cd === 'lst'
+                                              ? 'text-rose-700 dark:text-rose-400'
+                                              : 'text-emerald-700 dark:text-emerald-400'
+                                        }`}
+                                      >
+                                        {row.status_label}
+                                      </span>
+                                    )}
                                     {isEbook && row.ebook_status === 'expired' && (
                                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
                                         {isEn ? 'Auto-returned' : 'คืนอัตโนมัติ'}

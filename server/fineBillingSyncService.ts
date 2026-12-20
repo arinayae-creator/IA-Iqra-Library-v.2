@@ -25,6 +25,7 @@ import {
   getBangkokTodayYmd,
   isLostBookChargeAccountRow,
   isOverdueChargeAccountRow,
+  isOverdueFromLostReportAccountRow,
   isPaymentTransactionCodeOrDesc,
   isProcessingFeeAccountRow,
   parsePaymentDescriptionForSplit,
@@ -68,7 +69,7 @@ function nextDocNumber(prefix: string, existingNos: string[], fiscalYearTh?: str
   return `${pattern}${String(maxSeq + 1).padStart(4, '0')}`;
 }
 
-async function resolveDefaultProcessingFee(supabase: SupabaseClient): Promise<{
+export async function resolveDefaultProcessingFee(supabase: SupabaseClient): Promise<{
   fee: number;
   lostPrefix: string;
   noticePrefix: string;
@@ -82,9 +83,13 @@ async function resolveDefaultProcessingFee(supabase: SupabaseClient): Promise<{
       .eq('config_key', 'finance_report_settings')
       .maybeSingle();
     const cfg = (data?.config_value || {}) as any;
-    const rawFee = Number(cfg.defaultProcessingFee);
+    const hasConfiguredFee =
+      cfg.defaultProcessingFee !== undefined &&
+      cfg.defaultProcessingFee !== null &&
+      String(cfg.defaultProcessingFee).trim() !== '';
+    const rawFee = hasConfiguredFee ? Number(cfg.defaultProcessingFee) : NaN;
     return {
-      fee: Number.isFinite(rawFee) && rawFee > 0 ? roundMoney(rawFee) : DEFAULT_LOST_BOOK_PROCESSING_FEE,
+      fee: Number.isFinite(rawFee) && rawFee >= 0 ? roundMoney(rawFee) : DEFAULT_LOST_BOOK_PROCESSING_FEE,
       lostPrefix: String(cfg.lostNoticePrefix || 'LIB').trim() || 'LIB',
       noticePrefix: String(cfg.noticePrefix || 'INV').trim() || 'INV',
       receiptPrefix: String(cfg.receiptPrefix || 'RCP').trim() || 'RCP',
@@ -189,37 +194,44 @@ export async function ensureLostBookProcessingFeeForMember(params: {
   const accounts = Array.isArray(accRowsRaw) ? [...accRowsRaw] : [];
   const analyzed = analyzeMemberLostBookRounds(accounts, procFee);
 
+  const hasUnpaidProcFeeOnDate = (dateStr: string): boolean =>
+    accounts.some((a) => {
+      if (!isProcessingFeeAccountRow(a)) return false;
+      const matchesDate =
+        extractYmdDate(a.create_dt) === dateStr || String(a.description || '').includes(dateStr);
+      if (!matchesDate) return false;
+      const st = analyzed.chargeRemainingMap.get(Number(a.transid));
+      return !st || st.remaining > 0.009;
+    });
+
   const datesNeedingFee: string[] = [];
-  for (const r of analyzed.unpaidRounds) {
-    if (!r.hasRecordedProcessingFee && r.booksRemaining > 0.009) {
-      datesNeedingFee.push(r.roundDate);
-    }
-  }
-  if (forceForTargetDate && targetRoundDate) {
-    const alreadyHasOnDate = accounts.some(
-      (a) =>
-        isProcessingFeeAccountRow(a) &&
-        (extractYmdDate(a.create_dt) === targetRoundDate ||
-          String(a.description || '').includes(targetRoundDate))
-    );
-    if (!alreadyHasOnDate && !datesNeedingFee.includes(targetRoundDate)) {
-      datesNeedingFee.push(targetRoundDate);
+  if (procFee > 0) {
+    if (targetRoundDate) {
+      const targetNeedsFee =
+        forceForTargetDate ||
+        analyzed.unpaidRounds.some(
+          (r) => r.roundDate === targetRoundDate && !r.hasRecordedProcessingFee && r.booksRemaining > 0.009
+        );
+      if (targetNeedsFee && !hasUnpaidProcFeeOnDate(targetRoundDate)) {
+        datesNeedingFee.push(targetRoundDate);
+      }
+    } else {
+      for (const r of analyzed.unpaidRounds) {
+        if (!r.hasRecordedProcessingFee && r.booksRemaining > 0.009) {
+          datesNeedingFee.push(r.roundDate);
+        }
+      }
     }
   }
 
   const insertedRows: any[] = [];
-  if (datesNeedingFee.length > 0) {
+  if (datesNeedingFee.length > 0 && procFee > 0) {
     const lostChargeCode = await resolveLostChargeCode(supabase);
     let maxTransId = accounts.reduce((m, r) => Math.max(m, Number(r?.transid || 0)), 0);
 
     for (const roundDate of datesNeedingFee) {
-      // Double-check against duplicate on same roundDate
-      const dup = accounts.some(
-        (a) =>
-          isProcessingFeeAccountRow(a) &&
-          (extractYmdDate(a.create_dt) === roundDate || String(a.description || '').includes(roundDate))
-      );
-      if (dup) continue;
+      // Double-check against duplicate UNPAID fee on the same roundDate (allow a new fee if Round 1 was already paid)
+      if (hasUnpaidProcFeeOnDate(roundDate)) continue;
 
       maxTransId += 1;
       const newRow = {
@@ -305,7 +317,7 @@ export async function upsertLostBookBillingNotice(params: {
     // 1) It has NOT had any Case 2/3 waiver/resolution applied, AND
     // 2) It does NOT already contain this same book (same barcode/bookId) -> re-loaning & re-losing the same book creates a brand-new noticeNo!
     const sameDayNoticeIdx = existingNotices.findIndex((n) => {
-      if (!n || n.status !== 'unpaid' || n.reasonType !== 'damaged_lost') return false;
+      if (!n || n.status !== 'unpaid' || Boolean(n.receiptNo) || n.reasonType !== 'damaged_lost') return false;
       if (isPreservedResolvedLostNotice(n)) return false;
       const nRound = extractYmdDate(n.roundDate || n.createdAt);
       if (nRound !== roundDate) return false;
@@ -641,56 +653,78 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
       ].filter(Boolean)
     );
 
+    // STRICT RULE: NEVER attach a new payment to an ALREADY-PAID + receipted same-day notice!
+    // Same-day Round 2 MUST stay completely separate from an already-paid Round 1.
     let linkedLostNoticeIdx = -1;
     if (targetRound) {
+      const roundBfid = `lost_round_${mbrid}_${targetRound.roundKey || targetRound.roundDate}`;
+      const roundBaseBfid = `lost_round_${mbrid}_${targetRound.roundDate}`;
+      const targetBarcodes = targetRound.books.map((tb) => String(tb.barcode || '').trim().toLowerCase()).filter(Boolean);
+      const isUnpaidLostNoticeForMember = (n: BillingNoticeInvoice) =>
+        Boolean(
+          n &&
+            n.status === 'unpaid' &&
+            !n.receiptNo &&
+            n.reasonType === 'damaged_lost' &&
+            noticeBelongsToMember(n, mbrid, memberBarLower, fullNameLower, plainNameLower)
+        );
       linkedLostNoticeIdx = existingNotices.findIndex((n) => {
-        if (!n || n.status === 'voided' || n.reasonType !== 'damaged_lost') return false;
-        if (!noticeBelongsToMember(n, mbrid, memberBarLower, fullNameLower, plainNameLower)) return false;
-        const nRound = extractYmdDate(n.roundDate || n.createdAt);
-        if (nRound === targetRound!.roundDate) return true;
-        if (n.backendFineId === `lost_round_${mbrid}_${targetRound!.roundDate}`) return true;
-        // Fallback: match by book barcode if single unpaid lost notice
+        if (!isUnpaidLostNoticeForMember(n)) return false;
+        if (n.backendFineId === roundBfid) return true;
         const nBars = (Array.isArray(n.books) ? n.books : [])
           .map((b) => String(b.barcode || '').trim().toLowerCase())
           .filter(Boolean);
-        return targetRound!.books.some(
-          (tb) => tb.barcode && nBars.includes(tb.barcode.toLowerCase())
-        );
+        if (targetBarcodes.length > 0 && nBars.some((nb) => targetBarcodes.some((tb) => barcodesMatchLoose(nb, tb)))) {
+          return true;
+        }
+        const nRound = extractYmdDate(n.roundDate || n.createdAt);
+        if (nRound === targetRound!.roundDate && (!targetRound!.roundSeq || targetRound!.roundSeq === 1 || n.backendFineId === roundBaseBfid)) {
+          return true;
+        }
+        return false;
       });
     }
 
-    // If staff paid a separate overdue fine for a book that belongs to an existing lost-book notice (prefer unpaid/preserved-waived notice first!)
+    // If staff paid a separate overdue fine for a book that belongs to an UNPAID lost-book notice (NEVER match an already-paid notice!)
     if (linkedLostNoticeIdx < 0 && (descMentionsOverdueOnly || settledOverdueRows.length > 0)) {
-      const matchesOverdueLostNotice = (n: BillingNoticeInvoice) => {
-        if (!n || n.status === 'voided' || n.reasonType !== 'damaged_lost') return false;
+      const hasExplicitLostOverdueRow = settledOverdueRows.some((ov) => isOverdueFromLostReportAccountRow(ov));
+      const matchesUnpaidOverdueLostNotice = (n: BillingNoticeInvoice) => {
+        if (!n || n.status !== 'unpaid' || Boolean(n.receiptNo) || n.reasonType !== 'damaged_lost') return false;
         if (!noticeBelongsToMember(n, mbrid, memberBarLower, fullNameLower, plainNameLower)) return false;
         const nBars = (Array.isArray(n.books) ? n.books : [])
           .map((b) => String(b.barcode || '').trim().toLowerCase())
           .filter(Boolean);
-        if (nBars.some((b) => settledOverdueBarcodes.has(b) || Array.from(settledOverdueBarcodes).some((sb) => barcodesMatchLoose(b, sb)))) {
+        if (
+          nBars.some(
+            (b) =>
+              settledOverdueBarcodes.has(b) ||
+              Array.from(settledOverdueBarcodes).some((sb) => barcodesMatchLoose(b, sb))
+          )
+        ) {
           return true;
         }
         const nRound = extractYmdDate(n.roundDate || n.createdAt);
-        if (settledOverdueRows.some((ov) => extractYmdDate(ov.create_dt) === nRound)) {
-          return true;
+        // Only match by same date when the overdue charge itself is explicitly from a lost-book report (NOT a standalone return overdue fine for a different book!)
+        if (
+          hasExplicitLostOverdueRow &&
+          settledOverdueRows.some((ov) => isOverdueFromLostReportAccountRow(ov) && extractYmdDate(ov.create_dt) === nRound)
+        ) {
+          if (settledOverdueBarcodes.size === 0 || nBars.length === 0) return true;
         }
         // Fallback for preserved cleared lost-book notices whose overdue fine is still unpaid
-        if (isPreservedResolvedLostNotice(n) && n.status === 'unpaid' && Number(n.overdueFineAmount || 0) > 0.009) {
+        if (isPreservedResolvedLostNotice(n) && Number(n.overdueFineAmount || 0) > 0.009) {
           const remTarget = Number(n.remainingAmount ?? n.netAmount ?? n.overdueFineAmount ?? 0);
-          if (
+          const amtMatches =
             Math.abs(Number(n.overdueFineAmount || 0) - absAmt) < 0.02 ||
             Math.abs(remTarget - absAmt) < 0.02 ||
-            settledOverdueRows.some((ov) => Math.abs(Math.abs(Number(ov.amount || 0)) - Number(n.overdueFineAmount || 0)) < 0.02)
-          ) {
+            settledOverdueRows.some((ov) => Math.abs(Math.abs(Number(ov.amount || 0)) - Number(n.overdueFineAmount || 0)) < 0.02);
+          if (amtMatches && (hasExplicitLostOverdueRow || settledOverdueBarcodes.size === 0)) {
             return true;
           }
         }
         return false;
       };
-      linkedLostNoticeIdx = existingNotices.findIndex((n) => matchesOverdueLostNotice(n) && n.status === 'unpaid');
-      if (linkedLostNoticeIdx < 0) {
-        linkedLostNoticeIdx = existingNotices.findIndex((n) => matchesOverdueLostNotice(n));
-      }
+      linkedLostNoticeIdx = existingNotices.findIndex((n) => matchesUnpaidOverdueLostNotice(n));
     }
 
     const isLostRoundWorkflow = Boolean(targetRound || linkedLostNoticeIdx >= 0 || descMentionsLost);
@@ -1483,24 +1517,8 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
     accByMbrid.set(id, arr);
   }
 
-  // Step 1: Ensure 50 THB processing fee exists for every UNPAID lost-book round
-  let addedProcessingFeeCount = 0;
-  for (const [mbrid, rows] of accByMbrid.entries()) {
-    const balance = roundMoney(rows.reduce((s, r) => s + Number(r.amount || 0), 0));
-    if (balance <= 0.009) continue;
-    const analyzed = analyzeMemberLostBookRounds(rows, finCfg.fee);
-    const needsFee = analyzed.unpaidRounds.some((r) => !r.hasRecordedProcessingFee && r.booksRemaining > 0.009);
-    if (needsFee) {
-      const ensured = await ensureLostBookProcessingFeeForMember({ supabase, mbrid });
-      if (ensured.insertedRows.length > 0) {
-        addedProcessingFeeCount += ensured.insertedRows.length;
-        accByMbrid.set(
-          mbrid,
-          [...ensured.accounts].sort((a, b) => Number(a.transid || 0) - Number(b.transid || 0))
-        );
-      }
-    }
-  }
+  // Step 1: Respect explicitly recorded processing fees only — never retroactively inject fees on manual fines that opted out.
+  const addedProcessingFeeCount = 0;
 
   const currentPos =
     posCfgRes.data?.config_value && typeof posCfgRes.data.config_value === 'object'
@@ -1546,17 +1564,23 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
     const analyzed = analyzeMemberLostBookRounds(rows, finCfg.fee);
     const roundTransIds = new Set<number>();
 
+    const matchedNoticeIndices = new Set<number>();
+
     // 2a. Lost-book rounds
     for (const round of analyzed.rounds) {
       for (const b of round.books) roundTransIds.add(b.transid);
       if (round.processingFeeTransid) roundTransIds.add(round.processingFeeTransid);
       for (const o of round.overdueItems) roundTransIds.add(o.transid);
 
+      const roundKey = round.roundKey || round.roundDate;
+      const roundBfid = `lost_round_${mbrid}_${roundKey}`;
+      const roundBaseBfid = `lost_round_${mbrid}_${round.roundDate}`;
       const roundBooks: BillingNoticeBookItem[] = round.books.map((b) => ({
         barcode: b.barcode || '-',
         title: b.title,
         price: b.price,
       }));
+      const roundBarcodesLower = round.books.map((b) => String(b.barcode || '').trim().toLowerCase()).filter(Boolean);
       const unifiedCategory = resolveUnifiedFineCategory({
         hasLostOrDamaged: true,
         hasOverdue: round.overdueTotal > 0,
@@ -1570,20 +1594,34 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
         incidentSubtype: 'lost',
       });
 
-      // Match existing notice for this member + round (skip notices already fully waived so new incidents stay isolated)
-      const matchIdx = notices.findIndex((n) => {
+      // Match existing notice for this member + specific round (never match a notice already claimed by another round on the same day!)
+      const matchIdx = notices.findIndex((n, idx) => {
+        if (matchedNoticeIndices.has(idx)) return false;
         if (!n || n.status === 'voided' || n.reasonType !== 'damaged_lost') return false;
         if (!noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)) return false;
         if (isPreservedResolvedLostNotice(n) && Array.isArray(n.books) && n.books.length > 0 && n.books.every((b) => Boolean(b.waived))) {
           return false;
         }
-        if (n.backendFineId === `lost_round_${mbrid}_${round.roundDate}`) return true;
+        if (n.backendFineId === roundBfid) return true;
+        const nBars = (Array.isArray(n.books) ? n.books : [])
+          .map((b) => String(b.barcode || '').trim().toLowerCase())
+          .filter(Boolean);
+        if (roundBarcodesLower.length > 0 && nBars.some((nb) => roundBarcodesLower.some((rb) => barcodesMatchLoose(nb, rb)))) {
+          const nRound = extractYmdDate(n.roundDate || n.createdAt);
+          if (!nRound || nRound === round.roundDate) return true;
+        }
+        if ((!round.roundSeq || round.roundSeq === 1) && n.backendFineId === roundBaseBfid) {
+          return n.status === (round.isFullyPaid ? 'paid' : 'unpaid') || nBars.length === 0;
+        }
         const nRound = extractYmdDate(n.roundDate || n.createdAt);
-        if (nRound && nRound === round.roundDate) return true;
+        if (nRound && nRound === round.roundDate && n.status === (round.isFullyPaid ? 'paid' : 'unpaid')) {
+          if (nBars.length === 0 || roundBarcodesLower.length === 0) return true;
+        }
         // Match stale mbr_bal_ notice when unpaid
         if (!round.isFullyPaid && n.status === 'unpaid' && n.backendFineId === `mbr_bal_${mbrid}`) return true;
         return false;
       });
+      if (matchIdx >= 0) matchedNoticeIndices.add(matchIdx);
 
       if (matchIdx >= 0) {
         const prev = notices[matchIdx];
@@ -1762,6 +1800,7 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
         paid: 0,
         remaining: amt,
         lastPaidAt: '',
+        lastPaidTransid: 0,
       };
       const isPaid = chargeState.remaining <= 0.009;
       const txYmd = extractYmdDate(tx.create_dt) || getBangkokTodayYmd();
@@ -1770,7 +1809,9 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
 
       // If this overdue charge is already covered by a preserved Case 2/3 waived damaged_lost notice, sync that notice in-place instead of creating a duplicate INV- notice!
       const txBarcode = extractBarcodeFromAccountDesc(desc);
-      const preservedIdx = notices.findIndex((n) => {
+      const isExplicitLostOverdue = isOverdueFromLostReportAccountRow(tx);
+      const preservedIdx = notices.findIndex((n, idx) => {
+        if (matchedNoticeIndices.has(idx)) return false;
         if (!isPreservedResolvedLostNotice(n) || n.status === 'voided') return false;
         if (!noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)) return false;
         const nOv = roundMoney(Number(n.overdueFineAmount || 0));
@@ -1780,9 +1821,10 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
           txBarcode &&
           Array.isArray(n.books) &&
           n.books.some((b) => barcodesMatchLoose(b.barcode, txBarcode));
-        const dateAmtHit = nRound === txYmd && Math.abs(nOv - amt) < 0.02;
+        const dateAmtHit = isExplicitLostOverdue && nRound === txYmd && Math.abs(nOv - amt) < 0.02;
         return Boolean((barHit && (nRound === txYmd || Math.abs(nOv - amt) < 0.02)) || dateAmtHit);
       });
+      if (preservedIdx >= 0) matchedNoticeIndices.add(preservedIdx);
       if (preservedIdx >= 0) {
         const prev = notices[preservedIdx];
         const targetStatus: 'paid' | 'unpaid' = isPaid ? 'paid' : 'unpaid';
@@ -1847,7 +1889,19 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
       if (matchIdx >= 0) {
         const prev = notices[matchIdx];
         const targetStatus: 'paid' | 'unpaid' = isPaid ? 'paid' : 'unpaid';
-        if (prev.status !== targetStatus || prev.memberBarcode !== mem.barcode) {
+        const targetPaid = chargeState.paid <= 0.009 ? 0 : roundMoney(chargeState.paid);
+        const targetRemaining = Math.max(0, roundMoney(amt - targetPaid));
+        const prevPaid = roundMoney(Number(prev.paidAmount || 0));
+        const prevRemaining = roundMoney(
+          Number(prev.remainingAmount ?? Math.max(0, Number(prev.netAmount || amt) - prevPaid))
+        );
+        const needsSync =
+          prev.status !== targetStatus ||
+          prev.memberBarcode !== mem.barcode ||
+          Math.abs(prevPaid - targetPaid) >= 0.01 ||
+          Math.abs(prevRemaining - targetRemaining) >= 0.01 ||
+          (!isPaid && Boolean(prev.receiptNo));
+        if (needsSync) {
           let rNo = prev.receiptNo;
           if (isPaid && !rNo) {
             rNo = nextDocNumber(
@@ -1873,17 +1927,31 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
               status: 'issued',
               notes: `ปรับสถานะอัตโนมัติจากบัญชีค่าปรับสมาชิก (${prev.noticeNo})`,
             });
+          } else if (!isPaid) {
+            rNo = undefined;
           }
+          const nextLinkedKeys = isPaid
+            ? Array.from(
+                new Set([
+                  ...(Array.isArray(prev.linkedAccountKeys) ? prev.linkedAccountKeys : []),
+                  ...(chargeState.lastPaidTransid ? [`ma_${mbrid}_${chargeState.lastPaidTransid}`] : []),
+                ])
+              )
+            : (Array.isArray(prev.linkedAccountKeys) ? prev.linkedAccountKeys : []).filter((k) => {
+                const m = String(k || '').match(/^ma_(\d+)_(\d+)$/);
+                return !m || (Number(m[1]) === mbrid && rows.some((r: any) => Number(r.transid) === Number(m[2])));
+              });
           notices[matchIdx] = {
             ...prev,
             memberMbrid: mbrid,
             memberBarcode: mem.barcode,
             memberName: mem.fullName,
             memberClass: mem.memberClass || prev.memberClass,
-            paidAmount: chargeState.paid,
-            remainingAmount: chargeState.remaining,
+            paidAmount: targetPaid,
+            remainingAmount: targetRemaining,
             status: targetStatus,
             receiptNo: isPaid ? rNo : undefined,
+            linkedAccountKeys: nextLinkedKeys,
             backendFineId: `acc_${tx.transid}`,
           };
           updatedCount += 1;
@@ -2008,6 +2076,24 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
           const rk = `lost_round_${m[1]}_${m[2]}-${m[3]}-${m[4]}`;
           if (!validLostRoundKeys.has(rk)) isOrphan = true;
         }
+      } else if (nId.startsWith('ntc_sync_') || bfid.startsWith('fine_')) {
+        let mId = Number(n.memberMbrid || 0);
+        if (!mId) {
+          const nBar = String(n.memberBarcode || '').trim().toLowerCase();
+          const nName = String(n.memberName || '').trim().toLowerCase();
+          for (const [id, info] of memberMap.entries()) {
+            if (
+              (nBar && (info.barcode.toLowerCase() === nBar || String(id) === nBar)) ||
+              (nName && (info.fullName.toLowerCase() === nName || info.plainName.toLowerCase() === nName))
+            ) {
+              mId = id;
+              break;
+            }
+          }
+        }
+        if (mId > 0 && !membersWithPositiveCharges.has(mId)) {
+          isOrphan = true;
+        }
       }
     }
 
@@ -2023,6 +2109,54 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
   if (keptNotices.length !== notices.length) {
     notices.splice(0, notices.length, ...keptNotices);
   }
+
+  // Also prune stale legacy `member_fines` rows for members who have NO positive charges in `member_account`
+  try {
+    const { data: legacyFinesRow } = await supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'member_fines')
+      .maybeSingle();
+    if (Array.isArray(legacyFinesRow?.config_value)) {
+      const legacyFines = legacyFinesRow.config_value as any[];
+      const prunedLegacy = legacyFines.filter((f: any) => {
+        if (!f) return false;
+        if (String(f.status || '').toLowerCase() !== 'unpaid') return true;
+        let mId = Number(f.mbrid || f.memberMbrid || f.memberId || f.member_key || 0);
+        if (!mId && f.borrower_id && /^\d+$/.test(String(f.borrower_id).trim())) {
+          const numCandidate = Number(String(f.borrower_id).trim());
+          if (memberMap.has(numCandidate)) mId = numCandidate;
+        }
+        if (!mId) {
+          const bId = String(f.borrower_id || f.memberBarcode || '').trim().toLowerCase();
+          const bName = String(f.borrower_name || '').trim().toLowerCase();
+          for (const [id, info] of memberMap.entries()) {
+            if (
+              (bId && (info.barcode.toLowerCase() === bId || String(id) === bId)) ||
+              (bName && (info.fullName.toLowerCase() === bName || info.plainName.toLowerCase() === bName))
+            ) {
+              mId = id;
+              break;
+            }
+          }
+        }
+        if (mId > 0 && !membersWithPositiveCharges.has(mId)) {
+          return false;
+        }
+        return true;
+      });
+      if (prunedLegacy.length !== legacyFines.length) {
+        await supabase.from('system_admin_configs').upsert(
+          {
+            config_key: 'member_fines',
+            config_value: prunedLegacy,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'config_key' }
+        );
+      }
+    }
+  } catch {}
 
   const survivingNoticeIds = new Set(notices.map((n) => String(n.id || '')));
   const unpaidNoticeIds = new Set(
@@ -2088,37 +2222,135 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
     receipts.splice(0, receipts.length, ...keptReceipts);
   }
 
-  // Also prune any orphaned cashflow entries pointing to removed receipts or deleted member_account transactions
-  if (removedReceiptIds.size > 0 || removedReceiptNos.size > 0) {
-    try {
-      const { data: cfCfgRow } = await supabase
-        .from('system_admin_configs')
-        .select('config_value')
-        .eq('config_key', 'acq_cashflow_data')
-        .maybeSingle();
-      if (cfCfgRow?.config_value && typeof cfCfgRow.config_value === 'object') {
-        const currentCf = cfCfgRow.config_value as { entries?: any[]; closings?: any[]; fineSummaryArchives?: any[] };
-        const existingEntries = Array.isArray(currentCf.entries) ? currentCf.entries : [];
-        const filteredEntries = existingEntries.filter((e: any) => {
-          if (!e) return false;
-          if (e.linkedReceiptId && removedReceiptIds.has(String(e.linkedReceiptId))) return false;
-          if (e.documentNo && removedReceiptNos.has(String(e.documentNo))) return false;
-          if (e.referenceNo && removedReceiptNos.has(String(e.referenceNo))) return false;
-          return true;
-        });
-        if (filteredEntries.length !== existingEntries.length) {
-          await supabase.from('system_admin_configs').upsert(
-            {
-              config_key: 'acq_cashflow_data',
-              config_value: { ...currentCf, entries: filteredEntries },
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'config_key' }
-          );
+  // Also sync acq_cashflow_data:
+  // 1) Prune orphaned cashflow entries pointing to removed receipts
+  // 2) Backfill any MISSING cashflow entry for valid issued receipts with totalAmount > 0 (never duplicates!)
+  try {
+    const { data: cfCfgRow } = await supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'acq_cashflow_data')
+      .maybeSingle();
+    const currentCf =
+      cfCfgRow?.config_value && typeof cfCfgRow.config_value === 'object'
+        ? (cfCfgRow.config_value as { entries?: any[]; closings?: any[]; fineSummaryArchives?: any[] })
+        : { entries: [], closings: [], fineSummaryArchives: [] };
+    const existingEntries = Array.isArray(currentCf.entries) ? [...currentCf.entries] : [];
+    let cfChanged = false;
+
+    const survivingIssuedReceiptIds = new Set<string>(
+      receipts.filter((r) => r && r.status !== 'voided' && r.id).map((r) => String(r.id))
+    );
+    let workingEntries = existingEntries.filter((e: any) => {
+      if (!e) return false;
+      if (e.linkedReceiptId && removedReceiptIds.has(String(e.linkedReceiptId))) return false;
+      if (e.documentNo && removedReceiptNos.has(String(e.documentNo))) return false;
+      if (e.referenceNo && removedReceiptNos.has(String(e.referenceNo))) return false;
+      // Prune orphaned fine cashflow entries pointing to a deleted member_account payment
+      const linkedMa = String(e.linkedMemberAccountKey || '').trim();
+      const maKeyMatch = linkedMa.match(/^ma_(\d+)_(\d+)$/);
+      if (maKeyMatch && !validAccPairKeys.has(`${maKeyMatch[1]}_${maKeyMatch[2]}`)) {
+        return false;
+      }
+      const cfIdMaMatch = String(e.id || '').match(/^cf_ma_(\d+)_(\d+)(?:_|$)/);
+      if (cfIdMaMatch && !validAccPairKeys.has(`${cfIdMaMatch[1]}_${cfIdMaMatch[2]}`)) {
+        return false;
+      }
+      // Prune orphaned system receipt cashflow entries whose receipt no longer exists or was voided
+      const linkedRcp = String(e.linkedReceiptId || '').trim();
+      if (linkedRcp && linkedRcp.startsWith('rcp_') && !survivingIssuedReceiptIds.has(linkedRcp)) {
+        return false;
+      }
+      return true;
+    });
+    if (workingEntries.length !== existingEntries.length) cfChanged = true;
+
+    const noticeByIdMap = new Map<string, BillingNoticeInvoice>();
+    for (const n of notices) {
+      if (n?.id) noticeByIdMap.set(String(n.id), n);
+    }
+
+    const backfilledEntries: any[] = [];
+    for (const r of receipts) {
+      if (!r || r.status === 'voided') continue;
+      const rTotal = roundMoney(Number(r.totalAmount || 0));
+      if (rTotal <= 0.009) continue;
+      const rId = String(r.id || '').trim();
+      const rNo = String(r.receiptNo || '').trim();
+      const alreadyHasCf = workingEntries.some(
+        (e: any) =>
+          e &&
+          ((rId && String(e.linkedReceiptId || '') === rId) ||
+            (rNo && (String(e.documentNo || '') === rNo || String(e.referenceNo || '') === rNo)))
+      );
+      if (alreadyHasCf) continue;
+
+      const linkedNotice = r.noticeId ? noticeByIdMap.get(String(r.noticeId)) : undefined;
+      const rDate = extractYmdDate(r.issuedAt) || extractYmdDate(linkedNotice?.createdAt) || getBangkokTodayYmd();
+      const splitItems =
+        Array.isArray(r.items) && r.items.length > 0
+          ? r.items
+              .filter((it: any) => Number(it?.amount || 0) > 0.009)
+              .map((it: any) => ({
+                description: String(it.description || r.accountCategory || OVERDUE_FINE_LABEL),
+                amount: roundMoney(Number(it.amount || 0)),
+                categoryTag: (it.categoryTag ||
+                  (String(it.description || '').includes('ดำเนินการ')
+                    ? 'processing_fee'
+                    : /หาย|ชำรุด|ชดใช้/.test(String(it.description || ''))
+                      ? 'lost_fine'
+                      : 'overdue_fine')) as 'lost_fine' | 'processing_fee' | 'overdue_fine' | 'general',
+              }))
+          : [
+              {
+                description: String(linkedNotice?.description || r.accountCategory || OVERDUE_FINE_LABEL),
+                amount: rTotal,
+                categoryTag: 'overdue_fine' as const,
+              },
+            ];
+
+      const generated = buildSplitCashflowEntries({
+        baseId: rId || rNo || `rcp_${Date.now()}`,
+        date: rDate,
+        receiptNo: rNo,
+        linkedReceiptId: rId || undefined,
+        linkedMemberAccountKey: linkedNotice?.linkedAccountKeys?.[linkedNotice.linkedAccountKeys.length - 1],
+        payerName: String(r.payerName || linkedNotice?.memberName || '-'),
+        payerCode: String(r.payerCode || linkedNotice?.memberBarcode || ''),
+        memberMbrid: linkedNotice?.memberMbrid,
+        memberBarcode: String(r.payerCode || linkedNotice?.memberBarcode || ''),
+        memberName: String(r.payerName || linkedNotice?.memberName || '-'),
+        memberDepartment: String(r.payerClass || linkedNotice?.memberClass || '-'),
+        paymentMethod: (r.paymentMethod || 'cash') as any,
+        paymentMethodLabel: String(r.paymentMethodLabel || 'เงินสด'),
+        recordedBy: String(r.issuedBy || operatorName),
+        items: splitItems,
+        totalAmount: rTotal,
+        fallbackCategory: String(r.accountCategory || OVERDUE_FINE_LABEL),
+      });
+      for (const ge of generated) {
+        if (!workingEntries.some((x: any) => x?.id === ge.id) && !backfilledEntries.some((x: any) => x?.id === ge.id)) {
+          backfilledEntries.push(ge);
         }
       }
-    } catch {}
-  }
+    }
+
+    if (backfilledEntries.length > 0) {
+      workingEntries = [...backfilledEntries, ...workingEntries];
+      cfChanged = true;
+    }
+
+    if (cfChanged) {
+      await supabase.from('system_admin_configs').upsert(
+        {
+          config_key: 'acq_cashflow_data',
+          config_value: { ...currentCf, entries: workingEntries },
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'config_key' }
+      );
+    }
+  } catch {}
 
   const dedupeResult = dedupeAndSanitizeBillingLists(notices, receipts);
   if (dedupeResult.changed) {
@@ -2168,6 +2400,38 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
  * 4. Legacy `member_fines` (`system_admin_configs.member_fines`)
  * whenever a row in `member_account` is deleted by an admin.
  */
+function doesLegacyMemberFineMatchMember(
+  f: any,
+  mbrid: number,
+  barLower: string,
+  fullLower: string,
+  plainLower: string
+): boolean {
+  if (!f) return false;
+  const numericCandidates = [
+    Number(f.mbrid || 0),
+    Number(f.memberMbrid || 0),
+    Number(f.memberId || 0),
+    Number(f.member_key || 0),
+    Number(f.borrower_id || 0),
+  ];
+  if (mbrid > 0 && numericCandidates.some((n) => n === mbrid)) return true;
+
+  const strCandidates = [
+    String(f.memberBarcode || '').trim().toLowerCase(),
+    String(f.borrower_id || '').trim().toLowerCase(),
+    String(f.member_key || '').trim().toLowerCase(),
+  ].filter(Boolean);
+  if (barLower && strCandidates.includes(barLower)) return true;
+  if (mbrid > 0 && strCandidates.includes(String(mbrid))) return true;
+
+  const bName = String(f.borrower_name || '').trim().toLowerCase();
+  if (bName && ((fullLower && bName === fullLower) || (plainLower && bName === plainLower))) {
+    return true;
+  }
+  return false;
+}
+
 export async function cascadeDeleteMemberAccountTransaction(params: {
   supabase: SupabaseClient;
   mbrid: number;
@@ -2290,9 +2554,11 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
         bfid.startsWith('acc_') ||
         bfid.startsWith('lost_round_') ||
         bfid.startsWith('mbr_bal_') ||
+        bfid.startsWith('fine_') ||
         nId.startsWith('ntc_acc_') ||
         nId.startsWith('ntc_lost_') ||
-        nId.startsWith('ntc_mbr_')
+        nId.startsWith('ntc_mbr_') ||
+        nId.startsWith('ntc_sync_')
       ) {
         shouldRemove = true;
       }
@@ -2307,34 +2573,127 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
       continue;
     }
 
-    // If a payment was deleted and this member's paid notice is no longer fully paid, revert it to unpaid & clear receipt
-    if (deletedWasPayment && belongs && n.status === 'paid') {
-      let nowUnpaid = false;
+    // If a payment was deleted, recalculate paidAmount / remainingAmount / status on every notice for this member
+    // (covers paid notices, partially paid notices, preserved Case 2/3 waived notices, and multi-round lost notices)
+    const hasLinkedMaKey = Array.isArray(n.linkedAccountKeys) && n.linkedAccountKeys.includes(maKey);
+    const hasRecordedPaid = Number(n.paidAmount || 0) > 0.009;
+    if (deletedWasPayment && belongs && (n.status === 'paid' || hasRecordedPaid || hasLinkedMaKey)) {
+      const netAmt = roundMoney(Number(n.netAmount ?? n.originalAmount ?? 0));
+      let computedPaid: number | null = null;
+      let computedRem: number | null = null;
+
       if (bfid.startsWith(`lost_round_${mbrid}_`)) {
         const rd = bfid.replace(`lost_round_${mbrid}_`, '');
-        const matchedRound = analyzed.rounds.find((r) => r.roundDate === rd);
-        if (matchedRound && !matchedRound.isFullyPaid) {
-          nowUnpaid = true;
+        const matchedRound = analyzed.rounds.find((r) => r.roundKey === rd || r.roundDate === rd);
+        if (matchedRound) {
+          computedPaid = roundMoney(matchedRound.paidAmount);
+          computedRem = roundMoney(matchedRound.grandRemaining);
+        } else if (isPreservedResolvedLostNotice(n)) {
+          // Preserved Case 2/3 waived notice: match its remaining overdue charge in member_account
+          const nRound = extractYmdDate(n.roundDate || n.createdAt);
+          const nOv = roundMoney(Number(n.overdueFineAmount || 0));
+          const ovRow = remainingPositive.find((tx: any) => {
+            const txBar = extractBarcodeFromAccountDesc(String(tx.description || ''));
+            const txYmd = extractYmdDate(tx.create_dt);
+            const txAmt = roundMoney(Number(tx.amount || 0));
+            const barHit = txBar && Array.isArray(n.books) && n.books.some((b) => barcodesMatchLoose(b.barcode, txBar));
+            const dateAmtHit = isOverdueFromLostReportAccountRow(tx) && txYmd === nRound && Math.abs(txAmt - nOv) < 0.02;
+            return Boolean((barHit && (txYmd === nRound || Math.abs(txAmt - nOv) < 0.02)) || dateAmtHit);
+          });
+          if (ovRow) {
+            const st = analyzed.chargeRemainingMap.get(Number(ovRow.transid));
+            computedPaid = roundMoney(st?.paid ?? 0);
+            computedRem = roundMoney(st?.remaining ?? netAmt);
+          }
         }
       } else if (bfid.startsWith('acc_')) {
         const tid = Number(bfid.replace('acc_', ''));
         const st = analyzed.chargeRemainingMap.get(tid);
-        if (st && st.remaining > 0.009) {
-          nowUnpaid = true;
+        if (st) {
+          computedPaid = roundMoney(st.paid);
+          computedRem = roundMoney(st.remaining);
+        } else if (hasLinkedMaKey) {
+          computedPaid = 0;
+          computedRem = netAmt;
+        }
+      } else if (isPreservedResolvedLostNotice(n)) {
+        const nRound = extractYmdDate(n.roundDate || n.createdAt);
+        const nOv = roundMoney(Number(n.overdueFineAmount || 0));
+        const ovRow = remainingPositive.find((tx: any) => {
+          const txBar = extractBarcodeFromAccountDesc(String(tx.description || ''));
+          const txYmd = extractYmdDate(tx.create_dt);
+          const txAmt = roundMoney(Number(tx.amount || 0));
+          const barHit = txBar && Array.isArray(n.books) && n.books.some((b) => barcodesMatchLoose(b.barcode, txBar));
+          const dateAmtHit = isOverdueFromLostReportAccountRow(tx) && txYmd === nRound && Math.abs(txAmt - nOv) < 0.02;
+          return Boolean((barHit && (txYmd === nRound || Math.abs(txAmt - nOv) < 0.02)) || dateAmtHit);
+        });
+        if (ovRow) {
+          const st = analyzed.chargeRemainingMap.get(Number(ovRow.transid));
+          computedPaid = roundMoney(st?.paid ?? 0);
+          computedRem = roundMoney(st?.remaining ?? netAmt);
+        } else if (hasLinkedMaKey) {
+          computedPaid = 0;
+          computedRem = netAmt;
         }
       } else {
         const totalBalance = roundMoney(remainingAccounts.reduce((s: number, r: any) => s + Number(r.amount || 0), 0));
-        if (totalBalance > 0.009) {
-          nowUnpaid = true;
+        if (hasLinkedMaKey || totalBalance > 0.009) {
+          const remainingPays = remainingAccounts
+            .filter((r: any) => Number(r.amount || 0) < 0 || String(r.transaction_type_cd || '').trim().startsWith('-'))
+            .reduce((s: number, r: any) => s + Math.abs(Number(r.amount || 0)), 0);
+          if (hasLinkedMaKey) {
+            const otherSurvivingKeys = (n.linkedAccountKeys || []).filter((k) => {
+              if (k === maKey) return false;
+              const m = String(k || '').match(/^ma_(\d+)_(\d+)$/);
+              if (!m) return false;
+              return remainingAccounts.some((r: any) => Number(r.transid) === Number(m[2]));
+            });
+            computedPaid =
+              otherSurvivingKeys.length === 0
+                ? 0
+                : Math.min(netAmt, roundMoney(Math.max(0, Number(n.paidAmount || 0) - Math.abs(deletedAmt))));
+            computedRem = Math.max(0, roundMoney(netAmt - computedPaid));
+          } else if (remainingPays <= 0.009) {
+            computedPaid = 0;
+            computedRem = netAmt;
+          } else {
+            computedPaid = Math.min(netAmt, Math.max(0, roundMoney(Number(n.paidAmount || 0) - Math.abs(deletedAmt))));
+            computedRem = Math.max(0, roundMoney(netAmt - computedPaid));
+          }
         }
       }
 
-      if (nowUnpaid) {
-        if (n.receiptNo) removedReceiptNos.add(String(n.receiptNo));
-        removedNoticeIds.add(nId); // also clear receipts pointing to this now-unpaid notice
-        nextNotices.push({ ...n, status: 'unpaid', receiptNo: undefined });
-        posChanged = true;
-        continue;
+      if (computedPaid !== null && computedRem !== null) {
+        const nextPaid = computedPaid <= 0.009 ? 0 : roundMoney(computedPaid);
+        const nextRem = Math.max(0, roundMoney(netAmt - nextPaid));
+        const stillFullyPaid = nextRem <= 0.009;
+        const nextLinkedKeys = Array.isArray(n.linkedAccountKeys)
+          ? n.linkedAccountKeys.filter((k) => k !== maKey)
+          : undefined;
+        const prevPaid = roundMoney(Number(n.paidAmount || 0));
+        const prevRem = roundMoney(Number(n.remainingAmount ?? Math.max(0, netAmt - prevPaid)));
+
+        if (
+          !stillFullyPaid ||
+          Math.abs(prevPaid - nextPaid) >= 0.01 ||
+          Math.abs(prevRem - nextRem) >= 0.01 ||
+          hasLinkedMaKey
+        ) {
+          if (!stillFullyPaid) {
+            if (n.receiptNo) removedReceiptNos.add(String(n.receiptNo));
+            removedNoticeIds.add(nId); // also clear receipts & cashflow pointing to this now-unpaid notice
+          }
+          nextNotices.push({
+            ...n,
+            status: stillFullyPaid ? 'paid' : 'unpaid',
+            receiptNo: stillFullyPaid ? n.receiptNo : undefined,
+            paidAmount: nextPaid,
+            remainingAmount: nextRem,
+            ...(nextLinkedKeys ? { linkedAccountKeys: nextLinkedKeys } : {}),
+          });
+          posChanged = true;
+          continue;
+        }
       }
     }
 
@@ -2386,7 +2745,7 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
     );
   }
 
-  // 2. Clean up CashFlow (`acq_cashflow_data`) — including split rows (cf_ma_956_11_book, _proc, _overdue) & linked receipts
+  // 2. Clean up CashFlow (`acq_cashflow_data`) — including split rows (cf_ma_956_11_book, _proc, _overdue), notice IDs & linked receipts
   if (cfCfgRes.data?.config_value && typeof cfCfgRes.data.config_value === 'object') {
     const currentCf = cfCfgRes.data.config_value as { entries?: any[]; closings?: any[]; fineSummaryArchives?: any[] };
     const existingEntries = Array.isArray(currentCf.entries) ? currentCf.entries : [];
@@ -2404,6 +2763,16 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
         eRef === maDocNo
       ) {
         return false;
+      }
+      for (const nId of removedNoticeIds) {
+        if (
+          eId === `cf_${nId}` ||
+          eId.startsWith(`cf_${nId}_`) ||
+          eId === `cf_rcp_${nId}` ||
+          eId.startsWith(`cf_rcp_${nId}_`)
+        ) {
+          return false;
+        }
       }
       if (e.linkedReceiptId && removedReceiptIds.has(String(e.linkedReceiptId))) return false;
       if (e.documentNo && removedReceiptNos.has(String(e.documentNo))) return false;
@@ -2430,9 +2799,7 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
     const deletedAbs = Math.abs(deletedAmt);
     const nextFines = existingFines.filter((f: any) => {
       if (!f) return false;
-      const fMbrid = Number(f.mbrid || f.memberMbrid || f.memberId || 0);
-      const fBar = String(f.memberBarcode || '').trim().toLowerCase();
-      const sameMember = fMbrid === mbrid || (barLower && fBar === barLower);
+      const sameMember = doesLegacyMemberFineMatchMember(f, mbrid, barLower, fullLower, plainLower);
       if (!sameMember) return true;
       if (remainingPositive.length === 0) return false;
       const fBookBar = String(f.barcode || f.bookBarcode || '').trim().toLowerCase();
@@ -2523,6 +2890,791 @@ export async function cascadeDeleteMemberAccountTransaction(params: {
     removedNoticeCount,
     removedReceiptCount,
     removedMemberFinesCount,
+  };
+}
+
+export type FinanceCascadeDeleteTargetType = 'cashflow' | 'receipt' | 'void_receipt' | 'notice';
+
+export interface CascadeDeleteFinanceRecordResult {
+  success: boolean;
+  targetType: FinanceCascadeDeleteTargetType;
+  targetId: string;
+  removedCashflowCount: number;
+  removedReceiptCount: number;
+  voidedReceiptCount: number;
+  removedNoticeCount: number;
+  revertedNoticeCount: number;
+  deletedMemberAccounts: Array<{ mbrid: number; transid: number }>;
+  affectedMbrids: number[];
+  notices: BillingNoticeInvoice[];
+  receipts: FinancialReceipt[];
+  auditLogs: any[];
+  entries: CashFlowEntry[];
+}
+
+function parseMaKeyPair(raw?: string | null): { mbrid: number; transid: number } | null {
+  const s = String(raw || '').trim();
+  const m1 = s.match(/(?:^|_)ma_(\d+)_(\d+)(?:_|$)/i);
+  if (m1) return { mbrid: Number(m1[1]), transid: Number(m1[2]) };
+  const m2 = s.match(/^MA-(\d+)-(\d+)$/i);
+  if (m2) return { mbrid: Number(m2[1]), transid: Number(m2[2]) };
+  return null;
+}
+
+/**
+ * Unified bidirectional cascade deletion across:
+ *   - Library CashFlow (`acq_cashflow_data`)
+ *   - Official Receipts (`acq_billing_pos_data.receipts`)
+ *   - Billing Notices (`acq_billing_pos_data.notices`)
+ *   - Member Account Ledger (`member_account` table in Supabase)
+ *   - Legacy `member_fines` & preserved `member_damage_lost` annotations
+ *
+ * Guarantees that deleting/voiding a fine or fine payment from ANY module updates
+ * all linked modules and persists atomically to the database, and when only a payment
+ * is deleted while the charge remains, the Billing Notice cleanly reverts to `unpaid`
+ * with `paidAmount: 0` (NOT stuck at "ชำระบางส่วน").
+ */
+export async function cascadeDeleteFinanceRecord(params: {
+  supabase: SupabaseClient;
+  targetType: FinanceCascadeDeleteTargetType;
+  targetId: string;
+  reason?: string;
+  approvedBy?: string;
+  operatorName?: string;
+  onDeleteMemberAccount?: (mbrid: number, transid: number) => Promise<void> | void;
+}): Promise<CascadeDeleteFinanceRecordResult> {
+  const {
+    supabase,
+    targetType,
+    targetId,
+    reason = '',
+    approvedBy = '',
+    operatorName = 'เจ้าหน้าที่ห้องสมุด',
+    onDeleteMemberAccount,
+  } = params;
+
+  const [cfCfgRes, posCfgRes, finesCfgRes, dmgCfgRes] = await Promise.all([
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'acq_cashflow_data')
+      .maybeSingle(),
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'acq_billing_pos_data')
+      .maybeSingle(),
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'member_fines')
+      .maybeSingle(),
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'member_damage_lost')
+      .maybeSingle(),
+  ]);
+
+  const currentCf =
+    cfCfgRes.data?.config_value && typeof cfCfgRes.data.config_value === 'object'
+      ? (cfCfgRes.data.config_value as {
+          entries?: CashFlowEntry[];
+          closings?: any[];
+          fineSummaryArchives?: any[];
+        })
+      : { entries: [], closings: [], fineSummaryArchives: [] };
+  const currentPos =
+    posCfgRes.data?.config_value && typeof posCfgRes.data.config_value === 'object'
+      ? (posCfgRes.data.config_value as {
+          notices?: BillingNoticeInvoice[];
+          receipts?: FinancialReceipt[];
+          auditLogs?: any[];
+        })
+      : { notices: [], receipts: [], auditLogs: [] };
+
+  let entries: CashFlowEntry[] = Array.isArray(currentCf.entries) ? [...currentCf.entries] : [];
+  let notices: BillingNoticeInvoice[] = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
+  let receipts: FinancialReceipt[] = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
+  let auditLogs: any[] = Array.isArray(currentPos.auditLogs) ? [...currentPos.auditLogs] : [];
+
+  const toDeleteMaMap = new Map<string, { mbrid: number; transid: number }>();
+  const addMaPair = (pair: { mbrid: number; transid: number } | null) => {
+    if (!pair || pair.mbrid <= 0 || pair.transid <= 0) return;
+    toDeleteMaMap.set(`${pair.mbrid}_${pair.transid}`, pair);
+  };
+
+  const resolveMbrid = async (hint: {
+    mbrid?: number | null;
+    barcode?: string | null;
+    name?: string | null;
+  }): Promise<number> => {
+    if (hint.mbrid && Number(hint.mbrid) > 0) return Number(hint.mbrid);
+    const bar = String(hint.barcode || '').trim();
+    if (bar && bar !== '-' && bar !== 'WALKIN') {
+      const { data } = await supabase
+        .from('member')
+        .select('mbrid')
+        .eq('barcode_nmbr', bar)
+        .maybeSingle();
+      if (data?.mbrid) return Number(data.mbrid);
+    }
+    const cleanName = String(hint.name || '')
+      .replace(/^(เด็กชาย|เด็กหญิง|นางสาว|นาย|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '')
+      .trim();
+    if (cleanName) {
+      const parts = cleanName.split(/\s+/).filter(Boolean);
+      if (parts.length >= 2) {
+        const { data } = await supabase
+          .from('member')
+          .select('mbrid')
+          .ilike('first_name', parts[0])
+          .ilike('last_name', parts.slice(1).join(' '))
+          .limit(1)
+          .maybeSingle();
+        if (data?.mbrid) return Number(data.mbrid);
+      }
+    }
+    return 0;
+  };
+
+  const findPaymentRowsForMbrid = async (
+    mbrid: number,
+    opts: {
+      receiptNos: Set<string>;
+      targetAmount: number;
+      targetDate?: string;
+      linkedKeys?: string[];
+    }
+  ): Promise<Array<{ mbrid: number; transid: number }>> => {
+    if (!mbrid) return [];
+    const { data: accRows } = await supabase
+      .from('member_account')
+      .select('*')
+      .eq('mbrid', mbrid)
+      .order('transid', { ascending: false });
+    const rows = Array.isArray(accRows) ? accRows : [];
+    const paymentRows = rows.filter(
+      (r: any) => Number(r.amount || 0) < 0 || String(r.transaction_type_cd || '').trim().startsWith('-')
+    );
+    const matched: Array<{ mbrid: number; transid: number }> = [];
+    const seen = new Set<number>();
+
+    // 1. Exact linkedAccountKeys that are payment rows
+    for (const k of opts.linkedKeys || []) {
+      const p = parseMaKeyPair(k);
+      if (p && p.mbrid === mbrid) {
+        const found = paymentRows.find((r: any) => Number(r.transid) === p.transid);
+        if (found && !seen.has(p.transid)) {
+          seen.add(p.transid);
+          matched.push(p);
+        }
+      }
+    }
+    if (matched.length > 0) return matched;
+
+    // 2. Payment rows mentioning any receiptNo in description (e.g. "[RCP-2569-0004]")
+    for (const rNo of opts.receiptNos) {
+      if (!rNo) continue;
+      const rNoLower = rNo.toLowerCase();
+      for (const r of paymentRows) {
+        if (String(r.description || '').toLowerCase().includes(rNoLower) && !seen.has(Number(r.transid))) {
+          seen.add(Number(r.transid));
+          matched.push({ mbrid, transid: Number(r.transid) });
+        }
+      }
+    }
+    if (matched.length > 0) return matched;
+
+    // 3. Fallback: match payment row by exact amount (+ date if available)
+    if (opts.targetAmount > 0.009) {
+      const byDateAndAmt = opts.targetDate
+        ? paymentRows.find(
+            (r: any) =>
+              extractYmdDate(r.create_dt) === opts.targetDate &&
+              Math.abs(Math.abs(Number(r.amount || 0)) - opts.targetAmount) < 0.02
+          )
+        : undefined;
+      const byAmtOnly =
+        byDateAndAmt ||
+        paymentRows.find((r: any) => Math.abs(Math.abs(Number(r.amount || 0)) - opts.targetAmount) < 0.02);
+      if (byAmtOnly) {
+        matched.push({ mbrid, transid: Number(byAmtOnly.transid) });
+      }
+    }
+    return matched;
+  };
+
+  const removedCfIds = new Set<string>();
+  const removedReceiptIds = new Set<string>();
+  const removedReceiptNos = new Set<string>();
+  const removedNoticeIds = new Set<string>();
+  const removedNoticeNos = new Set<string>();
+  const affectedNoticeIds = new Set<string>();
+  const affectedMbrids = new Set<number>();
+  let voidedReceiptCount = 0;
+  let removedNoticeCount = 0;
+  let revertedNoticeCount = 0;
+  const nowIso = new Date().toISOString();
+
+  // ---- CASE A: Deleting a CashFlow entry (from Library Income/Expense) ----
+  if (targetType === 'cashflow') {
+    const targetEntry = entries.find((e) => e && e.id === targetId);
+    if (targetEntry) {
+      removedCfIds.add(targetEntry.id);
+      const docNo = String(targetEntry.documentNo || '').trim();
+      const refNo = String(targetEntry.referenceNo || '').trim();
+      const linkedRcpId = String(targetEntry.linkedReceiptId || '').trim();
+      const linkedMaKey = String(targetEntry.linkedMemberAccountKey || '').trim();
+      const isReceiptDoc = /^(RCP|RE)-/i.test(docNo);
+      const isReceiptRef = /^(RCP|RE)-/i.test(refNo);
+
+      // Include sibling split cashflow rows belonging to the exact same receipt or member_account payment
+      for (const e of entries) {
+        if (!e) continue;
+        if (linkedRcpId && e.linkedReceiptId === linkedRcpId) removedCfIds.add(e.id);
+        if (linkedMaKey && e.linkedMemberAccountKey === linkedMaKey) removedCfIds.add(e.id);
+        if (isReceiptDoc && String(e.documentNo || '').trim() === docNo) removedCfIds.add(e.id);
+        if (isReceiptRef && String(e.referenceNo || '').trim() === refNo) removedCfIds.add(e.id);
+      }
+
+      const removedCfEntries = entries.filter((e) => e && removedCfIds.has(e.id));
+      const totalRemovedAmt = roundMoney(removedCfEntries.reduce((s, e) => s + Number(e.amount || 0), 0));
+
+      for (const e of removedCfEntries) {
+        addMaPair(parseMaKeyPair(e.linkedMemberAccountKey));
+        addMaPair(parseMaKeyPair(e.id));
+        addMaPair(parseMaKeyPair(e.documentNo));
+        addMaPair(parseMaKeyPair(e.referenceNo));
+        if (e.linkedReceiptId) removedReceiptIds.add(String(e.linkedReceiptId));
+        if (e.documentNo && /^(RCP|RE)-/i.test(String(e.documentNo))) removedReceiptNos.add(String(e.documentNo));
+        if (e.referenceNo && /^(RCP|RE)-/i.test(String(e.referenceNo))) removedReceiptNos.add(String(e.referenceNo));
+      }
+
+      // Find linked receipts
+      for (const r of receipts) {
+        if (!r) continue;
+        const hit =
+          removedReceiptIds.has(String(r.id)) ||
+          (r.receiptNo && removedReceiptNos.has(String(r.receiptNo)));
+        if (hit) {
+          removedReceiptIds.add(String(r.id));
+          if (r.receiptNo) removedReceiptNos.add(String(r.receiptNo));
+          addMaPair(parseMaKeyPair(r.id));
+          if (r.noticeId) affectedNoticeIds.add(String(r.noticeId));
+        }
+      }
+
+      // Find linked notices
+      for (const n of notices) {
+        if (!n) continue;
+        const hit =
+          affectedNoticeIds.has(String(n.id)) ||
+          (n.receiptNo && removedReceiptNos.has(String(n.receiptNo))) ||
+          (linkedMaKey && Array.isArray(n.linkedAccountKeys) && n.linkedAccountKeys.includes(linkedMaKey)) ||
+          removedCfEntries.some((e) => e.id === `cf_${n.id}` || e.id.startsWith(`cf_${n.id}_`));
+        if (hit) {
+          affectedNoticeIds.add(String(n.id));
+          if (n.receiptNo) removedReceiptNos.add(String(n.receiptNo));
+          if (n.memberMbrid) affectedMbrids.add(Number(n.memberMbrid));
+        }
+      }
+
+      // Resolve member & fallback member_account payment rows if this was a fine/receipt income
+      const isFineIncome =
+        targetEntry.type === 'income' &&
+        (Boolean(linkedRcpId) ||
+          Boolean(linkedMaKey) ||
+          removedReceiptIds.size > 0 ||
+          removedReceiptNos.size > 0 ||
+          affectedNoticeIds.size > 0 ||
+          /ค่าปรับ|หนังสือหาย|ค่าดำเนินการ/.test(`${targetEntry.category || ''} ${targetEntry.title || ''}`));
+
+      if (isFineIncome) {
+        const linkedNotice = notices.find((n) => affectedNoticeIds.has(String(n.id)));
+        const linkedRcp = receipts.find((r) => removedReceiptIds.has(String(r.id)));
+        const mbrid = await resolveMbrid({
+          mbrid: targetEntry.memberMbrid || linkedNotice?.memberMbrid,
+          barcode: targetEntry.memberBarcode || linkedNotice?.memberBarcode || linkedRcp?.payerCode,
+          name: targetEntry.memberName || linkedNotice?.memberName || linkedRcp?.payerName,
+        });
+        if (mbrid > 0) {
+          affectedMbrids.add(mbrid);
+          if (toDeleteMaMap.size === 0) {
+            const extraPays = await findPaymentRowsForMbrid(mbrid, {
+              receiptNos: removedReceiptNos,
+              targetAmount: linkedRcp?.totalAmount ? roundMoney(Number(linkedRcp.totalAmount)) : totalRemovedAmt,
+              targetDate: extractYmdDate(targetEntry.date || linkedRcp?.issuedAt),
+              linkedKeys: linkedNotice?.linkedAccountKeys,
+            });
+            for (const p of extraPays) addMaPair(p);
+          }
+        }
+      }
+
+      // Remove matched cashflow entries & linked receipts
+      entries = entries.filter((e) => e && !removedCfIds.has(e.id));
+      receipts = receipts.filter((r) => {
+        if (!r) return false;
+        const drop =
+          removedReceiptIds.has(String(r.id)) ||
+          (r.receiptNo && removedReceiptNos.has(String(r.receiptNo)));
+        if (drop) {
+          removedReceiptIds.add(String(r.id));
+          if (r.receiptNo) removedReceiptNos.add(String(r.receiptNo));
+          if (r.noticeId) affectedNoticeIds.add(String(r.noticeId));
+          return false;
+        }
+        return true;
+      });
+    }
+  }
+
+  // ---- CASE B: Deleting or Voiding an Official Receipt ----
+  if (targetType === 'receipt' || targetType === 'void_receipt') {
+    const targetReceipt = receipts.find((r) => r && r.id === targetId);
+    if (targetReceipt) {
+      removedReceiptIds.add(String(targetReceipt.id));
+      if (targetReceipt.receiptNo) removedReceiptNos.add(String(targetReceipt.receiptNo));
+      addMaPair(parseMaKeyPair(targetReceipt.id));
+
+      const linkedNotice = notices.find(
+        (n) =>
+          n &&
+          ((targetReceipt.noticeId && n.id === targetReceipt.noticeId) ||
+            (targetReceipt.noticeNo && n.noticeNo === targetReceipt.noticeNo) ||
+            (targetReceipt.receiptNo && n.receiptNo === targetReceipt.receiptNo))
+      );
+      if (linkedNotice) {
+        affectedNoticeIds.add(String(linkedNotice.id));
+        if (linkedNotice.memberMbrid) affectedMbrids.add(Number(linkedNotice.memberMbrid));
+      }
+
+      // Find all linked CashFlow entries
+      const rNoLower = String(targetReceipt.receiptNo || '').trim().toLowerCase();
+      for (const e of entries) {
+        if (!e) continue;
+        const hit =
+          (e.linkedReceiptId && String(e.linkedReceiptId) === String(targetReceipt.id)) ||
+          (rNoLower && String(e.documentNo || '').trim().toLowerCase() === rNoLower) ||
+          (rNoLower && String(e.referenceNo || '').trim().toLowerCase() === rNoLower) ||
+          (linkedNotice && (e.id === `cf_${linkedNotice.id}` || e.id.startsWith(`cf_${linkedNotice.id}_`)));
+        if (hit) {
+          removedCfIds.add(e.id);
+          addMaPair(parseMaKeyPair(e.linkedMemberAccountKey));
+          addMaPair(parseMaKeyPair(e.id));
+        }
+      }
+
+      const mbrid = await resolveMbrid({
+        mbrid: linkedNotice?.memberMbrid,
+        barcode: linkedNotice?.memberBarcode || targetReceipt.payerCode,
+        name: linkedNotice?.memberName || targetReceipt.payerName,
+      });
+      if (mbrid > 0) {
+        affectedMbrids.add(mbrid);
+        const linkedPays = await findPaymentRowsForMbrid(mbrid, {
+          receiptNos: removedReceiptNos,
+          targetAmount: roundMoney(Number(targetReceipt.totalAmount || 0)),
+          targetDate: extractYmdDate(targetReceipt.issuedAt),
+          linkedKeys: linkedNotice?.linkedAccountKeys,
+        });
+        for (const p of linkedPays) addMaPair(p);
+      }
+
+      // Remove linked CashFlow entries
+      entries = entries.filter((e) => e && !removedCfIds.has(e.id));
+
+      // Delete or Void the receipt
+      if (targetType === 'receipt') {
+        receipts = receipts.filter((r) => r && r.id !== targetReceipt.id);
+      } else {
+        receipts = receipts.map((r) =>
+          r && r.id === targetReceipt.id
+            ? {
+                ...r,
+                status: 'voided' as const,
+                voidReason: reason || 'ยกเลิกใบเสร็จรับเงิน',
+                voidedBy: approvedBy || operatorName,
+                voidedAt: nowIso,
+              }
+            : r
+        );
+        voidedReceiptCount = 1;
+        auditLogs = [
+          {
+            id: `aud_${Date.now()}`,
+            actionType: 'void_receipt',
+            documentNo: targetReceipt.receiptNo,
+            targetName: targetReceipt.payerName,
+            originalAmount: targetReceipt.totalAmount,
+            adjustedAmount: 0,
+            reason: reason || 'ยกเลิกใบเสร็จรับเงิน',
+            approvedBy: approvedBy || operatorName,
+            timestamp: nowIso,
+          },
+          ...auditLogs,
+        ];
+      }
+    }
+  }
+
+  // ---- CASE C: Deleting a Billing Notice ----
+  if (targetType === 'notice') {
+    const targetNotice = notices.find((n) => n && n.id === targetId);
+    if (targetNotice) {
+      removedNoticeIds.add(String(targetNotice.id));
+      if (targetNotice.noticeNo) removedNoticeNos.add(String(targetNotice.noticeNo));
+      if (targetNotice.receiptNo) removedReceiptNos.add(String(targetNotice.receiptNo));
+      removedNoticeCount = 1;
+
+      const mbrid = await resolveMbrid({
+        mbrid: targetNotice.memberMbrid,
+        barcode: targetNotice.memberBarcode,
+        name: targetNotice.memberName,
+      });
+      if (mbrid > 0) affectedMbrids.add(mbrid);
+
+      // Collect linked receipts & cashflow entries
+      for (const r of receipts) {
+        if (!r) continue;
+        const linked =
+          r.noticeId === targetNotice.id ||
+          (targetNotice.noticeNo && r.noticeNo === targetNotice.noticeNo) ||
+          (targetNotice.receiptNo && r.receiptNo === targetNotice.receiptNo);
+        if (linked) {
+          removedReceiptIds.add(String(r.id));
+          if (r.receiptNo) removedReceiptNos.add(String(r.receiptNo));
+          addMaPair(parseMaKeyPair(r.id));
+        }
+      }
+      for (const e of entries) {
+        if (!e) continue;
+        const hit =
+          (e.linkedReceiptId && removedReceiptIds.has(String(e.linkedReceiptId))) ||
+          (e.documentNo && removedReceiptNos.has(String(e.documentNo))) ||
+          (e.referenceNo && removedReceiptNos.has(String(e.referenceNo))) ||
+          e.id === `cf_${targetNotice.id}` ||
+          e.id.startsWith(`cf_${targetNotice.id}_`) ||
+          e.id === `cf_rcp_${targetNotice.id}` ||
+          e.id.startsWith(`cf_rcp_${targetNotice.id}_`);
+        if (hit) {
+          removedCfIds.add(e.id);
+          addMaPair(parseMaKeyPair(e.linkedMemberAccountKey));
+          addMaPair(parseMaKeyPair(e.id));
+        }
+      }
+
+      // Collect ALL linked member_account rows (both charges + payments)
+      for (const k of targetNotice.linkedAccountKeys || []) {
+        addMaPair(parseMaKeyPair(k));
+      }
+      const bfid = String(targetNotice.backendFineId || '');
+      if (bfid.startsWith('acc_') && mbrid > 0) {
+        const tid = Number(bfid.replace('acc_', ''));
+        if (tid > 0) addMaPair({ mbrid, transid: tid });
+      }
+      const nAccMatch = String(targetNotice.id || '').match(/^ntc_acc_(\d+)_(\d+)/);
+      if (nAccMatch) {
+        addMaPair({ mbrid: Number(nAccMatch[1]), transid: Number(nAccMatch[2]) });
+        affectedMbrids.add(Number(nAccMatch[1]));
+      }
+
+      if (mbrid > 0) {
+        const { data: accRows } = await supabase
+          .from('member_account')
+          .select('*')
+          .eq('mbrid', mbrid)
+          .order('transid', { ascending: true });
+        const rows = Array.isArray(accRows) ? accRows : [];
+        const nRound = extractYmdDate(targetNotice.roundDate || targetNotice.createdAt);
+
+        if (targetNotice.reasonType === 'damaged_lost') {
+          const noticeBars = (targetNotice.books || [])
+            .map((b) => String(b.barcode || '').trim())
+            .filter(Boolean);
+          const matchedChargeTransIds = new Set<number>();
+          for (const r of rows) {
+            const amt = Number(r.amount || 0);
+            const cd = String(r.transaction_type_cd || '').trim().toLowerCase();
+            if (amt <= 0 || cd.startsWith('-')) continue;
+            const rYmd = extractYmdDate(r.create_dt);
+            const rBar = extractBarcodeFromAccountDesc(String(r.description || ''));
+            const barHit = rBar && noticeBars.some((nb) => barcodesMatchLoose(nb, rBar));
+            if (barHit && (!nRound || rYmd === nRound)) {
+              addMaPair({ mbrid, transid: Number(r.transid) });
+              matchedChargeTransIds.add(Number(r.transid));
+            } else if (
+              nRound &&
+              rYmd === nRound &&
+              (isProcessingFeeAccountRow(r) ||
+                (isOverdueFromLostReportAccountRow(r) &&
+                  (barHit ||
+                    Math.abs(amt - Number(targetNotice.overdueFineAmount || 0)) < 0.02)))
+            ) {
+              addMaPair({ mbrid, transid: Number(r.transid) });
+              matchedChargeTransIds.add(Number(r.transid));
+            }
+          }
+        } else if (toDeleteMaMap.size === 0) {
+          // Match standalone overdue/fine charge by amount + date/description
+          const targetAmt = roundMoney(Number(targetNotice.originalAmount || targetNotice.netAmount || 0));
+          const nDesc = String(targetNotice.description || '').toLowerCase();
+          const matchedCharge = rows.find((r: any) => {
+            const amt = roundMoney(Number(r.amount || 0));
+            if (amt <= 0 || String(r.transaction_type_cd || '').trim().startsWith('-')) return false;
+            if (Math.abs(amt - targetAmt) >= 0.02) return false;
+            const rYmd = extractYmdDate(r.create_dt);
+            const rDesc = String(r.description || '').toLowerCase();
+            return Boolean((nRound && rYmd === nRound) || (nDesc && rDesc && rDesc.includes(nDesc.slice(0, 12))));
+          });
+          if (matchedCharge) {
+            addMaPair({ mbrid, transid: Number(matchedCharge.transid) });
+          }
+        }
+
+        // Also delete any payment rows for this notice if it was paid
+        if (targetNotice.status === 'paid' || Number(targetNotice.paidAmount || 0) > 0.009) {
+          const pays = await findPaymentRowsForMbrid(mbrid, {
+            receiptNos: removedReceiptNos,
+            targetAmount: roundMoney(Number(targetNotice.paidAmount || targetNotice.netAmount || 0)),
+            targetDate: nRound,
+            linkedKeys: targetNotice.linkedAccountKeys,
+          });
+          for (const p of pays) addMaPair(p);
+        }
+      }
+
+      notices = notices.filter((n) => n && n.id !== targetNotice.id);
+      receipts = receipts.filter((r) => r && !removedReceiptIds.has(String(r.id)));
+      entries = entries.filter((e) => e && !removedCfIds.has(e.id));
+
+      // Preserve `member_damage_lost` history (mark `fine_deleted: true`)
+      if (targetNotice.reasonType === 'damaged_lost' && dmgCfgRes.data?.config_value) {
+        const rawDmg = dmgCfgRes.data.config_value as any;
+        const prevDmg: any[] = Array.isArray(rawDmg)
+          ? rawDmg
+          : Array.isArray(rawDmg?.records)
+            ? rawDmg.records
+            : [];
+        if (prevDmg.length > 0) {
+          let markedAny = false;
+          const nextDmg = prevDmg.map((rec: any) => {
+            if (!rec || rec.resolution_type) return rec;
+            const matches =
+              (rec.notice_id && String(rec.notice_id) === String(targetNotice.id)) ||
+              (rec.notice_no && targetNotice.noticeNo && String(rec.notice_no) === String(targetNotice.noticeNo));
+            if (matches) {
+              markedAny = true;
+              return { ...rec, fine_deleted: true, fine_deleted_at: nowIso, unpaid_amount: 0 };
+            }
+            return rec;
+          });
+          if (markedAny) {
+            await supabase.from('system_admin_configs').upsert(
+              { config_key: 'member_damage_lost', config_value: nextDmg, updated_at: nowIso },
+              { onConflict: 'config_key' }
+            );
+          }
+        }
+      }
+
+      // Clean legacy `member_fines` if present (matches by backendFineId OR member mbrid/barcode/name + amount)
+      if (Array.isArray(finesCfgRes.data?.config_value) && (mbrid > 0 || bfid)) {
+        const existingFines = finesCfgRes.data.config_value as any[];
+        const targetAmt = roundMoney(Number(targetNotice.originalAmount || targetNotice.netAmount || 0));
+        const targetBarLower = String(targetNotice.memberBarcode || '').trim().toLowerCase();
+        const targetNameLower = String(targetNotice.memberName || '').trim().toLowerCase();
+        const nextFines = existingFines.filter((f: any) => {
+          if (!f) return false;
+          if (bfid && String(f.id || '') === bfid) return false;
+          const sameMember = doesLegacyMemberFineMatchMember(
+            f,
+            mbrid,
+            targetBarLower,
+            targetNameLower,
+            targetNameLower
+          );
+          if (!sameMember) return true;
+          const fAmt = roundMoney(Number(f.fineAmount || f.amount || 0));
+          if (targetAmt > 0 && Math.abs(fAmt - targetAmt) < 0.02) return false;
+          return true;
+        });
+        if (nextFines.length !== existingFines.length) {
+          await supabase.from('system_admin_configs').upsert(
+            { config_key: 'member_fines', config_value: nextFines, updated_at: nowIso },
+            { onConflict: 'config_key' }
+          );
+        }
+      }
+    }
+  }
+
+  // ---- Execute member_account deletions in Supabase (and optional MySQL hook) ----
+  const deletedMemberAccounts: Array<{ mbrid: number; transid: number }> = [];
+  const deletedMaKeySet = new Set<string>();
+  for (const pair of toDeleteMaMap.values()) {
+    const { error: delErr } = await supabase
+      .from('member_account')
+      .delete()
+      .eq('mbrid', pair.mbrid)
+      .eq('transid', pair.transid);
+    if (!delErr) {
+      deletedMemberAccounts.push(pair);
+      deletedMaKeySet.add(`ma_${pair.mbrid}_${pair.transid}`);
+      affectedMbrids.add(pair.mbrid);
+      if (onDeleteMemberAccount) {
+        try {
+          await onDeleteMemberAccount(pair.mbrid, pair.transid);
+        } catch {}
+      }
+    }
+  }
+
+  // ---- Recalculate affected Billing Notices from the remaining member_account rows ----
+  if (affectedNoticeIds.size > 0 && targetType !== 'notice') {
+    const finCfg = await resolveDefaultProcessingFee(supabase);
+    const remainingByMbrid = new Map<number, { rows: any[]; analyzed: ReturnType<typeof analyzeMemberLostBookRounds> }>();
+    for (const mid of affectedMbrids) {
+      const { data: remRows } = await supabase
+        .from('member_account')
+        .select('*')
+        .eq('mbrid', mid)
+        .order('transid', { ascending: true });
+      const rows = Array.isArray(remRows) ? remRows : [];
+      remainingByMbrid.set(mid, { rows, analyzed: analyzeMemberLostBookRounds(rows, finCfg.fee) });
+    }
+
+    notices = notices.map((n) => {
+      if (!n || !affectedNoticeIds.has(String(n.id))) return n;
+      const netAmt = roundMoney(Number(n.netAmount ?? n.originalAmount ?? 0));
+      const mid = Number(n.memberMbrid || 0);
+      const memState = mid > 0 ? remainingByMbrid.get(mid) : undefined;
+      let nextPaid = 0;
+      let nextRem = netAmt;
+
+      if (memState) {
+        const bfid = String(n.backendFineId || '');
+        if (bfid.startsWith('acc_')) {
+          const tid = Number(bfid.replace('acc_', ''));
+          const st = memState.analyzed.chargeRemainingMap.get(tid);
+          if (st) {
+            nextPaid = st.paid <= 0.009 ? 0 : roundMoney(st.paid);
+            nextRem = Math.max(0, roundMoney(netAmt - nextPaid));
+          }
+        } else if (bfid.startsWith(`lost_round_${mid}_`)) {
+          const rd = bfid.replace(`lost_round_${mid}_`, '');
+          const matchedRound = memState.analyzed.rounds.find((r) => r.roundKey === rd || r.roundDate === rd);
+          if (matchedRound) {
+            nextPaid = matchedRound.paidAmount <= 0.009 ? 0 : roundMoney(matchedRound.paidAmount);
+            nextRem = Math.max(0, roundMoney(netAmt - nextPaid));
+          } else if (isPreservedResolvedLostNotice(n)) {
+            const nRound = extractYmdDate(n.roundDate || n.createdAt);
+            const nOv = roundMoney(Number(n.overdueFineAmount || 0));
+            const ovRow = memState.rows.find((tx: any) => {
+              if (Number(tx.amount || 0) <= 0 || String(tx.transaction_type_cd || '').trim().startsWith('-')) return false;
+              const txBar = extractBarcodeFromAccountDesc(String(tx.description || ''));
+              const txYmd = extractYmdDate(tx.create_dt);
+              const txAmt = roundMoney(Number(tx.amount || 0));
+              const barHit = txBar && Array.isArray(n.books) && n.books.some((b) => barcodesMatchLoose(b.barcode, txBar));
+              return Boolean(
+                (barHit && (txYmd === nRound || Math.abs(txAmt - nOv) < 0.02)) ||
+                  (isOverdueFromLostReportAccountRow(tx) && txYmd === nRound && Math.abs(txAmt - nOv) < 0.02)
+              );
+            });
+            if (ovRow) {
+              const st = memState.analyzed.chargeRemainingMap.get(Number(ovRow.transid));
+              nextPaid = st && st.paid > 0.009 ? roundMoney(st.paid) : 0;
+              nextRem = Math.max(0, roundMoney(netAmt - nextPaid));
+            }
+          }
+        }
+      }
+
+      const stillPaid = nextRem <= 0.009 && netAmt > 0.009;
+      if (!stillPaid) revertedNoticeCount += 1;
+      const cleanedKeys = Array.isArray(n.linkedAccountKeys)
+        ? n.linkedAccountKeys.filter((k) => !deletedMaKeySet.has(String(k)))
+        : undefined;
+      return {
+        ...n,
+        status: stillPaid ? 'paid' : 'unpaid',
+        receiptNo: stillPaid ? n.receiptNo : undefined,
+        paidAmount: nextPaid,
+        remainingAmount: nextRem,
+        ...(cleanedKeys ? { linkedAccountKeys: cleanedKeys } : {}),
+      };
+    });
+  }
+
+  // ---- Persist updated acq_billing_pos_data & acq_cashflow_data to Supabase ----
+  const [posSaveRes, cfSaveRes] = await Promise.all([
+    supabase.from('system_admin_configs').upsert(
+      {
+        config_key: 'acq_billing_pos_data',
+        config_value: {
+          ...currentPos,
+          notices,
+          receipts,
+          auditLogs,
+        },
+        updated_at: nowIso,
+      },
+      { onConflict: 'config_key' }
+    ),
+    supabase.from('system_admin_configs').upsert(
+      {
+        config_key: 'acq_cashflow_data',
+        config_value: {
+          ...currentCf,
+          entries,
+        },
+        updated_at: nowIso,
+      },
+      { onConflict: 'config_key' }
+    ),
+  ]);
+  if (posSaveRes.error) {
+    throw new Error(`ไม่สามารถบันทึกข้อมูลใบแจ้งหนี้/ใบเสร็จลงฐานข้อมูลได้: ${posSaveRes.error.message}`);
+  }
+  if (cfSaveRes.error) {
+    throw new Error(`ไม่สามารถบันทึกข้อมูลรายรับ-รายจ่ายลงฐานข้อมูลได้: ${cfSaveRes.error.message}`);
+  }
+
+  // ---- Reconcile to guarantee 100% cross-table consistency ----
+  await reconcileAllBillingNoticesWithMemberAccounts(supabase, operatorName).catch(() => {});
+
+  // Read back authoritative final state from Supabase
+  const [freshPosRes, freshCfRes] = await Promise.all([
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'acq_billing_pos_data')
+      .maybeSingle(),
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', 'acq_cashflow_data')
+      .maybeSingle(),
+  ]);
+  const freshPos = (freshPosRes.data?.config_value as any) || {};
+  const freshCf = (freshCfRes.data?.config_value as any) || {};
+
+  return {
+    success: true,
+    targetType,
+    targetId,
+    removedCashflowCount: removedCfIds.size,
+    removedReceiptCount: targetType === 'void_receipt' ? 0 : removedReceiptIds.size,
+    voidedReceiptCount,
+    removedNoticeCount,
+    revertedNoticeCount,
+    deletedMemberAccounts,
+    affectedMbrids: Array.from(affectedMbrids),
+    notices: Array.isArray(freshPos.notices) ? freshPos.notices : notices,
+    receipts: Array.isArray(freshPos.receipts) ? freshPos.receipts : receipts,
+    auditLogs: Array.isArray(freshPos.auditLogs) ? freshPos.auditLogs : auditLogs,
+    entries: Array.isArray(freshCf.entries) ? freshCf.entries : entries,
   };
 }
 
@@ -4985,4 +6137,824 @@ export async function buildMemberLostItemsData(params: {
     billingReceipts: memberReceipts,
   };
 }
+
+function parseMaKeyParts(key?: string | null): { mbrid: number; transid: number } | null {
+  const s = String(key || '').trim();
+  const m = s.match(/^(?:cf_)?ma_(\d+)_(\d+)/i) || s.match(/^MA-(\d+)-(\d+)$/i);
+  if (!m) return null;
+  const mbrid = parseInt(m[1], 10);
+  const transid = parseInt(m[2], 10);
+  if (Number.isNaN(mbrid) || Number.isNaN(transid) || mbrid <= 0 || transid <= 0) return null;
+  return { mbrid, transid };
+}
+
+async function resolveMemberMbridByHint(
+  supabase: SupabaseClient,
+  hint: { mbrid?: number; barcode?: string; name?: string }
+): Promise<number | null> {
+  if (hint.mbrid && Number(hint.mbrid) > 0) return Number(hint.mbrid);
+  const bc = String(hint.barcode || '').trim();
+  if (bc && bc !== '-' && bc !== 'WALKIN') {
+    const { data } = await supabase
+      .from('member')
+      .select('mbrid')
+      .eq('barcode_nmbr', bc)
+      .maybeSingle();
+    if (data?.mbrid) return Number(data.mbrid);
+  }
+  const rawName = String(hint.name || '').trim();
+  if (rawName) {
+    const clean = rawName.replace(/^(เด็กชาย|เด็กหญิง|นางสาว|นาย|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '').trim();
+    const parts = clean.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      const { data } = await supabase
+        .from('member')
+        .select('mbrid')
+        .ilike('first_name', `%${parts[0]}%`)
+        .ilike('last_name', `%${parts.slice(1).join(' ')}%`)
+        .limit(1);
+      if (Array.isArray(data) && data[0]?.mbrid) return Number(data[0].mbrid);
+    }
+  }
+  return null;
+}
+
+/**
+ * Two-way waiver: updates Billing Notice in acq_billing_pos_data AND inserts a matching
+ * credit/waiver row in member_account so member balance & notice remain 100% consistent.
+ */
+export async function waiveBillingNoticeWithSync(params: {
+  supabase: SupabaseClient;
+  noticeId: string;
+  waiveAmount: number;
+  reason: string;
+  approvedBy: string;
+  operatorName?: string;
+  onInsertMemberAccount?: (row: any) => Promise<void> | void;
+}): Promise<{
+  success: boolean;
+  notice?: BillingNoticeInvoice;
+  notices: BillingNoticeInvoice[];
+  receipts: FinancialReceipt[];
+  auditLogs: any[];
+  memberAccountTx?: any;
+  affectedMbrids: number[];
+  warnings: string[];
+  error?: string;
+}> {
+  const { supabase, noticeId, reason, approvedBy } = params;
+  const waiveAmount = roundMoney(Math.max(0, Number(params.waiveAmount || 0)));
+  const warnings: string[] = [];
+  const affectedMbrids: number[] = [];
+
+  if (!noticeId || waiveAmount <= 0) {
+    return {
+      success: false,
+      notices: [],
+      receipts: [],
+      auditLogs: [],
+      affectedMbrids,
+      warnings,
+      error: 'กรุณาระบุใบแจ้งหนี้และจำนวนเงินลดหย่อนที่มากกว่า 0',
+    };
+  }
+
+  const { data: posRow, error: loadErr } = await supabase
+    .from('system_admin_configs')
+    .select('config_value')
+    .eq('config_key', 'acq_billing_pos_data')
+    .maybeSingle();
+
+  if (loadErr) {
+    return {
+      success: false,
+      notices: [],
+      receipts: [],
+      auditLogs: [],
+      affectedMbrids,
+      warnings,
+      error: `ไม่สามารถโหลดข้อมูลใบแจ้งหนี้ได้: ${loadErr.message}`,
+    };
+  }
+
+  const currentPos =
+    posRow?.config_value && typeof posRow.config_value === 'object'
+      ? (posRow.config_value as { notices?: BillingNoticeInvoice[]; receipts?: FinancialReceipt[]; auditLogs?: any[] })
+      : {};
+  const notices = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
+  const receipts = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
+  const auditLogs = Array.isArray(currentPos.auditLogs) ? [...currentPos.auditLogs] : [];
+
+  const idx = notices.findIndex((n) => n && n.id === noticeId);
+  if (idx === -1) {
+    return {
+      success: false,
+      notices,
+      receipts,
+      auditLogs,
+      affectedMbrids,
+      warnings,
+      error: 'ไม่พบใบแจ้งหนี้ที่ต้องการลดหย่อน',
+    };
+  }
+
+  const target = notices[idx];
+  const origAmt = roundMoney(Number(target.originalAmount || target.netAmount || 0));
+  const prevWaived = roundMoney(Number(target.waivedAmount || 0));
+  const actualWaive = roundMoney(Math.min(Math.max(0, origAmt - prevWaived), waiveAmount));
+  if (actualWaive <= 0) {
+    return {
+      success: false,
+      notices,
+      receipts,
+      auditLogs,
+      affectedMbrids,
+      warnings,
+      error: 'ใบแจ้งหนี้นี้ถูกลดหย่อนเต็มจำนวนแล้ว',
+    };
+  }
+
+  const newWaived = roundMoney(prevWaived + actualWaive);
+  const newNet = roundMoney(Math.max(0, origAmt - newWaived));
+  const paidAmt = roundMoney(Number(target.paidAmount || 0));
+  const newRemaining = roundMoney(Math.max(0, newNet - paidAmt));
+  const nextStatus: BillingNoticeInvoice['status'] =
+    newNet <= 0.009 ? 'waived' : newRemaining <= 0.009 && paidAmt > 0.009 ? 'paid' : 'unpaid';
+
+  let memberAccountTx: any = null;
+  let waiverMaKey: string | null = null;
+  const resolvedMbrid = await resolveMemberMbridByHint(supabase, {
+    mbrid: target.memberMbrid,
+    barcode: target.memberBarcode,
+    name: target.memberName,
+  });
+
+  if (resolvedMbrid) {
+    try {
+      let waiveCode = '-c';
+      const { data: txTypes } = await supabase.from('transaction_type_dm').select('code, description');
+      const minusTypes = (txTypes || []).filter((t: any) => String(t.code || '').trim().startsWith('-'));
+      const creditType =
+        minusTypes.find((t: any) => /ลดหย่อน|ยกเว้น|เครดิต|credit|waive/i.test(String(t.description || ''))) ||
+        minusTypes.find((t: any) => String(t.code || '').trim().toLowerCase() === '-c') ||
+        minusTypes[0];
+      if (creditType?.code) waiveCode = String(creditType.code).trim();
+
+      const { data: maxTx } = await supabase
+        .from('member_account')
+        .select('transid')
+        .eq('mbrid', resolvedMbrid)
+        .order('transid', { ascending: false })
+        .limit(1);
+      const nextTransId = maxTx && maxTx.length > 0 ? Number(maxTx[0].transid) + 1 : 1;
+      const nowBkk = getBangkokDbDatetime();
+      const desc = `ลดหย่อน/ยกเว้นค่าปรับ (${target.noticeNo}): ${reason || 'อนุมัติลดหย่อนโดยเจ้าหน้าที่'}${
+        approvedBy ? ` [อนุมัติโดย ${approvedBy}]` : ''
+      }`;
+      const { data: insertedTx, error: insErr } = await supabase
+        .from('member_account')
+        .insert({
+          mbrid: resolvedMbrid,
+          transid: nextTransId,
+          create_dt: nowBkk,
+          create_userid: 1,
+          transaction_type_cd: waiveCode,
+          amount: -Math.abs(actualWaive),
+          description: desc,
+        })
+        .select('*')
+        .maybeSingle();
+
+      if (insErr) {
+        warnings.push(`บันทึกรายการลดหย่อนลงบัญชีสมาชิกไม่สำเร็จ: ${insErr.message}`);
+      } else if (insertedTx) {
+        memberAccountTx = insertedTx;
+        waiverMaKey = `ma_${resolvedMbrid}_${insertedTx.transid}`;
+        affectedMbrids.push(resolvedMbrid);
+        if (params.onInsertMemberAccount) {
+          await Promise.resolve(params.onInsertMemberAccount(insertedTx)).catch(() => {});
+        }
+        await supabase
+          .from('member')
+          .update({ last_activity_dt: nowBkk })
+          .eq('mbrid', resolvedMbrid);
+      }
+    } catch (ex: any) {
+      warnings.push(`ซิงก์รายการลดหย่อนเข้าบัญชีสมาชิกไม่สำเร็จ: ${ex?.message || String(ex)}`);
+    }
+  } else {
+    warnings.push('ไม่พบรหัสสมาชิกต้นทางในฐานข้อมูล จึงอัปเดตเฉพาะใบแจ้งหนี้');
+  }
+
+  const nextLinkedKeys = Array.from(
+    new Set([...(Array.isArray(target.linkedAccountKeys) ? target.linkedAccountKeys : []), ...(waiverMaKey ? [waiverMaKey] : [])])
+  );
+
+  const updatedNotice: BillingNoticeInvoice = {
+    ...target,
+    waivedAmount: newWaived,
+    netAmount: newNet,
+    remainingAmount: newRemaining,
+    status: nextStatus,
+    waiverReason: reason,
+    approvedBy,
+    ...(resolvedMbrid ? { memberMbrid: target.memberMbrid || resolvedMbrid } : {}),
+    linkedAccountKeys: nextLinkedKeys,
+  };
+  notices[idx] = updatedNotice;
+
+  const newAudit = {
+    id: `aud_${Date.now()}`,
+    actionType: 'waive_fine',
+    documentNo: target.noticeNo,
+    targetName: target.memberName,
+    originalAmount: target.netAmount,
+    adjustedAmount: newNet,
+    reason,
+    approvedBy,
+    timestamp: new Date().toISOString(),
+  };
+  const nextAuditLogs = [newAudit, ...auditLogs];
+
+  const { error: saveErr } = await supabase.from('system_admin_configs').upsert(
+    {
+      config_key: 'acq_billing_pos_data',
+      config_value: { ...currentPos, notices, receipts, auditLogs: nextAuditLogs },
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'config_key' }
+  );
+
+  if (saveErr) {
+    return {
+      success: false,
+      notices,
+      receipts,
+      auditLogs: nextAuditLogs,
+      memberAccountTx,
+      affectedMbrids,
+      warnings,
+      error: `บันทึกใบแจ้งหนี้หลังลดหย่อนไม่สำเร็จ: ${saveErr.message}`,
+    };
+  }
+
+  return {
+    success: true,
+    notice: updatedNotice,
+    notices,
+    receipts,
+    auditLogs: nextAuditLogs,
+    memberAccountTx,
+    affectedMbrids,
+    warnings,
+  };
+}
+
+/**
+ * Two-way synchronized update for Receipt, CashFlow Entry, or Billing Notice.
+ * Propagates edits across acq_billing_pos_data, acq_cashflow_data, and member_account.
+ */
+export async function updateFinanceRecordWithSync(params: {
+  supabase: SupabaseClient;
+  targetType: 'receipt' | 'cashflow' | 'notice';
+  payload: any;
+  operatorName?: string;
+  onUpdateMemberAccount?: (row: any) => Promise<void> | void;
+}): Promise<{
+  success: boolean;
+  notices: BillingNoticeInvoice[];
+  receipts: FinancialReceipt[];
+  auditLogs: any[];
+  entries: CashFlowEntry[];
+  affectedMbrids: number[];
+  syncedMemberAccountKeys: string[];
+  warnings: string[];
+  error?: string;
+}> {
+  const { supabase, targetType, payload } = params;
+  const warnings: string[] = [];
+  const affectedMbridsSet = new Set<number>();
+  const syncedMemberAccountKeys: string[] = [];
+
+  if (!payload || !payload.id) {
+    return {
+      success: false,
+      notices: [],
+      receipts: [],
+      auditLogs: [],
+      entries: [],
+      affectedMbrids: [],
+      syncedMemberAccountKeys,
+      warnings,
+      error: 'ข้อมูลรายการที่ต้องการแก้ไขไม่ครบถ้วน',
+    };
+  }
+
+  const [{ data: posRow, error: posErr }, { data: cfRow, error: cfErr }] = await Promise.all([
+    supabase.from('system_admin_configs').select('config_value').eq('config_key', 'acq_billing_pos_data').maybeSingle(),
+    supabase.from('system_admin_configs').select('config_value').eq('config_key', 'acq_cashflow_data').maybeSingle(),
+  ]);
+
+  if (posErr || cfErr) {
+    return {
+      success: false,
+      notices: [],
+      receipts: [],
+      auditLogs: [],
+      entries: [],
+      affectedMbrids: [],
+      syncedMemberAccountKeys,
+      warnings,
+      error: `ไม่สามารถโหลดข้อมูลการเงินได้: ${posErr?.message || cfErr?.message}`,
+    };
+  }
+
+  const currentPos =
+    posRow?.config_value && typeof posRow.config_value === 'object'
+      ? (posRow.config_value as { notices?: BillingNoticeInvoice[]; receipts?: FinancialReceipt[]; auditLogs?: any[] })
+      : {};
+  const currentCf =
+    cfRow?.config_value && typeof cfRow.config_value === 'object'
+      ? (cfRow.config_value as { entries?: CashFlowEntry[]; closings?: any[]; fineSummaryArchives?: any[] })
+      : {};
+
+  let notices: BillingNoticeInvoice[] = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
+  let receipts: FinancialReceipt[] = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
+  const auditLogs: any[] = Array.isArray(currentPos.auditLogs) ? [...currentPos.auditLogs] : [];
+  let entries: CashFlowEntry[] = Array.isArray(currentCf.entries) ? [...currentCf.entries] : [];
+
+  let posDirty = false;
+  let cfDirty = false;
+
+  const updateMemberAccountPaymentRow = async (
+    maKey: string,
+    newAbsAmount: number,
+    newMethodLabel?: string
+  ) => {
+    const parsed = parseMaKeyParts(maKey);
+    if (!parsed || newAbsAmount <= 0) return;
+    const { data: existingRow } = await supabase
+      .from('member_account')
+      .select('*')
+      .eq('mbrid', parsed.mbrid)
+      .eq('transid', parsed.transid)
+      .maybeSingle();
+    if (!existingRow) return;
+    const isNeg = Number(existingRow.amount || 0) < 0 || String(existingRow.transaction_type_cd || '').startsWith('-');
+    if (!isNeg) return;
+    let nextDesc = String(existingRow.description || '');
+    if (newMethodLabel && /\((เงินสด|โอนเงินธนาคาร|โอนผ่านบัญชีธนาคาร|QR Payment|QR PromptPay)\)/.test(nextDesc)) {
+      nextDesc = nextDesc.replace(/\((เงินสด|โอนเงินธนาคาร|โอนผ่านบัญชีธนาคาร|QR Payment|QR PromptPay)\)/, `(${newMethodLabel})`);
+    }
+    const { data: updRow, error: maErr } = await supabase
+      .from('member_account')
+      .update({
+        amount: -roundMoney(Math.abs(newAbsAmount)),
+        description: nextDesc,
+      })
+      .eq('mbrid', parsed.mbrid)
+      .eq('transid', parsed.transid)
+      .select('*')
+      .maybeSingle();
+    if (maErr) {
+      warnings.push(`อัปเดตยอดในบัญชีสมาชิก (${maKey}) ไม่สำเร็จ: ${maErr.message}`);
+    } else if (updRow) {
+      affectedMbridsSet.add(parsed.mbrid);
+      syncedMemberAccountKeys.push(`ma_${parsed.mbrid}_${parsed.transid}`);
+      if (params.onUpdateMemberAccount) {
+        await Promise.resolve(params.onUpdateMemberAccount(updRow)).catch(() => {});
+      }
+    }
+  };
+
+  if (targetType === 'receipt') {
+    const updated = payload as FinancialReceipt;
+    const oldIdx = receipts.findIndex((r) => r && r.id === updated.id);
+    if (oldIdx === -1) {
+      return {
+        success: false,
+        notices,
+        receipts,
+        auditLogs,
+        entries,
+        affectedMbrids: [],
+        syncedMemberAccountKeys,
+        warnings,
+        error: 'ไม่พบใบเสร็จรับเงินที่ต้องการแก้ไข',
+      };
+    }
+    const oldReceipt = receipts[oldIdx];
+    receipts[oldIdx] = updated;
+    posDirty = true;
+
+    const updatedDate = String(updated.issuedAt || '').slice(0, 10) || getBangkokTodayYmd();
+    const linkedCfList = entries.filter(
+      (e) =>
+        e &&
+        (e.linkedReceiptId === updated.id ||
+          (oldReceipt.receiptNo && String(e.documentNo || '').trim() === String(oldReceipt.receiptNo).trim()))
+    );
+
+    if (linkedCfList.length > 0) {
+      const linkedIds = new Set(linkedCfList.map((x) => x.id));
+      entries = entries.map((e) => {
+        if (!e || !linkedIds.has(e.id)) return e;
+        return {
+          ...e,
+          date: updatedDate,
+          documentDate: updatedDate,
+          documentNo: updated.receiptNo,
+          referenceNo: updated.receiptNo,
+          paymentMethod: updated.paymentMethod,
+          paymentMethodLabel: updated.paymentMethodLabel,
+          category: updated.accountCategory || e.category,
+          memberName: updated.payerName || e.memberName,
+          memberBarcode: updated.payerCode || e.memberBarcode,
+          memberDepartment: updated.payerClass || e.memberDepartment,
+          ...(linkedCfList.length === 1 ? { amount: roundMoney(updated.totalAmount) } : {}),
+        };
+      });
+      cfDirty = true;
+    }
+
+    // Sync linked Notice (receiptNo + paidAmount/remainingAmount/status if single receipt for notice)
+    const linkedNoticeIdx = notices.findIndex(
+      (n) =>
+        n &&
+        ((updated.noticeId && n.id === updated.noticeId) ||
+          (oldReceipt.noticeId && n.id === oldReceipt.noticeId) ||
+          (oldReceipt.receiptNo && n.receiptNo === oldReceipt.receiptNo))
+    );
+    const linkedNotice = linkedNoticeIdx >= 0 ? notices[linkedNoticeIdx] : undefined;
+    if (linkedNotice) {
+      const otherIssuedForNotice = receipts.filter(
+        (r) =>
+          r &&
+          r.id !== updated.id &&
+          r.status === 'issued' &&
+          (r.noticeId === linkedNotice.id || (linkedNotice.noticeNo && r.noticeNo === linkedNotice.noticeNo))
+      );
+      const totalPaid = roundMoney(
+        Number(updated.totalAmount || 0) + otherIssuedForNotice.reduce((s, r) => s + Number(r.totalAmount || 0), 0)
+      );
+      const nextRem = roundMoney(Math.max(0, Number(linkedNotice.netAmount || 0) - totalPaid));
+      notices[linkedNoticeIdx] = {
+        ...linkedNotice,
+        receiptNo: updated.receiptNo,
+        paidAmount: totalPaid,
+        remainingAmount: nextRem,
+        status: nextRem <= 0.009 ? 'paid' : 'unpaid',
+      };
+    }
+
+    // Sync linked member_account payment row if uniquely identifiable
+    const candidateMaKeys = new Set<string>();
+    for (const cf of linkedCfList) {
+      if (cf.linkedMemberAccountKey) candidateMaKeys.add(String(cf.linkedMemberAccountKey));
+      else if (cf.id.startsWith('cf_ma_')) candidateMaKeys.add(cf.id.replace(/^cf_/, '').replace(/_(book|proc|overdue)$/, ''));
+    }
+    const rcpKeyMatch = String(updated.id || '').match(/ma_\d+_\d+/i);
+    if (rcpKeyMatch) candidateMaKeys.add(rcpKeyMatch[0]);
+
+    if (candidateMaKeys.size === 1) {
+      const [onlyKey] = Array.from(candidateMaKeys);
+      await updateMemberAccountPaymentRow(onlyKey, Number(updated.totalAmount || 0), updated.paymentMethodLabel);
+    } else if (candidateMaKeys.size === 0 && linkedNotice?.linkedAccountKeys?.length) {
+      // Find negative payment row(s) referenced by linkedAccountKeys
+      const negKeys: string[] = [];
+      for (const k of linkedNotice.linkedAccountKeys) {
+        const parsed = parseMaKeyParts(k);
+        if (!parsed) continue;
+        const { data: row } = await supabase
+          .from('member_account')
+          .select('amount, transaction_type_cd, description')
+          .eq('mbrid', parsed.mbrid)
+          .eq('transid', parsed.transid)
+          .maybeSingle();
+        if (row && Number(row.amount || 0) < 0 && isPaymentTransactionCodeOrDesc(row.transaction_type_cd, row.description)) {
+          negKeys.push(`ma_${parsed.mbrid}_${parsed.transid}`);
+        }
+      }
+      if (negKeys.length === 1) {
+        await updateMemberAccountPaymentRow(negKeys[0], Number(updated.totalAmount || 0), updated.paymentMethodLabel);
+      }
+    }
+  } else if (targetType === 'cashflow') {
+    const updated = payload as CashFlowEntry;
+    const oldIdx = entries.findIndex((e) => e && e.id === updated.id);
+    if (oldIdx === -1) {
+      return {
+        success: false,
+        notices,
+        receipts,
+        auditLogs,
+        entries,
+        affectedMbrids: [],
+        syncedMemberAccountKeys,
+        warnings,
+        error: 'ไม่พบรายการรายรับ-รายจ่ายที่ต้องการแก้ไข',
+      };
+    }
+    const oldEntry = entries[oldIdx];
+    entries[oldIdx] = updated;
+    cfDirty = true;
+
+    const isLinkedFineIncome =
+      updated.type === 'income' &&
+      (Boolean(updated.linkedReceiptId || oldEntry.linkedReceiptId) ||
+        Boolean(updated.linkedMemberAccountKey || oldEntry.linkedMemberAccountKey) ||
+        updated.id.startsWith('cf_ma_') ||
+        /^(RCP|RE)-/i.test(String(updated.documentNo || oldEntry.documentNo || '')));
+
+    if (isLinkedFineIncome) {
+      const targetReceiptId = updated.linkedReceiptId || oldEntry.linkedReceiptId;
+      const targetDocNo = String(oldEntry.documentNo || updated.documentNo || '').trim();
+      const rcpIdx = receipts.findIndex(
+        (r) =>
+          r &&
+          ((targetReceiptId && r.id === targetReceiptId) ||
+            (targetDocNo && /^(RCP|RE)-/i.test(targetDocNo) && String(r.receiptNo || '').trim() === targetDocNo))
+      );
+
+      if (rcpIdx >= 0) {
+        const rcp = receipts[rcpIdx];
+        const siblingCf = entries.filter(
+          (e) =>
+            e &&
+            (e.linkedReceiptId === rcp.id ||
+              (rcp.receiptNo && String(e.documentNo || '').trim() === String(rcp.receiptNo).trim()))
+        );
+        const newReceiptTotal = roundMoney(siblingCf.reduce((s, e) => s + Number(e.amount || 0), 0));
+        const nextMethod: 'cash' | 'transfer' | 'qr' =
+          updated.paymentMethod === 'qr' ? 'qr' : updated.paymentMethod === 'transfer' ? 'transfer' : 'cash';
+        const nextItems =
+          siblingCf.length === 1 && Array.isArray(rcp.items) && rcp.items.length === 1
+            ? [{ ...rcp.items[0], amount: newReceiptTotal, unitPrice: newReceiptTotal }]
+            : rcp.items;
+        const nextIssuedAt = updated.date
+          ? `${String(updated.date).slice(0, 10)}${String(rcp.issuedAt || '').slice(10) || 'T09:00:00.000Z'}`
+          : rcp.issuedAt;
+        receipts[rcpIdx] = {
+          ...rcp,
+          totalAmount: newReceiptTotal,
+          paymentMethod: nextMethod,
+          paymentMethodLabel: updated.paymentMethodLabel || rcp.paymentMethodLabel,
+          issuedAt: nextIssuedAt,
+          items: nextItems,
+        };
+        posDirty = true;
+
+        if (rcp.noticeId) {
+          const nIdx = notices.findIndex((n) => n && n.id === rcp.noticeId);
+          if (nIdx >= 0) {
+            const n = notices[nIdx];
+            const otherPaid = receipts
+              .filter((r) => r && r.id !== rcp.id && r.status === 'issued' && r.noticeId === n.id)
+              .reduce((s, r) => s + Number(r.totalAmount || 0), 0);
+            const totalPaid = roundMoney(newReceiptTotal + otherPaid);
+            const nextRem = roundMoney(Math.max(0, Number(n.netAmount || 0) - totalPaid));
+            notices[nIdx] = {
+              ...n,
+              paidAmount: totalPaid,
+              remainingAmount: nextRem,
+              status: nextRem <= 0.009 ? 'paid' : 'unpaid',
+            };
+          }
+        }
+      }
+
+      const maKey =
+        updated.linkedMemberAccountKey ||
+        oldEntry.linkedMemberAccountKey ||
+        (updated.id.startsWith('cf_ma_')
+          ? updated.id.replace(/^cf_/, '').replace(/_(book|proc|overdue)$/, '')
+          : '');
+      if (maKey) {
+        const sameMaEntries = entries.filter(
+          (e) =>
+            e &&
+            (e.linkedMemberAccountKey === maKey ||
+              e.id === `cf_${maKey}` ||
+              e.id.startsWith(`cf_${maKey}_`))
+        );
+        const maSum = roundMoney(sameMaEntries.reduce((s, e) => s + Number(e.amount || 0), 0));
+        if (maSum > 0) {
+          await updateMemberAccountPaymentRow(maKey, maSum, updated.paymentMethodLabel);
+        }
+      }
+    }
+  } else if (targetType === 'notice') {
+    const updated = payload as BillingNoticeInvoice;
+    const oldIdx = notices.findIndex((n) => n && n.id === updated.id);
+    if (oldIdx === -1) {
+      return {
+        success: false,
+        notices,
+        receipts,
+        auditLogs,
+        entries,
+        affectedMbrids: [],
+        syncedMemberAccountKeys,
+        warnings,
+        error: 'ไม่พบใบแจ้งหนี้ที่ต้องการแก้ไข',
+      };
+    }
+    const oldNotice = notices[oldIdx];
+    notices[oldIdx] = updated;
+    posDirty = true;
+
+    // Keep linked receipt metadata in sync
+    const linkedRcpIdx = receipts.findIndex(
+      (r) =>
+        r &&
+        (r.noticeId === updated.id ||
+          (oldNotice.noticeNo && r.noticeNo === oldNotice.noticeNo) ||
+          (oldNotice.receiptNo && r.receiptNo === oldNotice.receiptNo))
+    );
+    if (linkedRcpIdx >= 0) {
+      receipts[linkedRcpIdx] = {
+        ...receipts[linkedRcpIdx],
+        noticeNo: updated.noticeNo,
+        payerName: updated.memberName || receipts[linkedRcpIdx].payerName,
+        payerCode: updated.memberBarcode || receipts[linkedRcpIdx].payerCode,
+        payerClass: updated.memberClass || receipts[linkedRcpIdx].payerClass,
+        accountCategory: updated.accountCategory || receipts[linkedRcpIdx].accountCategory,
+      };
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const upserts: Array<{ config_key: string; config_value: any; updated_at: string }> = [];
+  if (posDirty) {
+    upserts.push({
+      config_key: 'acq_billing_pos_data',
+      config_value: { ...currentPos, notices, receipts, auditLogs },
+      updated_at: nowIso,
+    });
+  }
+  if (cfDirty) {
+    upserts.push({
+      config_key: 'acq_cashflow_data',
+      config_value: { ...currentCf, entries },
+      updated_at: nowIso,
+    });
+  }
+
+  if (upserts.length > 0) {
+    const { error: saveErr } = await supabase
+      .from('system_admin_configs')
+      .upsert(upserts, { onConflict: 'config_key' });
+    if (saveErr) {
+      return {
+        success: false,
+        notices,
+        receipts,
+        auditLogs,
+        entries,
+        affectedMbrids: Array.from(affectedMbridsSet),
+        syncedMemberAccountKeys,
+        warnings,
+        error: `บันทึกข้อมูลการเงินที่แก้ไขไม่สำเร็จ: ${saveErr.message}`,
+      };
+    }
+  }
+
+  return {
+    success: true,
+    notices,
+    receipts,
+    auditLogs,
+    entries,
+    affectedMbrids: Array.from(affectedMbridsSet),
+    syncedMemberAccountKeys,
+    warnings,
+  };
+}
+
+/**
+ * Syncs an edited member_account payment transaction (PUT /api/members/:mbrid/account/:transid)
+ * to any issued Receipt & Billing Notice linked to that transaction.
+ */
+export async function syncMemberAccountEditToBillingAndReceipts(params: {
+  supabase: SupabaseClient;
+  mbrid: number;
+  transid: number;
+  isPaymentTx: boolean;
+  absAmount: number;
+  paymentMethod: 'cash' | 'transfer' | 'qr';
+  paymentMethodLabel: string;
+}): Promise<{ updatedReceiptCount: number; updatedNoticeCount: number }> {
+  const { supabase, mbrid, transid, isPaymentTx, absAmount, paymentMethod, paymentMethodLabel } = params;
+  if (!isPaymentTx || absAmount <= 0) return { updatedReceiptCount: 0, updatedNoticeCount: 0 };
+
+  const maKey = `ma_${mbrid}_${transid}`;
+  const [{ data: posRow }, { data: cfRow }] = await Promise.all([
+    supabase.from('system_admin_configs').select('config_value').eq('config_key', 'acq_billing_pos_data').maybeSingle(),
+    supabase.from('system_admin_configs').select('config_value').eq('config_key', 'acq_cashflow_data').maybeSingle(),
+  ]);
+
+  if (!posRow?.config_value || typeof posRow.config_value !== 'object') {
+    return { updatedReceiptCount: 0, updatedNoticeCount: 0 };
+  }
+
+  const currentPos = posRow.config_value as {
+    notices?: BillingNoticeInvoice[];
+    receipts?: FinancialReceipt[];
+    auditLogs?: any[];
+  };
+  const notices = Array.isArray(currentPos.notices) ? [...currentPos.notices] : [];
+  const receipts = Array.isArray(currentPos.receipts) ? [...currentPos.receipts] : [];
+  const cfEntries: CashFlowEntry[] =
+    cfRow?.config_value && typeof cfRow.config_value === 'object' && Array.isArray((cfRow.config_value as any).entries)
+      ? (cfRow.config_value as any).entries
+      : [];
+
+  const linkedReceiptIds = new Set<string>();
+  const linkedReceiptNos = new Set<string>();
+  for (const e of cfEntries) {
+    if (!e) continue;
+    if (e.linkedMemberAccountKey === maKey || e.id === `cf_${maKey}` || e.id.startsWith(`cf_${maKey}_`)) {
+      if (e.linkedReceiptId) linkedReceiptIds.add(String(e.linkedReceiptId));
+      if (e.documentNo && /^(RCP|RE)-/i.test(String(e.documentNo))) linkedReceiptNos.add(String(e.documentNo).trim());
+    }
+  }
+  for (const n of notices) {
+    if (Array.isArray(n?.linkedAccountKeys) && n.linkedAccountKeys.includes(maKey) && n.receiptNo) {
+      linkedReceiptNos.add(String(n.receiptNo).trim());
+    }
+  }
+
+  let updatedReceiptCount = 0;
+  let updatedNoticeCount = 0;
+  const touchedNoticeIds = new Set<string>();
+
+  const nextReceipts = receipts.map((r) => {
+    if (!r || r.status !== 'issued') return r;
+    const isMatch =
+      linkedReceiptIds.has(r.id) ||
+      (r.receiptNo && linkedReceiptNos.has(String(r.receiptNo).trim())) ||
+      r.id === `rcp_reconcile_${maKey}` ||
+      r.id === `rcp_${maKey}` ||
+      String(r.notes || '').includes(maKey);
+    if (!isMatch) return r;
+
+    // Only rewrite receipt totalAmount if this receipt maps to a single member_account payment
+    const linkedNotice = notices.find(
+      (n) => n && (n.id === r.noticeId || (r.noticeNo && n.noticeNo === r.noticeNo))
+    );
+    const otherPaymentsOnNotice = Array.isArray(linkedNotice?.linkedAccountKeys)
+      ? linkedNotice!.linkedAccountKeys.filter((k) => k !== maKey).length
+      : 0;
+    const shouldUpdateAmount = otherPaymentsOnNotice === 0;
+    const nextTotal = shouldUpdateAmount ? roundMoney(absAmount) : r.totalAmount;
+    const nextItems =
+      shouldUpdateAmount && Array.isArray(r.items) && r.items.length === 1
+        ? [{ ...r.items[0], amount: nextTotal, unitPrice: nextTotal }]
+        : r.items;
+
+    updatedReceiptCount += 1;
+    if (linkedNotice?.id) touchedNoticeIds.add(linkedNotice.id);
+
+    return {
+      ...r,
+      totalAmount: nextTotal,
+      paymentMethod,
+      paymentMethodLabel,
+      items: nextItems,
+    };
+  });
+
+  const nextNotices = notices.map((n) => {
+    if (!n || !touchedNoticeIds.has(n.id)) return n;
+    const issuedForNotice = nextReceipts.filter(
+      (r) => r && r.status === 'issued' && (r.noticeId === n.id || (n.noticeNo && r.noticeNo === n.noticeNo))
+    );
+    const totalPaid = roundMoney(issuedForNotice.reduce((s, r) => s + Number(r.totalAmount || 0), 0));
+    const nextRem = roundMoney(Math.max(0, Number(n.netAmount || 0) - totalPaid));
+    updatedNoticeCount += 1;
+    return {
+      ...n,
+      paidAmount: totalPaid,
+      remainingAmount: nextRem,
+      status: nextRem <= 0.009 ? ('paid' as const) : ('unpaid' as const),
+    };
+  });
+
+  if (updatedReceiptCount > 0 || updatedNoticeCount > 0) {
+    const { error } = await supabase.from('system_admin_configs').upsert(
+      {
+        config_key: 'acq_billing_pos_data',
+        config_value: { ...currentPos, notices: nextNotices, receipts: nextReceipts },
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'config_key' }
+    );
+    if (error) {
+      throw new Error(`อัปเดตใบเสร็จ/ใบแจ้งหนี้หลังแก้ไขบัญชีสมาชิกไม่สำเร็จ: ${error.message}`);
+    }
+  }
+
+  return { updatedReceiptCount, updatedNoticeCount };
+}
+
 

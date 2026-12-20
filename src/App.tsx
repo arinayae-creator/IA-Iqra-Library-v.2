@@ -65,6 +65,7 @@ import { Marc21Generator, parseMarcSubfield, formatAccessionNo, extractVolumeFro
 import { generateThaiCutter } from './utils/thaiCutter';
 import { formatFullCallNumber, extractBookCutter } from './utils/callNumber';
 import { installAdminFetchBridge, setActiveAdminFetchToken } from './utils/adminFetchBridge';
+import { broadcastLibrarySync, subscribeLibrarySync } from './utils/crossTabSync';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MultiLevelSidebar, MainTabType, SubMenuItem, MEMBER_DETAIL_SUB_IDS, REPORT_FINANCE_SUB_IDS } from './components/MultiLevelSidebar';
 import { PageHeaderBanner, UiLanguage, UiTheme, LoginPortalCategory } from './components/PageHeaderBanner';
@@ -1663,6 +1664,13 @@ export default function App() {
   const [selectedPublisher, setSelectedPublisher] = useState<string>('');
   const [enrichingBookId, setEnrichingBookId] = useState<string | null>(null);
   const [isBatchEnriching, setIsBatchEnriching] = useState<boolean>(false);
+  const [batchEnrichProgress, setBatchEnrichProgress] = useState<{
+    processed: number;
+    updated: number;
+    failed: number;
+    remaining: number | null;
+  } | null>(null);
+  const stopBatchEnrichRef = useRef<boolean>(false);
 
   // Refs for camera stream
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -2443,51 +2451,141 @@ export default function App() {
   };
 
   const handleBatchEnrichCovers = async () => {
+    if (isBatchEnriching) return;
+    stopBatchEnrichRef.current = false;
+    setIsBatchEnriching(true);
+    setBatchEnrichProgress({ processed: 0, updated: 0, failed: 0, remaining: null });
+
     try {
-      setIsBatchEnriching(true);
       let apiSucceeded = false;
+      let totalProcessed = 0;
+      let totalUpdated = 0;
+      let totalFailed = 0;
+      let lastRemaining: number | null = null;
+      const attemptedIds: string[] = [];
+      const MAX_SERVERLESS_BATCHES = 50;
 
       try {
-        const res = await fetch('/api/books/auto-enrich-covers', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' }
-        });
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
+        for (let round = 0; round < MAX_SERVERLESS_BATCHES; round++) {
+          if (stopBatchEnrichRef.current) break;
+          const res = await fetch('/api/books/auto-enrich-covers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({
+              limit: 10,
+              excludeIds: attemptedIds
+            })
+          });
+          const contentType = res.headers.get('content-type') || '';
+          if (res.status === 401 || res.status === 403) {
+            setRealtimeNotice('เซสชันผู้ดูแลหมดอายุ กรุณาเข้าสู่ระบบใหม่ก่อนดึงรูปหน้าปก');
+            return;
+          }
+          if (!res.ok || !contentType.includes('application/json')) {
+            const errJson = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+            if (round === 0) {
+              console.warn('API auto-enrich-covers failed:', errJson?.error || res.status);
+            } else {
+              setRealtimeNotice(
+                `หยุดการดึงปกที่ ${totalProcessed} เล่ม (อัปเดตสำเร็จ ${totalUpdated} เล่ม): ${errJson?.error || `รหัส ${res.status}`}`
+              );
+            }
+            break;
+          }
+
           const data = await res.json();
-          if (data.success) {
-            apiSucceeded = true;
-            // เมื่อดึงภาพหน้าปกจริงจากอินเทอร์เน็ตและบันทึกลงระบบสำเร็จแล้ว ไม่ต้องแสดงแจ้งเตือน
+          if (!data?.success) {
+            if (round > 0) {
+              setRealtimeNotice(
+                `ดึงปกสำเร็จ ${totalUpdated}/${totalProcessed} เล่ม (${data?.error || 'หยุดการทำงาน'})`
+              );
+            }
+            break;
+          }
+
+          apiSucceeded = true;
+
+          // Express server runs a background worker (no serverlessBatch flag)
+          if (!data.serverlessBatch) {
+            setRealtimeNotice(data.message || 'เริ่มดึงภาพหน้าปกหนังสือจากอินเทอร์เน็ตเบื้องหลังเรียบร้อยแล้ว');
             setTimeout(() => {
               fetchBooks(currentPage);
             }, 1500);
+            break;
           }
+
+          const batchProcessed = Number(data.processed || 0);
+          const batchUpdated = Number(data.updated || 0);
+          const batchFailed = Number(data.failed || 0);
+          const batchRemaining = typeof data.remaining === 'number' ? data.remaining : 0;
+
+          totalProcessed += batchProcessed;
+          totalUpdated += batchUpdated;
+          totalFailed += batchFailed;
+          lastRemaining = batchRemaining;
+
+          if (Array.isArray(data.attemptedIds)) {
+            for (const id of data.attemptedIds) {
+              const s = String(id || '').trim();
+              if (s && !attemptedIds.includes(s)) attemptedIds.push(s);
+            }
+          }
+
+          setBatchEnrichProgress({
+            processed: totalProcessed,
+            updated: totalUpdated,
+            failed: totalFailed,
+            remaining: batchRemaining
+          });
+
+          if (batchUpdated > 0) {
+            clientAllBooksRef.current = [];
+            fetchBooks(currentPage);
+          }
+
+          if (!data.hasMore || batchProcessed === 0 || stopBatchEnrichRef.current) {
+            break;
+          }
+        }
+
+        if (apiSucceeded && totalProcessed > 0) {
+          const stoppedNote = stopBatchEnrichRef.current ? ' (หยุดโดยผู้ใช้)' : '';
+          const remainNote = lastRemaining && lastRemaining > 0 ? ` · คงเหลือ ${lastRemaining} เล่ม` : '';
+          setRealtimeNotice(
+            `ดึงรูปหน้าปกเสร็จสิ้น${stoppedNote}: ได้ปกใหม่ ${totalUpdated}/${totalProcessed} เล่ม${remainNote}`
+          );
+          clientAllBooksRef.current = [];
+          fetchBooks(currentPage);
+        } else if (apiSucceeded && lastRemaining === 0 && totalProcessed === 0) {
+          setRealtimeNotice('หนังสือทั้งหมดในระบบมีภาพหน้าปกเรียบร้อยแล้ว');
         }
       } catch (err) {
         console.warn('API auto-enrich-covers call note:', err);
       }
 
       if (!apiSucceeded) {
-        // Direct Multi-strategy fallback for Vercel/standalone environment
+        // Direct Multi-strategy fallback when API is unreachable
         const allBooks = await loadAllBooksIntoClientCache();
         const candidateBooks = allBooks.filter(b => {
           return !b.cover_image || b.cover_image.includes('unsplash.com') || b.cover_image.includes('placeholder');
         }).slice(0, 10);
 
         if (candidateBooks.length === 0) {
-          alert('✨ หนังสือทั้งหมดในระบบมีภาพหน้าปกเรียบร้อยแล้ว!');
+          setRealtimeNotice('หนังสือทั้งหมดในระบบมีภาพหน้าปกเรียบร้อยแล้ว');
           return;
         }
 
         let updated = 0;
+        let failed = 0;
         for (const b of candidateBooks) {
+          if (stopBatchEnrichRef.current) break;
           let foundCover: string | null = null;
           let foundSource = 'google_books';
           const cleanIsbn = String(b.isbn || '').replace(/[^0-9X]/gi, '');
           const cleanTitle = (b.title || '').split('/')[0].split('=')[0].replace(/[^\u0E00-\u0E7Fa-zA-Z0-9\s]/g, ' ').trim();
           const cleanAuthor = (b.author || '').split('/')[0].replace(/[^\u0E00-\u0E7Fa-zA-Z0-9\s]/g, ' ').trim();
 
-          // 1. Google Books API
           try {
             const queries = [];
             if (cleanIsbn.length >= 10) queries.push(`isbn:${cleanIsbn}`);
@@ -2514,45 +2612,62 @@ export default function App() {
             }
           } catch {}
 
-          // 2. OpenLibrary Fallback
           if (!foundCover && cleanIsbn.length >= 10) {
             foundCover = `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-L.jpg`;
             foundSource = 'open_library';
           }
 
           if (foundCover) {
-            try {
-              const nowIso = new Date().toISOString();
-              await supabase.from('books').update({
+            const nowIso = new Date().toISOString();
+            const [bookRes, custRes] = await Promise.all([
+              supabase.from('books').update({
                 cover_image: foundCover,
                 illustration: foundCover,
                 cover_source: foundSource,
                 updated_at: nowIso
-              }).eq('id', b.id);
-
-              await supabase.from('book_customizations').upsert({
+              }).eq('id', b.id),
+              supabase.from('book_customizations').upsert({
                 id: b.id,
                 cover_image: foundCover,
                 illustration: foundCover,
                 cover_source: foundSource,
                 updated_at: nowIso
-              }, { onConflict: 'id' });
+              }, { onConflict: 'id' })
+            ]);
+            if (bookRes.error) {
+              console.warn('[Fallback Cover Update] books error:', bookRes.error.message);
+              failed++;
+            } else {
+              if (custRes.error) {
+                console.warn('[Fallback Cover Update] book_customizations error:', custRes.error.message);
+              }
               updated++;
-            } catch {}
+            }
+          } else {
+            failed++;
           }
+          setBatchEnrichProgress({
+            processed: updated + failed,
+            updated,
+            failed,
+            remaining: Math.max(0, candidateBooks.length - (updated + failed))
+          });
         }
 
-        clientAllBooksRef.current = []; // invalidate cache to re-fetch
+        clientAllBooksRef.current = [];
         fetchBooks(currentPage);
-        // เมื่อดึงภาพหน้าปกจริงจากอินเทอร์เน็ตและบันทึกลงระบบสำเร็จแล้ว ไม่ต้องแสดงแจ้งเตือน
         if (updated === 0) {
-          alert('ไม่พบรูปภาพหน้าปกใหม่เพิ่มเติมจากอินเทอร์เน็ตสำหรับชุดหนังสือนี้');
+          setRealtimeNotice('ไม่พบรูปภาพหน้าปกใหม่เพิ่มเติมจากอินเทอร์เน็ตสำหรับชุดหนังสือนี้');
+        } else {
+          setRealtimeNotice(`ดึงภาพหน้าปกสำเร็จ ${updated}/${candidateBooks.length} เล่ม`);
         }
       }
     } catch (e: any) {
-      alert('เกิดข้อผิดพลาด: ' + e.message);
+      setRealtimeNotice('เกิดข้อผิดพลาดในการดึงภาพหน้าปก: ' + (e?.message || 'ไม่ทราบสาเหตุ'));
     } finally {
       setIsBatchEnriching(false);
+      setBatchEnrichProgress(null);
+      stopBatchEnrichRef.current = false;
     }
   };
 
@@ -2832,17 +2947,23 @@ export default function App() {
     return () => clearTimeout(delayDebounce);
   }, [searchQuery, selectedCategory, selectedPublisher, sortBy]);
 
-  // Real-time synchronization effect (WebSocket + Staff-only Supabase Realtime)
+  // Real-time synchronization effect (WebSocket on Node server + visibility refresh & Staff-only Supabase Realtime on Serverless)
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimeout: any = null;
     let isMounted = true;
     let wsEverOpened = false;
     let wsFailedAttempts = 0;
+    let lastVisibilityRefreshAt = 0;
+
+    // Vercel serverless deployments do not support persistent WebSockets on /ws
+    const isServerlessHost =
+      typeof window !== 'undefined' && /\.vercel\.app$/i.test(window.location.hostname || '');
 
     const connectWs = () => {
-      // Stop infinite reconnect loops on Serverless hosts (e.g. Vercel) where /ws is not supported
-      if (!wsEverOpened && wsFailedAttempts >= 2) return;
+      if (isServerlessHost) return;
+      // Stop immediately after first failed initial handshake on non-WS hosts (e.g. custom domain on Vercel)
+      if (!wsEverOpened && wsFailedAttempts >= 1) return;
       try {
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${protocol}//${window.location.host}/ws`;
@@ -2870,6 +2991,10 @@ export default function App() {
               setBooks(prev => prev.map(b => matchBook(b) ? { ...b, ...updated } : b));
               setAllLibraryBooks(prev => prev.map(b => matchBook(b) ? { ...b, ...updated } : b));
               setSelectedBookDetail(prev => prev && matchBook(prev) ? { ...prev, ...updated } : prev);
+              setScanResult((prev: any) =>
+                prev?.book && matchBook(prev.book) ? { ...prev, book: { ...prev.book, ...updated } } : prev
+              );
+              window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'ws', bookId: updated.id, status: updated.status } }));
               setRealtimeNotice(`⚡ อัปเดตข้อมูลแบบเรียลไทม์: "${updated.title || updated.id}"`);
             } else if (data.type === 'BOOK_CREATED' && data.payload) {
               const newBook = healBookRecord(data.payload as Book);
@@ -2911,8 +3036,8 @@ export default function App() {
           if (!isMounted) return;
           setIsRealtimeConnected(false);
           wsFailedAttempts += 1;
-          if (wsEverOpened || wsFailedAttempts < 2) {
-            reconnectTimeout = setTimeout(connectWs, wsEverOpened ? 8000 : 4000);
+          if (wsEverOpened) {
+            reconnectTimeout = setTimeout(connectWs, 8000);
           }
         };
 
@@ -2922,13 +3047,24 @@ export default function App() {
         };
       } catch (err) {
         wsFailedAttempts += 1;
-        if (wsEverOpened || wsFailedAttempts < 2) {
-          reconnectTimeout = setTimeout(connectWs, 5000);
+        if (wsEverOpened) {
+          reconnectTimeout = setTimeout(connectWs, 8000);
         }
       }
     };
 
     connectWs();
+
+    // Serverless fallback: refresh catalog gently when user returns to tab (throttled to 30s)
+    const handleVisibilityRefresh = () => {
+      if (!isMounted || document.visibilityState !== 'visible') return;
+      if (wsEverOpened) return;
+      const now = Date.now();
+      if (now - lastVisibilityRefreshAt < 30_000) return;
+      lastVisibilityRefreshAt = now;
+      fetchBooks(currentPage);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
 
     // Listen for instant in-app edits from Marc21Generator so CatalogingModulePanel stays 100% synced
     const handleSyncFromMarc21 = (evt: Event) => {
@@ -2979,6 +3115,10 @@ export default function App() {
             setBooks(prev => prev.map(b => b.id === updated.id ? { ...b, ...updated } : b));
             setAllLibraryBooks(prev => prev.map(b => b.id === updated.id ? { ...b, ...updated } : b));
             setSelectedBookDetail(prev => prev && prev.id === updated.id ? { ...prev, ...updated } : prev);
+            setScanResult((prev: any) =>
+              prev?.book?.id === updated.id ? { ...prev, book: { ...prev.book, ...updated } } : prev
+            );
+            window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'supabase_realtime', bookId: updated.id, status: updated.status } }));
             setRealtimeNotice(`⚡ อัปเดตข้อมูลแบบเรียลไทม์จากฐานข้อมูล Supabase: "${updated.title || updated.id}"`);
           } else if (payload.eventType === 'INSERT' && payload.new) {
             const newBook = healBookRecord(payload.new as Book);
@@ -3048,8 +3188,22 @@ export default function App() {
       console.warn('[Supabase Client Realtime Note]:', e);
     }
 
+    const unsubscribeCrossTabBooks = subscribeLibrarySync((topic, detail) => {
+      if (!isMounted || topic !== 'books') return;
+      clientAllBooksRef.current = [];
+      fetchBooks(currentPage);
+      fetchAllLibraryBooks(true);
+      window.dispatchEvent(
+        new CustomEvent('iab-book-status-updated', {
+          detail: { ...(detail && typeof detail === 'object' ? detail : {}), source: 'cross_tab' }
+        })
+      );
+    });
+
     return () => {
       isMounted = false;
+      unsubscribeCrossTabBooks();
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
       window.removeEventListener('iab_catalog_sync_from_marc21', handleSyncFromMarc21);
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
       if (ws) ws.close();
@@ -3851,18 +4005,15 @@ export default function App() {
       resource_type: resolvedRt,
       library_branch: resolvedBr,
       updated_at: nowIso,
+      operatorUsername: loggedInUser || 'admin.fosiiz',
       ...(options?.returnScanOverride ? { _returnScanOverride: true } : {})
     };
 
-    // Optimistic state update across both books & allLibraryBooks
-    const { _returnScanOverride, ...cleanForUi } = updatedPayload;
-    const healedBook = healBookRecord(cleanForUi);
-    setBooks(prev => prev.map(old => old.id === healedBook.id ? { ...old, ...healedBook } : old));
-    setAllLibraryBooks(prev => prev.map(old => old.id === healedBook.id ? { ...old, ...healedBook } : old));
-    setSelectedBookDetail(prev => (prev && prev.id === healedBook.id ? { ...prev, ...healedBook } : prev));
+    const { _returnScanOverride, operatorUsername: _opUser, ...cleanForUi } = updatedPayload;
 
     let updatedViaApi = false;
     let supaUpdatedViaApi = false;
+    let apiSavedBook: any = null;
     try {
       const res = await fetch(`/api/books/${encodeURIComponent(updatedPayload.id)}`, {
         method: 'PUT',
@@ -3870,14 +4021,20 @@ export default function App() {
         body: JSON.stringify(updatedPayload)
       });
       const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = await res.json();
-        if (data.success) {
-          updatedViaApi = true;
-          supaUpdatedViaApi = Boolean(data.supaUpdated);
-        }
+      const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+      if (!res.ok || !data?.success) {
+        const errMsg = data?.error || `ไม่สามารถบันทึกข้อมูลลงฐานข้อมูลได้ (HTTP ${res.status})`;
+        setRealtimeNotice(`❌ ${errMsg}`);
+        throw new Error(errMsg);
       }
-    } catch {}
+      updatedViaApi = true;
+      supaUpdatedViaApi = Boolean(data.supaUpdated);
+      apiSavedBook = data.book || null;
+    } catch (err: any) {
+      const errMsg = err?.message || 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์เพื่อบันทึกข้อมูลลงฐานข้อมูลได้';
+      setRealtimeNotice(`❌ ${errMsg}`);
+      throw new Error(errMsg);
+    }
 
     if (!updatedViaApi || !supaUpdatedViaApi) {
       const validSupaCols = new Set([
@@ -3913,48 +4070,78 @@ export default function App() {
         }
         break;
       }
-      if (!sbErr) {
-        await supabase.from('book_customizations').upsert({
-          id: updatedPayload.id,
-          cover_image: updatedPayload.cover_image,
-          status: updatedPayload.status,
-          title: updatedPayload.title,
-          author: updatedPayload.author,
-          publisher: updatedPayload.publisher,
-          category: updatedPayload.category,
-          updated_at: nowIso
-        }, { onConflict: 'id' });
+      if (sbErr) {
+        const errMsg = `ไม่สามารถบันทึกข้อมูลหนังสือลงฐานข้อมูล Supabase ได้: ${sbErr.message}`;
+        setRealtimeNotice(`❌ ${errMsg}`);
+        throw new Error(errMsg);
+      }
+
+      const { error: custErr } = await supabase.from('book_customizations').upsert({
+        id: updatedPayload.id,
+        cover_image: updatedPayload.cover_image,
+        status: updatedPayload.status,
+        title: updatedPayload.title,
+        author: updatedPayload.author,
+        publisher: updatedPayload.publisher,
+        category: updatedPayload.category,
+        updated_at: nowIso
+      }, { onConflict: 'id' });
+      if (custErr) {
+        const errMsg = `ไม่สามารถบันทึกสถานะหนังสือลงตาราง book_customizations ได้: ${custErr.message}`;
+        setRealtimeNotice(`❌ ${errMsg}`);
+        throw new Error(errMsg);
       }
 
       if (updatedPayload.copy_detail !== undefined || updatedPayload.max_hold_count !== undefined || updatedPayload.due_date !== undefined) {
-        try {
-          const { data: cfgRow } = await supabase
-            .from('system_admin_configs')
-            .select('config_value')
-            .eq('config_key', 'copy_metadata')
-            .maybeSingle();
-          const curMap = (cfgRow?.config_value && typeof cfgRow.config_value === 'object') ? cfgRow.config_value as Record<string, any> : {};
-          const accKey = formattedAcc ? `acc_${formattedAcc}` : '';
-          const entry = {
-            ...(curMap[updatedPayload.id] || {}),
-            ...(updatedPayload.copy_detail !== undefined ? { copy_detail: String(updatedPayload.copy_detail) } : {}),
-            ...(updatedPayload.max_hold_count !== undefined ? { max_hold_count: Number(updatedPayload.max_hold_count) } : {}),
-            ...(updatedPayload.due_date !== undefined ? { due_date: String(updatedPayload.due_date) } : {}),
-            updated_at: nowIso
-          };
-          curMap[updatedPayload.id] = entry;
-          if (accKey) curMap[accKey] = entry;
-          await supabase.from('system_admin_configs').upsert({
-            config_key: 'copy_metadata',
-            config_value: curMap,
-            updated_at: nowIso
-          }, { onConflict: 'config_key' });
-        } catch {}
+        const { data: cfgRow, error: cfgFetchErr } = await supabase
+          .from('system_admin_configs')
+          .select('config_value')
+          .eq('config_key', 'copy_metadata')
+          .maybeSingle();
+        if (cfgFetchErr) {
+          const errMsg = `ไม่สามารถอ่านรายละเอียดตัวเล่มจากฐานข้อมูลได้: ${cfgFetchErr.message}`;
+          setRealtimeNotice(`❌ ${errMsg}`);
+          throw new Error(errMsg);
+        }
+        const curMap = (cfgRow?.config_value && typeof cfgRow.config_value === 'object') ? cfgRow.config_value as Record<string, any> : {};
+        const accKey = formattedAcc ? `acc_${formattedAcc}` : '';
+        const entry = {
+          ...(curMap[updatedPayload.id] || {}),
+          ...(updatedPayload.copy_detail !== undefined ? { copy_detail: String(updatedPayload.copy_detail) } : {}),
+          ...(updatedPayload.max_hold_count !== undefined ? { max_hold_count: Number(updatedPayload.max_hold_count) } : {}),
+          ...(updatedPayload.due_date !== undefined ? { due_date: String(updatedPayload.due_date) } : {}),
+          updated_at: nowIso
+        };
+        curMap[updatedPayload.id] = entry;
+        if (accKey) curMap[accKey] = entry;
+        const { error: cfgUpsertErr } = await supabase.from('system_admin_configs').upsert({
+          config_key: 'copy_metadata',
+          config_value: curMap,
+          updated_at: nowIso
+        }, { onConflict: 'config_key' });
+        if (cfgUpsertErr) {
+          const errMsg = `ไม่สามารถบันทึกรายละเอียดตัวเล่มลงฐานข้อมูลได้: ${cfgUpsertErr.message}`;
+          setRealtimeNotice(`❌ ${errMsg}`);
+          throw new Error(errMsg);
+        }
       }
     }
 
-    // Always sync to marc21_records & notify Marc21Generator immediately
-    await syncBookFieldsToMarc21(updatedPayload);
+    // Apply authoritative DB-confirmed state across all views
+    const healedBook = healBookRecord(apiSavedBook ? { ...cleanForUi, ...apiSavedBook } : cleanForUi);
+    setBooks(prev => prev.map(old => old.id === healedBook.id ? { ...old, ...healedBook } : old));
+    setAllLibraryBooks(prev => prev.map(old => old.id === healedBook.id ? { ...old, ...healedBook } : old));
+    setSelectedBookDetail(prev => (prev && prev.id === healedBook.id ? { ...prev, ...healedBook } : prev));
+    setScanResult((prev: any) =>
+      prev?.book?.id === healedBook.id ? { ...prev, book: { ...prev.book, ...healedBook } } : prev
+    );
+
+    // Always sync to marc21_records & notify all modules / open tabs immediately
+    await syncBookFieldsToMarc21(healedBook);
+    window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healedBook } }));
+    window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'book_edit', bookId: healedBook.id, status: healedBook.status } }));
+    broadcastLibrarySync('books', { source: 'book_edit', bookId: healedBook.id, status: healedBook.status });
+
     recordSystemUsageActivity({
       activity: `แก้ไขรายการบรรณานุกรม - ${healedBook.title || healedBook.accession_no || healedBook.id}`,
       userName: loggedInUser || 'admin.fosiiz',
@@ -4005,145 +4192,117 @@ export default function App() {
         body: JSON.stringify({ code: rawCode, operatorUsername })
       });
       const contentType = resp.headers.get('content-type') || '';
-      if (resp.ok && contentType.includes('application/json')) {
-        const data = await resp.json();
-        if (data.notCheckedOut) {
-          const healed = data.book ? healBookRecord(data.book) : undefined;
-          return {
-            success: false,
-            notCheckedOut: true,
-            book: healed,
-            currentStatus: data.currentStatus || healed?.status || '',
-            error: data.error || 'หนังสือเล่มนี้ยังไม่ถูกยืมออกไป'
-          };
-        }
-        if (data.success && data.book) {
-          const healed = healBookRecord(data.book);
-          setBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
-          setAllLibraryBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
-          setSelectedBookDetail(prev => (prev && prev.id === healed.id ? { ...prev, ...healed } : prev));
-          setScanResult((prev: any) =>
-            prev?.book?.id === healed.id ? { ...prev, book: { ...prev.book, ...healed } } : prev
-          );
-          playBeep();
-          setRealtimeNotice(`สแกนคืนหนังสือ "${healed.title}" (${healed.accession_no || healed.barcode}) สำเร็จ -> ${data.newStatus || returnStatus}`);
-          window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
-          clientAllBooksRef.current = [];
-          fetchBooks(currentPage);
-          fetchAllLibraryBooks(true);
-          return {
-            success: true,
-            book: healed,
-            previousStatus: data.previousStatus,
-            newStatus: data.newStatus || returnStatus,
-            borrowerName: data.borrowerName || '',
-            borrowerGrade: data.borrowerGrade || '',
-            borrowerId: data.borrowerId || '',
-            overdueDays: Number(data.overdueDays || 0),
-            dailyRate: Number(data.dailyRate || 1),
-            fineAmount: Number(data.fineAmount || 0),
-            operatorName: data.operatorName || operatorUsername,
-            remark: data.remark || '',
-            logEntry: data.logEntry
-          };
-        }
-      } else if (contentType.includes('application/json')) {
-        const errData = await resp.json();
-        if (resp.status === 404 && errData?.error) {
-          return { success: false, error: errData.error };
-        }
+      const data = contentType.includes('application/json') ? await resp.json().catch(() => null) : null;
+
+      if (data?.notCheckedOut) {
+        const healed = data.book ? healBookRecord(data.book) : undefined;
+        return {
+          success: false,
+          notCheckedOut: true,
+          book: healed,
+          currentStatus: data.currentStatus || healed?.status || '',
+          error: data.error || 'หนังสือเล่มนี้ยังไม่ถูกยืมออกไป'
+        };
       }
-    } catch {}
 
-    // Fallback: locate in client book pool & persist via persistBookEditToDatabases
-    const pool = allLibraryBooks.length > 0 ? allLibraryBooks : books;
-    const lowerCode = rawCode.toLowerCase();
-    const accFmt = formatAccessionNo(rawCode).toLowerCase();
-    const stripZero = rawCode.replace(/^0+/, '').toLowerCase();
-    const target = pool.find(b => {
-      const bId = String(b.id || '').toLowerCase();
-      const bBar = String(b.barcode || '').trim().toLowerCase();
-      const bAcc = String(b.accession_no || '').trim().toLowerCase();
-      const bAccFmt = formatAccessionNo(b.accession_no || b.barcode).toLowerCase();
-      return (
-        bId === lowerCode ||
-        bBar === lowerCode ||
-        bAcc === lowerCode ||
-        (accFmt && bAccFmt === accFmt) ||
-        (stripZero && (bAcc.replace(/^0+/, '') === stripZero || bBar.replace(/^0+/, '') === stripZero))
+      if (!resp.ok || !data?.success || !data.book) {
+        const errMsg = data?.error || `ไม่สามารถบันทึกการคืนหนังสือลงฐานข้อมูลได้ (HTTP ${resp.status})`;
+        setRealtimeNotice(`❌ ${errMsg}`);
+        return { success: false, error: errMsg };
+      }
+
+      const healed = healBookRecord(data.book);
+      setBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
+      setAllLibraryBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
+      setSelectedBookDetail(prev => (prev && prev.id === healed.id ? { ...prev, ...healed } : prev));
+      setScanResult((prev: any) =>
+        prev?.book?.id === healed.id ? { ...prev, book: { ...prev.book, ...healed } } : prev
       );
-    });
-
-    if (!target) {
-      return { success: false, error: `ไม่พบหนังสือที่มีรหัสบาร์โค้ด / เลขทะเบียน "${rawCode}" ในระบบ` };
-    }
-
-    const previousStatus = target.status || '';
-    if (!isCheckedOutStatus(previousStatus, activeStatuses)) {
+      playBeep();
+      const confirmedStatus = data.newStatus || returnStatus;
+      setRealtimeNotice(`สแกนคืนหนังสือ "${healed.title}" (${healed.accession_no || healed.barcode}) สำเร็จ -> ${confirmedStatus}`);
+      window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
+      window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'book_return', bookId: healed.id, status: confirmedStatus } }));
+      broadcastLibrarySync('books', { source: 'book_return', bookId: healed.id, status: confirmedStatus });
+      if (Number(data.fineAmount || 0) > 0 || Boolean(data.wasLostBook)) {
+        window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { source: 'book_return', bookId: healed.id } }));
+        window.dispatchEvent(new CustomEvent('iab-billing-pos-updated', { detail: { source: 'book_return', bookId: healed.id } }));
+        broadcastLibrarySync('member_account', { source: 'book_return', bookId: healed.id });
+        broadcastLibrarySync('billing_pos', { source: 'book_return', bookId: healed.id });
+      }
+      clientAllBooksRef.current = [];
+      fetchBooks(currentPage);
+      fetchAllLibraryBooks(true);
       return {
-        success: false,
-        notCheckedOut: true,
-        book: target,
-        currentStatus: previousStatus,
-        error: 'หนังสือเล่มนี้ยังไม่ถูกยืมออกไป'
+        success: true,
+        book: healed,
+        previousStatus: data.previousStatus,
+        newStatus: confirmedStatus,
+        borrowerName: data.borrowerName || '',
+        borrowerGrade: data.borrowerGrade || '',
+        borrowerId: data.borrowerId || '',
+        overdueDays: Number(data.overdueDays || 0),
+        dailyRate: Number(data.dailyRate || 1),
+        fineAmount: Number(data.fineAmount || 0),
+        operatorName: data.operatorName || operatorUsername,
+        remark: data.remark || '',
+        logEntry: data.logEntry
       };
+    } catch (err: any) {
+      const errMsg = err?.message || 'เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูลขณะบันทึกการคืนหนังสือ';
+      setRealtimeNotice(`❌ ${errMsg}`);
+      return { success: false, error: errMsg };
     }
-
-    const healed = await persistBookEditToDatabases(
-      { ...target, status: returnStatus, due_date: '' },
-      { returnScanOverride: true }
-    );
-    playBeep();
-    setRealtimeNotice(`สแกนคืนหนังสือ "${healed.title}" สำเร็จ -> ${returnStatus}`);
-    return {
-      success: true,
-      book: healed,
-      previousStatus,
-      newStatus: returnStatus,
-      operatorName: operatorUsername
-    };
   };
 
   const handleShelveReturnBooks = async (payload: { bookIds?: string[]; logIds?: string[]; shelveAll?: boolean }) => {
     const latestStatuses = await fetchBiblioStatusesFromDatabase();
     const activeStatuses = latestStatuses.length > 0 ? latestStatuses : biblioStatuses;
     const inStatus = getDefaultBiblioStatus(activeStatuses);
+    const operatorUsername = loggedInUser || 'admin.fosiiz';
     try {
       const resp = await fetch('/api/books/shelve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ ...payload, operatorUsername })
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.success && Array.isArray(data.updatedBooks)) {
-          const updatedMap = new Map<string, any>();
-          data.updatedBooks.forEach((ub: any) => updatedMap.set(ub.id, healBookRecord(ub)));
-          if (updatedMap.size > 0) {
-            setBooks(prev => prev.map(b => (updatedMap.has(b.id) ? { ...b, ...updatedMap.get(b.id) } : b)));
-            setAllLibraryBooks(prev => prev.map(b => (updatedMap.has(b.id) ? { ...b, ...updatedMap.get(b.id) } : b)));
-            updatedMap.forEach(ub => {
-              window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: ub } }));
-            });
-          }
-          clientAllBooksRef.current = [];
-          fetchBooks(currentPage);
-          fetchAllLibraryBooks(true);
-          setRealtimeNotice(`เปลี่ยนสถานะหนังสือ ${data.shelvedCount || 0} เล่ม เป็น "${data.newStatus || inStatus}" เรียบร้อยแล้ว`);
-          return data;
-        }
+      const contentType = resp.headers.get('content-type') || '';
+      const data = contentType.includes('application/json') ? await resp.json().catch(() => null) : null;
+      if (!resp.ok || !data?.success) {
+        const errMsg = data?.error || `ไม่สามารถบันทึกสถานะขึ้นชั้นลงฐานข้อมูลได้ (HTTP ${resp.status})`;
+        setRealtimeNotice(`❌ ${errMsg}`);
+        return { success: false, error: errMsg };
       }
-    } catch {}
 
-    // Fallback: client-side update
-    const targetIds = new Set<string>(payload.bookIds || []);
-    const pool = allLibraryBooks.length > 0 ? allLibraryBooks : books;
-    const crtDesc = getReturnCartBiblioStatus(activeStatuses);
-    const toUpdate = pool.filter(b => (payload.shelveAll ? String(b.status || '').trim() === crtDesc : targetIds.has(b.id)));
-    for (const b of toUpdate) {
-      await persistBookEditToDatabases({ ...b, status: inStatus });
+      const updatedMap = new Map<string, any>();
+      if (Array.isArray(data.updatedBooks)) {
+        data.updatedBooks.forEach((ub: any) => updatedMap.set(ub.id, healBookRecord(ub)));
+      }
+      if (updatedMap.size > 0) {
+        setBooks(prev => prev.map(b => (updatedMap.has(b.id) ? { ...b, ...updatedMap.get(b.id) } : b)));
+        setAllLibraryBooks(prev => prev.map(b => (updatedMap.has(b.id) ? { ...b, ...updatedMap.get(b.id) } : b)));
+        setSelectedBookDetail(prev => (prev && updatedMap.has(prev.id) ? { ...prev, ...updatedMap.get(prev.id) } : prev));
+        setScanResult((prev: any) =>
+          prev?.book?.id && updatedMap.has(prev.book.id) ? { ...prev, book: { ...prev.book, ...updatedMap.get(prev.book.id) } } : prev
+        );
+        updatedMap.forEach(ub => {
+          window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: ub } }));
+        });
+      }
+      const confirmedStatus = data.newStatus || inStatus;
+      const updatedIds = Array.from(updatedMap.keys());
+      window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'book_shelve', bookIds: updatedIds, status: confirmedStatus } }));
+      broadcastLibrarySync('books', { source: 'book_shelve', bookIds: updatedIds, status: confirmedStatus });
+      clientAllBooksRef.current = [];
+      fetchBooks(currentPage);
+      fetchAllLibraryBooks(true);
+      setRealtimeNotice(`เปลี่ยนสถานะหนังสือ ${data.shelvedCount || 0} เล่ม เป็น "${confirmedStatus}" เรียบร้อยแล้ว`);
+      return data;
+    } catch (err: any) {
+      const errMsg = err?.message || 'เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูลขณะบันทึกสถานะขึ้นชั้น';
+      setRealtimeNotice(`❌ ${errMsg}`);
+      return { success: false, error: errMsg };
     }
-    return { success: true, shelvedCount: toUpdate.length, newStatus: inStatus };
   };
 
   const handleQuickCheckoutBook = async (payload: {
@@ -4155,24 +4314,38 @@ export default function App() {
     finePerDay?: number;
   }) => {
     const operatorUsername = loggedInUser || 'admin.fosiiz';
-    const resp = await fetch('/api/books/checkout', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, operatorUsername })
-    });
-    const data = await resp.json();
-    if (!resp.ok || !data.success) {
-      return { success: false, error: data.error || 'ไม่สามารถบันทึกการยืมออกได้' };
+    try {
+      const resp = await fetch('/api/books/checkout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, operatorUsername })
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        const errMsg = data?.error || `ไม่สามารถบันทึกการยืมออกลงฐานข้อมูลได้ (HTTP ${resp.status})`;
+        setRealtimeNotice(`❌ ${errMsg}`);
+        return { success: false, error: errMsg };
+      }
+      const healed = healBookRecord(data.book);
+      setBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
+      setAllLibraryBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
+      setSelectedBookDetail(prev => (prev && prev.id === healed.id ? { ...prev, ...healed } : prev));
+      setScanResult((prev: any) =>
+        prev?.book?.id === healed.id ? { ...prev, book: { ...prev.book, ...healed } } : prev
+      );
+      window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
+      window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'book_checkout', bookId: healed.id, status: healed.status } }));
+      broadcastLibrarySync('books', { source: 'book_checkout', bookId: healed.id, status: healed.status });
+      clientAllBooksRef.current = [];
+      fetchBooks(currentPage);
+      fetchAllLibraryBooks(true);
+      setRealtimeNotice(`บันทึกการยืมหนังสือ "${healed.title}" โดย ${payload.borrowerName} เรียบร้อยแล้ว`);
+      return { success: true, book: healed };
+    } catch (err: any) {
+      const errMsg = err?.message || 'เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูลขณะบันทึกการยืมออก';
+      setRealtimeNotice(`❌ ${errMsg}`);
+      return { success: false, error: errMsg };
     }
-    const healed = healBookRecord(data.book);
-    setBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
-    setAllLibraryBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
-    window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
-    clientAllBooksRef.current = [];
-    fetchBooks(currentPage);
-    fetchAllLibraryBooks(true);
-    setRealtimeNotice(`บันทึกการยืมหนังสือ "${healed.title}" โดย ${payload.borrowerName} เรียบร้อยแล้ว`);
-    return { success: true, book: healed };
   };
 
   const handleAddBook = async (e: React.FormEvent) => {
@@ -4290,9 +4463,9 @@ export default function App() {
     try {
       await persistBookEditToDatabases(editingBook);
       setEditingBook(null);
-      alert('✨ บันทึกการแก้ไขข้อมูลหนังสือลงฐานข้อมูล Supabase และ MARC 21 สำเร็จเรียบร้อยแล้ว!');
-    } catch (e: any) {
-      alert('Error: ' + e.message);
+      setRealtimeNotice('บันทึกการแก้ไขข้อมูลหนังสือลงฐานข้อมูล Supabase และ MARC 21 สำเร็จเรียบร้อยแล้ว');
+    } catch (err: any) {
+      setRealtimeNotice(`❌ ${err?.message || 'ไม่สามารถบันทึกข้อมูลหนังสือลงฐานข้อมูลได้'}`);
     }
   };
 
@@ -7279,14 +7452,31 @@ export default function App() {
                   <Sparkles className={`h-3.5 w-3.5 ${isBatchEnriching ? 'animate-spin text-amber-300' : ''}`} />
                   <span>
                     {isBatchEnriching
-                      ? isEn
-                        ? 'Enriching covers...'
-                        : 'กำลังค้นหาปกจากเน็ต...'
+                      ? batchEnrichProgress && batchEnrichProgress.processed > 0
+                        ? isEn
+                          ? `Enriching ${batchEnrichProgress.processed} (+${batchEnrichProgress.updated}${batchEnrichProgress.remaining !== null ? ` / ${batchEnrichProgress.remaining} left` : ''})`
+                          : `กำลังดึงปก ${batchEnrichProgress.processed} เล่ม (ได้ ${batchEnrichProgress.updated}${batchEnrichProgress.remaining !== null ? ` / เหลือ ${batchEnrichProgress.remaining}` : ''})`
+                        : isEn
+                          ? 'Enriching covers...'
+                          : 'กำลังค้นหาปกจากเน็ต...'
                       : isEn
                         ? 'AI Cover Enrichment'
                         : 'AI ค้นหาภาพหน้าปกจากเน็ต'}
                   </span>
                 </button>
+                {isBatchEnriching && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopBatchEnrichRef.current = true;
+                    }}
+                    className="px-3 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold flex items-center gap-1 transition shadow-sm cursor-pointer"
+                    title="หยุดการดึงรูปหน้าปกรอบถัดไป"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>{isEn ? 'Stop' : 'หยุด'}</span>
+                  </button>
+                )}
                 <button
                   onClick={() => handleSyncSheet()}
                   disabled={isSyncingSheet}
@@ -7610,6 +7800,8 @@ export default function App() {
               clientAllBooksRef.current = [];
               fetchBooks(currentPage);
               fetchAllLibraryBooks(true);
+              window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'circulation_panel' } }));
+              broadcastLibrarySync('books', { source: 'circulation_panel' });
             }}
             adminAuthToken={adminSession?.token || ''}
             adminDisplayName={adminSession?.fullName || adminSession?.username || loggedInUser || 'เจ้าหน้าที่ห้องสมุด'}
@@ -8480,35 +8672,66 @@ export default function App() {
               onUpdateBookStatus={async (bookId, newStatus) => {
                 const target = (allLibraryBooks.length > 0 ? allLibraryBooks : books).find(b => b.id === bookId);
                 if (target && isCheckedOutStatus(target.status, biblioStatuses) && String(newStatus).trim() !== String(target.status).trim()) {
-                  setRealtimeNotice('หนังสือมีสถานะถูกยืมออก ไม่สามารถเปลี่ยนสถานะได้จนกว่าจะสแกนคืนหนังสือ');
-                  return;
+                  const errMsg = 'หนังสือมีสถานะถูกยืมออก ไม่สามารถเปลี่ยนสถานะได้จนกว่าจะสแกนคืนหนังสือ';
+                  setRealtimeNotice(`❌ ${errMsg}`);
+                  throw new Error(errMsg);
                 }
                 if (target) {
                   await persistBookEditToDatabases({ ...target, status: newStatus });
-                } else {
-                  setBooks(prev => prev.map(b => (b.id === bookId ? { ...b, status: newStatus } : b)));
-                  setAllLibraryBooks(prev => prev.map(b => (b.id === bookId ? { ...b, status: newStatus } : b)));
-                  try {
-                    await fetch(`/api/books/${encodeURIComponent(bookId)}`, {
-                      method: 'PUT',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ status: newStatus })
-                    });
-                  } catch {}
-                  try { await supabase.from('books').update({ status: newStatus, updated_at: new Date().toISOString() }).eq('id', bookId); } catch {}
-                  try { await supabase.from('marc21_records').update({ status: newStatus, updated_at: new Date().toISOString() }).or(`id.eq.${bookId},db_id.eq.${bookId}`); } catch {}
+                  return;
                 }
+                const res = await fetch(`/api/books/${encodeURIComponent(bookId)}`, {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    status: newStatus,
+                    operatorUsername: loggedInUser || 'admin.fosiiz'
+                  })
+                });
+                const contentType = res.headers.get('content-type') || '';
+                const data = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+                if (!res.ok || !data?.success) {
+                  const errMsg = data?.error || `ไม่สามารถบันทึกการเปลี่ยนสถานะลงฐานข้อมูลได้ (HTTP ${res.status})`;
+                  setRealtimeNotice(`❌ ${errMsg}`);
+                  throw new Error(errMsg);
+                }
+                const healed = data.book ? healBookRecord(data.book) : null;
+                setBooks(prev => prev.map(b => (b.id === bookId ? { ...b, ...(healed || {}), status: healed?.status || newStatus } : b)));
+                setAllLibraryBooks(prev => prev.map(b => (b.id === bookId ? { ...b, ...(healed || {}), status: healed?.status || newStatus } : b)));
+                setSelectedBookDetail(prev => (prev && prev.id === bookId ? { ...prev, ...(healed || {}), status: healed?.status || newStatus } : prev));
+                setScanResult((prev: any) =>
+                  prev?.book?.id === bookId ? { ...prev, book: { ...prev.book, ...(healed || {}), status: healed?.status || newStatus } } : prev
+                );
+                if (healed) {
+                  await syncBookFieldsToMarc21(healed);
+                  window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
+                }
+                window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'status_update', bookId, status: healed?.status || newStatus } }));
+                broadcastLibrarySync('books', { source: 'status_update', bookId, status: healed?.status || newStatus });
+                clientAllBooksRef.current = [];
+                fetchBooks(currentPage);
+                fetchAllLibraryBooks(true);
               }}
               onBookUpdatedDirectly={(updatedBook) => {
                 if (!updatedBook?.id) return;
                 const healed = healBookRecord(updatedBook);
                 setBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
                 setAllLibraryBooks(prev => prev.map(b => (b.id === healed.id ? { ...b, ...healed } : b)));
+                setSelectedBookDetail(prev => (prev && prev.id === healed.id ? { ...prev, ...healed } : prev));
+                setScanResult((prev: any) =>
+                  prev?.book?.id === healed.id ? { ...prev, book: { ...prev.book, ...healed } } : prev
+                );
                 if (clientAllBooksRef.current.length > 0) {
                   clientAllBooksRef.current = clientAllBooksRef.current.map(b =>
                     b.id === healed.id ? { ...b, ...healed } : b
                   );
                 }
+                window.dispatchEvent(new CustomEvent('iab_marc21_sync_from_catalog', { detail: { action: 'update', book: healed } }));
+                window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'book_direct_update', bookId: healed.id, status: healed.status } }));
+                broadcastLibrarySync('books', { source: 'book_direct_update', bookId: healed.id, status: healed.status });
+                clientAllBooksRef.current = [];
+                fetchBooks(currentPage);
+                fetchAllLibraryBooks(true);
               }}
               onAddBookRecord={async (bookData) => {
                 const rawAcc = String(bookData.accession_no || bookData.barcode || '').trim();

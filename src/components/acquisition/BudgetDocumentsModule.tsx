@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileText,
   FolderOpen,
@@ -32,6 +32,13 @@ import {
   getLibraryDocumentSettings,
   resolvePdfFontStack
 } from '../../utils/libraryDocumentSettings';
+import {
+  fetchSignedProofUrl,
+  isProofStoragePath,
+  prepareAcquisitionProofFile,
+  resolveProofForPrint,
+  uploadPreparedAcquisitionProof
+} from '../../utils/acquisitionProofStorage';
 
 interface BudgetDocumentsModuleProps {
   documents: BudgetDocumentItem[];
@@ -144,7 +151,52 @@ export const BudgetDocumentsModule: React.FC<BudgetDocumentsModuleProps> = ({
 
   // Preview Modal
   const [previewDoc, setPreviewDoc] = useState<BudgetDocumentItem | null>(null);
+  const [resolvedPreviewUrl, setResolvedPreviewUrl] = useState<string>('');
+  const [loadingPreviewUrl, setLoadingPreviewUrl] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const raw = String(previewDoc?.fileDataUrl || '').trim();
+    if (!raw) {
+      setResolvedPreviewUrl('');
+      setLoadingPreviewUrl(false);
+      return;
+    }
+    if (!isProofStoragePath(raw)) {
+      const safeLegacy =
+        raw.startsWith('data:image/') ||
+        raw.startsWith('data:application/pdf') ||
+        raw.startsWith('https://') ||
+        raw.startsWith('http://') ||
+        raw.startsWith('/api/')
+          ? raw
+          : '';
+      setResolvedPreviewUrl(safeLegacy);
+      setLoadingPreviewUrl(false);
+      return;
+    }
+    setLoadingPreviewUrl(true);
+    setResolvedPreviewUrl('');
+    fetchSignedProofUrl(raw, currentOperator || 'staff', 120)
+      .then((res) => {
+        if (!cancelled) {
+          setResolvedPreviewUrl(res?.url || '');
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setResolvedPreviewUrl('');
+          onNotify(err?.message || 'ไม่สามารถเปิดไฟล์เอกสารจากคลังเก็บไฟล์ได้');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPreviewUrl(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewDoc, currentOperator, onNotify]);
 
   const fiscalYearList = useMemo(() => {
     const set = new Set<string>(FISCAL_YEAR_OPTIONS);
@@ -238,11 +290,33 @@ export const BudgetDocumentsModule: React.FC<BudgetDocumentsModuleProps> = ({
     setShowDocModal(true);
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const isSupportedProof = file.type === 'application/pdf' || file.type.startsWith('image/');
+    if (isSupportedProof) {
+      try {
+        const prepared = await prepareAcquisitionProofFile(file, 'receipt');
+        const uploaded = await uploadPreparedAcquisitionProof(prepared, currentOperator || 'staff');
+        const storedPath = uploaded.storagePath || uploaded.dataUrl;
+        const sizeBytes = uploaded.sizeBytes ?? prepared.compressedSizeBytes;
+        setFormFileName(uploaded.fileName || prepared.fileName);
+        setFormFileMime(uploaded.mimeType || prepared.mimeType);
+        setFormFileDataUrl(storedPath);
+        setFormFileSize(sizeBytes);
+        onNotify(
+          `อัปโหลดเอกสาร ${uploaded.fileName || file.name} (${Math.max(1, Math.round(sizeBytes / 1024))} KB) เรียบร้อยแล้ว`
+        );
+      } catch (err: any) {
+        onNotify(err?.message || 'ไม่สามารถบีบอัดหรืออัปโหลดไฟล์เอกสารได้');
+      } finally {
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+      return;
+    }
+
     if (file.size > MAX_PROOF_FILE_SIZE_BYTES) {
-      onNotify('ขนาดไฟล์เกิน 5 MB กรุณาย่อไฟล์ก่อนอัปโหลด');
+      onNotify('ขนาดไฟล์เกิน 5 MB กรุณาย่อไฟล์หรือแปลงเป็น PDF/รูปภาพก่อนอัปโหลด');
       return;
     }
     const reader = new FileReader();
@@ -291,21 +365,35 @@ export const BudgetDocumentsModule: React.FC<BudgetDocumentsModuleProps> = ({
     setShowDocModal(false);
   };
 
-  const handleDownloadAttachment = (doc: BudgetDocumentItem) => {
+  const handleDownloadAttachment = async (doc: BudgetDocumentItem) => {
     if (!doc.fileDataUrl) {
       onNotify('รายการนี้ยังไม่มีไฟล์แนบ สามารถพิมพ์ใบสรุป PDF แทนได้');
       return;
     }
+    let downloadHref = doc.fileDataUrl;
+    if (isProofStoragePath(doc.fileDataUrl)) {
+      try {
+        const signed = await fetchSignedProofUrl(doc.fileDataUrl, currentOperator || 'staff', 120);
+        downloadHref = signed.url;
+      } catch (err: any) {
+        onNotify(err?.message || 'ไม่สามารถสร้างลิงก์ดาวน์โหลดไฟล์แนบได้');
+        return;
+      }
+    }
     const a = document.createElement('a');
-    a.href = doc.fileDataUrl;
+    a.href = downloadHref;
     a.download = doc.fileName || `${doc.documentNo}.pdf`;
+    if (isProofStoragePath(doc.fileDataUrl)) {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     onNotify(`ดาวน์โหลดไฟล์ ${doc.fileName || doc.documentNo} เรียบร้อยแล้ว`);
   };
 
-  const handlePrintPdfCover = (doc: BudgetDocumentItem) => {
+  const handlePrintPdfCover = async (doc: BudgetDocumentItem) => {
     const catMeta = getCategoryMeta(doc.category);
     const libCfg = getLibraryDocumentSettings();
     const fontStack = resolvePdfFontStack(libCfg.pdfFontFamily);
@@ -313,6 +401,14 @@ export const BudgetDocumentsModule: React.FC<BudgetDocumentsModuleProps> = ({
     const contactLine = buildLibraryContactLine(libCfg, { includeEnglishName: true });
 
     const isImageAttachment = Boolean(doc.fileDataUrl && doc.fileMimeType?.startsWith('image/'));
+    let printableImageUrl = '';
+    if (isImageAttachment && doc.fileDataUrl) {
+      try {
+        printableImageUrl = await resolveProofForPrint(doc.fileDataUrl, currentOperator || 'staff');
+      } catch {
+        printableImageUrl = '';
+      }
+    }
     const html = `<!DOCTYPE html>
 <html lang="th">
 <head>
@@ -358,7 +454,7 @@ ${buildPdfGoogleFontsLinks()}
     <tr><th>หมายเหตุ</th><td>${escapeHtml(doc.notes || '-')}</td></tr>
     <tr><th>ผู้บันทึกเข้าระบบ</th><td>${escapeHtml(doc.uploadedBy)}</td></tr>
   </table>
-  ${isImageAttachment && doc.fileDataUrl ? `<div class="preview-img"><img src="${doc.fileDataUrl}" alt="attachment" /></div>` : ''}
+  ${isImageAttachment && printableImageUrl ? `<div class="preview-img"><img src="${escapeHtml(printableImageUrl)}" alt="attachment" /></div>` : ''}
   <div class="footer">
     <div>วันที่พิมพ์เอกสาร: ${escapeHtml(formatThaiDateLong(getTodayIsoDate()))}</div>
     <div>ลงชื่อผู้ตรวจสอบ ...........................................................</div>
@@ -847,15 +943,19 @@ ${buildPdfGoogleFontsLinks()}
             </div>
 
             <div className="p-4 flex-1 overflow-auto bg-slate-100 dark:bg-slate-800 flex items-center justify-center min-h-[380px]">
-              {previewDoc.fileDataUrl && previewDoc.fileMimeType === 'application/pdf' ? (
+              {loadingPreviewUrl ? (
+                <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  กำลังโหลดไฟล์เอกสารอย่างปลอดภัย...
+                </div>
+              ) : resolvedPreviewUrl && previewDoc.fileMimeType === 'application/pdf' ? (
                 <iframe
-                  src={previewDoc.fileDataUrl}
+                  src={resolvedPreviewUrl}
                   title={previewDoc.fileName || previewDoc.title}
                   className="w-full h-[68vh] rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white"
                 />
-              ) : previewDoc.fileDataUrl && previewDoc.fileMimeType?.startsWith('image/') ? (
+              ) : resolvedPreviewUrl && previewDoc.fileMimeType?.startsWith('image/') ? (
                 <img
-                  src={previewDoc.fileDataUrl}
+                  src={resolvedPreviewUrl}
                   alt={previewDoc.title}
                   className="max-w-full max-h-[68vh] rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white shadow-sm"
                 />

@@ -407,7 +407,12 @@ export default async function handler(req: any, res: any) {
         last_sync: new Date().toISOString(),
         status: 'success',
       };
-      await supabase.from('sheet_sync_info').upsert(syncInfo);
+      const warnings: string[] = [];
+      const { error: syncInfoErr } = await supabase.from('sheet_sync_info').upsert(syncInfo);
+      if (syncInfoErr) {
+        console.warn('[Google Sheet Sync] sheet_sync_info upsert warning:', syncInfoErr.message);
+        warnings.push(`บันทึกประวัติการซิงค์ไม่สำเร็จ: ${syncInfoErr.message}`);
+      }
 
       try {
         const catArray = Array.from(categoriesSet).map((name, idx) => ({
@@ -415,8 +420,15 @@ export default async function handler(req: any, res: any) {
           name,
           description: `หมวดหมู่/สถานที่จัดเก็บ: ${name}`,
         }));
-        await supabase.from('categories').upsert(catArray, { onConflict: 'name' });
-      } catch {}
+        const { error: catErr } = await supabase.from('categories').upsert(catArray, { onConflict: 'name' });
+        if (catErr) {
+          console.warn('[Google Sheet Sync] categories upsert warning:', catErr.message);
+          warnings.push(`อัปเดตหมวดหมู่ไม่สำเร็จ: ${catErr.message}`);
+        }
+      } catch (catEx: any) {
+        console.warn('[Google Sheet Sync] categories upsert exception:', catEx?.message || catEx);
+        warnings.push(`อัปเดตหมวดหมู่ไม่สำเร็จ: ${catEx?.message || String(catEx)}`);
+      }
 
       return res.status(200).json({
         success: true,
@@ -426,6 +438,7 @@ export default async function handler(req: any, res: any) {
         lastSync: syncInfo.last_sync,
         status: 'success',
         message: `ซิงค์ข้อมูลสำเร็จจำนวน ${booksToSave.length} เล่ม และ ${categoriesSet.size} หมวดหมู่ ลงฐานข้อมูล Supabase เรียบร้อย`,
+        ...(warnings.length > 0 ? { warnings } : {}),
       });
     } catch (err: any) {
       console.error('Google Sheet Sync Error:', err);

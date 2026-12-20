@@ -686,10 +686,12 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
     window.addEventListener('iab-member-account-updated', handleFinanceSync);
     window.addEventListener('iab-cashflow-updated', handleFinanceSync);
     window.addEventListener('iab-billing-pos-updated', handleFinanceSync);
+    window.addEventListener('iab-book-status-updated', handleFinanceSync);
     return () => {
       window.removeEventListener('iab-member-account-updated', handleFinanceSync);
       window.removeEventListener('iab-cashflow-updated', handleFinanceSync);
       window.removeEventListener('iab-billing-pos-updated', handleFinanceSync);
+      window.removeEventListener('iab-book-status-updated', handleFinanceSync);
     };
   }, []);
 
@@ -3594,6 +3596,25 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
               { key: 'checkout_dt', label: 'วันที่ยืม', render: r => formatThaiShortDateTime(r.checkout_dt || (['out', 'rnw'].includes(String(r.status_cd)) ? r.status_begin_dt : null)) },
               { key: 'due_back_dt', label: 'กำหนดคืน', render: r => formatThaiShortDateTime(r.due_back_dt, false) },
               { key: 'return_dt', label: 'วันที่คืน', render: r => formatThaiShortDateTime(r.return_dt) },
+              {
+                key: 'status_description',
+                label: 'สถานะ',
+                render: r => {
+                  const cd = String(r.status_cd || '').trim().toLowerCase();
+                  const label = r.status_description || resolveBiblioStatusDescription(cd, biblioStatuses) || '-';
+                  const cls =
+                    cd === 'in'
+                      ? 'text-emerald-700 dark:text-emerald-300 font-semibold'
+                      : cd === 'crt'
+                      ? 'text-amber-700 dark:text-amber-300 font-semibold'
+                      : cd === 'out' || cd === 'rnw'
+                      ? 'text-indigo-700 dark:text-indigo-300 font-semibold'
+                      : cd === 'lst' || cd === 'mnd'
+                      ? 'text-rose-700 dark:text-rose-300 font-semibold'
+                      : 'text-slate-700 dark:text-slate-300';
+                  return <span className={cls}>{label}</span>;
+                }
+              },
               { key: 'operator_name', label: 'ผู้ให้บริการ', render: r => r.operator_name || '-' }
             ],
             rows,
@@ -3609,6 +3630,7 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
               วันที่ยืม: formatThaiShortDateTime(r.checkout_dt || (['out', 'rnw'].includes(String(r.status_cd)) ? r.status_begin_dt : null)),
               กำหนดคืน: formatThaiShortDateTime(r.due_back_dt, false),
               วันที่คืน: formatThaiShortDateTime(r.return_dt),
+              สถานะ: r.status_description || resolveBiblioStatusDescription(r.status_cd, biblioStatuses) || '-',
               ผู้ให้บริการ: r.operator_name || '-'
             })
           )}

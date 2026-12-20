@@ -632,14 +632,16 @@ export default async function handler(req: any, res: any) {
       return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ / ผู้ดูแลระบบก่อนเพิ่มรายการหนังสือ' });
     }
     try {
-      const bookData = req.body;
-      if (!bookData?.title || !bookData?.author || !bookData?.isbn) {
-        return res.status(400).json({ success: false, error: 'Title, Author and ISBN are required.' });
+      const bookData = req.body || {};
+      if (!bookData?.title || !String(bookData.title).trim()) {
+        return res.status(400).json({ success: false, error: 'กรุณาระบุชื่อเรื่อง (Title)' });
       }
 
       const cleanIsbn = String(bookData.isbn || '').replace(/[^a-zA-Z0-9]/g, '');
-      const bookId = bookData.id || `book_${cleanIsbn || Date.now()}`;
       const accFmt = formatAccessionNo(bookData.accession_no || bookData.barcode);
+      const bookId =
+        bookData.id ||
+        (accFmt ? `book_reg_${accFmt}` : cleanIsbn ? `book_${cleanIsbn}_${Date.now()}` : `book_${Date.now()}`);
       const nowIso = new Date().toISOString();
 
       const raw505 = bookData['505 Contents'] ?? bookData.note_contents_505 ?? '';
@@ -647,6 +649,9 @@ export default async function handler(req: any, res: any) {
       const data: any = {
         ...bookData,
         id: bookId,
+        title: String(bookData.title).trim(),
+        author: String(bookData.author || 'ไม่ระบุผู้แต่ง').trim(),
+        isbn: String(bookData.isbn || '').trim(),
         accession_no: accFmt || bookData.accession_no || '',
         barcode: accFmt || bookData.barcode || '',
         ...(val505 ? { '505 Contents': val505, note_contents_505: val505 } : {}),
@@ -656,7 +661,7 @@ export default async function handler(req: any, res: any) {
 
       const supaPayload = { ...data };
       let bErr: any = null;
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
         const resUpsert = await supabase.from('books').upsert(supaPayload, { onConflict: 'id' });
         bErr = resUpsert.error;
         if (!bErr) break;
@@ -681,10 +686,58 @@ export default async function handler(req: any, res: any) {
           publisher: data.publisher,
           category: data.category,
           call_number: data.call_number,
+          resource_type: data.resource_type,
+          storage_location: data.storage_location,
           updated_at: nowIso,
         },
         { onConflict: 'id' }
       );
+
+      // Persist copy_metadata, recommended_book_ids, and marc21_records
+      try {
+        const { data: cfgRows } = await supabase
+          .from('system_admin_configs')
+          .select('config_key, config_value')
+          .in('config_key', ['copy_metadata', 'recommended_book_ids']);
+        const cMap: Record<string, any> = {};
+        for (const r of cfgRows || []) cMap[r.config_key] = r.config_value;
+        const copyMeta: Record<string, any> =
+          cMap.copy_metadata && typeof cMap.copy_metadata === 'object' ? { ...cMap.copy_metadata } : {};
+        const metaEntry = {
+          show_in_opac: data.show_in_opac !== undefined ? Boolean(data.show_in_opac) : true,
+          is_recommended: Boolean(data.is_recommended),
+          copy_detail: String(data.copy_detail || ''),
+          acquisition_source: String(data.acquisition_source || ''),
+          fine_per_day: data.fine_per_day ?? null,
+          max_hold_count: data.max_hold_count ?? 4,
+          updated_at: nowIso,
+        };
+        copyMeta[bookId] = metaEntry;
+        if (accFmt) copyMeta[`acc_${accFmt}`] = metaEntry;
+        const cfgUpserts: any[] = [{ config_key: 'copy_metadata', config_value: copyMeta, updated_at: nowIso }];
+        if (data.is_recommended) {
+          const recSet = new Set<string>(Array.isArray(cMap.recommended_book_ids) ? cMap.recommended_book_ids.map((x: any) => String(x)) : []);
+          recSet.add(bookId);
+          cfgUpserts.push({ config_key: 'recommended_book_ids', config_value: Array.from(recSet), updated_at: nowIso });
+        }
+        await supabase.from('system_admin_configs').upsert(cfgUpserts, { onConflict: 'config_key' });
+        if (Array.isArray(data.marc_tags) && data.marc_tags.length > 0) {
+          await supabase.from('marc21_records').upsert(
+            {
+              book_id: bookId,
+              tag_020_isbn: data.isbn,
+              tag_082_ddc: String(data.call_number || ''),
+              tag_100_author: data.author,
+              tag_245_title: data.title,
+              tag_520_summary: String(data.description || ''),
+              tag_650_subjects: String(data.subject || ''),
+              marc_fields_json: data.marc_tags,
+              updated_at: nowIso,
+            },
+            { onConflict: 'book_id' }
+          );
+        }
+      } catch {}
 
       invalidateBooksSnapshotCache();
       return res.status(201).json({ success: true, id: bookId, book: data });

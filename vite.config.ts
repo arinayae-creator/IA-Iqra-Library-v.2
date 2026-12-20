@@ -1,14 +1,49 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+
+function copyPublicExcludingAistudio(): Plugin {
+  let publicDir = '';
+  let outDir = '';
+  return {
+    name: 'copy-public-excluding-aistudio',
+    apply: 'build',
+    configResolved(config) {
+      publicDir = config.publicDir;
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    writeBundle() {
+      if (!publicDir || !fs.existsSync(publicDir)) return;
+      const copyFiltered = (srcDir: string, destDir: string) => {
+        fs.mkdirSync(destDir, { recursive: true });
+        for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+          const srcPath = path.join(srcDir, entry.name);
+          const relFromPublic = path.relative(publicDir, srcPath).replace(/\\/g, '/');
+          if (relFromPublic === 'assets/aistudio' || relFromPublic.startsWith('assets/aistudio/')) {
+            continue;
+          }
+          const destPath = path.join(destDir, entry.name);
+          if (entry.isDirectory()) {
+            copyFiltered(srcPath, destPath);
+          } else if (entry.isFile() && !fs.existsSync(destPath)) {
+            fs.copyFileSync(srcPath, destPath);
+          }
+        }
+      };
+      copyFiltered(publicDir, outDir);
+    },
+  };
+}
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      copyPublicExcludingAistudio(),
       VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.json',
@@ -101,6 +136,31 @@ export default defineConfig(() => {
         },
       }),
     ],
+    build: {
+      copyPublicDir: false,
+      reportCompressedSize: false,
+      chunkSizeWarningLimit: 2000,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 30 },
+              { name: 'vendor-export', test: /node_modules[\\/](xlsx|exceljs|jspdf|html2canvas|canvg|dompurify|fflate|pako)[\\/]/, priority: 25 },
+              { name: 'vendor-barcode', test: /node_modules[\\/](@zxing)[\\/]/, priority: 25 },
+              { name: 'vendor-charts', test: /node_modules[\\/](chart\.js|@kurkle)[\\/]/, priority: 25 },
+              { name: 'vendor-firebase', test: /node_modules[\\/](firebase|@firebase)[\\/]/, priority: 25 },
+              { name: 'vendor-supabase', test: /node_modules[\\/](@supabase)[\\/]/, priority: 25 },
+              { name: 'vendor-icons', test: /node_modules[\\/](lucide-react)[\\/]/, priority: 20 },
+              { name: 'vendor-misc', test: /node_modules[\\/]/, priority: 10 },
+              { name: 'app-cataloging', test: /src[\\/]components[\\/](CatalogingModulePanel|Marc21Generator)\./, priority: 15 },
+              { name: 'app-circulation', test: /src[\\/]components[\\/]CirculationMemberPanel\./, priority: 15 },
+              { name: 'app-acquisition', test: /src[\\/]components[\\/]acquisition[\\/]/, priority: 15 },
+              { name: 'app-admin-reports', test: /src[\\/]components[\\/](SystemAdminPanel|ReportsModulePanel)\./, priority: 15 },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname ?? process.cwd(), '.'),

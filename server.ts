@@ -24,12 +24,17 @@ import {
 import {
   buildMemberLostItemsData,
   buildNormalizedMemberAccountPaymentEntries,
+  cascadeDeleteFinanceRecord,
   cascadeDeleteMemberAccountTransaction,
   ensureLostBookProcessingFeeForMember,
   reconcileAllBillingNoticesWithMemberAccounts,
+  resolveDefaultProcessingFee,
   resolveLostBookCase,
+  syncMemberAccountEditToBillingAndReceipts,
   syncMemberPaymentToBillingAndCashflow,
+  updateFinanceRecordWithSync,
   upsertLostBookBillingNotice,
+  waiveBillingNoticeWithSync,
 } from './server/fineBillingSyncService';
 import {
   isMySqlConfigured,
@@ -1330,6 +1335,28 @@ function normalizeServerBookStatus(
     return hasExactReady ? 'พร้อมให้บริการ' : getDefaultServerBiblioStatus(list);
   }
   return raw;
+}
+
+function resolveServerStatusCode(
+  statusOrCode: string | null | undefined,
+  statuses: { code: string; description: string; default_flg?: string }[] = []
+): string {
+  const list = Array.isArray(statuses) && statuses.length > 0 ? statuses : DEFAULT_SERVER_BIBLIO_STATUSES;
+  const raw = String(statusOrCode || '').trim();
+  if (!raw) return 'in';
+  const lower = raw.toLowerCase();
+  const byCode = list.find(st => String(st.code || '').trim().toLowerCase() === lower);
+  if (byCode) return String(byCode.code).trim().toLowerCase();
+  const byDesc = list.find(st => String(st.description || '').trim().toLowerCase() === lower);
+  if (byDesc) return String(byDesc.code).trim().toLowerCase();
+  if (lower.includes('รถเข็น') || lower.includes('รอขึ้นชั้น')) return 'crt';
+  if (lower.includes('หาย') || lower.includes('สูญหาย') || lower.includes('lost')) return 'lst';
+  if (lower.includes('ชำรุด') || lower.includes('ซ่อม') || lower.includes('mend') || lower.includes('damage')) return 'mnd';
+  if (lower.includes('ถูกยืม') || lower.includes('checked out')) return 'out';
+  if (lower.includes('จอง') || lower.includes('hold')) return 'hld';
+  if (lower.includes('อยู่บนชั้น') || lower.includes('พร้อมให้บริการ')) return 'in';
+  if (lower.includes('ไม่พร้อม') || lower.includes('จัดแสดง') || lower.includes('dis')) return 'dis';
+  return 'in';
 }
 
 async function fetchServerBiblioStatusesCached(forceRefresh = false): Promise<{ code: string; description: string; default_flg: string }[]> {
@@ -4569,6 +4596,7 @@ app.get('/api/books/lookup-identifier', async (req, res) => {
 // Get bibliographic & copy status history (biblio_status_hist + biblio_status_dm + member)
 app.get('/api/books/:bookId/history', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     await ensureCacheLoaded();
     await loadCopyMetadataFromSupabase();
     const bookId = String(req.params.bookId || '').trim();
@@ -5379,6 +5407,14 @@ app.post('/api/books/return', async (req, res) => {
           description: `ค่าปรับล่าสุด (barcode=${accDisplay}) เกินกำหนด ${overdueDays} วัน`,
           createUserId: staffInfo.userid || 1
         });
+        try {
+          await reconcileAllBillingNoticesWithMemberAccounts(
+            supabase,
+            operatorName || 'ระบบคืนหนังสือ'
+          );
+        } catch (recErr: any) {
+          console.warn('[POST /api/books/return] billing notice sync warning:', recErr?.message || recErr);
+        }
       }
     }
 
@@ -5395,6 +5431,30 @@ app.post('/api/books/return', async (req, res) => {
       returned_at: nowIso,
       updated_at: nowIso
     };
+
+    // Persist status change to Supabase FIRST so DB failures abort loudly instead of silent divergence
+    const { error: retBookErr } = await supabase
+      .from('books')
+      .update({ status: returnStatus, updated_at: nowIso })
+      .eq('id', updatedBook.id);
+    if (retBookErr) {
+      return res.status(500).json({
+        success: false,
+        error: `ไม่สามารถบันทึกสถานะการคืนหนังสือลงฐานข้อมูลได้: ${retBookErr.message}`
+      });
+    }
+    const { error: retCustErr } = await supabase.from('book_customizations').upsert({
+      id: updatedBook.id,
+      status: returnStatus,
+      updated_at: nowIso
+    }, { onConflict: 'id' });
+    if (retCustErr) {
+      return res.status(500).json({
+        success: false,
+        error: `ไม่สามารถบันทึกสถานะการคืน (book_customizations) ลงฐานข้อมูลได้: ${retCustErr.message}`
+      });
+    }
+
     cachedBooks[idx] = updatedBook;
 
     await upsertCopyMetadataEntry(updatedBook.id, updatedBook.accession_no || updatedBook.barcode, {
@@ -5408,7 +5468,7 @@ app.post('/api/books/return', async (req, res) => {
       returned_at: nowIso
     });
 
-    await recordBiblioStatusHistory({
+    const histResult = await recordBiblioStatusHistory({
       book: updatedBook,
       mbrid: resolvedMbrid || 0,
       statusCd: 'crt',
@@ -5417,6 +5477,9 @@ app.post('/api/books/return', async (req, res) => {
       renewalCount: Number((existingBook as any).renewal_count || 0),
       userId: staffInfo.userid
     });
+    if (!histResult.ok) {
+      console.error('[POST /api/books/return] biblio_status_hist insert error:', histResult.error);
+    }
     if (resolvedMbrid) {
       await supabase.from('member').update({ last_activity_dt: nowIso.slice(0, 19).replace('T', ' ') }).eq('mbrid', resolvedMbrid);
       void recordMemberNotification(supabase, {
@@ -5474,18 +5537,9 @@ app.post('/api/books/return', async (req, res) => {
     saveCacheToDisk();
 
     try {
-      await supabase
-        .from('books')
-        .update({ status: returnStatus, updated_at: nowIso })
-        .eq('id', updatedBook.id);
-      await supabase.from('book_customizations').upsert({
-        id: updatedBook.id,
-        status: returnStatus,
-        updated_at: nowIso
-      }, { onConflict: 'id' });
       await syncBookToMarc21Supabase(updatedBook);
     } catch (sbErr) {
-      console.warn('[Scan Return] Supabase sync warning:', sbErr);
+      console.warn('[Scan Return] MARC21 sync warning:', sbErr);
     }
 
     broadcastRealtime({ type: 'BOOK_UPDATED', payload: updatedBook });
@@ -5674,14 +5728,22 @@ app.post('/api/books/report-lost', async (req, res) => {
     let processingFeeAdded = 0;
     let syncedBillingNotice: any = null;
     if (isCheckedOut && resolvedMbrid) {
-      let lostChargeCode = '+c';
+      let lostChargeCode = '+n';
       let overdueChargeCode = '+c';
       try {
         const { data: txTypes } = await supabase.from('transaction_type_dm').select('code, description');
         const plusTypes = (txTypes || []).filter((t: any) => String(t.code || '').trim().startsWith('+'));
-        const lostType = plusTypes.find((t: any) => /หาย|สูญหาย|lost/i.test(String(t.description || '')));
+        const lostType =
+          plusTypes.find((t: any) => String(t.code || '').trim().toLowerCase() === '+n') ||
+          plusTypes.find((t: any) => /หาย|สูญหาย|ชำรุด|lost|damaged/i.test(String(t.description || '')));
         if (lostType?.code) lostChargeCode = String(lostType.code).trim();
-        const overType = plusTypes.find((t: any) => /เกินกำหนด|ค่าปรับ|charge/i.test(String(t.description || '')));
+        const overType =
+          plusTypes.find((t: any) => String(t.code || '').trim().toLowerCase() === '+c') ||
+          plusTypes.find(
+            (t: any) =>
+              /เกินกำหนด|ค้างส่ง|overdue/i.test(String(t.description || '')) &&
+              !/หาย|สูญหาย|ชำรุด|lost|damaged/i.test(String(t.description || ''))
+          );
         if (overType?.code) overdueChargeCode = String(overType.code).trim();
       } catch {}
 
@@ -5728,6 +5790,7 @@ app.post('/api/books/report-lost', async (req, res) => {
         await saveMemberFinesToSupabase();
       }
 
+      const syncWarnings: string[] = [];
       // Requirement 1: Immediately add 50 THB processing fee once per calendar day per member
       const todayYmd = getBangkokTodayYmd();
       try {
@@ -5747,8 +5810,9 @@ app.post('/api/books/report-lost', async (req, res) => {
             processingFeeAdded = Number((processingFeeAdded + Math.abs(Number(pr.amount || 0))).toFixed(2));
           }
         }
-      } catch (procErr) {
-        console.warn('[Report Lost] processing fee sync warning:', procErr);
+      } catch (procErr: any) {
+        console.error('[Report Lost] processing fee sync error:', procErr);
+        syncWarnings.push(`ไม่สามารถสร้างรายการค่าดำเนินการแจ้งหนังสือหายอัตโนมัติได้: ${procErr?.message || String(procErr)}`);
       }
 
       // Requirement 1 & 4: Immediately create/merge consolidated Billing Notice (LIB-...) for today's lost-book round
@@ -5779,8 +5843,9 @@ app.post('/api/books/report-lost', async (req, res) => {
           operatorName: staffInfo.fullName,
         });
         syncedBillingNotice = noticeRes;
-      } catch (ntcErr) {
-        console.warn('[Report Lost] billing notice upsert warning:', ntcErr);
+      } catch (ntcErr: any) {
+        console.error('[Report Lost] billing notice upsert error:', ntcErr);
+        syncWarnings.push(`ไม่สามารถสร้าง/อัปเดตใบแจ้งหนี้หนังสือหายได้: ${ntcErr?.message || String(ntcErr)}`);
       }
 
       // Persist structured lost record in system_admin_configs (member_damage_lost)
@@ -5825,7 +5890,7 @@ app.post('/api/books/report-lost', async (req, res) => {
           reported_at: nowIso,
           operator_name: staffInfo.fullName
         };
-        await supabase.from('system_admin_configs').upsert(
+        const { error: dmgUpdErr } = await supabase.from('system_admin_configs').upsert(
           {
             config_key: 'member_damage_lost',
             config_value: [newRec, ...prevList],
@@ -5833,14 +5898,23 @@ app.post('/api/books/report-lost', async (req, res) => {
           },
           { onConflict: 'config_key' }
         );
-      } catch (cfgErr) {
-        console.warn('[Report Lost] member_damage_lost save warning:', cfgErr);
+        if (dmgUpdErr) {
+          console.error('[Report Lost] member_damage_lost upsert error:', dmgUpdErr);
+          syncWarnings.push(`บันทึกรายการแจ้งหาย (member_damage_lost) ไม่สำเร็จ: ${dmgUpdErr.message}`);
+        }
+      } catch (cfgErr: any) {
+        console.error('[Report Lost] member_damage_lost save error:', cfgErr);
+        syncWarnings.push(`บันทึกรายการแจ้งหายไม่สำเร็จ: ${cfgErr?.message || String(cfgErr)}`);
       }
 
-      await supabase
+      const { error: mActErr } = await supabase
         .from('member')
         .update({ last_activity_dt: toDbDatetimeString(nowIso) })
         .eq('mbrid', resolvedMbrid);
+      if (mActErr) {
+        console.warn('[Report Lost] member last_activity_dt warning:', mActErr.message);
+      }
+      (req as any).__lostSyncWarnings = syncWarnings;
     }
 
     // Build automatic copy_detail attribution: "แจ้งหายโดย <ชื่อผู้แจ้งหาย>"
@@ -5917,12 +5991,14 @@ app.post('/api/books/report-lost', async (req, res) => {
 
     saveCacheToDisk();
 
+    const finalLostWarnings: string[] = Array.isArray((req as any).__lostSyncWarnings) ? [...(req as any).__lostSyncWarnings] : [];
     try {
-      await supabase
+      const { error: sbBookErr } = await supabase
         .from('books')
         .update({ status: lostStatusDesc, price: finalPriceStr, updated_at: nowIso })
         .eq('id', updatedBook.id);
-      await supabase.from('book_customizations').upsert(
+      if (sbBookErr) finalLostWarnings.push(`อัปเดตสถานะหนังสือใน Supabase ไม่สำเร็จ: ${sbBookErr.message}`);
+      const { error: sbCustErr } = await supabase.from('book_customizations').upsert(
         {
           id: updatedBook.id,
           status: lostStatusDesc,
@@ -5931,9 +6007,11 @@ app.post('/api/books/report-lost', async (req, res) => {
         },
         { onConflict: 'id' }
       );
+      if (sbCustErr) finalLostWarnings.push(`อัปเดต book_customizations ไม่สำเร็จ: ${sbCustErr.message}`);
       await syncBookToMarc21Supabase(updatedBook);
-    } catch (sbErr) {
-      console.warn('[Report Lost] Supabase sync warning:', sbErr);
+    } catch (sbErr: any) {
+      console.error('[Report Lost] Supabase sync error:', sbErr);
+      finalLostWarnings.push(`ซิงก์ข้อมูลหนังสือลง Supabase ไม่สำเร็จ: ${sbErr?.message || String(sbErr)}`);
     }
 
     broadcastRealtime({ type: 'BOOK_UPDATED', payload: updatedBook });
@@ -5954,7 +6032,8 @@ app.post('/api/books/report-lost', async (req, res) => {
       processingFeeAdded,
       billingNotice: syncedBillingNotice,
       totalRecordedFine: Number((finalPrice + overdueFine + processingFeeAdded).toFixed(2)),
-      recordedTransactions
+      recordedTransactions,
+      ...(finalLostWarnings.length > 0 ? { warnings: finalLostWarnings } : {})
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -5965,8 +6044,11 @@ app.post('/api/books/report-lost', async (req, res) => {
 app.post('/api/books/shelve', async (req, res) => {
   try {
     await ensureCacheLoaded();
-    const { bookIds, logIds, shelveAll } = req.body || {};
-    const statuses = await fetchServerBiblioStatuses();
+    const { bookIds, logIds, shelveAll, operatorUsername, operatorName: explicitOperatorName } = req.body || {};
+    const [statuses, staffInfo] = await Promise.all([
+      fetchServerBiblioStatuses(),
+      resolveServerStaffInfo(operatorUsername, explicitOperatorName)
+    ]);
     const inStatus = getDefaultServerBiblioStatus(statuses);
     const crtStatus = resolveServerReturnCartStatus(statuses);
     const nowIso = new Date().toISOString();
@@ -6012,18 +6094,117 @@ app.post('/api/books/shelve', async (req, res) => {
       });
     }
 
+    const candidateIndices: number[] = [];
     const updatedBooks: any[] = [];
     for (let i = 0; i < cachedBooks.length; i++) {
       const b = cachedBooks[i];
       if (!targetBookIdSet.has(b.id)) continue;
       if (isServerCheckedOutStatus(b.status, statuses)) continue;
-      const updated = {
+      candidateIndices.push(i);
+      updatedBooks.push({
         ...b,
         status: inStatus,
         updated_at: nowIso
-      };
-      cachedBooks[i] = updated;
-      updatedBooks.push(updated);
+      });
+    }
+
+    if (updatedBooks.length > 0) {
+      const idsToUpdate = updatedBooks.map(b => b.id);
+      // Persist to Supabase FIRST and fail loudly if DB update fails
+      const { error: shelveBooksErr } = await supabase
+        .from('books')
+        .update({ status: inStatus, updated_at: nowIso })
+        .in('id', idsToUpdate);
+      if (shelveBooksErr) {
+        return res.status(500).json({
+          success: false,
+          error: `ไม่สามารถบันทึกสถานะ "${inStatus}" ลงฐานข้อมูลได้: ${shelveBooksErr.message}`
+        });
+      }
+      const { error: shelveCustErr } = await supabase.from('book_customizations').upsert(
+        updatedBooks.map(b => ({ id: b.id, status: inStatus, updated_at: nowIso })),
+        { onConflict: 'id' }
+      );
+      if (shelveCustErr) {
+        return res.status(500).json({
+          success: false,
+          error: `ไม่สามารถบันทึกสถานะ (book_customizations) ลงฐานข้อมูลได้: ${shelveCustErr.message}`
+        });
+      }
+
+      // Commit to in-memory cache only after DB confirmed
+      for (let idxPos = 0; idxPos < candidateIndices.length; idxPos++) {
+        cachedBooks[candidateIndices[idxPos]] = updatedBooks[idxPos];
+      }
+
+      // Resolve true mbrid from latest 'crt' history row (or member table) so member history / OPAC / reports update to "อยู่บนชั้น"
+      const copyIds = updatedBooks
+        .map(ub => resolveBookNumericIds(ub).copyid)
+        .filter((n: number) => n > 0);
+      const latestCrtMbridByCopy = new Map<number, number>();
+      if (copyIds.length > 0) {
+        const { data: crtHistRows } = await supabase
+          .from('biblio_status_hist')
+          .select('copyid, mbrid, status_cd, status_begin_dt')
+          .in('copyid', copyIds)
+          .in('status_cd', ['crt', 'CRT'])
+          .order('status_begin_dt', { ascending: false })
+          .limit(Math.max(100, copyIds.length * 4));
+        for (const hr of crtHistRows || []) {
+          const cid = Number(hr.copyid || 0);
+          const mid = Number(hr.mbrid || 0);
+          if (cid > 0 && mid > 0 && !latestCrtMbridByCopy.has(cid)) {
+            latestCrtMbridByCopy.set(cid, mid);
+          }
+        }
+      }
+
+      for (const ub of updatedBooks) {
+        const { copyid } = resolveBookNumericIds(ub);
+        let shelveMbrid = latestCrtMbridByCopy.get(copyid) || 0;
+        if (!shelveMbrid) {
+          const logMatch = previousLogs.find(l => l.bookId === ub.id && l.borrower_id);
+          if (logMatch?.borrower_id) {
+            const rawBid = String(logMatch.borrower_id).trim();
+            const { data: mBar } = await supabase
+              .from('member')
+              .select('mbrid')
+              .eq('barcode_nmbr', rawBid)
+              .limit(1);
+            if (mBar && mBar.length > 0) {
+              shelveMbrid = Number(mBar[0].mbrid);
+            } else {
+              const parsedM = parseInt(rawBid, 10);
+              if (!Number.isNaN(parsedM) && String(parsedM) === rawBid) {
+                const { data: mRow } = await supabase
+                  .from('member')
+                  .select('mbrid')
+                  .eq('mbrid', parsedM)
+                  .limit(1);
+                if (mRow && mRow.length > 0) shelveMbrid = Number(mRow[0].mbrid);
+              }
+            }
+          }
+        }
+        const histRes = await recordBiblioStatusHistory({
+          book: ub,
+          mbrid: shelveMbrid,
+          statusCd: 'in',
+          statusBeginDt: nowIso,
+          dueBackDt: null,
+          renewalCount: 0,
+          userId: staffInfo.userid
+        });
+        if (!histRes.ok) {
+          console.error('[POST /api/books/shelve] biblio_status_hist insert error:', histRes.error);
+        }
+        try {
+          await syncBookToMarc21Supabase(ub);
+        } catch (mErr) {
+          console.warn('[Shelve Books] MARC21 sync warning:', mErr);
+        }
+        broadcastRealtime({ type: 'BOOK_UPDATED', payload: ub });
+      }
     }
 
     if (shelveAll) {
@@ -6039,39 +6220,6 @@ app.post('/api/books/shelve', async (req, res) => {
 
     await saveReturnCartLogsToSupabase();
     saveCacheToDisk();
-
-    if (updatedBooks.length > 0) {
-      const idsToUpdate = updatedBooks.map(b => b.id);
-      for (const ub of updatedBooks) {
-        const logMatch = previousLogs.find(l => l.bookId === ub.id && l.borrower_id);
-        let shelveMbrid = 0;
-        if (logMatch?.borrower_id) {
-          const parsedM = parseInt(String(logMatch.borrower_id), 10);
-          if (!Number.isNaN(parsedM) && parsedM > 0) shelveMbrid = parsedM;
-        }
-        await recordBiblioStatusHistory({
-          book: ub,
-          mbrid: shelveMbrid,
-          statusCd: 'in',
-          statusBeginDt: nowIso,
-          dueBackDt: null,
-          renewalCount: 0
-        });
-      }
-      try {
-        await supabase.from('books').update({ status: inStatus, updated_at: nowIso }).in('id', idsToUpdate);
-        await supabase.from('book_customizations').upsert(
-          updatedBooks.map(b => ({ id: b.id, status: inStatus, updated_at: nowIso })),
-          { onConflict: 'id' }
-        );
-        for (const ub of updatedBooks) {
-          await syncBookToMarc21Supabase(ub);
-          broadcastRealtime({ type: 'BOOK_UPDATED', payload: ub });
-        }
-      } catch (sbErr) {
-        console.warn('[Shelve Books] Supabase sync warning:', sbErr);
-      }
-    }
 
     res.json({
       success: true,
@@ -6394,7 +6542,7 @@ app.get('/api/fines', async (req, res) => {
   }
 });
 
-// Mark a fine record as paid
+// Mark a fine record as paid (and optionally sync member_account + billing/cashflow)
 app.post('/api/fines/:id/pay', async (req, res) => {
   try {
     await ensureCacheLoaded();
@@ -6404,15 +6552,108 @@ app.post('/api/fines/:id/pay', async (req, res) => {
     if (idx === -1) {
       return res.status(404).json({ success: false, error: 'ไม่พบรายการค่าปรับนี้' });
     }
+    const prevFine = cachedMemberFines[idx];
     const nowIso = new Date().toISOString();
     cachedMemberFines[idx] = {
-      ...cachedMemberFines[idx],
+      ...prevFine,
       status: 'paid',
       paid_at: nowIso
     };
     await saveMemberFinesToSupabase();
     saveCacheToDisk();
-    res.json({ success: true, fine: cachedMemberFines[idx] });
+
+    const warnings: string[] = [];
+    const skipMemberAccountSync = Boolean(req.body?.skipMemberAccountSync);
+    const fineAmount = Number(prevFine?.amount || 0);
+    if (!skipMemberAccountSync && prevFine?.status !== 'paid' && fineAmount > 0) {
+      try {
+        const borrowerId = String(prevFine?.borrower_id || '').trim();
+        const borrowerName = String(prevFine?.borrower_name || '').trim();
+        let memberRow: any = null;
+        if (borrowerId && borrowerId !== '-') {
+          const { data } = await supabase
+            .from('member')
+            .select('mbrid, barcode_nmbr, first_name, last_name, classification')
+            .eq('barcode_nmbr', borrowerId)
+            .maybeSingle();
+          memberRow = data || null;
+        }
+        if (!memberRow && borrowerName) {
+          const cleanName = borrowerName.replace(/^(เด็กชาย|เด็กหญิง|นางสาว|นาย|นาง|ด\.ช\.|ด\.ญ\.)\s*/i, '').trim();
+          const parts = cleanName.split(/\s+/).filter(Boolean);
+          if (parts.length >= 2) {
+            const { data } = await supabase
+              .from('member')
+              .select('mbrid, barcode_nmbr, first_name, last_name, classification')
+              .ilike('first_name', `%${parts[0]}%`)
+              .ilike('last_name', `%${parts.slice(1).join(' ')}%`)
+              .limit(1);
+            if (Array.isArray(data) && data[0]) memberRow = data[0];
+          }
+        }
+        if (memberRow?.mbrid) {
+          const mbrid = Number(memberRow.mbrid);
+          const { data: existingAcc } = await supabase
+            .from('member_account')
+            .select('transid, amount, transaction_type_cd, description')
+            .eq('mbrid', mbrid)
+            .order('transid', { ascending: false });
+          const currentBalance = (existingAcc || []).reduce((s: number, r: any) => s + Number(r.amount || 0), 0);
+          if (currentBalance > 0.009) {
+            const payAmt = Number(Math.min(fineAmount, currentBalance).toFixed(2));
+            const nextTransId = existingAcc && existingAcc.length > 0 ? Number(existingAcc[0].transid) + 1 : 1;
+            const nowBkk = formatBangkokDbDatetime();
+            const rawPayMethod = normalizePaymentChannel(req.body?.payment_method, req.body?.payment_method_label);
+            const payMethod: 'cash' | 'transfer' | 'qr' =
+              rawPayMethod === 'qr' ? 'qr' : rawPayMethod === 'transfer' || rawPayMethod === 'cheque' ? 'transfer' : 'cash';
+            const methodLabel = String(req.body?.payment_method_label || '').trim() || getPaymentMethodThaiLabel(payMethod);
+            const desc = `ชำระค่าปรับ: ${prevFine?.title || fineId} (${methodLabel})`;
+            const { data: insertedTx, error: maInsErr } = await supabase
+              .from('member_account')
+              .insert({
+                mbrid,
+                transid: nextTransId,
+                create_dt: nowBkk,
+                create_userid: 1,
+                transaction_type_cd: '-p',
+                amount: -Math.abs(payAmt),
+                description: desc,
+              })
+              .select('*')
+              .maybeSingle();
+            if (maInsErr) {
+              warnings.push(`บันทึกรายการรับชำระเข้าบัญชีสมาชิกไม่สำเร็จ: ${maInsErr.message}`);
+            } else if (insertedTx) {
+              void mysqlUpsertMemberAccount(insertedTx).catch(() => {});
+              await syncMemberPaymentToBillingAndCashflow({
+                supabase,
+                mbrid,
+                insertedTx: {
+                  transid: Number(insertedTx.transid),
+                  create_dt: insertedTx.create_dt || nowBkk,
+                  amount: Number(insertedTx.amount || -Math.abs(payAmt)),
+                  description: insertedTx.description || desc,
+                },
+                absAmt: payAmt,
+                finalDesc: desc,
+                validMethod: payMethod,
+                methodLabel,
+                operatorName: String(req.body?.operator_name || 'เจ้าหน้าที่ห้องสมุด'),
+              });
+            }
+          }
+        }
+      } catch (syncErr: any) {
+        console.error('[POST /api/fines/:id/pay] member_account sync error:', syncErr);
+        warnings.push(`ซิงก์ยอดชำระเข้าบัญชีสมาชิก/การเงินไม่สำเร็จ: ${syncErr?.message || String(syncErr)}`);
+      }
+    }
+
+    res.json({
+      success: true,
+      fine: cachedMemberFines[idx],
+      ...(warnings.length > 0 ? { warnings } : {}),
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -6910,10 +7151,100 @@ app.put('/api/books/:id', async (req, res) => {
     }
     updatedBook.subject = sharedSubject;
 
-    // Update target book in cache
+    // Supabase update FIRST: persist primary book with loud error reporting before mutating cache
+    let supaPrimaryUpdated = false;
+    const primaryBookId = updatedBook.id || bookId;
+    const supaUpdatePayload: any = {
+      updated_at: nowIso,
+      subject: sharedSubject
+    };
+    for (const k of validSupaBooksCols) {
+      if (k === 'updated_at' || k === 'subject') continue;
+      if (updatedBook[k] !== undefined) {
+        supaUpdatePayload[k] = updatedBook[k];
+      }
+    }
+    if (updatedBook.accession_no !== undefined) supaUpdatePayload.accession_no = formatAccessionNo(updatedBook.accession_no);
+    if (updatedBook.storage_location !== undefined) {
+      supaUpdatePayload.storage_location = updatedBook.storage_location;
+      supaUpdatePayload.category = updatedBook.storage_location;
+    }
+
+    const runSupaBookUpdate = async (payload: any, targetId: string) => {
+      const cleanPayload = { ...payload };
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { data: updRows, error: bErr } = await supabase
+          .from('books')
+          .update(cleanPayload)
+          .eq('id', targetId)
+          .select('id');
+        if (!bErr) return { rows: updRows || [], error: null };
+        const missingColMatch = bErr.message?.match(/Could not find the '([^']+)' column/);
+        if (bErr.code === 'PGRST204' && missingColMatch && missingColMatch[1]) {
+          delete cleanPayload[missingColMatch[1]];
+          continue;
+        }
+        return { rows: [], error: bErr };
+      }
+      return { rows: [], error: null };
+    };
+
+    let primaryRes = await runSupaBookUpdate(supaUpdatePayload, primaryBookId);
+    if (!primaryRes.error && primaryRes.rows.length === 0 && bookId !== primaryBookId) {
+      primaryRes = await runSupaBookUpdate(supaUpdatePayload, bookId);
+    }
+    if (!primaryRes.error && primaryRes.rows.length === 0 && supaUpdatePayload.accession_no) {
+      const { data: accRows, error: accErr } = await supabase
+        .from('books')
+        .update(supaUpdatePayload)
+        .eq('accession_no', supaUpdatePayload.accession_no)
+        .select('id');
+      if (accErr) primaryRes = { rows: [], error: accErr };
+      else if (accRows && accRows.length > 0) primaryRes = { rows: accRows, error: null };
+    }
+    if (!primaryRes.error && primaryRes.rows.length === 0) {
+      const { error: upErr } = await supabase.from('books').upsert({ id: primaryBookId, ...supaUpdatePayload }, { onConflict: 'id' });
+      if (upErr) {
+        return res.status(500).json({
+          success: false,
+          error: `ไม่สามารถบันทึกข้อมูลหนังสือลงฐานข้อมูลได้: ${upErr.message}`
+        });
+      }
+      supaPrimaryUpdated = true;
+    } else if (primaryRes.error) {
+      console.error('[Supabase Update] Error updating book:', primaryRes.error.message);
+      return res.status(500).json({
+        success: false,
+        error: `ไม่สามารถบันทึกข้อมูลหนังสือลงฐานข้อมูลได้: ${primaryRes.error.message}`
+      });
+    } else {
+      supaPrimaryUpdated = true;
+    }
+
+    const { error: primaryCustErr } = await supabase.from('book_customizations').upsert({
+      id: primaryBookId,
+      cover_image: updatedBook.cover_image,
+      illustration: updatedBook.illustration || updatedBook.cover_image,
+      cover_source: updatedBook.cover_source || 'manual',
+      status: updatedBook.status,
+      title: updatedBook.title,
+      author: updatedBook.author,
+      publisher: updatedBook.publisher,
+      category: updatedBook.category,
+      call_number: updatedBook.call_number,
+      updated_at: nowIso
+    }, { onConflict: 'id' });
+    if (primaryCustErr) {
+      return res.status(500).json({
+        success: false,
+        error: `ไม่สามารถบันทึกสถานะตัวเล่ม (book_customizations) ลงฐานข้อมูลได้: ${primaryCustErr.message}`
+      });
+    }
+
+    // Commit to in-memory cache only after Supabase primary write succeeded
     cachedBooks[idx] = updatedBook;
 
-    // Update all other sibling copies with shared bibliographic metadata (preserving each copy's own storage_location/category/branch/accession)
+    // Update all other sibling copies with shared bibliographic metadata (preserving each copy's OWN status/storage_location/category/branch/accession)
     for (const sibIdx of siblingIndices) {
       if (sibIdx === idx) continue;
       const sib = cachedBooks[sibIdx];
@@ -6929,73 +7260,46 @@ app.put('/api/books/:id', async (req, res) => {
       cachedBooks[sibIdx] = updatedSib;
     }
 
+    // Record biblio_status_hist & reconcile return_cart_logs whenever copy status changed
+    const prevNormStatus = normalizeServerBookStatus(existingStatus, statuses);
+    const nextNormStatus = normalizeServerBookStatus(updatedBook.status, statuses);
+    const statusActuallyChanged =
+      bookData.status !== undefined &&
+      prevNormStatus !== nextNormStatus;
+    if (statusActuallyChanged) {
+      const nextStatusCd = resolveServerStatusCode(updatedBook.status, statuses);
+      const putStaffInfo = await resolveServerStaffInfo(
+        bookData.operatorUsername || bookData.operator_username,
+        bookData.operatorName || bookData.operator_name
+      );
+      const statusHistRes = await recordBiblioStatusHistory({
+        book: updatedBook,
+        mbrid: 0,
+        statusCd: nextStatusCd,
+        statusBeginDt: nowIso,
+        dueBackDt: null,
+        renewalCount: 0,
+        userId: putStaffInfo.userid
+      });
+      if (!statusHistRes.ok) {
+        console.error('[PUT /api/books/:id] biblio_status_hist insert error:', statusHistRes.error);
+      }
+      // If book moved off return cart (crt -> any other status), clear stale return_cart_logs entry
+      if (nextStatusCd !== 'crt') {
+        const beforeLen = cachedReturnCartLogs.length;
+        cachedReturnCartLogs = cachedReturnCartLogs.filter(
+          item => String(item.bookId) !== String(primaryBookId)
+        );
+        if (cachedReturnCartLogs.length !== beforeLen) {
+          await saveReturnCartLogsToSupabase();
+        }
+      }
+    }
+
     saveCacheToDisk();
 
-    // Supabase update: update the specific book + update all sibling copies
-    let supaPrimaryUpdated = false;
     try {
-      const primaryBookId = updatedBook.id || bookId;
-      const supaUpdatePayload: any = {
-        updated_at: nowIso,
-        subject: sharedSubject
-      };
-      for (const k of validSupaBooksCols) {
-        if (k === 'updated_at' || k === 'subject') continue;
-        if (updatedBook[k] !== undefined) {
-          supaUpdatePayload[k] = updatedBook[k];
-        }
-      }
-      if (updatedBook.accession_no !== undefined) supaUpdatePayload.accession_no = formatAccessionNo(updatedBook.accession_no);
-      if (updatedBook.storage_location !== undefined) {
-        supaUpdatePayload.storage_location = updatedBook.storage_location;
-        supaUpdatePayload.category = updatedBook.storage_location;
-      }
-
-      const runSupaBookUpdate = async (payload: any, targetId: string) => {
-        const cleanPayload = { ...payload };
-        for (let attempt = 0; attempt < 5; attempt++) {
-          const { data: updRows, error: bErr } = await supabase
-            .from('books')
-            .update(cleanPayload)
-            .eq('id', targetId)
-            .select('id');
-          if (!bErr) return { rows: updRows || [], error: null };
-          const missingColMatch = bErr.message?.match(/Could not find the '([^']+)' column/);
-          if (bErr.code === 'PGRST204' && missingColMatch && missingColMatch[1]) {
-            delete cleanPayload[missingColMatch[1]];
-            continue;
-          }
-          return { rows: [], error: bErr };
-        }
-        return { rows: [], error: null };
-      };
-
-      let primaryRes = await runSupaBookUpdate(supaUpdatePayload, primaryBookId);
-      if (!primaryRes.error && primaryRes.rows.length === 0 && bookId !== primaryBookId) {
-        primaryRes = await runSupaBookUpdate(supaUpdatePayload, bookId);
-      }
-      if (!primaryRes.error && primaryRes.rows.length === 0 && supaUpdatePayload.accession_no) {
-        const { data: accRows } = await supabase
-          .from('books')
-          .update(supaUpdatePayload)
-          .eq('accession_no', supaUpdatePayload.accession_no)
-          .select('id');
-        if (accRows && accRows.length > 0) primaryRes = { rows: accRows, error: null };
-      }
-      if (!primaryRes.error && primaryRes.rows.length === 0) {
-        const { error: upErr } = await supabase.from('books').upsert({ id: primaryBookId, ...supaUpdatePayload }, { onConflict: 'id' });
-        if (!upErr) supaPrimaryUpdated = true;
-      } else if (!primaryRes.error && primaryRes.rows.length > 0) {
-        supaPrimaryUpdated = true;
-      }
-
-      if (primaryRes.error) {
-        console.error('[Supabase Update] Error updating book:', primaryRes.error.message);
-      } else {
-        console.log(`[Supabase Update] Successfully updated book ${primaryBookId} in Supabase! (supaPrimaryUpdated=${supaPrimaryUpdated})`);
-      }
-
-      // Update all other sibling copies in Supabase with shared bibliographic metadata
+      // Update all other sibling copies in Supabase with shared bibliographic metadata (NEVER clobber sibling status)
       const otherSiblingIds = Array.from(new Set(siblingIndices.map(i => cachedBooks[i].id).filter(id => id !== primaryBookId && id !== bookId)));
       if (otherSiblingIds.length > 0) {
         const sharedUpdatePayload: any = {
@@ -7019,46 +7323,41 @@ app.put('/api/books/:id', async (req, res) => {
         }
         if (sibErr) {
           console.warn('[Supabase Update] Error updating sibling copies:', sibErr.message);
-        } else {
-          console.log(`[Supabase Update] Synced shared metadata across ${otherSiblingIds.length} sibling copies in Supabase!`);
+        }
+        for (const sId of otherSiblingIds) {
+          const sibObj = cachedBooks.find(b => b.id === sId);
+          await supabase.from('book_customizations').upsert({
+            id: sId,
+            cover_image: updatedBook.cover_image,
+            illustration: updatedBook.illustration || updatedBook.cover_image,
+            cover_source: updatedBook.cover_source || 'manual',
+            ...(sibObj?.status ? { status: sibObj.status } : {}),
+            title: updatedBook.title,
+            author: updatedBook.author,
+            publisher: updatedBook.publisher,
+            call_number: updatedBook.call_number,
+            updated_at: nowIso
+          }, { onConflict: 'id' });
         }
       }
 
-      // Upsert into book_customizations for each copy
-      const allSiblingIds = Array.from(new Set(siblingIndices.map(i => cachedBooks[i].id)));
-      for (const sId of allSiblingIds) {
-        await supabase.from('book_customizations').upsert({
-          id: sId,
-          cover_image: updatedBook.cover_image,
-          illustration: updatedBook.illustration || updatedBook.cover_image,
-          cover_source: updatedBook.cover_source || 'manual',
-          status: updatedBook.status,
-          title: updatedBook.title,
-          author: updatedBook.author,
-          publisher: updatedBook.publisher,
-          category: sId === primaryBookId ? updatedBook.category : undefined,
-          call_number: updatedBook.call_number,
-          updated_at: nowIso
-        }, { onConflict: 'id' });
-      }
-
-      // Sync updated book (storage_location, resource_type, library_branch, bib fields) to marc21_records on Supabase
+      // Sync updated book (status, storage_location, resource_type, library_branch, bib fields) to marc21_records on Supabase
       await syncBookToMarc21Supabase(updatedBook);
       void upsertSubjectsToAuthorityControl(updatedBook);
     } catch (sbErr) {
-      console.warn('Update in Supabase failed for book:', sbErr);
+      console.warn('Secondary Supabase sync warning for book:', sbErr);
     }
 
     // Broadcast real-time book update to all clients
     broadcastRealtime({ type: 'BOOK_UPDATED', payload: updatedBook });
     void mysqlUpsertBook(updatedBook).catch(() => {});
 
-    res.json({ 
-      success: true, 
+    res.json({
+      success: true,
       supaUpdated: supaPrimaryUpdated,
-      id: updatedBook.id, 
-      book: updatedBook, 
-      copiesUpdated: siblingIndices.length 
+      id: updatedBook.id,
+      book: updatedBook,
+      copiesUpdated: siblingIndices.length
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -7695,7 +7994,7 @@ async function recordBiblioStatusHistory(params: {
   dueBackDt?: string | null;
   renewalCount?: number;
   userId?: number | null;
-}) {
+}): Promise<{ ok: boolean; error?: string }> {
   try {
     const { bibid, copyid } = resolveBookNumericIds(params.book);
     const payload = {
@@ -7711,9 +8010,13 @@ async function recordBiblioStatusHistory(params: {
     const { error } = await supabase.from('biblio_status_hist').insert(payload);
     if (error) {
       console.warn('[biblio_status_hist] Insert warning:', error.message);
+      return { ok: false, error: error.message };
     }
+    return { ok: true };
   } catch (err: any) {
-    console.warn('[biblio_status_hist] Insert error:', err?.message || err);
+    const msg = err?.message || String(err);
+    console.warn('[biblio_status_hist] Insert error:', msg);
+    return { ok: false, error: msg };
   }
 }
 
@@ -9123,29 +9426,7 @@ app.get('/api/members/:mbrid', async (req, res) => {
     const member = normalizeMemberRecord(memberRes.data);
     const privConfig = await resolveMemberPrivilegeConfig(member);
 
-    let accounts = accResInitial.data || [];
-    // Only invoke processing-fee sync if member actually has an unpaid lost-book round missing its 50 THB fee
-    const lostRoundsCheck = analyzeMemberLostBookRounds(accounts as any[]);
-    const needsLostProcessingFee = lostRoundsCheck.rounds.some(
-      r => !r.isFullyPaid && r.books.length > 0 && !r.hasRecordedProcessingFee
-    );
-    if (needsLostProcessingFee) {
-      const feeSyncRes = await ensureLostBookProcessingFeeForMember({
-        supabase,
-        mbrid,
-        onInsertedRow: (row) => {
-          void mysqlUpsertMemberAccount(row).catch(() => {});
-        },
-      }).catch(() => null);
-      if (feeSyncRes && (feeSyncRes as any).insertedCount > 0) {
-        const refreshedAcc = await supabase
-          .from('member_account')
-          .select('*')
-          .eq('mbrid', mbrid)
-          .order('transid', { ascending: false });
-        if (Array.isArray(refreshedAcc.data)) accounts = refreshedAcc.data;
-      }
-    }
+    const accounts = accResInitial.data || [];
 
     const staffNameById = new Map<number, string>();
     const staffIdByName = new Map<string, number>();
@@ -10520,6 +10801,7 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
       operator_name,
       payment_scope,
       round_date,
+      include_processing_fee,
       skip_cashflow_sync,
       skip_billing_sync
     } = req.body || {};
@@ -10612,6 +10894,7 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
     let updatedNotice: any = null;
     let partialPaymentRemaining = 0;
     const maKey = `ma_${mbrid}_${inserted.transid}`;
+    const syncWarnings: string[] = [];
 
     if (isPaymentTx && (!skip_cashflow_sync || !skip_billing_sync)) {
       try {
@@ -10636,18 +10919,55 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
         updatedNotice = syncRes.updatedNotice || null;
         partialPaymentRemaining = syncRes.partialPaymentRemaining || 0;
       } catch (syncErr: any) {
-        console.warn('[member_account -> billing/cashflow] Auto-sync warning:', syncErr?.message || syncErr);
+        console.error('[member_account -> billing/cashflow] Auto-sync error:', syncErr?.message || syncErr);
+        syncWarnings.push(
+          `บันทึกฝั่งสมาชิกสำเร็จแล้ว แต่ซิงก์ใบเสร็จ/รายรับ-รายจ่ายไม่สำเร็จ: ${syncErr?.message || String(syncErr)}`
+        );
       }
-    } else if (txType.startsWith('+') && /หาย|สูญหาย|lost/i.test(finalDesc)) {
-      await ensureLostBookProcessingFeeForMember({
-        supabase,
-        mbrid,
-        targetRoundDate: getBangkokTodayYmd(),
-        forceForTargetDate: true,
-        onInsertedRow: (row) => {
-          void mysqlUpsertMemberAccount(row).catch(() => {});
-        },
-      }).catch(() => {});
+    } else if (txType.startsWith('+')) {
+      if (Boolean(include_processing_fee)) {
+        try {
+          await ensureLostBookProcessingFeeForMember({
+            supabase,
+            mbrid,
+            targetRoundDate: getBangkokTodayYmd(),
+            forceForTargetDate: true,
+            onInsertedRow: (row) => {
+              void mysqlUpsertMemberAccount(row).catch(() => {});
+            },
+          });
+        } catch (procErr: any) {
+          console.error('[member_account -> processing fee] Auto-sync error:', procErr?.message || procErr);
+          syncWarnings.push(
+            `ไม่สามารถสร้างรายการค่าดำเนินการแจ้งหนังสือหายอัตโนมัติได้: ${procErr?.message || String(procErr)}`
+          );
+        }
+      }
+      if (!skip_billing_sync) {
+        try {
+          await reconcileAllBillingNoticesWithMemberAccounts(
+            supabase,
+            String(operator_name || 'ระบบซิงก์ค่าปรับอัตโนมัติ')
+          );
+        } catch (recErr: any) {
+          console.error('[member_account -> billing notice] Auto-sync error:', recErr?.message || recErr);
+          syncWarnings.push(
+            `บันทึกรายการค่าปรับฝั่งสมาชิกแล้ว แต่สร้าง/อัปเดตใบแจ้งหนี้อัตโนมัติไม่สำเร็จ: ${recErr?.message || String(recErr)}`
+          );
+        }
+      }
+    } else if (txType.startsWith('-') && !skip_billing_sync) {
+      try {
+        await reconcileAllBillingNoticesWithMemberAccounts(
+          supabase,
+          String(operator_name || 'ระบบซิงก์ค่าปรับอัตโนมัติ')
+        );
+      } catch (recErr: any) {
+        console.error('[member_account -> billing notice waiver] Auto-sync error:', recErr?.message || recErr);
+        syncWarnings.push(
+          `บันทึกรายการลดหย่อนฝั่งสมาชิกแล้ว แต่ซิงก์ใบแจ้งหนี้อัตโนมัติไม่สำเร็จ: ${recErr?.message || String(recErr)}`
+        );
+      }
     }
 
     const { data: accRows } = await supabase
@@ -10672,7 +10992,8 @@ app.post('/api/members/:mbrid/account', async (req, res) => {
       issuedReceipt,
       updatedNoticeIds,
       updatedNotice,
-      partialPaymentRemaining
+      partialPaymentRemaining,
+      ...(syncWarnings.length > 0 ? { warnings: syncWarnings } : {})
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -10689,6 +11010,87 @@ app.post('/api/fines/sync-billing-notices', async (req, res) => {
     res.json({ success: true, ...result });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถซิงค์ข้อมูลใบแจ้งหนี้ได้' });
+  }
+});
+
+// 11.0b Unified bidirectional cascade delete across CashFlow, Receipts, Billing Notices, and member_account
+app.post('/api/fines/cascade-delete', async (req, res) => {
+  try {
+    const targetType = String(req.body?.targetType || '').trim();
+    const targetId = String(req.body?.targetId || '').trim();
+    if (!['cashflow', 'receipt', 'void_receipt', 'notice'].includes(targetType) || !targetId) {
+      return res.status(400).json({ success: false, error: 'ข้อมูลรายการที่ต้องการลบไม่ครบถ้วน' });
+    }
+    const result = await cascadeDeleteFinanceRecord({
+      supabase,
+      targetType: targetType as any,
+      targetId,
+      reason: req.body?.reason,
+      approvedBy: req.body?.approvedBy,
+      operatorName: req.body?.operatorName || req.body?.operator_name || 'เจ้าหน้าที่ห้องสมุด',
+      onDeleteMemberAccount: async (mid, tid) => {
+        await mysqlDeleteMemberAccount(mid, tid).catch(() => {});
+      },
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถลบข้อมูลเชื่อมโยงในฐานข้อมูลได้' });
+  }
+});
+
+// 11.0c Two-way Billing Notice waiver (updates acq_billing_pos_data + inserts credit/waiver row in member_account)
+app.post('/api/fines/waive-notice', async (req, res) => {
+  try {
+    const noticeId = String(req.body?.noticeId || '').trim();
+    const waiveAmount = Number(req.body?.waiveAmount || 0);
+    const reason = String(req.body?.reason || '').trim();
+    const approvedBy = String(req.body?.approvedBy || req.body?.operatorName || 'เจ้าหน้าที่ห้องสมุด').trim();
+    if (!noticeId || Number.isNaN(waiveAmount) || waiveAmount <= 0) {
+      return res.status(400).json({ success: false, error: 'กรุณาระบุใบแจ้งหนี้และจำนวนเงินลดหย่อนที่มากกว่า 0' });
+    }
+    const result = await waiveBillingNoticeWithSync({
+      supabase,
+      noticeId,
+      waiveAmount,
+      reason,
+      approvedBy,
+      operatorName: String(req.body?.operatorName || approvedBy),
+      onInsertMemberAccount: async (row) => {
+        await mysqlUpsertMemberAccount(row).catch(() => {});
+      },
+    });
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถบันทึกรายการลดหย่อนค่าปรับได้' });
+  }
+});
+
+// 11.0d Two-way finance record edit (propagates Receipt / CashFlow / Billing Notice edits across modules & member_account)
+app.post('/api/fines/sync-update', async (req, res) => {
+  try {
+    const targetType = String(req.body?.targetType || '').trim();
+    const payload = req.body?.payload;
+    if (!['receipt', 'cashflow', 'notice'].includes(targetType) || !payload || !payload.id) {
+      return res.status(400).json({ success: false, error: 'ข้อมูลรายการที่ต้องการแก้ไขไม่ครบถ้วน' });
+    }
+    const result = await updateFinanceRecordWithSync({
+      supabase,
+      targetType: targetType as 'receipt' | 'cashflow' | 'notice',
+      payload,
+      operatorName: String(req.body?.operatorName || 'เจ้าหน้าที่ห้องสมุด'),
+      onUpdateMemberAccount: async (row) => {
+        await mysqlUpsertMemberAccount(row).catch(() => {});
+      },
+    });
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถบันทึกการแก้ไขข้อมูลการเงินแบบเชื่อมโยงได้' });
   }
 });
 
@@ -10753,6 +11155,7 @@ app.put('/api/members/:mbrid/account/:transid', async (req, res) => {
     }
 
     // Sync corresponding cashflow entry if present
+    const syncWarnings: string[] = [];
     try {
       const maKey = `ma_${mbrid}_${transid}`;
       const { data: cfgRow } = await supabase
@@ -10787,7 +11190,7 @@ app.put('/api/members/:mbrid/account/:transid', async (req, res) => {
           );
         }
         if (nextEntries !== existingEntries) {
-          await supabase.from('system_admin_configs').upsert(
+          const { error: cfUpdErr } = await supabase.from('system_admin_configs').upsert(
             {
               config_key: 'acq_cashflow_data',
               config_value: { ...currentCf, entries: nextEntries },
@@ -10795,10 +11198,39 @@ app.put('/api/members/:mbrid/account/:transid', async (req, res) => {
             },
             { onConflict: 'config_key' }
           );
+          if (cfUpdErr) {
+            console.error('[member_account PUT -> cashflow] upsert error:', cfUpdErr);
+            syncWarnings.push(`อัปเดตรายรับ-รายจ่ายไม่สำเร็จ: ${cfUpdErr.message}`);
+          }
         }
       }
     } catch (syncErr: any) {
-      console.warn('[member_account PUT -> cashflow] Sync warning:', syncErr?.message || syncErr);
+      console.error('[member_account PUT -> cashflow] Sync error:', syncErr?.message || syncErr);
+      syncWarnings.push(`ซิงก์รายรับ-รายจ่ายไม่สำเร็จ: ${syncErr?.message || String(syncErr)}`);
+    }
+
+    try {
+      const receiptPayMethod: 'cash' | 'transfer' | 'qr' =
+        validMethod === 'qr' ? 'qr' : validMethod === 'transfer' || validMethod === 'cheque' ? 'transfer' : 'cash';
+      await syncMemberAccountEditToBillingAndReceipts({
+        supabase,
+        mbrid,
+        transid,
+        isPaymentTx,
+        absAmount: Math.abs(numAmt),
+        paymentMethod: receiptPayMethod,
+        paymentMethodLabel: methodLabel,
+      });
+    } catch (rcpErr: any) {
+      console.error('[member_account PUT -> receipts] Sync error:', rcpErr?.message || rcpErr);
+      syncWarnings.push(`ซิงก์ใบเสร็จรับเงินไม่สำเร็จ: ${rcpErr?.message || String(rcpErr)}`);
+    }
+
+    try {
+      await reconcileAllBillingNoticesWithMemberAccounts(supabase, String(operator_name || 'ระบบซิงก์ค่าปรับอัตโนมัติ'));
+    } catch (recErr: any) {
+      console.error('[member_account PUT -> billing] Reconcile error:', recErr?.message || recErr);
+      syncWarnings.push(`ซิงก์สถานะใบแจ้งหนี้ไม่สำเร็จ: ${recErr?.message || String(recErr)}`);
     }
 
     const { data: accRows } = await supabase
@@ -10819,7 +11251,8 @@ app.put('/api/members/:mbrid/account/:transid', async (req, res) => {
       transaction: updatedRow,
       accounts: accRows || [],
       fineBalance: balance,
-      operator: operator_name || ''
+      operator: operator_name || '',
+      ...(syncWarnings.length > 0 ? { warnings: syncWarnings } : {})
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -11171,21 +11604,26 @@ app.get('/api/fines/outstanding-summary', async (_req, res) => {
     }
     outstandingMembers.sort((a, b) => b.outstanding_amount - a.outstanding_amount);
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const todayYmd = getBangkokTodayYmd();
     const overdueBooks: any[] = [];
     for (const b of cachedBooks || []) {
-      const dueStr = String(b.due_date || '').slice(0, 10);
+      const dueStr = normalizeDateToYmd(b.due_date) || '';
       const stLower = String(b.status || '').toLowerCase();
       const isOut = stLower.includes('ยืม') || stLower === 'out' || stLower === 'checked out';
-      if (!isOut || !dueStr) continue;
-      const dueDt = new Date(dueStr);
-      if (Number.isNaN(dueDt.getTime())) continue;
-      dueDt.setHours(0, 0, 0, 0);
-      const diffDays = Math.floor((today.getTime() - dueDt.getTime()) / (1000 * 60 * 60 * 24));
-      if (diffDays <= 0) continue;
-      const dailyRate = Number(b.daily_fine_rate || 5);
-      const estimatedFine = Number((diffDays * dailyRate).toFixed(2));
+      if (!isOut || !dueStr || todayYmd <= dueStr) continue;
+      const calc = await calculateServerOverdueFine(
+        b,
+        dueStr,
+        b.borrower_grade || null,
+        typeof b.fine_per_day === 'number'
+          ? b.fine_per_day
+          : typeof b.daily_fine_rate === 'number'
+            ? b.daily_fine_rate
+            : null,
+        b.borrower_id || null,
+        false
+      );
+      if (calc.overdueDays <= 0) continue;
       overdueBooks.push({
         book_id: b.id,
         barcode: b.accession_no || b.barcode || '-',
@@ -11193,8 +11631,9 @@ app.get('/api/fines/outstanding-summary', async (_req, res) => {
         borrower_name: b.borrower_name || '-',
         borrower_id: b.borrower_id || '',
         due_date: dueStr,
-        overdue_days: diffDays,
-        estimated_fine: estimatedFine
+        overdue_days: calc.overdueDays,
+        daily_fine_rate: calc.dailyRate,
+        estimated_fine: calc.fineAmount
       });
     }
     overdueBooks.sort((a, b) => b.estimated_fine - a.estimated_fine);
@@ -12112,8 +12551,9 @@ app.get('/api/fines/member-billing-detail/:mbrid', async (req, res) => {
         ? fineBalance
         : 0;
 
-    // Processing fee: 50 THB per notice ONLY for lost/damaged cash compensation; 0 for overdue fines!
-    const processingFee = detectedReasonType === 'damaged_lost' ? 50 : 0;
+    // Processing fee: live configured rate per notice ONLY for lost/damaged cash compensation; 0 for overdue fines!
+    const liveProcCfg = detectedReasonType === 'damaged_lost' ? await resolveDefaultProcessingFee(supabase) : null;
+    const processingFee = detectedReasonType === 'damaged_lost' ? Number(liveProcCfg?.fee ?? 50) : 0;
     const suggestedTotalAmount =
       detectedReasonType === 'damaged_lost'
         ? Number((bookReplacementAmount + overdueFineAmount + processingFee).toFixed(2))
@@ -12402,6 +12842,7 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
     for (const [, events] of ascByCopy.entries()) {
       events.sort((a, b) => String(a.status_begin_dt || '').localeCompare(String(b.status_begin_dt || '')));
       let lastOut: any | null = null;
+      let lastReturnedOut: any | null = null;
       for (const ev of events) {
         const cd = String(ev.status_cd || '').trim().toLowerCase();
         if (cd === 'out' || cd === 'rnw') {
@@ -12413,14 +12854,35 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
             pairedCheckoutRow.set(ev, lastOut || ev);
             if (!lastOut) lastOut = ev;
           }
+          lastReturnedOut = null;
           pairedReturnDt.set(ev, null);
-        } else if (cd === 'in' || cd === 'crt') {
+        } else if (cd === 'crt') {
           pairedCheckoutRow.set(ev, lastOut);
           pairedReturnDt.set(ev, ev.status_begin_dt || null);
           if (lastOut && !pairedReturnDt.get(lastOut)) {
             pairedReturnDt.set(lastOut, ev.status_begin_dt || null);
           }
-          // Also mark any preceding renewals belonging to this loan with the same return_dt
+          if (lastOut) {
+            for (const prevEv of events) {
+              if (prevEv === ev) break;
+              if (
+                String(prevEv.status_cd || '').trim().toLowerCase() === 'rnw' &&
+                pairedCheckoutRow.get(prevEv) === lastOut &&
+                !pairedReturnDt.get(prevEv)
+              ) {
+                pairedReturnDt.set(prevEv, ev.status_begin_dt || null);
+              }
+            }
+          }
+          lastReturnedOut = lastOut;
+          lastOut = null;
+        } else if (cd === 'in') {
+          const refOut = lastOut || lastReturnedOut;
+          pairedCheckoutRow.set(ev, refOut);
+          pairedReturnDt.set(ev, ev.status_begin_dt || null);
+          if (lastOut && !pairedReturnDt.get(lastOut)) {
+            pairedReturnDt.set(lastOut, ev.status_begin_dt || null);
+          }
           if (lastOut) {
             for (const prevEv of events) {
               if (prevEv === ev) break;
@@ -12434,6 +12896,7 @@ app.get('/api/reports/circulation-data', async (_req, res) => {
             }
           }
           lastOut = null;
+          lastReturnedOut = null;
         }
       }
     }

@@ -279,7 +279,16 @@ export const OpacArticleDetailPage: React.FC<OpacArticleDetailPageProps> = ({
         : item
     );
     setArticles(next);
-    savePortalConfigToDb('articles_news', 'iab_sys_articles_news', next, 'iab_articles_news_updated');
+    void savePortalConfigToDb(
+      'articles_news',
+      'iab_sys_articles_news',
+      next,
+      'iab_articles_news_updated'
+    ).then((savedOk) => {
+      if (!savedOk) {
+        console.warn('[OpacArticleDetailPage] บันทึกยอดเข้าชมบทความลงฐานข้อมูลไม่สำเร็จ (เก็บในเครื่องชั่วคราว)');
+      }
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeArticle?.id]);
 
