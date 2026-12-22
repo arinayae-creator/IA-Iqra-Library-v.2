@@ -316,18 +316,6 @@ export function printOpacFineReceiptSlip(
       <span>${isEn ? 'Total' : 'ทั้งหมด'}</span>
       <span class="mono ${isVoided ? 'rose' : 'emerald'}">${formatAmountNumber(receipt.totalAmount)}</span>
     </div>
-    <div class="sec-head" style="margin-top:12px;">${isEn ? 'Payment History' : 'ประวัติการชำระเงิน'}</div>
-    <div class="pay-row">
-      <span class="mono">${escapeSlipHtml(formatSlashDateAD(receipt.issuedAt))}</span>
-      <span class="mono">${formatAmountNumber(receipt.totalAmount)}</span>
-      <span class="${isVoided ? 'rose' : 'emerald'}" style="font-weight:700;">${isVoided ? 'ยกเลิก (VOID)' : isEn ? 'Paid' : 'ชำระแล้ว'}</span>
-    </div>
-    <hr />
-    <div class="tot-row">
-      <span>${isEn ? 'Remaining Balance' : 'ยอดคงเหลือ'}</span>
-      <span class="mono emerald">0.00</span>
-    </div>
-    ${receipt.dueDate ? `<p class="due-line mono">${isEn ? 'Due Date:' : 'วันครบกำหนดชำระ:'} ${escapeSlipHtml(formatSlashDateAD(receipt.dueDate))}</p>` : ''}
   </div>
 </body>
 </html>`;
@@ -372,8 +360,9 @@ export function printOpacFineInvoiceSlip(
     .map((ln, idx) => {
       const desc = String(ln.description || '').trim();
       const prefix = lineItems.length > 1 && !/^\d+\.\s/.test(desc) ? `${idx + 1}. ` : '';
+      const isWaivedZero = Number(ln.amount || 0) <= 0.009 && /ลดหย่อน|ยกเว้น/.test(desc);
       return `
-        <div class="item-row">
+        <div class="item-row${isWaivedZero ? ' emerald' : ''}">
           <div class="item-desc">
             <div>${escapeSlipHtml(prefix + desc)}</div>
             ${ln.barcode && ln.barcode !== '-' ? `<div class="mono" style="font-size:10px;color:#64748b;">${isEn ? 'Barcode:' : 'บาร์โค้ด:'} ${escapeSlipHtml(ln.barcode)}</div>` : ''}
@@ -404,7 +393,7 @@ export function printOpacFineInvoiceSlip(
     <hr />
     <div class="sec-head">${isEn ? 'Items' : 'รายการ'}</div>
     ${itemsHtml}
-    ${waivedAmount > 0 ? `<div class="item-row emerald"><span>${isEn ? 'Discount / Waiver' : 'ส่วนลด / ลดหย่อนค่าปรับ'}</span><span class="mono">-${formatAmountNumber(waivedAmount)}</span></div>` : ''}
+    ${waivedAmount > 0 ? `<div class="item-row emerald"><span>${isEn ? 'Total Discount / Waiver' : 'รวมยอดยกเว้น / ลดหย่อนค่าปรับ'}</span><span class="mono">-${formatAmountNumber(waivedAmount)}</span></div>` : ''}
     <hr />
     <div class="tot-row">
       <span>${isEn ? 'Total' : 'ทั้งหมด'}</span>
@@ -745,6 +734,19 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
       ? receipt.items
       : [{ description: receipt.accountCategory || 'ชำระค่าปรับห้องสมุด', amount: receipt.totalAmount }];
 
+  const itemsSum = Number(lineItems.reduce((s, ln) => s + Number(ln.amount || 0), 0).toFixed(2));
+  const hasWaivedZeroLine = lineItems.some(
+    (ln) => Number(ln.amount || 0) <= 0 && /ลดหย่อน/.test(String(ln.description || ''))
+  );
+  const displayTotalAmount =
+    hasWaivedZeroLine && Math.abs(itemsSum - Number(receipt.totalAmount || 0)) >= 0.01
+      ? itemsSum
+      : Number(receipt.totalAmount || 0);
+  const effectiveReceiptForPrint =
+    Math.abs(displayTotalAmount - Number(receipt.totalAmount || 0)) >= 0.01
+      ? { ...receipt, totalAmount: displayTotalAmount }
+      : receipt;
+
   return createPortal(
     <div
       role="dialog"
@@ -882,41 +884,9 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
               {isEn ? 'Total' : 'ทั้งหมด'}
             </span>
             <span className="text-lg font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
-              {formatAmountNumber(receipt.totalAmount)}
+              {formatAmountNumber(displayTotalAmount)}
             </span>
           </div>
-
-          {/* Payment History inside Receipt */}
-          <h5 className="text-base font-bold text-slate-900 dark:text-white text-center mt-5 mb-3">
-            {isEn ? 'Payment History' : 'ประวัติการชำระเงิน'}
-          </h5>
-          <div className="flex items-center justify-between text-[13.5px] text-slate-700 dark:text-slate-200 px-1">
-            <span className="tabular-nums">{formatSlashDateAD(receipt.issuedAt)}</span>
-            <span className="font-medium tabular-nums">
-              {formatAmountNumber(receipt.totalAmount)}
-            </span>
-            <span className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">
-              {isEn ? 'Paid' : 'ชำระแล้ว'}
-            </span>
-          </div>
-
-          <hr className="border-t border-slate-800/80 dark:border-slate-600 my-4" />
-
-          {/* Remaining Balance */}
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-base font-bold text-slate-900 dark:text-white">
-              {isEn ? 'Remaining Balance' : 'ยอดคงเหลือ'}
-            </span>
-            <span className="text-lg font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
-              0.00
-            </span>
-          </div>
-
-          {receipt.dueDate && (
-            <p className="mt-4 text-center text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {isEn ? 'Due Date:' : 'วันครบกำหนดชำระ:'} {formatSlashDateAD(receipt.dueDate)}
-            </p>
-          )}
         </div>
 
         {/* Footer Actions */}
@@ -924,7 +894,7 @@ export const OpacMemberFineReceiptModal: React.FC<OpacMemberFineReceiptModalProp
           {showPrintButton && (
             <button
               type="button"
-              onClick={() => printOpacFineReceiptSlip(receipt, documentSettings, isEn)}
+              onClick={() => printOpacFineReceiptSlip(effectiveReceiptForPrint, documentSettings, isEn)}
               className="flex-1 h-11 rounded-xl text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
             >
               <Printer className="w-4 h-4" />
@@ -1060,10 +1030,28 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
                   payerCode: member?.barcode_nmbr || '-',
                   payerClass: memberClassDisplay,
                   accountCategory: invoice?.accountCategory || fine.fee_type || 'ค่าปรับห้องสมุด',
-                  items: lineItems.map((ln) => ({
-                    description: ln.description,
-                    amount: ln.amount !== undefined && ln.amount !== null ? Number(ln.amount) : effectiveAmt,
-                  })),
+                  items: (() => {
+                    const mappedLines = lineItems.map((ln) => ({
+                      description: ln.description,
+                      amount: ln.amount !== undefined && ln.amount !== null ? Number(ln.amount) : effectiveAmt,
+                    }));
+                    const sumMapped = mappedLines.reduce((s, x) => s + Number(x.amount || 0), 0);
+                    if (mappedLines.length > 0 && Math.abs(sumMapped - effectiveAmt) < 0.02) {
+                      return mappedLines;
+                    }
+                    const paidLines = mappedLines.filter((ln) => Number(ln.amount || 0) > 0.009);
+                    if (paidLines.length > 0 && Math.abs(paidLines.reduce((s, x) => s + x.amount, 0) - effectiveAmt) < 0.02) {
+                      return paidLines;
+                    }
+                    const bcPart = fine.book_barcode && fine.book_barcode !== '-' ? ` [บาร์โค้ด ${fine.book_barcode}]` : '';
+                    const dayPart = Number(fine.overdue_days || 0) > 0 ? ` ${fine.overdue_days} วัน` : '';
+                    return [
+                      {
+                        description: `ค่าปรับเกินกำหนด${dayPart}: ${fine.book_title || 'หนังสือห้องสมุด'}${bcPart} ${effectiveAmt} บาท`,
+                        amount: effectiveAmt,
+                      },
+                    ];
+                  })(),
                   totalAmount: effectiveAmt,
                   paymentMethod: 'cash',
                   paymentMethodLabel: fine.fee_type === 'เครดิต' ? 'เครดิต / ลดหย่อน' : 'ชำระที่เคาน์เตอร์ห้องสมุด',
@@ -1187,10 +1175,17 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
               {lineItems.map((ln, idx) => {
                 const desc = String(ln.description || '').trim();
                 const prefix = lineItems.length > 1 && !/^\d+\.\s/.test(desc) ? `${idx + 1}. ` : '';
+                const isWaivedZero = Number(ln.amount || 0) <= 0.009 && /ลดหย่อน|ยกเว้น/.test(desc);
                 return (
                   <div key={`${ln.description}_${idx}`} className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      <p className="text-slate-700 dark:text-slate-200 leading-relaxed break-words">
+                      <p
+                        className={`leading-relaxed break-words ${
+                          isWaivedZero
+                            ? 'text-emerald-700 dark:text-emerald-300 font-medium'
+                            : 'text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
                         {prefix}{desc}
                       </p>
                       {ln.barcode && ln.barcode !== '-' && (
@@ -1199,7 +1194,13 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
                         </p>
                       )}
                     </div>
-                    <span className="font-medium text-slate-800 dark:text-slate-100 tabular-nums shrink-0">
+                    <span
+                      className={`font-medium tabular-nums shrink-0 ${
+                        isWaivedZero
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-slate-800 dark:text-slate-100'
+                      }`}
+                    >
                       {formatAmountNumber(ln.amount)}
                     </span>
                   </div>
@@ -1208,7 +1209,7 @@ export const OpacMemberFineInvoicePage: React.FC<OpacMemberFineInvoicePageProps>
 
               {waivedAmount > 0 && (
                 <div className="flex items-center justify-between gap-3 text-emerald-600 dark:text-emerald-400">
-                  <span>{isEn ? 'Discount / Waiver' : 'ส่วนลด / ลดหย่อนค่าปรับ'}</span>
+                  <span>{isEn ? 'Total Discount / Waiver' : 'รวมยอดยกเว้น / ลดหย่อนค่าปรับ'}</span>
                   <span className="font-medium tabular-nums">
                     -{formatAmountNumber(waivedAmount)}
                   </span>

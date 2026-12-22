@@ -5641,6 +5641,7 @@ app.post('/api/books/report-lost', async (req, res) => {
     const borrowerGrade = String(existingBook.borrower_grade || '').trim();
     const borrowerId = String(existingBook.borrower_id || '').trim();
     const dueDateStr = String(existingBook.due_date || '').trim();
+    let checkoutDateStr = String(existingBook.checkout_date || '').trim().slice(0, 10);
     const overrideRate =
       existingBook.fine_per_day !== null && existingBook.fine_per_day !== undefined
         ? Number(existingBook.fine_per_day)
@@ -5767,27 +5768,8 @@ app.post('/api/books/report-lost', async (req, res) => {
           createUserId: staffInfo.userid || 1
         });
         if (txOver) recordedTransactions.push(txOver);
-
-        const fineEntry: MemberFineRecord = {
-          id: `fine_lost_${existingBook.id}_${Date.now()}`,
-          member_key: (borrowerId || `${borrowerName}_${borrowerGrade}`.trim() || existingBook.id).toLowerCase(),
-          borrower_name: borrowerName || 'ไม่ระบุชื่อผู้ยืม',
-          borrower_grade: borrowerGrade,
-          borrower_id: borrowerId,
-          book_id: existingBook.id,
-          barcode: accDisplay,
-          title: existingBook.title || '',
-          due_date: dueDateStr,
-          returned_at: nowIso,
-          overdue_days: overdueDays,
-          daily_rate: dailyRate,
-          amount: overdueFine,
-          status: 'unpaid',
-          operator_name: staffInfo.fullName,
-          note: `ค่าปรับเกินกำหนด ${overdueDays} วัน (แจ้งหนังสือหาย)`
-        };
-        cachedMemberFines = [fineEntry, ...cachedMemberFines];
-        await saveMemberFinesToSupabase();
+        // Overdue fine from a lost-book report is consolidated directly inside the LIB-* damaged_lost billing notice
+        // (do NOT insert a standalone fine_lost_* record into legacy member_fines, which would create a duplicate INV-* notice).
       }
 
       const syncWarnings: string[] = [];
@@ -5815,6 +5797,24 @@ app.post('/api/books/report-lost', async (req, res) => {
         syncWarnings.push(`ไม่สามารถสร้างรายการค่าดำเนินการแจ้งหนังสือหายอัตโนมัติได้: ${procErr?.message || String(procErr)}`);
       }
 
+      // Fallback lookup of checkout date from biblio_status_hist if copy_metadata lacked checkout_date
+      if (!checkoutDateStr && resolvedMbrid) {
+        try {
+          const { copyid } = resolveBookNumericIds(existingBook);
+          const { data: outHist } = await supabase
+            .from('biblio_status_hist')
+            .select('status_begin_dt')
+            .eq('mbrid', resolvedMbrid)
+            .eq('copyid', copyid)
+            .eq('status_cd', 'out')
+            .order('status_begin_dt', { ascending: false })
+            .limit(1);
+          if (outHist && outHist.length > 0 && outHist[0].status_begin_dt) {
+            checkoutDateStr = String(outHist[0].status_begin_dt).trim().slice(0, 10);
+          }
+        } catch {}
+      }
+
       // Requirement 1 & 4: Immediately create/merge consolidated Billing Notice (LIB-...) for today's lost-book round
       const lostIncidentId = `lost_${existingBook.id}_${Date.now()}`;
       try {
@@ -5834,6 +5834,7 @@ app.post('/api/books/report-lost', async (req, res) => {
             publicationYear: existingBook.publication_year || '',
             price: finalPrice,
             incidentId: lostIncidentId,
+            borrowedAt: checkoutDateStr || undefined,
             dueDate: dueDateStr,
             overdueDays,
             overdueFine,
@@ -5874,6 +5875,8 @@ app.post('/api/books/report-lost', async (req, res) => {
           publication_year: existingBook.publication_year || '',
           cover_image: existingBook.cover_image || '',
           price: finalPrice,
+          checkout_date: checkoutDateStr,
+          borrowed_at: checkoutDateStr,
           due_date: dueDateStr,
           overdue_days: overdueDays,
           overdue_fine: overdueFine,
@@ -11287,31 +11290,24 @@ app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
     }
     void mysqlDeleteMemberAccount(mbrid, transid).catch(() => {});
 
-    let cascadeSummary = {
-      removedCashflowCount: 0,
-      removedNoticeCount: 0,
-      removedReceiptCount: 0,
-      removedMemberFinesCount: 0,
-    };
-    try {
-      cascadeSummary = await cascadeDeleteMemberAccountTransaction({
-        supabase,
-        mbrid,
-        transid,
-        deletedRow: targetRow || null,
-      });
-      if (cascadeSummary.removedMemberFinesCount > 0) {
-        await loadCopyMetadataFromSupabase(true);
-      }
-    } catch (syncErr: any) {
-      console.warn('[member_account DELETE -> cascade] Sync warning:', syncErr?.message || syncErr);
+    const cascadeSummary = await cascadeDeleteMemberAccountTransaction({
+      supabase,
+      mbrid,
+      transid,
+      deletedRow: targetRow || null,
+    });
+    if (cascadeSummary.removedMemberFinesCount > 0) {
+      await loadCopyMetadataFromSupabase(true);
     }
 
-    const { data: accRows } = await supabase
+    const { data: accRows, error: accReadErr } = await supabase
       .from('member_account')
       .select('*')
       .eq('mbrid', mbrid)
       .order('transid', { ascending: false });
+    if (accReadErr) {
+      return res.status(500).json({ success: false, error: accReadErr.message });
+    }
 
     const balance = Number(
       (accRows || []).reduce((sum: number, r: any) => sum + Number(r.amount || 0), 0).toFixed(2)
@@ -11321,10 +11317,17 @@ app.delete('/api/members/:mbrid/account/:transid', async (req, res) => {
       success: true,
       accounts: accRows || [],
       fineBalance: balance,
-      cascade: cascadeSummary,
+      billingNotices: cascadeSummary.billingNotices,
+      billingReceipts: cascadeSummary.billingReceipts,
+      cascade: {
+        removedCashflowCount: cascadeSummary.removedCashflowCount,
+        removedNoticeCount: cascadeSummary.removedNoticeCount,
+        removedReceiptCount: cascadeSummary.removedReceiptCount,
+        removedMemberFinesCount: cascadeSummary.removedMemberFinesCount,
+      },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: err?.message || 'เกิดข้อผิดพลาดในการลบรายการค่าปรับและเอกสารที่เกี่ยวข้อง' });
   }
 });
 
@@ -11341,6 +11344,8 @@ app.post('/api/members/:mbrid/resolve-lost-book', async (req, res) => {
       barcode,
       title,
       round_date,
+      round_key,
+      charge_transid,
       lost_record_id,
       notice_id,
       operator_name,
@@ -11363,6 +11368,8 @@ app.post('/api/members/:mbrid/resolve-lost-book', async (req, res) => {
       barcode: barcode ? String(barcode).trim() : undefined,
       title: title ? String(title).trim() : undefined,
       roundDate: round_date ? String(round_date).trim() : undefined,
+      roundKey: round_key ? String(round_key).trim() : undefined,
+      chargeTransid: charge_transid ? Number(charge_transid) : undefined,
       lostRecordId: lost_record_id ? String(lost_record_id).trim() : undefined,
       noticeId: notice_id ? String(notice_id).trim() : undefined,
       resolutionType: resolution_type,

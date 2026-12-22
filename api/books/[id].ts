@@ -1414,6 +1414,7 @@ export default async function handler(req: any, res: any) {
       const borrowerGrade = String(existingBook.borrower_grade || '').trim();
       const borrowerId = String(existingBook.borrower_id || '').trim();
       const dueDateStr = String(existingBook.due_date || '').trim().slice(0, 10);
+      let checkoutDateStr = String(existingBook.checkout_date || '').trim().slice(0, 10);
       const todayYmd = getBangkokTodayYmd();
 
       const dailyRate =
@@ -1584,34 +1585,8 @@ export default async function handler(req: any, res: any) {
           } else if (insertedOverTx) {
             recordedTransactions.push(insertedOverTx);
           }
-
-          const prevFines = Array.isArray(cfgMap.member_fines) ? cfgMap.member_fines : [];
-          const fineEntry = {
-            id: `fine_lost_${bk.id}_${Date.now()}`,
-            member_key: (borrowerId || `${borrowerName}_${borrowerGrade}`.trim() || bk.id).toLowerCase(),
-            borrower_name: borrowerName || 'ไม่ระบุชื่อผู้ยืม',
-            borrower_grade: borrowerGrade,
-            borrower_id: borrowerId,
-            book_id: bk.id,
-            barcode: accDisplay,
-            title: existingBook.title || '',
-            due_date: dueDateStr,
-            returned_at: nowIso,
-            overdue_days: overdueDays,
-            daily_rate: dailyRate,
-            amount: overdueFine,
-            status: 'unpaid',
-            operator_name: staffInfo.fullName,
-            note: `ค่าปรับเกินกำหนด ${overdueDays} วัน (แจ้งหนังสือหาย)`,
-          };
-          const { error: fineUpsertErr } = await supabase.from('system_admin_configs').upsert(
-            { config_key: 'member_fines', config_value: [fineEntry, ...prevFines], updated_at: nowIso },
-            { onConflict: 'config_key' }
-          );
-          if (fineUpsertErr) {
-            console.error('[POST /api/books/report-lost] member_fines upsert error:', fineUpsertErr);
-            syncWarnings.push(`บันทึกรายการค่าปรับเกินกำหนด (member_fines) ไม่สำเร็จ: ${fineUpsertErr.message}`);
-          }
+          // Overdue fine from a lost-book report is consolidated directly inside the LIB-* damaged_lost billing notice
+          // (do NOT insert a standalone fine_lost_* record into legacy member_fines, which would create a duplicate INV-* notice).
         }
 
         if (isLost) {
@@ -1632,6 +1607,23 @@ export default async function handler(req: any, res: any) {
             syncWarnings.push(`ไม่สามารถสร้างรายการค่าดำเนินการแจ้งหนังสือหายอัตโนมัติได้: ${procErr?.message || String(procErr)}`);
           }
 
+          if (!checkoutDateStr && resolvedMbrid) {
+            try {
+              const { copyid: lookupCopyId } = resolveBookIds(existingBook);
+              const { data: outHist } = await supabase
+                .from('biblio_status_hist')
+                .select('status_begin_dt')
+                .eq('mbrid', resolvedMbrid)
+                .eq('copyid', lookupCopyId)
+                .eq('status_cd', 'out')
+                .order('status_begin_dt', { ascending: false })
+                .limit(1);
+              if (outHist && outHist.length > 0 && outHist[0].status_begin_dt) {
+                checkoutDateStr = String(outHist[0].status_begin_dt).trim().slice(0, 10);
+              }
+            } catch {}
+          }
+
           try {
             const ntcRes = await upsertLostBookBillingNotice({
               supabase,
@@ -1649,6 +1641,7 @@ export default async function handler(req: any, res: any) {
                 publicationYear: existingBook.publication_year || '',
                 price: finalPrice,
                 incidentId: lostIncidentId,
+                borrowedAt: checkoutDateStr || undefined,
                 dueDate: dueDateStr,
                 overdueDays,
                 overdueFine,
@@ -1743,6 +1736,8 @@ export default async function handler(req: any, res: any) {
         mbrid: resolvedMbrid,
         borrower_name: borrowerName || resolvedReporterName || '',
         price: finalPrice,
+        checkout_date: checkoutDateStr,
+        borrowed_at: checkoutDateStr,
         due_date: dueDateStr,
         overdue_days: overdueDays,
         overdue_fine: overdueFine,

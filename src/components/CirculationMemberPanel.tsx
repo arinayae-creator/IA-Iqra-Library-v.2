@@ -47,9 +47,11 @@ import { ReturnBookScanView } from './ReturnBookScanView';
 import {
   analyzeMemberLostBookRounds,
   buildAutoFinePaymentSuggestion,
+  buildConsolidatedLostNoticeItems,
   buildReceiptItemsFromNotice,
   classifyMemberAccountCategory,
   enrichReceiptItemsWithLinkedNotice,
+  extractBarcodeFromAccountDesc,
   formatBahtCompact,
   isPaymentTransactionCodeOrDesc,
   resolveMemberAccountDisplayLabel
@@ -674,25 +676,71 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           paymentMethod: '-',
           operatorName: '-',
           roundDate: round.roundDate,
+          roundKey: round.roundKey || round.roundDate,
+          chargeTransid: bk.transid,
+          unpaidBookRemaining: bk.remaining,
+          unpaidProcessingFeeRemaining: round.processingFeeRemaining,
         });
       }
     }
     return fallback;
   }, [memberLostItems, lostRoundAnalysis.unpaidRounds, selectedMember?.mbrid]);
 
-  const computeFullClearAmountForLostItem = useCallback(
-    (item?: MemberLostItemRecord | null): number => {
-      if (!item) return 0;
-      const otherSameRoundUnpaid = resolvableLostItems.some(
-        other => other.id !== item.id && Boolean(item.roundDate && other.roundDate === item.roundDate)
+  const computeClearBreakdownForLostItem = useCallback(
+    (item?: MemberLostItemRecord | null): { bookAmt: number; procAmt: number; totalAmt: number } => {
+      if (!item) return { bookAmt: 0, procAmt: 0, totalAmt: 0 };
+      const itemBarNorm = String(item.barcode || '').trim().toLowerCase().replace(/^0+/, '');
+      const itemTitleLower = String(item.title || '').trim().toLowerCase();
+
+      const matchedUnpaidRound =
+        lostRoundAnalysis.unpaidRounds.find(r => item.roundKey && r.roundKey === item.roundKey) ||
+        lostRoundAnalysis.unpaidRounds.find(r =>
+          item.chargeTransid ? r.books.some(b => b.transid === item.chargeTransid) : false
+        ) ||
+        lostRoundAnalysis.unpaidRounds.find(r =>
+          r.books.some(b => {
+            const bNorm = String(b.barcode || '').trim().toLowerCase().replace(/^0+/, '');
+            if (itemBarNorm && itemBarNorm !== '-' && bNorm && bNorm === itemBarNorm) return true;
+            if (itemTitleLower && b.title.trim().toLowerCase() === itemTitleLower) return true;
+            return false;
+          })
+        );
+
+      const matchedRoundBook = matchedUnpaidRound?.books.find(b => {
+        if (item.chargeTransid && b.transid === item.chargeTransid) return true;
+        const bNorm = String(b.barcode || '').trim().toLowerCase().replace(/^0+/, '');
+        if (itemBarNorm && itemBarNorm !== '-' && bNorm && bNorm === itemBarNorm) return true;
+        if (itemTitleLower && b.title.trim().toLowerCase() === itemTitleLower) return true;
+        return false;
+      });
+
+      const itemRoundKey = matchedUnpaidRound?.roundKey || item.roundKey || item.roundDate || '';
+      const otherSameRoundUnpaid = matchedUnpaidRound
+        ? matchedUnpaidRound.books.some(
+            b =>
+              b.remaining > 0.009 &&
+              (!matchedRoundBook || b.transid !== matchedRoundBook.transid)
+          )
+        : resolvableLostItems.some(
+            other =>
+              other.id !== item.id &&
+              Boolean(itemRoundKey && (other.roundKey || other.roundDate || '') === itemRoundKey)
+          );
+
+      const bookAmt = Number(
+        (matchedRoundBook?.remaining ?? item.unpaidBookRemaining ?? item.bookPrice ?? 0).toFixed(2)
       );
-      const bookAmt = Number(item.bookPrice || 0);
-      const procAmt = otherSameRoundUnpaid
-        ? 0
-        : Number(item.processingFee ?? defaultProcessingFee);
-      return Number((bookAmt + procAmt).toFixed(2));
+      const rawProcRemaining = matchedUnpaidRound
+        ? Number(matchedUnpaidRound.processingFeeRemaining || 0)
+        : Number(item.unpaidProcessingFeeRemaining ?? 0);
+      const procAmt = otherSameRoundUnpaid ? 0 : Number(Math.max(0, rawProcRemaining).toFixed(2));
+      return {
+        bookAmt,
+        procAmt,
+        totalAmt: Number((bookAmt + procAmt).toFixed(2)),
+      };
     },
-    [resolvableLostItems, defaultProcessingFee]
+    [resolvableLostItems, lostRoundAnalysis.unpaidRounds]
   );
 
   useEffect(() => {
@@ -710,22 +758,18 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     const target =
       resolvableLostItems.find(i => i.id === selectedLostItemKey) || resolvableLostItems[0];
     if (!target) return;
-    const fullClearAmt = computeFullClearAmountForLostItem(target);
-    setTxAmount(fullClearAmt > 0 ? fullClearAmt.toFixed(2) : '0.00');
+    const { procAmt, totalAmt } = computeClearBreakdownForLostItem(target);
+    setTxAmount(totalAmt > 0 ? totalAmt.toFixed(2) : '0.00');
     const reasonLabel =
       lostCompensationOption === 'found_book'
         ? 'ลดหย่อน (พบหนังสือ)'
         : 'ลดหย่อน (ซื้อหนังสือเล่มใหม่มาทดแทน)';
-    const otherSameRoundUnpaid = resolvableLostItems.some(
-      other => other.id !== target.id && Boolean(target.roundDate && other.roundDate === target.roundDate)
-    );
-    const resolvedProcFee = Number(target.processingFee ?? defaultProcessingFee);
     const procSuffix =
-      otherSameRoundUnpaid || resolvedProcFee <= 0
+      procAmt <= 0.009
         ? ''
-        : ` + ค่าดำเนินการ ${formatBahtCompact(resolvedProcFee)} บาท`;
+        : ` + ค่าดำเนินการ ${formatBahtCompact(procAmt)} บาท`;
     setTxDesc(`${reasonLabel}: ${target.title}${procSuffix}`);
-  }, [lostCompensationOption, selectedLostItemKey, resolvableLostItems, computeFullClearAmountForLostItem, defaultProcessingFee]);
+  }, [lostCompensationOption, selectedLostItemKey, resolvableLostItems, computeClearBreakdownForLostItem]);
 
   const activeLostRound = useMemo(() => {
     if (lostRoundAnalysis.unpaidRounds.length === 0) return null;
@@ -2003,14 +2047,15 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           estimated_fine: Number(checkedOutBook.estimated_fine || 0),
           daily_rate: Number(checkedOutBook.daily_rate ?? checkedOutBook.fine_per_day ?? 1),
         };
-        setActiveLoans(prev => {
-          const next = [normalizedLoan, ...prev.filter(x => String(x.id) !== String(normalizedLoan.id))];
-          onSelectMember({ ...selectedMember, active_loans_count: next.length });
-          setMembers(ms =>
-            ms.map(m => (m.mbrid === targetMbrid ? { ...m, active_loans_count: next.length } : m))
-          );
-          return next;
-        });
+        const nextActiveLoans = [
+          normalizedLoan,
+          ...activeLoans.filter(x => String(x.id) !== String(normalizedLoan.id))
+        ];
+        setActiveLoans(nextActiveLoans);
+        onSelectMember({ ...selectedMember, active_loans_count: nextActiveLoans.length });
+        setMembers(ms =>
+          ms.map(m => (m.mbrid === targetMbrid ? { ...m, active_loans_count: nextActiveLoans.length } : m))
+        );
         const histEntry = data.historyEntry || {
           bibid: 0,
           copyid: 0,
@@ -2110,11 +2155,12 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       }
       memberDetailReqSeqRef.current += 1;
       if (data.reservation) {
-        setMemberReservations(prev => {
-          const next = [data.reservation, ...prev.filter(r => r.id !== data.reservation.id)];
-          onSelectMember({ ...selectedMember, active_reservations_count: next.length });
-          return next;
-        });
+        const nextReservations = [
+          data.reservation,
+          ...memberReservations.filter(r => r.id !== data.reservation.id)
+        ];
+        setMemberReservations(nextReservations);
+        onSelectMember({ ...selectedMember, active_reservations_count: nextReservations.length });
       }
       showNotice(`จองหนังสือ "${data.reservation?.title}" สำเร็จ (รับหนังสือภายใน ${formatThaiDate(data.reservation?.expires_at)})`);
       setReserveBookCode('');
@@ -2141,11 +2187,9 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         return;
       }
       memberDetailReqSeqRef.current += 1;
-      setMemberReservations(prev => {
-        const next = prev.filter(r => r.id !== reservationId);
-        onSelectMember({ ...selectedMember, active_reservations_count: next.length });
-        return next;
-      });
+      const nextReservations = memberReservations.filter(r => r.id !== reservationId);
+      setMemberReservations(nextReservations);
+      onSelectMember({ ...selectedMember, active_reservations_count: nextReservations.length });
       showNotice(`ยกเลิกการจอง "${title || reservationId}" เรียบร้อยแล้ว`);
       void loadMemberDetail(targetMbrid, { silent: true });
       void fetchMembersAndMeta();
@@ -2253,14 +2297,12 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         broadcastLibrarySync('billing_pos', { source: 'member_return', mbrid: targetMbrid });
       }
       memberDetailReqSeqRef.current += 1;
-      setActiveLoans(prev => {
-        const next = prev.filter(item => String(item.id) !== String(book.id));
-        onSelectMember({ ...selectedMember, active_loans_count: next.length });
-        setMembers(ms =>
-          ms.map(m => (m.mbrid === targetMbrid ? { ...m, active_loans_count: next.length } : m))
-        );
-        return next;
-      });
+      const nextActiveLoans = activeLoans.filter(item => String(item.id) !== String(book.id));
+      setActiveLoans(nextActiveLoans);
+      onSelectMember({ ...selectedMember, active_loans_count: nextActiveLoans.length });
+      setMembers(ms =>
+        ms.map(m => (m.mbrid === targetMbrid ? { ...m, active_loans_count: nextActiveLoans.length } : m))
+      );
       setMemberHistory(prev => [
         {
           bibid: 0,
@@ -2410,22 +2452,73 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       const accDateYmd = String(acc.create_dt || '').slice(0, 10);
       const txLabel = resolveTxTypeDescription(txCd);
 
+      const accBar = extractBarcodeFromAccountDesc(acc.description || '');
+      const normalizeBar = (v?: string | null) => {
+        const s = String(v || '').trim().toLowerCase();
+        if (!s || s === '-') return '';
+        return s.replace(/^0+/, '') || s;
+      };
+      const barsMatchLoose = (a?: string | null, b?: string | null) => {
+        const na = normalizeBar(a);
+        const nb = normalizeBar(b);
+        return Boolean(na && nb && na === nb);
+      };
+      const getNoticeBarcodes = (n: BillingNoticeInvoice): string[] => {
+        const fromBooks = (Array.isArray(n.books) ? n.books : [])
+          .map(b => String(b?.barcode || '').trim())
+          .filter(s => s && s !== '-');
+        if (fromBooks.length > 0) return fromBooks;
+        const fromDesc = extractBarcodeFromAccountDesc(n.description || n.bookTitle || '');
+        return fromDesc ? [fromDesc] : [];
+      };
+      const hasNoticeBarcodeConflict = (n: BillingNoticeInvoice) => {
+        if (!accBar) return false;
+        const nBars = getNoticeBarcodes(n);
+        if (nBars.length === 0) return false;
+        return !nBars.some(nb => barsMatchLoose(nb, accBar));
+      };
+      const hasReceiptBarcodeConflict = (r: FinancialReceipt) => {
+        if (!accBar) return false;
+        const rBars = (Array.isArray(r.items) ? r.items : [])
+          .map(it => extractBarcodeFromAccountDesc(it?.description || ''))
+          .filter(Boolean);
+        if (rBars.length === 0) return false;
+        return !rBars.some(rb => barsMatchLoose(rb, accBar));
+      };
+
       if (!isDebit) {
         // Payment / Credit row -> Receipt Slip (สลิปใบเสร็จ)
+        const maKey = `ma_${accKey}`;
+        const noticeByMaKey = memberBillingNotices.find(
+          n => Array.isArray(n.linkedAccountKeys) && n.linkedAccountKeys.includes(maKey)
+        );
         const matchedRcp =
           memberBillingReceipts.find(
             r =>
               r.status !== 'voided' &&
               (String(r.id || '').includes(accKey) ||
-                (String(r.issuedAt || '').slice(0, 10) === accDateYmd &&
-                  Math.abs(Number(r.totalAmount || 0) - absAmt) < 0.02))
+                (noticeByMaKey?.receiptNo && r.receiptNo === noticeByMaKey.receiptNo) ||
+                (noticeByMaKey?.id && r.noticeId === noticeByMaKey.id))
           ) ||
           memberBillingReceipts.find(
             r =>
+              r.status !== 'voided' &&
+              !hasReceiptBarcodeConflict(r) &&
               String(r.issuedAt || '').slice(0, 10) === accDateYmd &&
               Math.abs(Number(r.totalAmount || 0) - absAmt) < 0.02
           ) ||
-          memberBillingReceipts.find(r => r.status !== 'voided' && Math.abs(Number(r.totalAmount || 0) - absAmt) < 0.02);
+          memberBillingReceipts.find(
+            r =>
+              !hasReceiptBarcodeConflict(r) &&
+              String(r.issuedAt || '').slice(0, 10) === accDateYmd &&
+              Math.abs(Number(r.totalAmount || 0) - absAmt) < 0.02 &&
+              Boolean(
+                accBar &&
+                  (Array.isArray(r.items) ? r.items : []).some(it =>
+                    barsMatchLoose(extractBarcodeFromAccountDesc(it?.description || ''), accBar)
+                  )
+              )
+          );
 
         if (matchedRcp) {
           setSlipPreviewReceipt(toOpacReceiptSnapshot(matchedRcp));
@@ -2436,9 +2529,12 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           n =>
             n.reasonType === 'damaged_lost' &&
             n.status !== 'voided' &&
+            !hasNoticeBarcodeConflict(n) &&
             (Boolean(n.processingFeeWaived) || (Array.isArray(n.books) && n.books.some(b => Boolean(b.waived)))) &&
-            (Math.abs(Number(n.netAmount || 0) - absAmt) < 0.02 ||
-              Math.abs(Number(n.overdueFineAmount || 0) - absAmt) < 0.02)
+            ((Array.isArray(n.linkedAccountKeys) && n.linkedAccountKeys.includes(maKey)) ||
+              (String(n.roundDate || n.createdAt || '').slice(0, 10) === accDateYmd &&
+                (Math.abs(Number(n.netAmount || 0) - absAmt) < 0.02 ||
+                  Math.abs(Number(n.overdueFineAmount || 0) - absAmt) < 0.02)))
         );
 
         const ymdClean = (accDateYmd || new Date().toISOString().slice(0, 10)).replace(/-/g, '');
@@ -2478,23 +2574,47 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       }
 
       // Charge / Fine row -> Invoice Slip (สลิปใบแจ้งหนี้)
+      const exactBfid = `acc_${acc.transid}`;
       const matchedNotice =
         memberBillingNotices.find(
           n =>
-            Array.isArray(n.linkedAccountKeys) && n.linkedAccountKeys.includes(accKey)
+            n.status !== 'voided' &&
+            !hasNoticeBarcodeConflict(n) &&
+            n.backendFineId === exactBfid
         ) ||
         memberBillingNotices.find(
           n =>
-            String(n.createdAt || '').slice(0, 10) === accDateYmd &&
-            (Math.abs(Number(n.netAmount || 0) - absAmt) < 0.02 ||
+            n.status !== 'voided' &&
+            !hasNoticeBarcodeConflict(n) &&
+            Array.isArray(n.linkedAccountKeys) &&
+            (n.linkedAccountKeys.includes(accKey) || n.linkedAccountKeys.includes(`ma_${accKey}`))
+        ) ||
+        memberBillingNotices.find(
+          n => {
+            if (n.status === 'voided' || hasNoticeBarcodeConflict(n)) return false;
+            // Never attach a notice already bound to a different member_account transaction
+            if (n.backendFineId && /^acc_\d+$/.test(n.backendFineId) && n.backendFineId !== exactBfid) return false;
+            if (String(n.createdAt || '').slice(0, 10) !== accDateYmd) return false;
+            const nBars = getNoticeBarcodes(n);
+            const hasExactBarMatch = Boolean(accBar && nBars.some(nb => barsMatchLoose(nb, accBar)));
+            const amtHit =
+              Math.abs(Number(n.netAmount || 0) - absAmt) < 0.02 ||
               Math.abs(Number(n.overdueFineAmount || 0) - absAmt) < 0.02 ||
               (Array.isArray(n.books) &&
-                n.books.some(bk => Math.abs(Number(bk.originalPrice ?? bk.price ?? 0) - absAmt) < 0.02)))
+                n.books.some(bk => Math.abs(Number(bk.originalPrice ?? bk.price ?? 0) - absAmt) < 0.02));
+            if (hasExactBarMatch && amtHit) return true;
+            if (!accBar && nBars.length === 0 && amtHit) {
+              return String(n.description || '').trim().toLowerCase() === String(acc.description || '').trim().toLowerCase();
+            }
+            return false;
+          }
         ) ||
         memberBillingNotices.find(
           n =>
             n.reasonType === 'damaged_lost' &&
             n.status !== 'voided' &&
+            !hasNoticeBarcodeConflict(n) &&
+            Boolean(accBar && getNoticeBarcodes(n).some(nb => barsMatchLoose(nb, accBar))) &&
             (Boolean(n.processingFeeWaived) || (Array.isArray(n.books) && n.books.some(b => Boolean(b.waived)))) &&
             Math.abs(Number(n.overdueFineAmount || 0) - absAmt) < 0.02
         );
@@ -2513,44 +2633,43 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       const isClearedLostNotice = Boolean(
         matchedNotice &&
           matchedNotice.reasonType === 'damaged_lost' &&
-          (Boolean(matchedNotice.processingFeeWaived) ||
-            (Array.isArray(matchedNotice.books) && matchedNotice.books.some(b => Boolean(b.waived))) ||
-            matchedNotice.compensationOption === 'replace_book' ||
-            matchedNotice.compensationOption === 'found_book')
+          (matchedNotice.compensationOption === 'replace_book' ||
+            matchedNotice.compensationOption === 'found_book' ||
+            Boolean(matchedNotice.processingFeeWaived) ||
+            (Array.isArray(matchedNotice.books) && matchedNotice.books.some(b => Boolean(b.waived))))
       );
       const builtNoticeItems: Array<{ description: string; amount: number; barcode?: string; dueDate?: string; overdueDays?: number }> = [];
       if (matchedNotice) {
-        if (Array.isArray(matchedNotice.books) && matchedNotice.books.length > 0 && matchedNotice.reasonType === 'damaged_lost') {
-          for (const bk of matchedNotice.books) {
-            const origBookPrice = Number(bk.originalPrice ?? bk.price ?? 0);
+        if (matchedNotice.reasonType === 'damaged_lost') {
+          const consolidated = buildConsolidatedLostNoticeItems({
+            books: matchedNotice.books,
+            bookTitle: matchedNotice.bookTitle,
+            bookReplacementAmount: matchedNotice.bookReplacementAmount,
+            processingFee: matchedNotice.processingFee,
+            processingFeeWaived: matchedNotice.processingFeeWaived,
+            processingFeeWaivedReason: matchedNotice.processingFeeWaivedReason || matchedNotice.waiverReason,
+            overdueDays: matchedNotice.overdueDays,
+            overdueFineAmount: matchedNotice.overdueFineAmount,
+            incidentSubtype: matchedNotice.incidentSubtype,
+            fallbackDescription: matchedNotice.description || String(acc.description || txLabel).trim(),
+            fallbackAmount: Number(matchedNotice.originalAmount ?? matchedNotice.netAmount ?? absAmt),
+            preserveOriginalAmounts: true,
+          });
+          for (const it of consolidated) {
             builtNoticeItems.push({
-              description: `ค่าชดใช้หนังสือหาย: ${bk.title}${bk.barcode ? ` (บาร์โค้ด ${bk.barcode})` : ''}`,
-              amount: origBookPrice,
-              barcode: bk.barcode,
-              dueDate: bk.dueDate,
-              overdueDays: bk.overdueDays,
-            });
-          }
-          if (Number(matchedNotice.processingFee || 0) > 0) {
-            builtNoticeItems.push({
-              description: 'ค่าดำเนินการแจ้งหนังสือหาย',
-              amount: Number(matchedNotice.processingFee || 0),
-            });
-          }
-          if (Number(matchedNotice.overdueFineAmount || 0) > 0) {
-            builtNoticeItems.push({
-              description:
-                Number(matchedNotice.overdueDays || 0) > 0
-                  ? `ค่าปรับเกินกำหนด ${matchedNotice.overdueDays} วัน`
-                  : 'ค่าปรับเกินกำหนด',
-              amount: Number(matchedNotice.overdueFineAmount || 0),
-              overdueDays: matchedNotice.overdueDays,
+              description: it.description,
+              amount: Number(it.amount || 0),
+              barcode: it.barcode,
+              dueDate: it.dueDate,
+              overdueDays: it.overdueDays,
             });
           }
         } else {
           builtNoticeItems.push({
             description: matchedNotice.description || String(acc.description || txLabel).trim(),
             amount: Number(matchedNotice.netAmount || absAmt),
+            barcode: matchedNotice.books?.[0]?.barcode || extractBarcodeFromAccountDesc(matchedNotice.description || acc.description || '') || undefined,
+            overdueDays: matchedNotice.overdueDays,
           });
         }
       }
@@ -2561,14 +2680,16 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
               {
                 description: String(acc.description || txLabel).trim(),
                 amount: absAmt,
+                barcode: extractBarcodeFromAccountDesc(acc.description || '') || undefined,
               },
             ];
 
+      const noticeItemsSum = Number(noticeItems.reduce((s, it) => s + Number(it.amount || 0), 0).toFixed(2));
       const origAmt = matchedNotice
         ? Number(
-            matchedNotice.originalAmount ||
-              noticeItems.reduce((s, it) => s + Number(it.amount || 0), 0) ||
-              absAmt
+            (isClearedLostNotice
+              ? Math.max(Number(matchedNotice.originalAmount || 0), noticeItemsSum)
+              : Number(matchedNotice.originalAmount || noticeItemsSum || absAmt)) || absAmt
           )
         : absAmt;
       const collectibleAmt = matchedNotice ? Number(matchedNotice.netAmount ?? absAmt) : absAmt;
@@ -2616,7 +2737,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           description: matchedNotice?.description || String(acc.description || ''),
           items: noticeItems,
           originalAmount: origAmt,
-          waivedAmount: isClearedLostNotice ? 0 : matchedNotice ? Number(matchedNotice.waivedAmount || 0) : 0,
+          waivedAmount: isClearedLostNotice ? 0 : (matchedNotice ? Number(matchedNotice.waivedAmount || 0) : 0),
           netAmount: invoiceDisplayTotal,
           createdAt: matchedNotice?.createdAt || String(acc.create_dt || ''),
           dueDate: matchedNotice?.dueDate || accDateYmd,
@@ -2675,14 +2796,16 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
           barcode: targetItem.barcode && targetItem.barcode !== '-' ? targetItem.barcode : undefined,
           title: targetItem.title || undefined,
           round_date: targetItem.roundDate || undefined,
+          round_key: targetItem.roundKey || undefined,
+          charge_transid: targetItem.chargeTransid || undefined,
           lost_record_id: targetItem.id || undefined,
           notice_id: targetItem.linkedNotice?.id || undefined,
           operator_name: currentOperatorUsername || 'เจ้าหน้าที่ห้องสมุด',
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        showNotice(data.error || 'ไม่สามารถเคลียร์ค่าปรับหนังสือหายได้', 'error');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        showNotice(data?.error || `ไม่สามารถเคลียร์ค่าปรับหนังสือหายในฐานข้อมูลได้ (HTTP ${res.status})`, 'error');
         return;
       }
 
@@ -2692,7 +2815,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       if (Array.isArray(data.billingNotices)) setMemberBillingNotices(data.billingNotices);
       if (Array.isArray(data.billingReceipts)) setMemberBillingReceipts(data.billingReceipts);
 
-      // Refresh cached POS/CashFlow listeners across the app
+      // Refresh cached POS/CashFlow/Books listeners across the app
       try {
         invalidatePortalConfigCache('acq_billing_pos_data');
         invalidatePortalConfigCache('acq_cashflow_data');
@@ -2701,9 +2824,11 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         window.dispatchEvent(new CustomEvent('iab-billing-pos-updated', { detail: { source: 'member_panel' } }));
         window.dispatchEvent(new CustomEvent('iab-cashflow-updated', { detail: { source: 'member_panel' } }));
         window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { source: 'member_panel' } }));
+        window.dispatchEvent(new CustomEvent('iab-book-status-updated', { detail: { source: 'resolve_lost_book', bookIds: data.resolution?.resolvedBookIds || [] } }));
         broadcastLibrarySync('billing_pos', { source: 'member_panel' });
         broadcastLibrarySync('cashflow', { source: 'member_panel' });
         broadcastLibrarySync('member_account', { source: 'member_panel' });
+        broadcastLibrarySync('books', { source: 'resolve_lost_book', bookIds: data.resolution?.resolvedBookIds || [] });
       } catch {}
 
       const r = data.resolution || {};
@@ -3037,14 +3162,20 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         `/api/members/${selectedMember.mbrid}/account/${deletingAccountTx.transid}`,
         { method: 'DELETE' }
       );
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        showNotice(data.error || 'ไม่สามารถลบรายการค่าปรับได้', 'error');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        showNotice(data?.error || `ไม่สามารถลบรายการค่าปรับและใบแจ้งหนี้/ใบเสร็จในฐานข้อมูลได้ (HTTP ${res.status})`, 'error');
         return;
       }
       const deletedId = deletingAccountTx.transid;
       setMemberAccounts(data.accounts || []);
       setFineBalance(Number(data.fineBalance || 0));
+      if (Array.isArray(data.billingNotices)) {
+        setMemberBillingNotices(data.billingNotices);
+      }
+      if (Array.isArray(data.billingReceipts)) {
+        setMemberBillingReceipts(data.billingReceipts);
+      }
       setDeletingAccountTx(null);
       try {
         invalidatePortalConfigCache('acq_cashflow_data');
@@ -3058,7 +3189,16 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
       broadcastLibrarySync('cashflow', { source: 'member_panel' });
       broadcastLibrarySync('billing_pos', { source: 'member_panel' });
       broadcastLibrarySync('member_account', { source: 'member_panel' });
-      showNotice(`ลบรายการค่าปรับ #${deletedId} และอัปเดตข้อมูลใบแจ้งหนี้/ใบเสร็จ/รายรับ-รายจ่ายเรียบร้อยแล้ว`);
+      const c = data.cascade || {};
+      const removedParts: string[] = [];
+      if (Number(c.removedNoticeCount || 0) > 0) removedParts.push(`ใบแจ้งหนี้ ${c.removedNoticeCount} ใบ`);
+      if (Number(c.removedReceiptCount || 0) > 0) removedParts.push(`ใบเสร็จ ${c.removedReceiptCount} ใบ`);
+      if (Number(c.removedCashflowCount || 0) > 0) removedParts.push(`รายรับ-รายจ่าย ${c.removedCashflowCount} รายการ`);
+      showNotice(
+        removedParts.length > 0
+          ? `ลบรายการค่าปรับ #${deletedId} พร้อมลบ${removedParts.join(', ')} ออกจากฐานข้อมูลเรียบร้อยแล้ว`
+          : `ลบรายการค่าปรับ #${deletedId} และอัปเดตข้อมูลใบแจ้งหนี้/ใบเสร็จ/รายรับ-รายจ่ายในฐานข้อมูลเรียบร้อยแล้ว`
+      );
       await fetchMembersAndMeta();
       void loadMemberDetail(selectedMember.mbrid);
     } catch (err: any) {
@@ -5828,7 +5968,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
                   {isNonCashClear && (
                     <div className="rounded-lg bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 px-3 py-2 text-[11px] text-emerald-900 dark:text-emerald-200">
-                      ระบบจะลดหย่อนค่าปรับหนังสือหายและค่าดำเนินการเป็น <strong>0.00 บาท</strong> บนใบแจ้งหนี้เดิม (คงเหลือเฉพาะค่าปรับเกินกำหนดหากมี) และปรับสถานะตัวเล่มเป็น{' '}
+                      ระบบจะเคลียร์เฉพาะค่าปรับหนังสือหาย/ชำรุดและค่าดำเนินการที่ค้างชำระของ<strong>ตัวเล่มที่เลือกนี้เท่านั้น</strong> (ไม่ลบรายการตัวเล่มอื่นหรือรายการที่ชำระเรียบร้อยแล้ว) และปรับสถานะตัวเล่มเป็น{' '}
                       <strong>
                         {lostCompensationOption === 'found_book'
                           ? 'อยู่บนรถเข็น กำลังรอขึ้นชั้นให้บริการ'

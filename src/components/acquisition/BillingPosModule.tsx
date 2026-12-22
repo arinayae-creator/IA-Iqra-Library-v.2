@@ -327,7 +327,6 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   const [voidReason, setVoidReason] = useState('');
   const [voidApprover, setVoidApprover] = useState('อ.ฟารีดา อับดุลเลาะ');
 
-  const autoSyncedFinesRef = React.useRef(false);
 
   const fetchMemberCandidates = useCallback(async () => {
     try {
@@ -550,12 +549,58 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       }
 
       const existingBackendIds = new Set(billing.notices.map(n => n.backendFineId).filter(Boolean));
+      const activeLostNotices = billing.notices.filter(
+        n => n && n.reasonType === 'damaged_lost' && n.status !== 'voided'
+      );
       const unpaidFines = (Array.isArray(data?.fines) ? data.fines : []).filter((f: any) => {
         if (f.status !== 'unpaid' || existingBackendIds.has(f.id)) return false;
+        // Overdue fines from lost/damaged book reports are ALWAYS consolidated inside the LIB-* damaged_lost notice —
+        // never create a separate INV-* overdue notice for them!
+        const fineIdStr = String(f.id || '').trim();
+        const fineNoteStr = String(f.note || '').trim();
+        if (
+          fineIdStr.startsWith('fine_lost_') ||
+          /แจ้งหนังสือหาย|แจ้งหนังสือชำรุด/.test(fineNoteStr)
+        ) {
+          return false;
+        }
         const bIdKey = String(f.borrower_id || '').trim().toLowerCase();
         const mKey = String(f.member_key || '').trim().toLowerCase();
         const bNameKey = String(f.borrower_name || '').trim().toLowerCase();
         const candidateKeys = [bIdKey, mKey, bNameKey].filter(Boolean);
+
+        // Also skip if an existing LIB-* damaged_lost notice for this member already includes this book or overdue amount
+        const fBarcode = String(f.barcode || '').trim().toLowerCase();
+        const fTitle = String(f.title || f.book_title || '').trim().toLowerCase();
+        const coveredByLostNotice = activeLostNotices.some(n => {
+          const nKeys = [
+            n.memberMbrid ? String(n.memberMbrid).trim().toLowerCase() : '',
+            String(n.memberBarcode || '').trim().toLowerCase(),
+            String(n.memberName || '').trim().toLowerCase()
+          ].filter(Boolean);
+          const sameMember = candidateKeys.some(k => nKeys.includes(k));
+          if (!sameMember) return false;
+          const nBooks = Array.isArray(n.books) ? n.books : [];
+          if (
+            fBarcode &&
+            fBarcode !== '-' &&
+            nBooks.some(b => String(b.barcode || '').trim().toLowerCase() === fBarcode)
+          ) {
+            return true;
+          }
+          if (
+            fTitle &&
+            nBooks.some(b => {
+              const bt = String(b.title || '').trim().toLowerCase();
+              return bt && (bt === fTitle || bt.includes(fTitle) || fTitle.includes(bt));
+            })
+          ) {
+            return true;
+          }
+          return false;
+        });
+        if (coveredByLostNotice) return false;
+
         const isOwing = candidateKeys.some(k => owingMemberKeys.has(k));
         const isKnownMember = candidateKeys.some(k => knownMemberKeys.has(k));
         const hasPaidHistory = candidateKeys.some(k => paidMemberKeys.has(k));
@@ -708,103 +753,6 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       setIsSyncingFines(false);
     }
   };
-
-  // Automatically sync unpaid circulation/member fines on first open without needing manual click
-  useEffect(() => {
-    if (autoSyncedFinesRef.current) return;
-    if (mode !== 'pos_notices' && mode !== 'pos_receipts') return;
-    if (memberCandidates.length === 0) return;
-    autoSyncedFinesRef.current = true;
-    // Only auto-create notices from actual posted member_account fine_balance (never from unreturned overdue_estimated)
-    const unpaidCandidates = memberCandidates.filter(
-      c => Number(c.fine_balance || 0) > 0.009
-    );
-    if (unpaidCandidates.length === 0) return;
-
-    const activeUnpaidMemberIds = new Set<number>(
-      billing.notices.filter(n => n.status === 'unpaid' && n.memberMbrid).map(n => Number(n.memberMbrid))
-    );
-    const activeUnpaidBarcodes = new Set<string>(
-      billing.notices
-        .filter(n => n.status === 'unpaid' && n.memberBarcode)
-        .map(n => String(n.memberBarcode).trim().toLowerCase())
-    );
-    const existingNums = billing.notices.map(n => n.noticeNo);
-    const today = getTodayIsoDate();
-    const autoCreated: BillingNoticeInvoice[] = [];
-
-    const usedAutoNoticeIds = new Set<string>(
-      billing.notices.map(n => String(n.id || '').trim()).filter(Boolean)
-    );
-
-    for (const c of unpaidCandidates) {
-      const dueAmt = Number(c.fine_balance || 0);
-      if (dueAmt <= 0.009) continue;
-      if (
-        activeUnpaidMemberIds.has(c.mbrid) ||
-        (c.barcode_nmbr && activeUnpaidBarcodes.has(c.barcode_nmbr.toLowerCase()))
-      ) {
-        continue;
-      }
-      const reason: BillingReasonType = c.has_lost_or_damaged ? 'damaged_lost' : 'overdue_fine';
-      const prefix = reason === 'damaged_lost' ? financeSettings.lostNoticePrefix || 'LIB' : financeSettings.noticePrefix || 'INV';
-      const noticeNo = nextRunningNumber(prefix, existingNums, activeFiscalYear);
-      existingNums.push(noticeNo);
-      const baseAutoId = `ntc_mbr_${c.mbrid}_${Math.round(dueAmt * 100)}`;
-      let uniqueAutoId = baseAutoId;
-      if (usedAutoNoticeIds.has(uniqueAutoId)) {
-        const safeNo = noticeNo.replace(/[^A-Za-z0-9_-]/g, '');
-        uniqueAutoId = `${baseAutoId}__${safeNo || Date.now()}`;
-        let seq = 2;
-        while (usedAutoNoticeIds.has(uniqueAutoId)) {
-          uniqueAutoId = `${baseAutoId}_${seq++}`;
-        }
-      }
-      usedAutoNoticeIds.add(uniqueAutoId);
-      activeUnpaidMemberIds.add(c.mbrid);
-      autoCreated.push({
-        id: uniqueAutoId,
-        noticeNo,
-        memberBarcode: c.barcode_nmbr || '-',
-        memberName: c.full_name,
-        memberClass: c.member_class || undefined,
-        memberMbrid: c.mbrid,
-        reasonType: reason,
-        accountCategory: pickAccountCategoryForReason(reason),
-        incidentSubtype: c.incident_subtype || undefined,
-        overdueDays: c.overdue_count > 0 ? c.overdue_count : undefined,
-        overdueFineAmount: reason === 'overdue_fine' ? dueAmt : 0,
-        processingFee: 0,
-        librarianName: currentOperator || 'บรรณารักษ์ห้องสมุด',
-        description:
-          c.latest_charge_desc ||
-          (c.has_lost_or_damaged
-            ? 'ยอดค้างชำระค่าปรับหนังสือสูญหาย/ชำรุดจากระบบยืม-คืน'
-            : 'ยอดค้างชำระค่าปรับเกินกำหนดจากระบบยืม-คืน'),
-        originalAmount: dueAmt,
-        waivedAmount: 0,
-        netAmount: dueAmt,
-        status: 'unpaid',
-        createdAt: today,
-        dueDate: addDaysIso(today, financeSettings.defaultDueDays || 14),
-        backendFineId: `mbr_bal_${c.mbrid}`
-      });
-    }
-    if (autoCreated.length > 0) {
-      onSyncBackendFines(autoCreated);
-    }
-  }, [
-    mode,
-    memberCandidates,
-    billing.notices,
-    activeFiscalYear,
-    currentOperator,
-    financeSettings.defaultDueDays,
-    financeSettings.lostNoticePrefix,
-    financeSettings.noticePrefix,
-    onSyncBackendFines,
-    pickAccountCategoryForReason
-  ]);
 
   const lookupBookCoverFromSystem = useCallback(
     async (book: BillingNoticeBookItem): Promise<Partial<BillingNoticeBookItem> | null> => {

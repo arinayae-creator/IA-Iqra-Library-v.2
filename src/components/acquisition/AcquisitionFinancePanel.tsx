@@ -107,6 +107,12 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cashflowRef = useRef<CashFlowBudgetState>(cashflow);
   const billingRef = useRef<BillingPosState>(billing);
+  const reconcileInFlightRef = useRef<Promise<number> | null>(null);
+  const activeSubItemIdRef = useRef<string>(activeSubItemId);
+
+  useEffect(() => {
+    activeSubItemIdRef.current = activeSubItemId;
+  }, [activeSubItemId]);
 
   useEffect(() => {
     cashflowRef.current = cashflow;
@@ -472,13 +478,18 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   );
 
   const reconcilePaidNoticesFromMemberAccounts = useCallback(
-    async (baseBilling?: BillingPosState): Promise<number> => {
+    async (baseBilling?: BillingPosState, options?: { silent?: boolean }): Promise<number> => {
+      if (reconcileInFlightRef.current) {
+        return reconcileInFlightRef.current;
+      }
+      const silent = Boolean(options?.silent);
+      const runPromise = (async (): Promise<number> => {
       try {
         const authToken = getPortalAdminAuthToken();
         const authHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
         if (authToken) authHeaders.Authorization = `Bearer ${authToken}`;
 
-        // Authoritative server-side reconciliation (invoked explicitly by operator sync button)
+        // Authoritative server-side reconciliation
         const syncResp = await fetch('/api/fines/sync-billing-notices', {
           method: 'POST',
           headers: authHeaders,
@@ -503,11 +514,13 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             return Number(syncJson.updatedCount || 0) + Number(syncJson.createdCount || 0);
           }
         } else {
-          const errJson = await syncResp.json().catch(() => null);
-          notify(
-            errJson?.error || `ซิงก์ใบแจ้งหนี้กับบัญชีสมาชิกไม่สำเร็จ (รหัส ${syncResp.status})`,
-            'error'
-          );
+          if (!silent) {
+            const errJson = await syncResp.json().catch(() => null);
+            notify(
+              errJson?.error || `ซิงก์ใบแจ้งหนี้กับบัญชีสมาชิกไม่สำเร็จ (รหัส ${syncResp.status})`,
+              'error'
+            );
+          }
           return 0;
         }
         const current = baseBilling || billingRef.current;
@@ -687,9 +700,16 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         }
         return reconciledCount;
       } catch (err: any) {
-        notify(`ซิงก์ใบแจ้งหนี้กับบัญชีสมาชิกไม่สำเร็จ: ${err?.message || 'เชื่อมต่อฐานข้อมูลไม่สำเร็จ'}`, 'error');
+        if (!silent) {
+          notify(`ซิงก์ใบแจ้งหนี้กับบัญชีสมาชิกไม่สำเร็จ: ${err?.message || 'เชื่อมต่อฐานข้อมูลไม่สำเร็จ'}`, 'error');
+        }
         return 0;
+      } finally {
+        reconcileInFlightRef.current = null;
       }
+      })();
+      reconcileInFlightRef.current = runPromise;
+      return runPromise;
     },
     [currentOperator, updateBilling, sanitizeUniqueBillingState, notify]
   );
@@ -775,6 +795,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     const handleBillingExternalUpdate = (evt?: Event) => {
       if ((evt as CustomEvent)?.detail?.source === 'acquisition_finance') return;
       invalidatePortalConfigCache('acq_billing_pos_data');
+      const isPosTab =
+        activeSubItemIdRef.current === 'pos_notices' ||
+        activeSubItemIdRef.current === 'pos_receipts' ||
+        activeSubItemIdRef.current === 'pos_void_waiver';
+      if (isPosTab || evt?.type === 'iab-member-account-updated') {
+        void reconcilePaidNoticesFromMemberAccounts(undefined, { silent: true });
+        return;
+      }
       loadBillingPosData({ forceRefresh: true })
         .then(b => {
           if (!mounted || !b) return;
@@ -834,7 +862,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       if (!mounted) return;
       if (topic === 'cashflow') handleExternalUpdate();
       else if (topic === 'billing_pos' || topic === 'member_account') {
-        handleBillingExternalUpdate();
+        void reconcilePaidNoticesFromMemberAccounts(undefined, { silent: true });
         handleExternalUpdate();
       } else if (topic === 'procurement') {
         refreshProcurementReadOnly();
@@ -862,10 +890,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       window.removeEventListener('iab-portal-config-cache-fallback', handleCacheFallback);
       window.removeEventListener('iab-portal-config-db-online', handleDbOnline);
     };
-  }, [sanitizeUniqueBillingState]);
+  }, [sanitizeUniqueBillingState, reconcilePaidNoticesFromMemberAccounts]);
 
   useEffect(() => {
-    // Strictly read-only DB refresh on sub-tab navigation (no silent background mutations)
     if (
       activeSubItemId === 'fin_cashflow' ||
       activeSubItemId === 'fin_daily_closing' ||
@@ -893,12 +920,20 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       invalidatePortalConfigCache('acq_billing_pos_data');
       loadBillingPosData({ forceRefresh: true })
         .then(b => {
-          if (!active || !b) return;
-          const clean = sanitizeUniqueBillingState(b);
-          billingRef.current = clean;
-          setBilling(clean);
+          if (!active) return;
+          if (b) {
+            const clean = sanitizeUniqueBillingState(b);
+            billingRef.current = clean;
+            setBilling(clean);
+          }
+          // Automatically reconcile latest notices & receipts with member accounts (no manual sync click needed)
+          void reconcilePaidNoticesFromMemberAccounts(b || undefined, { silent: true });
         })
-        .catch(() => {});
+        .catch(() => {
+          if (active) {
+            void reconcilePaidNoticesFromMemberAccounts(undefined, { silent: true });
+          }
+        });
       return () => {
         active = false;
       };
@@ -2008,26 +2043,55 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
             : receipt.paymentMethod === 'qr'
             ? 'QR Payment'
             : 'โอนเงินธนาคาร');
-        const isSettlingRemainingOverdue =
-          priorPaidOnNotice > 0.009 &&
+        const allNoticeBooksWaived = Boolean(
           linkedNotice &&
-          Number(linkedNotice.overdueFineAmount || 0) > 0 &&
-          Math.abs(settleAmt - Number(linkedNotice.overdueFineAmount || 0)) < 0.02;
+            Array.isArray(linkedNotice.books) &&
+            linkedNotice.books.length > 0 &&
+            linkedNotice.books.every(b => Boolean(b.waived))
+        );
+        const isWaivedLostCollectingOverdueOnly = Boolean(
+          linkedNotice &&
+            linkedNotice.reasonType === 'damaged_lost' &&
+            Number(linkedNotice.overdueFineAmount || 0) > 0.009 &&
+            (Boolean(linkedNotice.processingFeeWaived) ||
+              linkedNotice.compensationOption === 'replace_book' ||
+              linkedNotice.compensationOption === 'found_book' ||
+              allNoticeBooksWaived) &&
+            Math.abs(settleAmt - Number(linkedNotice.overdueFineAmount || 0)) < 0.02
+        );
+        const isSettlingRemainingOverdue =
+          isWaivedLostCollectingOverdueOnly ||
+          (priorPaidOnNotice > 0.009 &&
+            Boolean(linkedNotice) &&
+            Number(linkedNotice?.overdueFineAmount || 0) > 0 &&
+            Math.abs(settleAmt - Number(linkedNotice?.overdueFineAmount || 0)) < 0.02);
         const isLostOrProcPayment =
           !isSettlingRemainingOverdue &&
           (linkedNotice?.reasonType === 'damaged_lost' ||
             shouldSplitLostBook ||
             receipt.items.some(
               it =>
-                it.categoryTag === 'lost_fine' ||
-                it.categoryTag === 'processing_fee' ||
-                /หนังสือหาย|หนังสือชำรุด|สูญหาย|ชำรุด|ชดใช้|ค่าดำเนินการ/i.test(it.description)
+                Number(it.amount || 0) > 0.009 &&
+                (it.categoryTag === 'lost_fine' ||
+                  it.categoryTag === 'processing_fee' ||
+                  /หนังสือหาย|หนังสือชำรุด|สูญหาย|ชำรุด|ชดใช้|ค่าดำเนินการ/i.test(it.description))
             ));
+        const noticeBarcodes = Array.isArray(linkedNotice?.books)
+          ? linkedNotice!.books
+              .map(b => String(b?.barcode || '').trim())
+              .filter(s => s && s !== '-')
+          : [];
+        const fallbackDescForBarcode = `${linkedNotice?.description || ''} ${receipt.items.map(i => i.description).join(' ')}`;
+        const extractedDescBarcode =
+          fallbackDescForBarcode.match(/(?:barcode\s*=\s*|บาร์โค้ด\s+)([A-Za-z0-9_-]+)/i)?.[1] || '';
+        const primaryBarcode = noticeBarcodes[0] || extractedDescBarcode;
+        const barcodeDescPart = primaryBarcode ? ` (บาร์โค้ด ${primaryBarcode})` : '';
+        const noticeRefPart = linkedNotice?.noticeNo ? ` [${linkedNotice.noticeNo}]` : '';
         const posAccountDesc = isSettlingRemainingOverdue
-          ? `ชำระค่าปรับเกินกำหนด${Number(linkedNotice?.overdueDays || 0) > 0 ? ` ${linkedNotice!.overdueDays} วัน` : ''}${linkedNotice?.bookTitle ? ` : ${linkedNotice.bookTitle}` : ''} (${payLabel}) [${receipt.receiptNo}]`
+          ? `ชำระค่าปรับเกินกำหนด${Number(linkedNotice?.overdueDays || 0) > 0 ? ` ${linkedNotice!.overdueDays} วัน` : ''}${linkedNotice?.bookTitle ? ` : ${linkedNotice.bookTitle}` : ''}${barcodeDescPart} (${payLabel})${noticeRefPart} [${receipt.receiptNo}]`
           : isLostOrProcPayment
-            ? `ชำระค่าปรับหนังสือหาย/ชำรุด ${amtText} บาท (${payLabel}) [${receipt.receiptNo}]`
-            : `ชำระค่าปรับเกินกำหนด ${amtText} บาท (${payLabel}) [${receipt.receiptNo}]`;
+            ? `ชำระค่าปรับหนังสือหาย/ชำรุด ${amtText} บาท${barcodeDescPart} (${payLabel})${noticeRefPart} [${receipt.receiptNo}]`
+            : `ชำระค่าปรับเกินกำหนด ${amtText} บาท${barcodeDescPart} (${payLabel})${noticeRefPart} [${receipt.receiptNo}]`;
         const payResp = await fetch(`/api/members/${targetMbrid}/account`, {
           method: 'POST',
           headers: authHeaders,
@@ -2058,7 +2122,6 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         if (Array.isArray(payJson?.warnings) && payJson.warnings.length > 0) {
           issueWarnings.push(...payJson.warnings);
         }
-        window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { mbrid: targetMbrid } }));
       } catch (payErr: any) {
         notify(
           `ไม่สามารถบันทึกรับชำระในบัญชีสมาชิกได้ (${payErr?.message || 'เชื่อมต่อฐานข้อมูลไม่สำเร็จ'}) — ยกเลิกการออกใบเสร็จเพื่อป้องกันข้อมูลไม่ตรงกัน`,
@@ -2068,7 +2131,11 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       }
     }
 
-    if (backendFineId) {
+    const isLegacyMemberFineId = Boolean(
+      backendFineId &&
+        !/^(?:lost_round_|acc_|mbr_bal_)/i.test(String(backendFineId).trim())
+    );
+    if (isLegacyMemberFineId && backendFineId) {
       try {
         const fineResp = await fetch(`/api/fines/${encodeURIComponent(backendFineId)}/pay`, {
           method: 'POST',
@@ -2210,7 +2277,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         return true;
       });
 
-      updateCashflow({
+      await updateCashflow({
         ...baseCashflow,
         entries: [...splitEntries, ...cleanedBaseEntries]
       });
@@ -2255,10 +2322,19 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         ...memberMeta,
         recordedBy: currentOperator
       };
-      updateCashflow({
+      await updateCashflow({
         ...baseCashflow,
         entries: [cfEntry, ...baseCashflow.entries]
       });
+    }
+    // Notify other panels ONLY AFTER billing notices, receipt, and cashflow have been persisted to Supabase
+    if (targetMbrid) {
+      window.dispatchEvent(
+        new CustomEvent('iab-member-account-updated', {
+          detail: { mbrid: targetMbrid, source: 'acquisition_finance' }
+        })
+      );
+      broadcastLibrarySync('member_account', { mbrid: targetMbrid });
     }
     return true;
   };
@@ -2552,8 +2628,6 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
               : enrichedNotice.linkedAccountKeys
           };
           syncedToMemberAccount = true;
-          window.dispatchEvent(new CustomEvent('iab-member-account-updated', { detail: { mbrid: targetMbrid } }));
-          broadcastLibrarySync('member_account', { mbrid: targetMbrid });
         } else {
           enrichedNotice = {
             ...enrichedNotice,
@@ -2573,6 +2647,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       ...billingRef.current,
       notices: [enrichedNotice, ...billingRef.current.notices]
     });
+    if (syncedToMemberAccount && targetMbrid) {
+      window.dispatchEvent(
+        new CustomEvent('iab-member-account-updated', {
+          detail: { mbrid: targetMbrid, source: 'acquisition_finance' }
+        })
+      );
+      broadcastLibrarySync('member_account', { mbrid: targetMbrid });
+    }
     if (!saved) return null;
 
     broadcastLibrarySync('billing_pos', { noticeId: enrichedNotice.id });

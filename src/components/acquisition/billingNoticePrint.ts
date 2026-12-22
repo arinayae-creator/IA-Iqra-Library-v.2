@@ -15,6 +15,7 @@ import {
 import { loadFinanceReportSettingsSync } from '../../types/financeReportSettings';
 import {
   enrichReceiptItemsWithLinkedNotice,
+  extractBarcodeFromAccountDesc,
   getNoticeDisplayTypeLabel
 } from '../../utils/lostBookBillingRules';
 
@@ -566,24 +567,27 @@ function getModernDocumentBaseCss(): string {
     }
     .option-card-head {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 7px;
       font-weight: 700;
       color: #0f172a;
-      margin-bottom: 4px;
-      font-size: 12.2px;
+      margin-bottom: 5px;
+      font-size: 12px;
+      line-height: 1.35;
     }
     .chk-box {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 16px;
-      height: 16px;
-      border: 1.4px solid #0f172a;
+      width: 15px;
+      height: 15px;
+      margin-top: 1px;
+      border: 1.5px solid #0f172a;
       border-radius: 3px;
       font-size: 11px;
       font-weight: 700;
       flex-shrink: 0;
+      background: #ffffff;
     }
     .policy-box {
       margin-top: 11px;
@@ -714,20 +718,30 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
       ? Number(notice.processingFee)
       : loadFinanceReportSettingsSync().defaultProcessingFee;
   const isLostClearWaiver =
-    books.some((b) => Boolean(b.waived)) ||
-    Boolean(notice.processingFeeWaived) ||
     notice.compensationOption === 'replace_book' ||
-    notice.compensationOption === 'found_book';
+    notice.compensationOption === 'found_book' ||
+    Boolean(notice.processingFeeWaived) ||
+    books.some((b) => Boolean(b.waived));
+
   const waived = isLostClearWaiver ? 0 : Number(notice.waivedAmount || 0);
   const cashTotal =
     bookPriceSum > 0 || processingFee > 0 || overdueFine > 0
       ? Number(Math.max(0, bookPriceSum + overdueFine + processingFee - waived).toFixed(2))
-      : Number(notice.originalAmount || notice.netAmount || 0);
+      : Number(notice.originalAmount ?? notice.netAmount ?? 0);
 
   const createdIso = notice.createdAt || new Date().toISOString().slice(0, 10);
+  const due7Days = addDaysIso(createdIso, 7);
   const due14Days = notice.dueDate || addDaysIso(createdIso, 14);
   const librarian = notice.librarianName || 'บรรณารักษ์ห้องสมุด';
   const categoryLabel = getNoticeDisplayTypeLabel(notice);
+
+  const hasAnyPerBookOverdue = books.some((b) => Number(b.overdueDays || 0) > 0 || Number(b.overdueFine || 0) > 0.009);
+  const fallbackSplitBaseDays =
+    !hasAnyPerBookOverdue && overdueDays > 0 && books.length > 0 ? Math.floor(overdueDays / books.length) : 0;
+  const fallbackSplitExtraDays =
+    !hasAnyPerBookOverdue && overdueDays > 0 && books.length > 0
+      ? overdueDays - fallbackSplitBaseDays * books.length
+      : 0;
 
   const rowsHtml = books
     .map((b, idx) => {
@@ -744,18 +758,25 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
         .filter(Boolean)
         .join(' · ');
       const origBookPrice = Number(b.originalPrice ?? b.price ?? 0);
+      const bookOverdueDays = hasAnyPerBookOverdue
+        ? Math.max(0, Math.floor(Number(b.overdueDays || 0)))
+        : books.length === 1
+          ? overdueDays
+          : fallbackSplitBaseDays + (idx < fallbackSplitExtraDays ? 1 : 0);
       return `
         <tr>
           <td class="c mono">${idx + 1}</td>
           <td class="c">${thumb}</td>
-          <td class="c mono" style="font-size:11px;">${escapeHtml(b.barcode || '-')}</td>
+          <td class="c mono" style="font-size:10.5px;">${escapeHtml(b.barcode || '-')}</td>
           <td class="l">
             <div style="font-weight:700;color:#0f172a;">
               ${escapeHtml(b.title)}
             </div>
-            ${metaParts ? `<div style="font-size:10.5px;color:#64748b;margin-top:2px;">${escapeHtml(metaParts)}</div>` : ''}
+            ${metaParts ? `<div style="font-size:10px;color:#64748b;margin-top:2px;">${escapeHtml(metaParts)}</div>` : ''}
           </td>
-          <td class="c mono" style="font-size:11px;">${b.dueDate ? escapeHtml(formatSlashDate(b.dueDate, false)) : '-'}</td>
+          <td class="c mono" style="font-size:10.5px;">${b.borrowedAt ? escapeHtml(formatSlashDate(b.borrowedAt, false)) : '-'}</td>
+          <td class="c mono" style="font-size:10.5px;">${b.dueDate ? escapeHtml(formatSlashDate(b.dueDate, false)) : '-'}</td>
+          <td class="c mono" style="font-size:10.5px;${bookOverdueDays > 0 ? 'color:#b91c1c;font-weight:600;' : 'color:#64748b;'}">${bookOverdueDays > 0 ? `${bookOverdueDays} วัน` : '-'}</td>
           <td class="r mono" style="font-weight:700;">
             ${formatThb(origBookPrice)}
           </td>
@@ -806,12 +827,14 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
     <table class="std-tbl">
       <thead>
         <tr>
-          <th style="width:6%;">ลำดับ</th>
-          <th style="width:9%;">ปก</th>
-          <th style="width:15%;">รหัสบาร์โค้ด</th>
-          <th style="width:44%;">ชื่อเรื่อง / รายละเอียดบรรณานุกรม</th>
-          <th style="width:13%;">วันกำหนดส่ง</th>
-          <th style="width:13%;">ราคาหนังสือ (฿)</th>
+          <th style="width:5%;">ลำดับ</th>
+          <th style="width:8%;">ปก</th>
+          <th style="width:13%;">รหัสบาร์โค้ด</th>
+          <th style="width:32%;">ชื่อเรื่อง / รายละเอียดบรรณานุกรม</th>
+          <th style="width:11%;">วันที่ยืม</th>
+          <th style="width:11%;">วันกำหนดส่ง</th>
+          <th style="width:9%;">เกินกำหนด</th>
+          <th style="width:11%;">ราคาหนังสือ (฿)</th>
         </tr>
       </thead>
       <tbody>
@@ -823,14 +846,6 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
       <div class="bahttext-box">
         <div class="bahttext-label">ยอดชดใช้เป็นเงินสุทธิ (ตัวอักษร)</div>
         <div class="bahttext-val">(${escapeHtml(numberToThaiBahtText(cashTotal))})</div>
-        <div style="font-size:11px;color:#475569;margin-top:5px;">
-          สถานะค่าปรับค้างส่งเกินกำหนด:
-          ${
-            overdueDays > 0 || overdueFine > 0
-              ? `<strong>เกินกำหนด ${overdueDays} วัน เป็นเงิน ${formatThb(overdueFine)} บาท</strong>`
-              : `<strong>ไม่มีค่าปรับค้างส่งเกินกำหนด</strong>`
-          }
-        </div>
       </div>
 
       <div class="totals-box">
@@ -839,7 +854,7 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
           <span class="mono" style="font-weight:600;">฿${formatThb(bookPriceSum)}</span>
         </div>
         <div class="tot-row">
-          <span>ค่าปรับค้างส่งเกินกำหนด (${overdueDays} วัน)</span>
+          <span>ค่าปรับค้างส่งเกินกำหนด</span>
           <span class="mono" style="font-weight:600;">฿${formatThb(overdueFine)}</span>
         </div>
         <div class="tot-row">
@@ -849,7 +864,7 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
         ${
           waived > 0
             ? `<div class="tot-row" style="color:#047857;">
-                <span>หักส่วนลด / ลดหย่อน</span>
+                <span>ส่วนลด / ลดหย่อนค่าปรับ</span>
                 <span class="mono" style="font-weight:600;">-฿${formatThb(waived)}</span>
               </div>`
             : ''
@@ -867,32 +882,34 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
     <div class="options-grid">
       <div class="option-card">
         <div class="option-card-head">
+          <span class="chk-box"></span>
           <span>กรณีที่ 1: ชำระเงินชดใช้ตามราคาหนังสือ</span>
         </div>
         <div>
           ชำระค่าราคาทรัพยากร (${bookCount} เล่ม) รวมค่าปรับค้างส่งและค่าดำเนินการ ${formatThb(processingFee)} บาท
           เป็นเงินรวมทั้งสิ้น <strong>฿${formatThb(Number((bookPriceSum + overdueFine + processingFee).toFixed(2)))}</strong>
-          ภายใน 14 วัน (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due14Days))}</strong>)
+          ภายใน 7 วัน (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due7Days))}</strong>)
         </div>
       </div>
       <div class="option-card">
         <div class="option-card-head">
+          <span class="chk-box"></span>
           <span>กรณีที่ 2: ซื้อหนังสือเล่มใหม่มาทดแทนด้วยตนเอง</span>
         </div>
         <div>
           จัดหาหนังสือชื่อเรื่องเดิมในสภาพสมบูรณ์มาทดแทนจำนวน ${bookCount} เล่ม
-          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong> (ยกเว้นราคาหนังสือและค่าดำเนินการ)
+          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong>
           ภายใน 14 วัน (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due14Days))}</strong>)
         </div>
       </div>
       <div class="option-card">
         <div class="option-card-head">
+          <span class="chk-box"></span>
           <span>กรณีที่ 3: พบหนังสือ</span>
         </div>
         <div>
           นำหนังสือที่แจ้งหายมาส่งคืนห้องสมุดในสภาพสมบูรณ์
-          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong> (ยกเว้นราคาหนังสือและค่าดำเนินการ)
-          ห้องสมุดจะเคลียร์ค่าปรับหนังสือหายและปรับสถานะหนังสือเข้าระบบให้บริการ
+          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong>
         </div>
       </div>
     </div>
@@ -977,7 +994,7 @@ function renderStandardInvoiceModernBody(notice: BillingNoticeInvoice): string {
           <tr>
             <td class="c mono">1</td>
             <td class="c"><div class="book-thumb-empty">ไม่มีปก</div></td>
-            <td class="c mono">-</td>
+            <td class="c mono" style="font-size:11px;">${escapeHtml(extractBarcodeFromAccountDesc(notice.description || '') || '-')}</td>
             <td class="l" style="font-weight:600;">${escapeHtml(notice.description)}</td>
             <td class="c mono">${escapeHtml(formatSlashDate(notice.dueDate, false))}</td>
             <td class="c mono">${totalDays} วัน</td>

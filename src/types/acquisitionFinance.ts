@@ -445,6 +445,7 @@ export interface BillingNoticeBookItem {
   waived?: boolean;
   waivedReason?: string;
   incidentId?: string;
+  borrowedAt?: string;
   dueDate?: string;
   overdueDays?: number;
   overdueFine?: number;
@@ -516,6 +517,10 @@ export interface MemberLostItemRecord {
   paymentMethod?: string;
   operatorName: string;
   roundDate?: string;
+  roundKey?: string;
+  chargeTransid?: number | null;
+  unpaidBookRemaining?: number;
+  unpaidProcessingFeeRemaining?: number;
   voidedReceiptNo?: string;
   linkedNotice?: BillingNoticeInvoice | null;
   linkedReceipt?: FinancialReceipt | null;

@@ -11535,12 +11535,7 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
             return;
           }
 
-          let cascadeSummary = {
-            removedCashflowCount: 0,
-            removedNoticeCount: 0,
-            removedReceiptCount: 0,
-            removedMemberFinesCount: 0,
-          };
+          let cascadeSummary;
           try {
             cascadeSummary = await cascadeDeleteMemberAccountTransaction({
               supabase,
@@ -11549,16 +11544,37 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
               deletedRow: targetRow || null,
             });
           } catch (syncErr: any) {
-            console.warn('[member_account DELETE -> cascade] Sync warning:', syncErr?.message || syncErr);
+            console.error('[member_account DELETE -> cascade] Sync error:', syncErr);
+            res.status(500).json({
+              success: false,
+              error: syncErr?.message || 'ลบรายการค่าปรับแล้วแต่ไม่สามารถซิงก์ลบใบแจ้งหนี้/ใบเสร็จในฐานข้อมูลได้',
+            });
+            return;
           }
 
-          const { data: accounts } = await supabase
+          const { data: accounts, error: accReadErr } = await supabase
             .from('member_account')
             .select('*')
             .eq('mbrid', mbrid)
             .order('transid', { ascending: false });
+          if (accReadErr) {
+            res.status(500).json({ success: false, error: accReadErr.message });
+            return;
+          }
           const fineBalance = Number((accounts || []).reduce((s: number, r: any) => s + Number(r.amount || 0), 0).toFixed(2));
-          res.status(200).json({ success: true, accounts: accounts || [], fineBalance, cascade: cascadeSummary });
+          res.status(200).json({
+            success: true,
+            accounts: accounts || [],
+            fineBalance,
+            billingNotices: cascadeSummary.billingNotices,
+            billingReceipts: cascadeSummary.billingReceipts,
+            cascade: {
+              removedCashflowCount: cascadeSummary.removedCashflowCount,
+              removedNoticeCount: cascadeSummary.removedNoticeCount,
+              removedReceiptCount: cascadeSummary.removedReceiptCount,
+              removedMemberFinesCount: cascadeSummary.removedMemberFinesCount,
+            },
+          });
           return;
         }
       }
@@ -11571,6 +11587,8 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
           barcode,
           title,
           round_date,
+          round_key,
+          charge_transid,
           lost_record_id,
           notice_id,
           operator_name,
@@ -11592,6 +11610,8 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
           barcode: barcode ? String(barcode).trim() : undefined,
           title: title ? String(title).trim() : undefined,
           roundDate: round_date ? String(round_date).trim() : undefined,
+          roundKey: round_key ? String(round_key).trim() : undefined,
+          chargeTransid: charge_transid ? Number(charge_transid) : undefined,
           lostRecordId: lost_record_id ? String(lost_record_id).trim() : undefined,
           noticeId: notice_id ? String(notice_id).trim() : undefined,
           resolutionType: resolution_type,
