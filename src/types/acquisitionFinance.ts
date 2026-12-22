@@ -426,6 +426,7 @@ export function mapPaymentMethodCodeToChannel(code?: string, label?: string): Pa
 
 export type BillingReasonType =
   | 'overdue_fine'
+  | 'overdue_14_warning'
   | 'damaged_lost'
   | 'membership_fee'
   | 'printing_service'
@@ -459,6 +460,7 @@ export interface BillingNoticeInvoice {
   memberClass?: string;
   memberMbrid?: number;
   reasonType: BillingReasonType;
+  isWarningOnly?: boolean;
   accountCategory?: string; // หมวดหมู่บัญชี (รายรับ) จากการตั้งค่าระบบ
   incidentSubtype?: 'lost' | 'damaged';
   bookTitle?: string;

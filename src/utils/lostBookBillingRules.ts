@@ -1719,6 +1719,9 @@ export function buildSplitCashflowEntries(input: SplitCashflowInput): CashFlowEn
  * Helper to check if a BillingNoticeInvoice represents a combined overdue + lost/damaged notice.
  */
 export function getNoticeDisplayTypeLabel(notice: BillingNoticeInvoice): string {
+  if (notice.reasonType === 'overdue_14_warning') {
+    return COMBINED_OVERDUE_AND_LOST_LABEL;
+  }
   if (notice.reasonType === 'damaged_lost') {
     const hasOverdue =
       Number(notice.overdueFineAmount || 0) > 0 ||

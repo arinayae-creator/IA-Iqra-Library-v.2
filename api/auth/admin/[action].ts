@@ -8986,10 +8986,14 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         const byBarcode = new Map<string, any>();
         const byStrippedBarcode = new Map<string, any>();
         const dueByCopyId = new Map<number, string>();
+        const borrowedByCopyId = new Map<number, string>();
         for (const h of histRes.data || []) {
           const cid = Number(h.copyid || 0);
           if (cid && h.due_back_dt && !dueByCopyId.has(cid)) {
             dueByCopyId.set(cid, String(h.due_back_dt).slice(0, 10));
+          }
+          if (cid && String(h.status_cd || '').trim().toLowerCase() === 'out' && h.status_begin_dt && !borrowedByCopyId.has(cid)) {
+            borrowedByCopyId.set(cid, String(h.status_begin_dt).slice(0, 10));
           }
         }
         const allBooks = booksRaw.map((rawB) => {
@@ -9015,21 +9019,25 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
           }
           return null;
         };
-        const buildBookItem = (b: any, opts: { dueDate?: string; overdueDays?: number; overdueFine?: number; incidentType: 'lost' | 'damaged' | 'overdue' }) => ({
-          bookId: String(b.id || ''),
-          barcode: opacFormatAcc(b.accession_no || b.barcode) || String(b.barcode || b.accession_no || b.id || '-'),
-          coverImage: String(b.cover_image || ''),
-          title: String(b.title || 'หนังสือห้องสมุด'),
-          author: String(b.author || ''),
-          isbn: String(b.isbn || ''),
-          publisher: String(b.publisher || ''),
-          publicationYear: String(b.publication_year || ''),
-          price: Number(String(b.price || 0).replace(/[^0-9.]/g, '')) || 0,
-          dueDate: opts.dueDate || String(b.due_date || '').slice(0, 10),
-          overdueDays: Number(opts.overdueDays || 0),
-          overdueFine: Number(opts.overdueFine || 0),
-          incidentType: opts.incidentType,
-        });
+        const buildBookItem = (b: any, opts: { borrowedAt?: string; dueDate?: string; overdueDays?: number; overdueFine?: number; incidentType: 'lost' | 'damaged' | 'overdue' }) => {
+          const borrowedAtVal = String(opts.borrowedAt || b.borrowed_at || b.checkout_date || '').slice(0, 10);
+          return {
+            bookId: String(b.id || ''),
+            barcode: opacFormatAcc(b.accession_no || b.barcode) || String(b.barcode || b.accession_no || b.id || '-'),
+            coverImage: String(b.cover_image || ''),
+            title: String(b.title || 'หนังสือห้องสมุด'),
+            author: String(b.author || ''),
+            isbn: String(b.isbn || ''),
+            publisher: String(b.publisher || ''),
+            publicationYear: String(b.publication_year || ''),
+            price: Number(String(b.price || 0).replace(/[^0-9.]/g, '')) || 0,
+            ...(borrowedAtVal ? { borrowedAt: borrowedAtVal } : {}),
+            dueDate: opts.dueDate || String(b.due_date || '').slice(0, 10),
+            overdueDays: Number(opts.overdueDays || 0),
+            overdueFine: Number(opts.overdueFine || 0),
+            incidentType: opts.incidentType,
+          };
+        };
 
         const activeOverdueLoans = allBooks
           .filter((b) => opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem))
@@ -9138,6 +9146,7 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         for (const loan of activeOverdueLoans) {
           if (Number(loan.overdue_days || 0) <= 0) continue;
           const bObj = buildBookItem(loan, {
+            borrowedAt: borrowedByCopyId.get(opacResolveBookIds(loan).copyid) || String((loan as any).borrowed_at || '').slice(0, 10),
             dueDate: String(loan.due_date || '').slice(0, 10),
             overdueDays: Number(loan.overdue_days || 0),
             overdueFine: Number(loan.estimated_fine || 0),

@@ -213,6 +213,13 @@ export const NOTICE_TEMPLATE_META: Record<BillingReasonType, NoticeTemplateMeta>
     topNotice: 'โปรดตรวจสอบรายละเอียด เลือกแนวทางชดใช้ และส่งคืนเอกสารพร้อมชำระเงินที่เคาน์เตอร์ห้องสมุด',
     shortLabel: 'ใบแจ้งหนังสือสูญหายหรือชำรุด'
   },
+  overdue_14_warning: {
+    docTitle: 'ใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน',
+    docTitleEn: 'OVERDUE RETURN NOTICE (OVER 14 DAYS)',
+    docSubtitle: 'ห้องสมุดอิกเราะอุ (IAB Iqra Library)',
+    topNotice: 'โปรดนำทรัพยากรสารสนเทศมาส่งคืนห้องสมุดภายในกำหนด หรือติดต่อเคาน์เตอร์ห้องสมุดเพื่อดำเนินการตามระเบียบ',
+    shortLabel: 'ใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน'
+  },
   overdue_fine: {
     docTitle: 'ใบแจ้งค่าปรับค้างส่งทรัพยากรสารสนเทศเกินกำหนด',
     docTitleEn: 'OVERDUE FINE BILLING NOTICE',
@@ -247,11 +254,16 @@ function getEffectiveBooks(notice: BillingNoticeInvoice): BillingNoticeBookItem[
   if (Array.isArray(notice.books) && notice.books.length > 0) {
     return notice.books;
   }
-  if (notice.bookTitle || notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_fine') {
+  if (
+    notice.bookTitle ||
+    notice.reasonType === 'damaged_lost' ||
+    notice.reasonType === 'overdue_14_warning' ||
+    notice.reasonType === 'overdue_fine'
+  ) {
     const fallbackPrice =
       notice.bookReplacementAmount !== undefined
         ? Number(notice.bookReplacementAmount)
-        : notice.reasonType === 'damaged_lost'
+        : notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_14_warning'
         ? Math.max(
             0,
             Number(notice.originalAmount || 0) -
@@ -729,7 +741,9 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
       ? Number(Math.max(0, bookPriceSum + overdueFine + processingFee - waived).toFixed(2))
       : Number(notice.originalAmount ?? notice.netAmount ?? 0);
 
+  const isOverdue14Warning = notice.reasonType === 'overdue_14_warning';
   const createdIso = notice.createdAt || new Date().toISOString().slice(0, 10);
+  const due3Days = addDaysIso(createdIso, 3);
   const due7Days = addDaysIso(createdIso, 7);
   const due14Days = notice.dueDate || addDaysIso(createdIso, 14);
   const librarian = notice.librarianName || 'บรรณารักษ์ห้องสมุด';
@@ -788,14 +802,20 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
   return `
     <div class="meta-grid">
       <div class="card-box">
-        <div class="card-label">ข้อมูลสมาชิกผู้แจ้ง / Bill To</div>
+        <div class="card-label">${isOverdue14Warning ? 'ข้อมูลสมาชิกผู้ยืม / Bill To' : 'ข้อมูลสมาชิกผู้แจ้ง / Bill To'}</div>
         <div class="bill-to-name">${escapeHtml(notice.memberName)}</div>
         <div class="bill-to-line">
           รหัสประจำตัวสมาชิก: <strong class="mono">${escapeHtml(notice.memberBarcode)}</strong>
           &nbsp;·&nbsp; ระดับชั้น/หน่วยงาน: <strong>${escapeHtml(notice.memberClass || '-')}</strong>
         </div>
         <div class="bill-to-line">
-          ลักษณะเหตุการณ์: <strong>${isLost ? 'หนังสือสูญหาย' : 'หนังสือชำรุดไม่สามารถคืนในสภาพเดิมได้'}</strong> (จำนวน ${bookCount} เล่ม)
+          ลักษณะเหตุการณ์: <strong>${
+            isOverdue14Warning
+              ? 'ไม่สามารถนำตัวเล่มมาส่งคืนห้องสมุดภายในวันที่กำหนด เกิน 14 วัน'
+              : isLost
+              ? 'หนังสือสูญหาย'
+              : 'หนังสือชำรุดไม่สามารถคืนในสภาพเดิมได้'
+          }</strong> (จำนวน ${bookCount} เล่ม)
         </div>
       </div>
 
@@ -821,7 +841,11 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
     </div>
 
     <div class="section-title">
-      <span>1. รายการทรัพยากรสารสนเทศที่${isLost ? 'สูญหาย' : 'ชำรุด'}</span>
+      <span>${
+        isOverdue14Warning
+          ? '1. รายการทรัพยากรสารสนเทศที่ค้างส่งเกินกำหนด 14 วัน'
+          : `1. รายการทรัพยากรสารสนเทศที่${isLost ? 'สูญหาย' : 'ชำรุด'}`
+      }</span>
       <span class="section-title-sub">จำนวนทั้งสิ้น ${bookCount} เล่ม</span>
     </div>
     <table class="std-tbl">
@@ -879,6 +903,45 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
     <div class="section-title">
       <span>2. แนวทางการชดใช้ตามระเบียบห้องสมุด</span>
     </div>
+    ${
+      isOverdue14Warning
+        ? `
+    <div class="options-grid">
+      <div class="option-card">
+        <div class="option-card-head">
+          <span class="chk-box"></span>
+          <span>กรณีที่ 1: ต้องการคืนหนังสือเล่มเดิมภายใน 3 วัน ตามกำหนด</span>
+        </div>
+        <div>
+          นำทรัพยากรสารสนเทศมาส่งคืนห้องสมุดในสภาพสมบูรณ์ภายใน 3 วัน
+          (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due3Days))}</strong>)
+          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong>
+        </div>
+      </div>
+      <div class="option-card">
+        <div class="option-card-head">
+          <span class="chk-box"></span>
+          <span>กรณีที่ 2: หนังสือหาย/ชำรุด ต้องการชำระเงินชดใช้ตามราคาหนังสือ</span>
+        </div>
+        <div>
+          ชำระค่าราคาทรัพยากร (${bookCount} เล่ม) รวมค่าปรับค้างส่งและค่าดำเนินการ ${formatThb(processingFee)} บาท
+          เป็นเงินรวมทั้งสิ้น <strong>฿${formatThb(Number((bookPriceSum + overdueFine + processingFee).toFixed(2)))}</strong>
+          ภายใน 7 วัน (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due7Days))}</strong>)
+        </div>
+      </div>
+      <div class="option-card">
+        <div class="option-card-head">
+          <span class="chk-box"></span>
+          <span>กรณีที่ 3: หนังสือหาย/ชำรุด ต้องการซื้อหนังสือเล่มใหม่มาทดแทนด้วยตนเอง</span>
+        </div>
+        <div>
+          จัดหาหนังสือชื่อเรื่องเดิมในสภาพสมบูรณ์มาทดแทนจำนวน ${bookCount} เล่ม
+          พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong>
+          ภายใน 14 วัน (<strong>ภายในวันที่ ${escapeHtml(formatThaiDateLong(due14Days))}</strong>)
+        </div>
+      </div>
+    </div>`
+        : `
     <div class="options-grid">
       <div class="option-card">
         <div class="option-card-head">
@@ -912,12 +975,16 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
           พร้อมชำระค่าปรับเกินกำหนด <strong>฿${formatThb(overdueFine)}</strong>
         </div>
       </div>
-    </div>
+    </div>`
+    }
 
     <div class="policy-box">
       <strong>หมายเหตุและเงื่อนไขระเบียบห้องสมุด:</strong>
-      นับจากวันที่ออกเอกสารแจ้งชดใช้ครบ 14 วัน หากยังไม่มีการชำระเงินหรือนำหนังสือมาทดแทน
-      ห้องสมุดขอสงวนสิทธิ์งดการยืมทรัพยากรทุกประเภท พร้อมคิดค่าปรับชดใช้ล่าช้าวันละ 2.00 บาท จนกว่าจะดำเนินการเสร็จสิ้น
+      ${
+        isOverdue14Warning
+          ? 'นับจากวันที่ออกเอกสารแจ้งชดใช้ หากไม่นำหนังสือเล่มเดิมมาคืนภายใน 3 วัน หนังสือเล่มดังกล่าวจะถูกปรับสถานะเป็นสูญหาย ผู้ใช้บริการจะต้องดำเนินการซื้อหนังสือเล่มใหม่มาทดแทน หรือชำระเงินชดใช้ตามราคาหนังสือ ทั้งนี้ หากพ้นกำหนด 14 วันแล้ว ยังไม่มีการดำเนินการชดใช้ ห้องสมุดขอสงวนสิทธิ์ระงับสิทธิ์การยืมทรัพยากรทุกประเภท พร้อมคิดค่าปรับล่าช้าวันละ 2.00 บาท จนกว่าจะดำเนินการเสร็จสิ้น'
+          : 'นับจากวันที่ออกเอกสารแจ้งชดใช้ครบ 14 วัน หากยังไม่มีการชำระเงินหรือนำหนังสือมาทดแทน ห้องสมุดขอสงวนสิทธิ์งดการยืมทรัพยากรทุกประเภท พร้อมคิดค่าปรับชดใช้ล่าช้าวันละ 2.00 บาท จนกว่าจะดำเนินการเสร็จสิ้น'
+      }
     </div>
 
     <div class="sig-row-3">
@@ -929,7 +996,13 @@ function renderDamagedLostModernBody(notice: BillingNoticeInvoice): string {
       <div>
         <div class="sig-line"></div>
         <div class="sig-name">( ${escapeHtml(notice.memberName)} )</div>
-        <div class="sig-role">${isLost ? 'ผู้แจ้งหนังสือหาย' : 'ผู้แจ้งหนังสือชำรุด'}</div>
+        <div class="sig-role">${
+          isOverdue14Warning
+            ? 'ผู้ยืมทรัพยากรสารสนเทศ'
+            : isLost
+            ? 'ผู้แจ้งหนังสือหาย'
+            : 'ผู้แจ้งหนังสือชำรุด'
+        }</div>
       </div>
       <div>
         <div class="sig-line"></div>
@@ -1174,7 +1247,7 @@ function renderStandardInvoiceModernBody(notice: BillingNoticeInvoice): string {
 export function buildBillingNoticeA4Html(notice: BillingNoticeInvoice): string {
   const meta = NOTICE_TEMPLATE_META[notice.reasonType] || NOTICE_TEMPLATE_META.other;
   const bodyContent =
-    notice.reasonType === 'damaged_lost'
+    notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_14_warning'
       ? renderDamagedLostModernBody(notice)
       : renderStandardInvoiceModernBody(notice);
 
@@ -1206,6 +1279,9 @@ export function buildBillingNoticeA4Html(notice: BillingNoticeInvoice): string {
 }
 
 function getEnvelopeSubjectText(notice: BillingNoticeInvoice): string {
+  if (notice.reasonType === 'overdue_14_warning') {
+    return 'แจ้งส่งคืนหนังสือเกินกำหนด 14 วัน';
+  }
   if (notice.reasonType === 'damaged_lost') {
     return notice.incidentSubtype === 'damaged'
       ? 'แจ้งชดใช้ค่าปรับหนังสือชำรุด'

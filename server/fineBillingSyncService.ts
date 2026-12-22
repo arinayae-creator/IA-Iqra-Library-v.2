@@ -314,6 +314,55 @@ export async function upsertLostBookBillingNotice(params: {
       ? { ...book, incidentId }
       : { ...book };
 
+    // Helper: check whether a notice book entry matches the reported lost book
+    const bookMatchesTarget = (b: BillingNoticeBookItem | null | undefined): boolean => {
+      if (!b) return false;
+      if (bkIdStr && String(b.bookId || '').trim() === bkIdStr) return true;
+      if (bkBarLower && bkBarLower !== '-' && barcodesMatchLoose(b.barcode, bkBarLower)) return true;
+      const bTitle = String(b.title || '').trim().toLowerCase();
+      const targetTitle = String(book.title || '').trim().toLowerCase();
+      if (!bkBarLower && bTitle && targetTitle && bTitle === targetTitle) return true;
+      return false;
+    };
+
+    const noticeBelongsToThisMember = (n: BillingNoticeInvoice): boolean =>
+      Number(n.memberMbrid || 0) === mbrid ||
+      (Boolean(memberBarLower) && String(n.memberBarcode || '').trim().toLowerCase() === memberBarLower);
+
+    // Helper: prune the reported lost book from any remaining overdue_14_warning notices for this member
+    const pruneBookFromWarningNotices = (excludeNoticeId?: string) => {
+      for (let i = existingNotices.length - 1; i >= 0; i--) {
+        const wn = existingNotices[i];
+        if (!wn || wn.id === excludeNoticeId || wn.status === 'voided') continue;
+        if (wn.reasonType !== 'overdue_14_warning' && !wn.isWarningOnly) continue;
+        if (!noticeBelongsToThisMember(wn)) continue;
+        const wBooks = Array.isArray(wn.books) ? wn.books : [];
+        if (wBooks.length === 0) continue;
+        const remaining = wBooks.filter((b) => !bookMatchesTarget(b));
+        if (remaining.length === wBooks.length) continue;
+        if (remaining.length === 0) {
+          existingNotices.splice(i, 1);
+        } else {
+          const remBookSum = roundMoney(remaining.reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0));
+          const remOvDays = remaining.reduce((s, b) => s + Number(b.overdueDays || 0), 0);
+          const remOvFine = roundMoney(remaining.reduce((s, b) => s + Number(b.overdueFine || 0), 0));
+          const remProc = Number(wn.processingFee ?? finCfg.fee);
+          const remTotal = roundMoney(remBookSum + remOvFine + remProc);
+          existingNotices[i] = {
+            ...wn,
+            books: remaining,
+            bookTitle: remaining.map((b) => b.title).filter(Boolean).join(', '),
+            bookReplacementAmount: remBookSum,
+            overdueDays: remOvDays,
+            overdueFineAmount: remOvFine,
+            originalAmount: remTotal,
+            netAmount: remTotal,
+            description: `แจ้งส่งคืนหนังสือเกินกำหนด 14 วัน ${remaining.length} เล่ม${remOvDays > 0 ? ` (เกินกำหนด ${remOvDays} วัน)` : ''}`,
+          };
+        }
+      }
+    };
+
     // Only merge into an existing unpaid same-day notice if:
     // 1) It has NOT had any Case 2/3 waiver/resolution applied, AND
     // 2) It does NOT already contain this same book (same barcode/bookId) -> re-loaning & re-losing the same book creates a brand-new noticeNo!
@@ -322,18 +371,24 @@ export async function upsertLostBookBillingNotice(params: {
       if (isPreservedResolvedLostNotice(n)) return false;
       const nRound = extractYmdDate(n.roundDate || n.createdAt);
       if (nRound !== roundDate) return false;
-      const belongs =
-        Number(n.memberMbrid || 0) === mbrid ||
-        (memberBarLower && String(n.memberBarcode || '').trim().toLowerCase() === memberBarLower);
-      if (!belongs) return false;
+      if (!noticeBelongsToThisMember(n)) return false;
       const nBooks = Array.isArray(n.books) ? n.books : [];
-      const alreadyHasSameBook = nBooks.some(
-        (b) =>
-          (bkIdStr && String(b.bookId || '').trim() === bkIdStr) ||
-          (bkBarLower && bkBarLower !== '-' && barcodesMatchLoose(b.barcode, bkBarLower))
-      );
+      const alreadyHasSameBook = nBooks.some((b) => bookMatchesTarget(b));
       return !alreadyHasSameBook;
     });
+
+    // Look for an existing overdue_14_warning notice for this member + book to upgrade in-place into damaged_lost
+    const warningNoticeIdx =
+      sameDayNoticeIdx >= 0
+        ? -1
+        : existingNotices.findIndex((n) => {
+            if (!n || n.status === 'voided') return false;
+            if (n.reasonType !== 'overdue_14_warning' && !n.isWarningOnly) return false;
+            if (!noticeBelongsToThisMember(n)) return false;
+            const nBooks = Array.isArray(n.books) ? n.books : [];
+            if (nBooks.length === 0) return true;
+            return nBooks.some((b) => bookMatchesTarget(b));
+          });
 
     const procFee = finCfg.fee;
     let savedNotice: BillingNoticeInvoice;
@@ -361,6 +416,7 @@ export async function upsertLostBookBillingNotice(params: {
         memberName: memberInfo.fullName,
         memberClass: memberInfo.memberClass || prev.memberClass,
         reasonType: 'damaged_lost',
+        isWarningOnly: undefined,
         incidentSubtype: 'lost',
         roundDate,
         books: prevBooks,
@@ -392,6 +448,117 @@ export async function upsertLostBookBillingNotice(params: {
         backendFineId: prev.backendFineId || `lost_round_${mbrid}_${roundDate}`,
       };
       existingNotices[sameDayNoticeIdx] = savedNotice;
+      pruneBookFromWarningNotices(savedNotice.id);
+    } else if (warningNoticeIdx >= 0) {
+      // Upgrade the existing overdue_14_warning notice IN-PLACE into a standard damaged_lost billing notice
+      const prevWarn = existingNotices[warningNoticeIdx];
+      const prevWarnBooks = Array.isArray(prevWarn.books) ? prevWarn.books : [];
+      const matchedWarnBook = prevWarnBooks.find((b) => bookMatchesTarget(b));
+      const remainingWarnBooks = prevWarnBooks.filter((b) => !bookMatchesTarget(b));
+
+      const mergedBook: BillingNoticeBookItem = {
+        ...bookWithIncident,
+        coverImage: bookWithIncident.coverImage || matchedWarnBook?.coverImage,
+        author: bookWithIncident.author || matchedWarnBook?.author,
+        isbn: bookWithIncident.isbn || matchedWarnBook?.isbn,
+        publisher: bookWithIncident.publisher || matchedWarnBook?.publisher,
+        publicationYear: bookWithIncident.publicationYear || matchedWarnBook?.publicationYear,
+        borrowedAt: bookWithIncident.borrowedAt || matchedWarnBook?.borrowedAt,
+        dueDate: bookWithIncident.dueDate || matchedWarnBook?.dueDate,
+      };
+
+      const bookPrice = roundMoney(Number(mergedBook.price || 0));
+      const ovFine = roundMoney(Number(overdueFine || 0));
+      const totalAmt = roundMoney(bookPrice + ovFine + procFee);
+      const hasOtherSameDay = existingNotices.some(
+        (n) =>
+          n &&
+          n.id !== prevWarn.id &&
+          n.reasonType === 'damaged_lost' &&
+          Number(n.memberMbrid || 0) === mbrid &&
+          extractYmdDate(n.roundDate || n.createdAt) === roundDate
+      );
+
+      savedNotice = {
+        ...prevWarn,
+        id: prevWarn.id,
+        noticeNo: prevWarn.noticeNo,
+        memberMbrid: mbrid,
+        memberBarcode: memberInfo.barcode,
+        memberName: memberInfo.fullName,
+        memberClass: memberInfo.memberClass || prevWarn.memberClass || undefined,
+        reasonType: 'damaged_lost',
+        isWarningOnly: undefined,
+        incidentSubtype: 'lost',
+        roundDate,
+        incidentIds: incidentId ? [incidentId] : undefined,
+        accountCategory: resolveUnifiedFineCategory({
+          hasLostOrDamaged: true,
+          hasOverdue: ovFine > 0,
+        }),
+        bookTitle: mergedBook.title,
+        books: [mergedBook],
+        bookReplacementAmount: bookPrice,
+        overdueDays: Math.max(0, Number(overdueDays || 0)),
+        overdueFineAmount: ovFine,
+        processingFee: procFee,
+        compensationOption: 'pay_money',
+        librarianName: String(operatorName || prevWarn.librarianName || 'บรรณารักษ์ห้องสมุด').trim(),
+        description: buildNoticeSummaryDescription({
+          books: [mergedBook],
+          bookTitle: mergedBook.title,
+          processingFee: procFee,
+          overdueDays,
+          overdueFineAmount: ovFine,
+          incidentSubtype: 'lost',
+        }),
+        originalAmount: totalAmt,
+        waivedAmount: 0,
+        netAmount: totalAmt,
+        paidAmount: 0,
+        remainingAmount: totalAmt,
+        status: 'unpaid',
+        createdAt: roundDate,
+        dueDate: addDaysToYmd(roundDate, finCfg.defaultDueDays),
+        backendFineId: hasOtherSameDay && incidentId
+          ? `lost_round_${mbrid}_${roundDate}_${incidentId}`
+          : `lost_round_${mbrid}_${roundDate}`,
+      };
+      existingNotices[warningNoticeIdx] = savedNotice;
+
+      // If the warning notice originally contained other books not yet reported lost, preserve them as a remaining warning notice
+      if (remainingWarnBooks.length > 0) {
+        const remNoticeNo = nextDocNumber(
+          finCfg.lostPrefix,
+          existingNotices.map((n) => n.noticeNo)
+        );
+        const remBookSum = roundMoney(remainingWarnBooks.reduce((s, b) => s + Number(b.originalPrice ?? b.price ?? 0), 0));
+        const remOvDays = remainingWarnBooks.reduce((s, b) => s + Number(b.overdueDays || 0), 0);
+        const remOvFine = roundMoney(remainingWarnBooks.reduce((s, b) => s + Number(b.overdueFine || 0), 0));
+        const remProc = Number(prevWarn.processingFee ?? procFee);
+        const remTotal = roundMoney(remBookSum + remOvFine + remProc);
+        existingNotices.push({
+          ...prevWarn,
+          id: `ntc_warn14_rem_${Date.now()}`,
+          noticeNo: remNoticeNo,
+          reasonType: 'overdue_14_warning',
+          isWarningOnly: true,
+          books: remainingWarnBooks,
+          bookTitle: remainingWarnBooks.map((b) => b.title).filter(Boolean).join(', '),
+          bookReplacementAmount: remBookSum,
+          overdueDays: remOvDays,
+          overdueFineAmount: remOvFine,
+          processingFee: remProc,
+          originalAmount: remTotal,
+          waivedAmount: 0,
+          netAmount: remTotal,
+          paidAmount: 0,
+          remainingAmount: remTotal,
+          status: 'unpaid',
+          description: `แจ้งส่งคืนหนังสือเกินกำหนด 14 วัน ${remainingWarnBooks.length} เล่ม${remOvDays > 0 ? ` (เกินกำหนด ${remOvDays} วัน)` : ''}`,
+        });
+      }
+      pruneBookFromWarningNotices(savedNotice.id);
     } else {
       const noticeNo = nextDocNumber(
         finCfg.lostPrefix,
@@ -1331,7 +1498,7 @@ export async function syncMemberPaymentToBillingAndCashflow(params: {
         const settledChargeIds = new Set(settledCharges.map((sc) => `acc_${sc.row.transid}`));
         const memberUnpaidIndices: number[] = [];
         existingNotices.forEach((n, idx) => {
-          if (!n || n.status !== 'unpaid' || n.reasonType === 'damaged_lost') return;
+          if (!n || n.status !== 'unpaid' || n.reasonType === 'damaged_lost' || n.reasonType === 'overdue_14_warning' || n.isWarningOnly) return;
           if (!noticeBelongsToMember(n, mbrid, memberBarLower, fullNameLower, plainNameLower)) return;
           const nBar = extractBarcodeFromAccountDesc(n.description || n.bookTitle || '');
           if (payBarcodeHint && nBar && !barcodesMatchLoose(nBar, payBarcodeHint)) return;
@@ -2494,7 +2661,7 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
           // Upgrade an existing standalone overdue_fine notice in-place if present so we keep its noticeNo!
           const exactBfidCheck = `acc_${tx.transid}`;
           const existingStandaloneIdx = notices.findIndex((n) => {
-            if (!n || matchedNoticeIds.has(n.id) || n.status === 'voided' || n.reasonType === 'damaged_lost') return false;
+            if (!n || matchedNoticeIds.has(n.id) || n.status === 'voided' || n.reasonType === 'damaged_lost' || n.reasonType === 'overdue_14_warning' || n.isWarningOnly) return false;
             if (!noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)) return false;
             if (noticeHasBarcodeConflict(n, bookBarcodeVal)) return false;
             if (n.backendFineId === exactBfidCheck) return true;
@@ -2603,7 +2770,7 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
       // Priority 1: exact backendFineId === acc_<transid>, ONLY if barcode does not conflict
       let matchIdx = notices.findIndex((n) => {
         if (!n || matchedNoticeIds.has(n.id)) return false;
-        if (n.status === 'voided' || n.reasonType === 'damaged_lost') return false;
+        if (n.status === 'voided' || n.reasonType === 'damaged_lost' || n.reasonType === 'overdue_14_warning' || n.isWarningOnly) return false;
         if (!noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)) return false;
         if (n.backendFineId !== exactBfid) return false;
         if (noticeHasBarcodeConflict(n, txBarcode)) return false;
@@ -2615,7 +2782,7 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
       if (matchIdx < 0) {
         matchIdx = notices.findIndex((n) => {
           if (!n || matchedNoticeIds.has(n.id)) return false;
-          if (n.status === 'voided' || n.reasonType === 'damaged_lost') return false;
+          if (n.status === 'voided' || n.reasonType === 'damaged_lost' || n.reasonType === 'overdue_14_warning' || n.isWarningOnly) return false;
           if (!noticeBelongsToMember(n, mbrid, barLower, fullLower, plainLower)) return false;
           if (noticeHasBarcodeConflict(n, txBarcode)) return false;
           const amtClose = Math.abs(Number(n.netAmount || n.originalAmount || 0) - amt) < 0.02;
@@ -2886,6 +3053,11 @@ export async function reconcileAllBillingNoticesWithMemberAccounts(
   const keptNotices: BillingNoticeInvoice[] = [];
   for (const n of notices) {
     if (!n) continue;
+    // NEVER orphan-delete warning-only 14-day overdue return notices (they intentionally have no member_account charge yet)
+    if (n.reasonType === 'overdue_14_warning' || n.isWarningOnly) {
+      keptNotices.push(n);
+      continue;
+    }
     const nId = String(n.id || '');
     const bfid = String(n.backendFineId || '');
     let isOrphan = false;
@@ -4596,7 +4768,9 @@ export async function cascadeDeleteFinanceRecord(params: {
         affectedMbrids.add(Number(nAccMatch[1]));
       }
 
-      if (mbrid > 0) {
+      const isWarningOnlyTarget =
+        targetNotice.reasonType === 'overdue_14_warning' || Boolean(targetNotice.isWarningOnly);
+      if (mbrid > 0 && !isWarningOnlyTarget) {
         const { data: accRows } = await supabase
           .from('member_account')
           .select('*')
@@ -5514,7 +5688,7 @@ export function buildUnifiedMemberOverdueHistory(params: {
     const matchedNotice =
       matchedPreservedLostNotice ||
       memberNotices.find((n) => {
-        if (usedNoticeIds.has(n.id) || n.reasonType === 'damaged_lost' || n.status === 'voided') return false;
+        if (usedNoticeIds.has(n.id) || n.reasonType === 'damaged_lost' || n.reasonType === 'overdue_14_warning' || n.isWarningOnly || n.status === 'voided') return false;
         if (opacNoticeHasBarcodeConflict(n, resolvedBarcode)) return false;
         if (n.backendFineId === `acc_${tid}`) return true;
         // Reject notices already bound to a different member_account transaction
@@ -7052,7 +7226,7 @@ export async function resolveLostBookCase(params: {
 
       // If a standalone overdue_fine notice already exists for this overdue charge, upgrade it in-place (preserving its noticeNo!)
       const existingStandaloneIdx = notices.findIndex((n) => {
-        if (!n || n.status === 'voided' || n.reasonType === 'damaged_lost') return false;
+        if (!n || n.status === 'voided' || n.reasonType === 'damaged_lost' || n.reasonType === 'overdue_14_warning' || n.isWarningOnly) return false;
         if (!noticeBelongsToMember(n, resolvedMbrid, barLower, fullLower, plainLower)) return false;
         const bfMatch = String(n.backendFineId || '').match(/^acc_(\d+)$/);
         if (bfMatch && matchedBookOverdueTransids.has(Number(bfMatch[1]))) return true;

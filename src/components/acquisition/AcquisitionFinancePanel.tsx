@@ -2548,8 +2548,10 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     };
     let syncedToMemberAccount = false;
 
+    const isWarningOnlyNotice =
+      notice.reasonType === 'overdue_14_warning' || Boolean(notice.isWarningOnly);
     const netAmt = Number(notice.netAmount || notice.originalAmount || 0);
-    if (targetMbrid && netAmt > 0.009) {
+    if (!isWarningOnlyNotice && targetMbrid && netAmt > 0.009) {
       try {
         let currentMemberFineBalance = 0;
         const mResp = await fetch(`/api/members/${targetMbrid}`, {
@@ -2568,7 +2570,13 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         }
 
         const existingUnpaidForMember = billingRef.current.notices
-          .filter(n => n.status === 'unpaid' && Number(n.memberMbrid || 0) === targetMbrid)
+          .filter(
+            n =>
+              n.status === 'unpaid' &&
+              n.reasonType !== 'overdue_14_warning' &&
+              !n.isWarningOnly &&
+              Number(n.memberMbrid || 0) === targetMbrid
+          )
           .reduce(
             (sum, n) =>
               sum +
@@ -2659,7 +2667,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
 
     broadcastLibrarySync('billing_pos', { noticeId: enrichedNotice.id });
     notify(
-      syncedToMemberAccount
+      isWarningOnlyNotice
+        ? `สร้างใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน เลขที่ ${enrichedNotice.noticeNo} เรียบร้อยแล้ว (ยังไม่ตั้งค่าปรับในบัญชีสมาชิก)`
+        : syncedToMemberAccount
         ? `ออกใบแจ้งหนี้เลขที่ ${enrichedNotice.noticeNo} และบันทึกรายการค่าปรับเข้าบัญชีสมาชิกเรียบร้อยแล้ว`
         : `ออกใบแจ้งหนี้เลขที่ ${enrichedNotice.noticeNo} เรียบร้อยแล้ว`
     );

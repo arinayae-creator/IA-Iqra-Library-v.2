@@ -11729,6 +11729,7 @@ function resolveBookCoverUrl(book: any): string {
 function buildBillingBookItem(
   book: any,
   extra?: Partial<{
+    borrowedAt: string;
     dueDate: string;
     overdueDays: number;
     overdueFine: number;
@@ -11737,6 +11738,9 @@ function buildBillingBookItem(
   }>
 ) {
   const bar = formatAccessionNo(book?.accession_no) || String(book?.barcode || book?.id || '-');
+  const borrowedAtVal = String(
+    extra?.borrowedAt || book?.borrowed_at || book?.checkout_date || ''
+  ).slice(0, 10);
   return {
     bookId: String(book?.id || ''),
     barcode: bar,
@@ -11747,6 +11751,7 @@ function buildBillingBookItem(
     publisher: String(book?.publisher || ''),
     publicationYear: String(book?.publication_year || ''),
     price: parseBookPriceNumber(book?.price),
+    ...(borrowedAtVal ? { borrowedAt: borrowedAtVal } : {}),
     dueDate: String(extra?.dueDate || book?.due_date || '').slice(0, 10),
     overdueDays: Number(extra?.overdueDays || 0),
     overdueFine: Number(extra?.overdueFine || 0),
@@ -12135,13 +12140,17 @@ app.get('/api/fines/member-billing-detail/:mbrid', async (req, res) => {
       return null;
     };
 
-    // Map latest checkout due_back_dt per copyid from biblio_status_hist
+    // Map latest checkout due_back_dt & status_begin_dt per copyid from biblio_status_hist
     const histRows = histRes.data || [];
     const dueByCopyId = new Map<number, string>();
+    const borrowedByCopyId = new Map<number, string>();
     for (const h of histRows) {
       const cid = Number(h.copyid || 0);
       if (cid && h.due_back_dt && !dueByCopyId.has(cid)) {
         dueByCopyId.set(cid, String(h.due_back_dt).slice(0, 10));
+      }
+      if (cid && String(h.status_cd || '').trim().toLowerCase() === 'out' && h.status_begin_dt && !borrowedByCopyId.has(cid)) {
+        borrowedByCopyId.set(cid, String(h.status_begin_dt).slice(0, 10));
       }
     }
 
@@ -12442,7 +12451,9 @@ app.get('/api/fines/member-billing-detail/:mbrid', async (req, res) => {
     // E) From active overdue loans & cachedMemberFines
     for (const loan of enrichedLoans) {
       if (Number(loan.overdue_days || 0) > 0) {
+        const loanCid = resolveBookNumericIds(loan).copyid;
         const bookObj = buildBillingBookItem(loan, {
+          borrowedAt: borrowedByCopyId.get(loanCid) || String((loan as any).borrowed_at || '').slice(0, 10),
           dueDate: String(loan.due_date || '').slice(0, 10),
           overdueDays: Number(loan.overdue_days || 0),
           overdueFine: Number(loan.estimated_fine || 0),

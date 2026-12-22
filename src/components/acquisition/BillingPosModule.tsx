@@ -81,6 +81,7 @@ interface BillingPosModuleProps {
 
 const REASON_LABELS: Record<BillingReasonType, string> = {
   overdue_fine: 'ค่าปรับเกินกำหนดคืน',
+  overdue_14_warning: 'ใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน',
   damaged_lost: 'ค่าชดใช้หนังสือชำรุด / สูญหาย',
   membership_fee: 'ค่าสมัคร / ต่ออายุสมาชิก',
   printing_service: 'ค่าถ่ายเอกสาร / พิมพ์งาน',
@@ -166,6 +167,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
 
   const pickAccountCategoryForReason = useCallback(
     (reason: BillingReasonType): string => {
+      if (reason === 'overdue_14_warning') {
+        return 'ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด';
+      }
       if (reason === 'damaged_lost') {
         return (
           incomeAccountCategories.find(c => /หาย|ชำรุด|ชดใช้/.test(c)) ||
@@ -393,6 +397,39 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
           `${subtype === 'lost' ? 'แจ้งหนังสือหาย' : 'แจ้งหนังสือชำรุด'} ${Math.max(1, booksToUse.length)} เล่ม${
             ovDays > 0 ? ` + ค่าปรับเกินกำหนด ${ovDays} วัน` : ''
           }${fee > 0 ? ` + ค่าดำเนินการ ${fee} บาท` : ''}`
+        );
+      } else if (nextReason === 'overdue_14_warning') {
+        const fee = Number(financeSettings.defaultProcessingFee ?? 50);
+        const dueDays = Number(financeSettings.defaultDueDays || 14);
+        setNoticeAccountCategory('ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด');
+        setNoticeProcessingFee(fee);
+        setNoticeDueDate(addDaysIso(today, dueDays));
+        const booksToUse =
+          detail && detail.overdueBooks.length > 0
+            ? detail.overdueBooks
+            : detail && detail.activeBooks.length > 0
+            ? detail.activeBooks
+            : detail && detail.lostDamagedBooks.length > 0
+            ? detail.lostDamagedBooks
+            : noticeBooks;
+        if (booksToUse.length > 0) {
+          setNoticeBooks(booksToUse);
+          setNoticeBookTitle(booksToUse.map(b => b.title).join(', '));
+        }
+        const ovDays = detail
+          ? detail.overdueDays || booksToUse.reduce((s, b) => s + Number(b.overdueDays || 0), 0)
+          : booksToUse.reduce((s, b) => s + Number(b.overdueDays || 0), 0);
+        const ovFine = detail
+          ? detail.overdueFineAmount || booksToUse.reduce((s, b) => s + Number(b.overdueFine || 0), 0)
+          : booksToUse.reduce((s, b) => s + Number(b.overdueFine || 0), 0);
+        setNoticeOverdueDays(ovDays);
+        setNoticeOverdueFineAmount(ovFine);
+        const total = recalcDamagedLostTotal(booksToUse, ovFine, fee);
+        setNoticeAmount(total > 0 ? total : fee);
+        setNoticeDesc(
+          `แจ้งส่งคืนหนังสือเกินกำหนด 14 วัน ${Math.max(1, booksToUse.length)} เล่ม${
+            ovDays > 0 ? ` (เกินกำหนด ${ovDays} วัน)` : ''
+          }`
         );
       } else if (nextReason === 'overdue_fine') {
         // กรณีค่าปรับเกินกำหนด ไม่ต้องมีค่าดำเนินการ
@@ -817,7 +854,11 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     const hasBooks = Array.isArray(notice.books) && notice.books.length > 0;
     const needsBookLookup =
       (hasBooks && notice.books!.some(b => !b.coverImage || b.coverImage === '-')) ||
-      (!hasBooks && Boolean(notice.bookTitle) && (notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_fine'));
+      (!hasBooks &&
+        Boolean(notice.bookTitle) &&
+        (notice.reasonType === 'damaged_lost' ||
+          notice.reasonType === 'overdue_14_warning' ||
+          notice.reasonType === 'overdue_fine'));
     if (!needsBookLookup) return;
 
     const sourceBooks: BillingNoticeBookItem[] = hasBooks
@@ -875,7 +916,10 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     setNoticeBooks(
       Array.isArray(notice.books) && notice.books.length > 0
         ? notice.books.map(b => ({ ...b }))
-        : notice.bookTitle && (notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_fine')
+        : notice.bookTitle &&
+          (notice.reasonType === 'damaged_lost' ||
+            notice.reasonType === 'overdue_14_warning' ||
+            notice.reasonType === 'overdue_fine')
         ? [
             {
               barcode: '',
@@ -893,7 +937,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     setNoticeProcessingFee(
       Number(
         notice.processingFee ??
-          (notice.reasonType === 'damaged_lost' ? financeSettings.defaultProcessingFee : 0)
+          (notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_14_warning'
+            ? financeSettings.defaultProcessingFee
+            : 0)
       )
     );
     setNoticeLibrarianName(notice.librarianName || currentOperator || 'บรรณารักษ์ห้องสมุด');
@@ -912,7 +958,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
 
   const handleSaveNotice = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!noticeMemberName.trim() || noticeAmount <= 0) {
+    const isOverdue14Warning = noticeReasonType === 'overdue_14_warning';
+    const isLostLike = noticeReasonType === 'damaged_lost' || isOverdue14Warning;
+    if (!noticeMemberName.trim() || (!isOverdue14Warning && noticeAmount <= 0)) {
       onNotify('กรุณาระบุชื่อสมาชิกและยอดเงินที่ถูกต้อง');
       return;
     }
@@ -944,7 +992,10 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     const bookReplacementAmount = Number(
       cleanedBooks.reduce((s, b) => s + Number(b.price || 0), 0).toFixed(2)
     );
-    const effectiveProcessingFee = noticeReasonType === 'damaged_lost' ? Number(noticeProcessingFee || 0) : 0;
+    const effectiveProcessingFee = isLostLike ? Number(noticeProcessingFee || 0) : 0;
+    const effectiveCategory = isOverdue14Warning
+      ? 'ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด'
+      : noticeAccountCategory || undefined;
 
     if (existingNotice) {
       const newOriginal = Number(noticeAmount);
@@ -957,7 +1008,8 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         memberClass: noticeMemberClass.trim() || undefined,
         memberMbrid: noticeMemberMbrid,
         reasonType: noticeReasonType,
-        accountCategory: noticeAccountCategory || undefined,
+        isWarningOnly: isOverdue14Warning ? true : undefined,
+        accountCategory: effectiveCategory,
         incidentSubtype: noticeReasonType === 'damaged_lost' ? noticeIncidentSubtype : undefined,
         bookTitle:
           cleanedBooks.length > 0
@@ -965,21 +1017,21 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
             : noticeBookTitle.trim() || undefined,
         books: cleanedBooks.length > 0 ? cleanedBooks : undefined,
         overdueDays:
-          noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine'
+          isLostLike || noticeReasonType === 'overdue_fine'
             ? Number(noticeOverdueDays || 0)
             : undefined,
         overdueFineAmount:
-          noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine'
+          isLostLike || noticeReasonType === 'overdue_fine'
             ? Number(noticeOverdueFineAmount || 0)
             : undefined,
-        bookReplacementAmount: noticeReasonType === 'damaged_lost' ? bookReplacementAmount : undefined,
+        bookReplacementAmount: isLostLike ? bookReplacementAmount : undefined,
         processingFee: effectiveProcessingFee,
         librarianName: noticeLibrarianName.trim() || currentOperator || 'บรรณารักษ์ห้องสมุด',
         serviceQuantity: noticeReasonType === 'printing_service' ? Number(noticeServiceQty || 1) : undefined,
         serviceUnitPrice: noticeReasonType === 'printing_service' ? Number(noticeServiceUnitPrice || 0) : undefined,
         serviceUnitLabel: noticeReasonType === 'printing_service' ? noticeServiceUnitLabel.trim() || 'แผ่น' : undefined,
         membershipPeriodLabel: noticeReasonType === 'membership_fee' ? noticeMembershipPeriod.trim() : undefined,
-        description: noticeDesc.trim() || noticeAccountCategory || REASON_LABELS[noticeReasonType],
+        description: noticeDesc.trim() || effectiveCategory || REASON_LABELS[noticeReasonType],
         originalAmount: newOriginal,
         waivedAmount: keptWaived,
         netAmount: newNet,
@@ -994,10 +1046,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       return;
     }
 
-    const prefix =
-      noticeReasonType === 'damaged_lost'
-        ? financeSettings.lostNoticePrefix || 'LIB'
-        : financeSettings.noticePrefix || 'INV';
+    const prefix = isLostLike
+      ? financeSettings.lostNoticePrefix || 'LIB'
+      : financeSettings.noticePrefix || 'INV';
     const noticeNo = nextRunningNumber(
       prefix,
       billing.notices.map(n => n.noticeNo),
@@ -1005,26 +1056,27 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     );
 
     const notice: BillingNoticeInvoice = {
-      id: `ntc_${Date.now()}`,
+      id: isOverdue14Warning ? `ntc_warn14_${Date.now()}` : `ntc_${Date.now()}`,
       noticeNo,
       memberBarcode: noticeMemberCode.trim() || '-',
       memberName: noticeMemberName.trim(),
       memberClass: noticeMemberClass.trim() || undefined,
       memberMbrid: noticeMemberMbrid,
       reasonType: noticeReasonType,
-      accountCategory: noticeAccountCategory || undefined,
+      isWarningOnly: isOverdue14Warning ? true : undefined,
+      accountCategory: effectiveCategory,
       incidentSubtype: noticeReasonType === 'damaged_lost' ? noticeIncidentSubtype : undefined,
       bookTitle:
         cleanedBooks.length > 0
           ? cleanedBooks.map(b => b.title).join(', ')
           : noticeBookTitle.trim() || undefined,
       books: cleanedBooks.length > 0 ? cleanedBooks : undefined,
-      overdueDays: noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine' ? Number(noticeOverdueDays || 0) : undefined,
+      overdueDays: isLostLike || noticeReasonType === 'overdue_fine' ? Number(noticeOverdueDays || 0) : undefined,
       overdueFineAmount:
-        noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine'
+        isLostLike || noticeReasonType === 'overdue_fine'
           ? Number(noticeOverdueFineAmount || 0)
           : undefined,
-      bookReplacementAmount: noticeReasonType === 'damaged_lost' ? bookReplacementAmount : undefined,
+      bookReplacementAmount: isLostLike ? bookReplacementAmount : undefined,
       processingFee: effectiveProcessingFee,
       compensationOption: noticeReasonType === 'damaged_lost' ? 'undecided' : undefined,
       librarianName: noticeLibrarianName.trim() || currentOperator || 'บรรณารักษ์ห้องสมุด',
@@ -1032,7 +1084,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       serviceUnitPrice: noticeReasonType === 'printing_service' ? Number(noticeServiceUnitPrice || 0) : undefined,
       serviceUnitLabel: noticeReasonType === 'printing_service' ? noticeServiceUnitLabel.trim() || 'แผ่น' : undefined,
       membershipPeriodLabel: noticeReasonType === 'membership_fee' ? noticeMembershipPeriod.trim() : undefined,
-      description: noticeDesc.trim() || noticeAccountCategory || REASON_LABELS[noticeReasonType],
+      description: noticeDesc.trim() || effectiveCategory || REASON_LABELS[noticeReasonType],
       originalAmount: Number(noticeAmount),
       waivedAmount: 0,
       netAmount: Number(noticeAmount),
@@ -1315,7 +1367,13 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
     setVoidTarget(null);
   };
 
-  const unpaidNotices = useMemo(() => billing.notices.filter(n => n.status === 'unpaid'), [billing.notices]);
+  const unpaidNotices = useMemo(
+    () =>
+      billing.notices.filter(
+        n => n.status === 'unpaid' && n.reasonType !== 'overdue_14_warning' && !n.isWarningOnly
+      ),
+    [billing.notices]
+  );
 
   const filteredNotices = useMemo(() => {
     if (!searchQuery.trim()) return billing.notices;
@@ -1535,28 +1593,48 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       </td>
                       <td className="py-3 px-4 max-w-md">
                         <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          {getNoticeDisplayTypeLabel(n)}
+                          {n.reasonType === 'overdue_14_warning'
+                            ? 'ใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน'
+                            : getNoticeDisplayTypeLabel(n)}
                         </div>
-                        {n.reasonType === 'damaged_lost' ? (
+                        {n.reasonType === 'damaged_lost' || n.reasonType === 'overdue_14_warning' ? (
                           <div className="mt-1 space-y-0.5 text-[11px] text-slate-600 dark:text-slate-300">
-                            {buildConsolidatedLostNoticeItems({
-                              books: n.books,
-                              bookTitle: n.bookTitle,
-                              bookReplacementAmount: n.bookReplacementAmount,
-                              processingFee: n.processingFee,
-                              processingFeeWaived: n.processingFeeWaived,
-                              processingFeeWaivedReason: n.processingFeeWaivedReason || n.waiverReason,
-                              overdueDays: n.overdueDays,
-                              overdueFineAmount: n.overdueFineAmount,
-                              incidentSubtype: n.incidentSubtype,
-                              fallbackDescription: n.description,
-                              fallbackAmount: n.netAmount
-                            }).map((line, lIdx) => (
-                              <div key={lIdx} className={`leading-snug ${line.waived ? 'text-emerald-700 dark:text-emerald-300' : ''}`}>
-                                <span className="font-mono text-slate-400 mr-1">{lIdx + 1}.</span>
-                                <span>{line.description}</span>
-                              </div>
-                            ))}
+                            {n.reasonType === 'overdue_14_warning' ? (
+                              <>
+                                <div className="text-sky-700 dark:text-sky-300 font-medium">
+                                  ไม่สามารถนำตัวเล่มมาส่งคืนห้องสมุดภายในวันที่กำหนด เกิน 14 วัน
+                                </div>
+                                {(n.books || []).map((bk, bIdx) => (
+                                  <div key={bIdx} className="leading-snug">
+                                    <span className="font-mono text-slate-400 mr-1">{bIdx + 1}.</span>
+                                    <span>
+                                      {bk.title}
+                                      {bk.barcode && bk.barcode !== '-' ? ` [${bk.barcode}]` : ''}
+                                      {Number(bk.overdueDays || 0) > 0 ? ` (เกิน ${bk.overdueDays} วัน)` : ''}
+                                    </span>
+                                  </div>
+                                ))}
+                              </>
+                            ) : (
+                              buildConsolidatedLostNoticeItems({
+                                books: n.books,
+                                bookTitle: n.bookTitle,
+                                bookReplacementAmount: n.bookReplacementAmount,
+                                processingFee: n.processingFee,
+                                processingFeeWaived: n.processingFeeWaived,
+                                processingFeeWaivedReason: n.processingFeeWaivedReason || n.waiverReason,
+                                overdueDays: n.overdueDays,
+                                overdueFineAmount: n.overdueFineAmount,
+                                incidentSubtype: n.incidentSubtype,
+                                fallbackDescription: n.description,
+                                fallbackAmount: n.netAmount
+                              }).map((line, lIdx) => (
+                                <div key={lIdx} className={`leading-snug ${line.waived ? 'text-emerald-700 dark:text-emerald-300' : ''}`}>
+                                  <span className="font-mono text-slate-400 mr-1">{lIdx + 1}.</span>
+                                  <span>{line.description}</span>
+                                </div>
+                              ))
+                            )}
                           </div>
                         ) : (
                           <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{n.description}</div>
@@ -1564,7 +1642,13 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums">
                         <div className="font-bold text-slate-900 dark:text-slate-100">{formatThb(n.netAmount)}</div>
-                        {n.status === 'unpaid' && Number(n.paidAmount || 0) > 0.009 && (
+                        {(n.reasonType === 'overdue_14_warning' || n.isWarningOnly) && (
+                          <div className="text-[10px] text-sky-700 dark:text-sky-300">ยอดประเมิน (ยังไม่ตั้งหนี้)</div>
+                        )}
+                        {n.status === 'unpaid' &&
+                          n.reasonType !== 'overdue_14_warning' &&
+                          !n.isWarningOnly &&
+                          Number(n.paidAmount || 0) > 0.009 && (
                           <div className="text-[10px] text-amber-700 dark:text-amber-300">
                             ชำระแล้ว ฿{formatThb(Number(n.paidAmount || 0))} · คงเหลือ ฿{formatThb(Number(n.remainingAmount ?? Math.max(0, n.netAmount - Number(n.paidAmount || 0))))}
                           </div>
@@ -1576,7 +1660,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       <td className="py-3 px-4">
                         <span
                           className={`font-semibold ${
-                            n.status === 'paid'
+                            n.reasonType === 'overdue_14_warning' || n.isWarningOnly
+                              ? 'text-sky-700 dark:text-sky-300'
+                              : n.status === 'paid'
                               ? 'text-emerald-700 dark:text-emerald-300'
                               : n.status === 'waived'
                               ? 'text-indigo-700 dark:text-indigo-300'
@@ -1585,7 +1671,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                               : 'text-rose-600 dark:text-rose-400'
                           }`}
                         >
-                          {n.status === 'paid'
+                          {n.reasonType === 'overdue_14_warning' || n.isWarningOnly
+                            ? 'ใบแจ้งเตือน (ยังไม่ตั้งค่าปรับ)'
+                            : n.status === 'paid'
                             ? `ชำระแล้ว (${n.receiptNo || ''})`
                             : n.status === 'waived'
                             ? 'ยกเว้นค่าปรับแล้ว'
@@ -1598,7 +1686,7 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right">
                         <div className="inline-flex items-center gap-1">
-                          {n.status === 'unpaid' && (
+                          {n.status === 'unpaid' && n.reasonType !== 'overdue_14_warning' && !n.isWarningOnly && (
                             <>
                               <button
                                 type="button"
@@ -2358,11 +2446,16 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {(noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_fine') && (
-                    <div className="inline-flex rounded-md border border-sky-300 dark:border-sky-700/80 bg-white dark:bg-slate-900 p-0.5 text-[11px]">
+                  {(noticeReasonType === 'damaged_lost' ||
+                    noticeReasonType === 'overdue_fine' ||
+                    noticeReasonType === 'overdue_14_warning') && (
+                    <div className="inline-flex flex-wrap rounded-md border border-sky-300 dark:border-sky-700/80 bg-white dark:bg-slate-900 p-0.5 text-[11px] gap-0.5">
                       <button
                         type="button"
-                        onClick={() => applyReasonTypeDefaults('overdue_fine', memberDetail)}
+                        onClick={() => {
+                          setNoticeAccountCategory(pickAccountCategoryForReason('overdue_fine'));
+                          applyReasonTypeDefaults('overdue_fine', memberDetail);
+                        }}
                         className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
                           noticeReasonType === 'overdue_fine' ? 'bg-slate-900 dark:bg-slate-700 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                         }`}
@@ -2371,17 +2464,34 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => applyReasonTypeDefaults('damaged_lost', memberDetail)}
+                        onClick={() => {
+                          setNoticeAccountCategory(pickAccountCategoryForReason('damaged_lost'));
+                          applyReasonTypeDefaults('damaged_lost', memberDetail);
+                        }}
                         className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
                           noticeReasonType === 'damaged_lost' ? 'bg-amber-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                         }`}
                       >
                         หนังสือหาย/ชำรุด (+ค่าดำเนินการ)
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNoticeAccountCategory('ค่าปรับเกินกำหนด และค่าปรับหนังสือหาย/ชำรุด');
+                          applyReasonTypeDefaults('overdue_14_warning', memberDetail);
+                        }}
+                        className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                          noticeReasonType === 'overdue_14_warning' ? 'bg-sky-700 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        ใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน
+                      </button>
                     </div>
                   )}
                   <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">
-                    {noticeReasonType === 'damaged_lost'
+                    {noticeReasonType === 'overdue_14_warning'
+                      ? 'ใบแจ้งเตือนเท่านั้น · ยังไม่สร้างค่าปรับในบัญชีสมาชิก'
+                      : noticeReasonType === 'damaged_lost'
                       ? financeSettings.defaultProcessingFee > 0
                         ? `รวมค่าดำเนินการ ${financeSettings.defaultProcessingFee} บาท/ใบแจ้งหนี้`
                         : 'ค่าดำเนินการ 0 บาท (ตั้งค่าไว้ที่ 0 บาท)'
@@ -2390,28 +2500,51 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                 </div>
               </div>
 
-              {/* 3A. DAMAGED / LOST BOOK SECTION */}
-              {noticeReasonType === 'damaged_lost' && (
-                <div className="space-y-3 p-4 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/40">
+              {/* 3A. DAMAGED / LOST BOOK & OVERDUE > 14 DAYS WARNING SECTION */}
+              {(noticeReasonType === 'damaged_lost' || noticeReasonType === 'overdue_14_warning') && (
+                <div
+                  className={`space-y-3 p-4 rounded-xl border ${
+                    noticeReasonType === 'overdue_14_warning'
+                      ? 'border-sky-200 dark:border-sky-800/70 bg-sky-50/40 dark:bg-sky-950/30'
+                      : 'border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/40'
+                  }`}
+                >
+                  {noticeReasonType === 'overdue_14_warning' && (
+                    <div className="px-3 py-2 rounded-lg bg-sky-100/80 dark:bg-sky-900/40 border border-sky-300/80 dark:border-sky-700 text-[11px] text-sky-900 dark:text-sky-100 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-sky-700 dark:text-sky-300 shrink-0 mt-0.5" />
+                      <div>
+                        <strong>โหมดใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน:</strong>{' '}
+                        การบันทึกเอกสารนี้จะ<strong>ยังไม่สร้างรายการค่าปรับ</strong>ในบัญชีสมาชิก (ออกเป็นใบแจ้งเตือนเพื่อส่งให้สมาชิก/ผู้ปกครองเท่านั้น) หากภายหลังมีการแจ้งหนังสือหาย ระบบจะเปลี่ยนเอกสารนี้เป็นใบแจ้งหนี้หนังสือหาย/ชำรุดและตั้งค่าปรับตามขั้นตอนปกติให้อัตโนมัติ
+                      </div>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
                       <span className="font-bold text-slate-800 dark:text-slate-100">ลักษณะเหตุการณ์:</span>
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
-                        <input
-                          type="radio"
-                          checked={noticeIncidentSubtype === 'lost'}
-                          onChange={() => setNoticeIncidentSubtype('lost')}
-                        />
-                        หนังสือหาย
-                      </label>
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
-                        <input
-                          type="radio"
-                          checked={noticeIncidentSubtype === 'damaged'}
-                          onChange={() => setNoticeIncidentSubtype('damaged')}
-                        />
-                        หนังสือชำรุด
-                      </label>
+                      {noticeReasonType === 'overdue_14_warning' ? (
+                        <span className="font-semibold text-sky-900 dark:text-sky-200">
+                          ไม่สามารถนำตัวเล่มมาส่งคืนห้องสมุดภายในวันที่กำหนด เกิน 14 วัน
+                        </span>
+                      ) : (
+                        <>
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
+                            <input
+                              type="radio"
+                              checked={noticeIncidentSubtype === 'lost'}
+                              onChange={() => setNoticeIncidentSubtype('lost')}
+                            />
+                            หนังสือหาย
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
+                            <input
+                              type="radio"
+                              checked={noticeIncidentSubtype === 'damaged'}
+                              onChange={() => setNoticeIncidentSubtype('damaged')}
+                            />
+                            หนังสือชำรุด
+                          </label>
+                        </>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -2426,7 +2559,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                             publisher: '',
                             publicationYear: '',
                             price: 0,
-                            dueDate: getTodayIsoDate()
+                            borrowedAt: '',
+                            dueDate: getTodayIsoDate(),
+                            overdueDays: noticeReasonType === 'overdue_14_warning' ? 15 : 0
                           }
                         ])
                       }
@@ -2438,7 +2573,9 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
 
                   {noticeBooks.length === 0 ? (
                     <div className="p-3 bg-white dark:bg-slate-900 border border-dashed border-amber-300 dark:border-amber-700/80 rounded-lg text-center text-slate-500 dark:text-slate-400">
-                      ยังไม่มีรายการหนังสือ — กดปุ่ม &ldquo;+ เพิ่มรายการหนังสือ&rdquo; เพื่อกรอกรายละเอียดหนังสือที่หาย/ชำรุด
+                      {noticeReasonType === 'overdue_14_warning'
+                        ? 'ยังไม่มีรายการหนังสือ — กดปุ่ม "+ เพิ่มรายการหนังสือ" เพื่อกรอกรายละเอียดหนังสือที่ค้างส่งเกินกำหนด'
+                        : 'ยังไม่มีรายการหนังสือ — กดปุ่ม "+ เพิ่มรายการหนังสือ" เพื่อกรอกรายละเอียดหนังสือที่หาย/ชำรุด'}
                     </div>
                   ) : (
                     <div className="space-y-2">
@@ -2589,6 +2726,19 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                               />
                             </div>
                             <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">วันที่ยืม</label>
+                              <input
+                                type="date"
+                                value={bk.borrowedAt || ''}
+                                onChange={e =>
+                                  setNoticeBooks(prev =>
+                                    prev.map((r, i) => (i === idx ? { ...r, borrowedAt: e.target.value } : r))
+                                  )
+                                }
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-[11px]"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
                               <label className="text-[10px] text-slate-500 dark:text-slate-400 block">วันกำหนดส่ง</label>
                               <input
                                 type="date"
@@ -2601,13 +2751,28 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                                 className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-[11px]"
                               />
                             </div>
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-slate-500 dark:text-slate-400 block">เกินกำหนด (วัน)</label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={bk.overdueDays || 0}
+                                onChange={e => {
+                                  const d = Number(e.target.value || 0);
+                                  const next = noticeBooks.map((r, i) => (i === idx ? { ...r, overdueDays: d } : r));
+                                  setNoticeBooks(next);
+                                  setNoticeOverdueDays(next.reduce((s, x) => s + Number(x.overdueDays || 0), 0));
+                                }}
+                                className="w-full px-2 py-1.5 border border-slate-300 dark:border-slate-600 rounded font-mono text-right text-[11px]"
+                              />
+                            </div>
                           </div>
                         </div>
                       ))}
                     </div>
                   )}
 
-                  {/* Fee Breakdown for Lost/Damaged */}
+                  {/* Fee Breakdown for Lost/Damaged & Overdue 14-day Warning */}
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 pt-1">
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">ค้างส่งเกินกำหนด (วัน)</label>
@@ -2650,11 +2815,15 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">ยอดชดใช้เป็นเงินรวม (฿)</label>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                        {noticeReasonType === 'overdue_14_warning'
+                          ? 'ยอดประเมินชดใช้รวม (฿)'
+                          : 'ยอดชดใช้เป็นเงินรวม (฿)'}
+                      </label>
                       <input
                         type="number"
                         required
-                        min={1}
+                        min={noticeReasonType === 'overdue_14_warning' ? 0 : 1}
                         step="0.01"
                         value={noticeAmount}
                         onChange={e => setNoticeAmount(Number(e.target.value || 0))}
