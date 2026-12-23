@@ -36,6 +36,7 @@ import {
 import {
   bindLineUserToMemberByBarcode,
   deployDefaultLineRichMenu,
+  dispatchLinePushForMemberNotification,
   findMemberByLineUserId,
   handleLineWebhookEvents,
   hydrateMemberWithLineBinding,
@@ -48,6 +49,12 @@ import {
   verifyLineCallerIdentity,
   verifyLineWebhookSignature,
 } from '../../../server/lineOaService.js';
+import {
+  buildDailyAlertsSummary,
+  dispatchDailyAlertsBatch,
+  type DailyAlertCategoryKey,
+  type DailyAlertChannel,
+} from '../../../server/dailyAlertsService.js';
 
 const webpush: typeof webpushModule = (webpushModule as any).default || webpushModule;
 
@@ -3340,6 +3347,7 @@ async function opacRecordMemberNotification(
     message: string;
     bookId?: string;
     bookTitle?: string;
+    skipLinePush?: boolean;
   }
 ): Promise<void> {
   if (!params.mbrid || params.mbrid <= 0) return;
@@ -3402,6 +3410,13 @@ async function opacRecordMemberNotification(
         ...store,
         [key]: { ...bucket, events: nextEvents, pushSubscriptions: nextSubs },
       });
+      await dispatchLinePushForMemberNotification(supabase, {
+        mbrid: safeMbrid,
+        type: params.type,
+        title: entry.title,
+        message: entry.message,
+        skipLinePush: params.skipLinePush,
+      });
       return;
     }
 
@@ -3410,28 +3425,42 @@ async function opacRecordMemberNotification(
       .select('push_subscriptions_json')
       .eq('mbrid', safeMbrid)
       .maybeSingle();
+    const postTasks: Promise<any>[] = [
+      dispatchLinePushForMemberNotification(supabase, {
+        mbrid: safeMbrid,
+        type: params.type,
+        title: entry.title,
+        message: entry.message,
+        skipLinePush: params.skipLinePush,
+      }),
+    ];
     if (!stateErr && Array.isArray(stateRow?.push_subscriptions_json) && stateRow.push_subscriptions_json.length > 0) {
       const subs = stateRow.push_subscriptions_json;
-      const expired = await opacDispatchWebPush(
-        subs,
-        {
-          title: entry.title,
-          body: entry.message,
-          tag: id,
-          url: '/opac',
-        },
-        supabase
+      postTasks.push(
+        (async () => {
+          const expired = await opacDispatchWebPush(
+            subs,
+            {
+              title: entry.title,
+              body: entry.message,
+              tag: id,
+              url: '/opac',
+            },
+            supabase
+          );
+          if (expired.length > 0) {
+            await supabase
+              .from('member_notification_states')
+              .update({
+                push_subscriptions_json: subs.filter((s: any) => !expired.includes(s.endpoint)),
+                updated_at: nowIso,
+              })
+              .eq('mbrid', safeMbrid);
+          }
+        })()
       );
-      if (expired.length > 0) {
-        await supabase
-          .from('member_notification_states')
-          .update({
-            push_subscriptions_json: subs.filter((s: any) => !expired.includes(s.endpoint)),
-            updated_at: nowIso,
-          })
-          .eq('mbrid', safeMbrid);
-      }
     }
+    await Promise.allSettled(postTasks);
   } catch {
     // Non-fatal
   }
@@ -7527,6 +7556,7 @@ function vercelRequiresAdminAuth(method: string, routePath: string): boolean {
   if (p === '/api/reservations' || p.startsWith('/api/reservations/')) return true;
   if (p.startsWith('/api/admin/')) return true;
   if (p === '/api/notifications/test-send' && m === 'POST') return true;
+  if (p === '/api/notifications/daily-alerts' || p.startsWith('/api/notifications/daily-alerts/')) return true;
   if (p === '/api/line/rich-menu/deploy' && m === 'POST') return true;
   if (p === '/api/line/send-member' && m === 'POST') return true;
   if (p === '/api/line/bindings' && m === 'GET') return true;
@@ -9995,6 +10025,44 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         deletedCount = ids.length;
       }
       res.status(200).json({ success: true, deletedCount });
+      return;
+    }
+
+    if (routePath === '/api/notifications/daily-alerts' && method === 'GET') {
+      const reqHost = String(req.headers?.['x-forwarded-host'] || req.headers?.host || 'iabslibrary.vercel.app').split(',')[0].trim();
+      const reqProto = String(req.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim();
+      const summary = await buildDailyAlertsSummary(supabase, `${reqProto}://${reqHost}`);
+      res.status(200).json(summary);
+      return;
+    }
+
+    if (routePath === '/api/notifications/daily-alerts/dispatch' && method === 'POST') {
+      const body = req.body || {};
+      const categoryKey = String(body.categoryKey || '').trim() as DailyAlertCategoryKey;
+      const rawChannel = String(body.channel || '').trim();
+      const allowedChannels: DailyAlertChannel[] = ['line', 'opac', 'email', 'mark_notified'];
+      if (!allowedChannels.includes(rawChannel as DailyAlertChannel)) {
+        res.status(400).json({ success: false, error: 'ช่องทางแจ้งเตือนไม่ถูกต้อง' });
+        return;
+      }
+      const mbrids = Array.isArray(body.mbrids) ? body.mbrids : [];
+      const customMessage = typeof body.customMessage === 'string' ? body.customMessage.slice(0, 1000) : undefined;
+      const adminSession = verifyAdminBearerToken(req);
+      const reqHost = String(req.headers?.['x-forwarded-host'] || req.headers?.host || 'iabslibrary.vercel.app').split(',')[0].trim();
+      const reqProto = String(req.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim();
+
+      const result = await dispatchDailyAlertsBatch(supabase, {
+        categoryKey,
+        mbrids,
+        channel: rawChannel as DailyAlertChannel,
+        customMessage,
+        operatorName: adminSession?.fullName || adminSession?.sub || 'เจ้าหน้าที่ห้องสมุด',
+        requestOrigin: `${reqProto}://${reqHost}`,
+        recordOpacBell: async (args) => {
+          await opacRecordMemberNotification(supabase, args);
+        },
+      });
+      res.status(result.success ? 200 : 400).json(result);
       return;
     }
 

@@ -105,6 +105,12 @@ import {
   verifyLineCallerIdentity,
   verifyLineWebhookSignature,
 } from './server/lineOaService';
+import {
+  buildDailyAlertsSummary,
+  dispatchDailyAlertsBatch,
+  type DailyAlertCategoryKey,
+  type DailyAlertChannel,
+} from './server/dailyAlertsService';
 
 dotenv.config();
 process.env.TZ = 'Asia/Bangkok';
@@ -218,6 +224,7 @@ function isProtectedAdminApiRoute(method: string, reqPath: string): boolean {
   if (p.startsWith('/api/admin/')) return true;
   if (p === '/api/sheets/sync' && m === 'POST') return true;
   if (p === '/api/notifications/test-send' && m === 'POST') return true;
+  if (p === '/api/notifications/daily-alerts' || p.startsWith('/api/notifications/daily-alerts/')) return true;
   if (p === '/api/line/rich-menu/deploy' && m === 'POST') return true;
   if (p === '/api/line/send-member' && m === 'POST') return true;
   if (p === '/api/line/bindings' && m === 'GET') return true;
@@ -12720,6 +12727,58 @@ app.get('/api/fines/member-billing-detail/:mbrid', async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Daily Alerts Summary & Batch Dispatch (Admin Only)
+app.get('/api/notifications/daily-alerts', async (req, res) => {
+  try {
+    const reqOrigin = `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+    const summary = await buildDailyAlertsSummary(supabase, reqOrigin);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(summary);
+  } catch (err: any) {
+    console.error('[GET /api/notifications/daily-alerts] error:', err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: 'ไม่สามารถโหลดข้อมูลรายการแจ้งเตือนรายวันได้ในขณะนี้',
+    });
+  }
+});
+
+app.post('/api/notifications/daily-alerts/dispatch', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const categoryKey = String(body.categoryKey || '').trim() as DailyAlertCategoryKey;
+    const rawChannel = String(body.channel || '').trim();
+    const allowedChannels: DailyAlertChannel[] = ['line', 'opac', 'email', 'mark_notified'];
+    if (!allowedChannels.includes(rawChannel as DailyAlertChannel)) {
+      return res.status(400).json({ success: false, error: 'ช่องทางแจ้งเตือนไม่ถูกต้อง' });
+    }
+    const mbrids = Array.isArray(body.mbrids) ? body.mbrids : [];
+    const customMessage = typeof body.customMessage === 'string' ? body.customMessage.slice(0, 1000) : undefined;
+    const adminSession = verifyAdminBearerToken(req as any);
+    const reqOrigin = `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+
+    const result = await dispatchDailyAlertsBatch(supabase, {
+      categoryKey,
+      mbrids,
+      channel: rawChannel as DailyAlertChannel,
+      customMessage,
+      operatorName: adminSession?.fullName || adminSession?.sub || 'เจ้าหน้าที่ห้องสมุด',
+      requestOrigin: reqOrigin,
+      recordOpacBell: async (args) => {
+        await recordMemberNotification(supabase, args);
+      },
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(result.success ? 200 : 400).json(result);
+  } catch (err: any) {
+    console.error('[POST /api/notifications/daily-alerts/dispatch] error:', err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: 'ไม่สามารถส่งแจ้งเตือนแบบกลุ่มได้ในขณะนี้',
+    });
   }
 });
 

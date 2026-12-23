@@ -9,6 +9,7 @@ import {
   resolveLostBookCase,
   upsertLostBookBillingNotice,
 } from '../../server/fineBillingSyncService.js';
+import { dispatchLinePushForMemberNotification } from '../../server/lineOaService.js';
 
 function applySafeCors(req: any, res: any, methods: string) {
   const origin = String(req?.headers?.origin || '').trim();
@@ -936,18 +937,21 @@ export default async function handler(req: any, res: any) {
             ? { ...cfgMap.opac_member_notifications }
             : {};
         let notifChanged = false;
+        const lineTasks: PromiseLike<any>[] = [];
         if (resolvedMbrid) {
+          const returnMsg =
+            fineAmount > 0
+              ? `รับคืนหนังสือ "${matchedBook.title || accFmt}" แล้ว มีค่าปรับเกินกำหนด ${overdueDays} วัน (${fineAmount.toFixed(2)} บาท)`
+              : `รับคืนหนังสือ "${matchedBook.title || accFmt}" เรียบร้อยแล้ว`;
           const mk = String(resolvedMbrid);
           const list = Array.isArray(notifStore[mk]) ? [...notifStore[mk]] : [];
+          const retEventId = `mn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
           list.unshift({
-            id: `mn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            id: retEventId,
             type: 'return',
             severity: fineAmount > 0 ? 'warning' : 'success',
             title: 'รับคืนหนังสือเรียบร้อยแล้ว',
-            message:
-              fineAmount > 0
-                ? `รับคืนหนังสือ "${matchedBook.title || accFmt}" แล้ว มีค่าปรับเกินกำหนด ${overdueDays} วัน (${fineAmount.toFixed(2)} บาท)`
-                : `รับคืนหนังสือ "${matchedBook.title || accFmt}" เรียบร้อยแล้ว`,
+            message: returnMsg,
             bookId: matchedBook.id,
             bookTitle: matchedBook.title || '',
             createdAt: nowIso,
@@ -955,17 +959,45 @@ export default async function handler(req: any, res: any) {
           });
           notifStore[mk] = list.slice(0, 60);
           notifChanged = true;
+          lineTasks.push(
+            supabase.from('member_notifications').upsert(
+              [
+                {
+                  id: retEventId,
+                  mbrid: resolvedMbrid,
+                  type: 'return',
+                  severity: fineAmount > 0 ? 'warning' : 'success',
+                  title: 'รับคืนหนังสือเรียบร้อยแล้ว',
+                  message: returnMsg,
+                  book_id: String(matchedBook.id || '').slice(0, 80) || null,
+                  book_title: String(matchedBook.title || '').slice(0, 500) || null,
+                  is_read: false,
+                  is_dismissed: false,
+                  created_at: nowIso,
+                },
+              ],
+              { onConflict: 'id' }
+            ),
+            dispatchLinePushForMemberNotification(supabase, {
+              mbrid: resolvedMbrid,
+              type: 'return',
+              title: 'รับคืนหนังสือเรียบร้อยแล้ว',
+              message: returnMsg,
+            })
+          );
         }
         const nextHold = Array.isArray(holdQueueRes?.data) && holdQueueRes.data.length > 0 ? holdQueueRes.data[0] : null;
         if (nextHold && Number(nextHold.mbrid) > 0) {
+          const pickupMsg = `หนังสือ "${matchedBook.title || accFmt}" ถูกส่งคืนเข้าห้องสมุดแล้ว กรุณาติดต่อรับหนังสือที่เคาน์เตอร์บริการ`;
           const hk = String(nextHold.mbrid);
           const list = Array.isArray(notifStore[hk]) ? [...notifStore[hk]] : [];
+          const pickEventId = `mn_pick_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
           list.unshift({
-            id: `mn_pick_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            id: pickEventId,
             type: 'pickup_ready',
             severity: 'success',
             title: 'หนังสือที่คุณจองพร้อมรับแล้ว',
-            message: `หนังสือ "${matchedBook.title || accFmt}" ถูกส่งคืนเข้าห้องสมุดแล้ว กรุณาติดต่อรับหนังสือที่เคาน์เตอร์บริการ`,
+            message: pickupMsg,
             bookId: matchedBook.id,
             bookTitle: matchedBook.title || '',
             createdAt: nowIso,
@@ -973,12 +1005,43 @@ export default async function handler(req: any, res: any) {
           });
           notifStore[hk] = list.slice(0, 60);
           notifChanged = true;
+          lineTasks.push(
+            supabase.from('member_notifications').upsert(
+              [
+                {
+                  id: pickEventId,
+                  mbrid: Number(nextHold.mbrid),
+                  type: 'pickup_ready',
+                  severity: 'success',
+                  title: 'หนังสือที่คุณจองพร้อมรับแล้ว',
+                  message: pickupMsg,
+                  book_id: String(matchedBook.id || '').slice(0, 80) || null,
+                  book_title: String(matchedBook.title || '').slice(0, 500) || null,
+                  is_read: false,
+                  is_dismissed: false,
+                  created_at: nowIso,
+                },
+              ],
+              { onConflict: 'id' }
+            ),
+            dispatchLinePushForMemberNotification(supabase, {
+              mbrid: Number(nextHold.mbrid),
+              type: 'pickup_ready',
+              title: 'หนังสือที่คุณจองพร้อมรับแล้ว',
+              message: pickupMsg,
+            })
+          );
         }
         if (notifChanged) {
-          await supabase.from('system_admin_configs').upsert(
-            { config_key: 'opac_member_notifications', config_value: notifStore, updated_at: nowIso },
-            { onConflict: 'config_key' }
+          lineTasks.push(
+            supabase.from('system_admin_configs').upsert(
+              { config_key: 'opac_member_notifications', config_value: notifStore, updated_at: nowIso },
+              { onConflict: 'config_key' }
+            )
           );
+        }
+        if (lineTasks.length > 0) {
+          await Promise.allSettled(lineTasks);
         }
       } catch {}
 
@@ -1155,6 +1218,38 @@ export default async function handler(req: any, res: any) {
       }
       if (checkoutHistRes?.error) {
         console.warn('[POST /api/books/checkout] biblio_status_hist insert warning:', checkoutHistRes.error.message);
+      }
+
+      // Real-time OPAC Bell + LINE OA notification on checkout (non-fatal)
+      if (resolvedMbrid) {
+        const checkoutMsg = `คุณได้ยืมหนังสือ "${targetBook.title || accFmt}" กำหนดส่งคืนวันที่ ${finalDue}`;
+        const checkoutEvtId = `evt_checkout_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await Promise.allSettled([
+          supabase.from('member_notifications').upsert(
+            [
+              {
+                id: checkoutEvtId,
+                mbrid: resolvedMbrid,
+                type: 'checkout',
+                severity: 'info',
+                title: 'ทำรายการยืมหนังสือสำเร็จ',
+                message: checkoutMsg,
+                book_id: String(targetBook.id || '').slice(0, 80) || null,
+                book_title: String(targetBook.title || '').slice(0, 500) || null,
+                is_read: false,
+                is_dismissed: false,
+                created_at: nowIso,
+              },
+            ],
+            { onConflict: 'id' }
+          ),
+          dispatchLinePushForMemberNotification(supabase, {
+            mbrid: resolvedMbrid,
+            type: 'checkout',
+            title: 'ทำรายการยืมหนังสือสำเร็จ',
+            message: checkoutMsg,
+          }),
+        ]);
       }
 
       return res.status(200).json({
@@ -1808,6 +1903,18 @@ export default async function handler(req: any, res: any) {
         copy_detail: nextCopyDetail,
         updated_at: nowIso,
       };
+
+      if (resolvedMbrid) {
+        const lostMsg = `บันทึกแจ้งหนังสือสูญหาย/ชำรุดเรื่อง "${existingBook.title || ''}"${totalRecordedFine > 0 ? ` ยอดค่าปรับ/ค่าชดเชย ${totalRecordedFine.toFixed(2)} บาท` : ''}`;
+        await Promise.allSettled([
+          dispatchLinePushForMemberNotification(supabase, {
+            mbrid: resolvedMbrid,
+            type: 'fine',
+            title: 'แจ้งรายการหนังสือสูญหาย/ชำรุด',
+            message: lostMsg,
+          }),
+        ]);
+      }
 
       return res.status(200).json({
         success: true,

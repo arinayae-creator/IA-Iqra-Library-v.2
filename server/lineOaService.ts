@@ -606,7 +606,8 @@ export async function replyLineMessages(
 export async function pushLineMessages(
   channelAccessToken: string,
   toLineUserId: string,
-  messages: Array<Record<string, any>>
+  messages: Array<Record<string, any>>,
+  timeoutMs = 6000
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const token = String(channelAccessToken || '').trim();
   const cleanTo = normalizeLineUserId(toLineUserId);
@@ -620,22 +621,101 @@ export async function pushLineMessages(
       error: 'LINE User ID ไม่ถูกต้อง (ต้องขึ้นต้นด้วยตัว U ยาว 33 ตัวอักษร)',
     };
   }
-  const resp = await fetch('https://api.line.me/v2/bot/message/push', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      to: cleanTo,
-      messages: messages.slice(0, 5),
-    }),
-  });
-  if (!resp.ok) {
-    const errTxt = await resp.text().catch(() => '');
-    return { ok: false, status: resp.status, error: errTxt.slice(0, 300) };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1500, timeoutMs));
+  try {
+    const resp = await fetch('https://api.line.me/v2/bot/message/push', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        to: cleanTo,
+        messages: messages.slice(0, 5),
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      return { ok: false, status: resp.status, error: errTxt.slice(0, 300) };
+    }
+    return { ok: true, status: resp.status };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 0,
+      error: err?.name === 'AbortError' ? 'หมดเวลาเชื่อมต่อ LINE Messaging API' : String(err?.message || 'เชื่อมต่อ LINE ไม่สำเร็จ'),
+    };
+  } finally {
+    clearTimeout(timer);
   }
-  return { ok: true, status: resp.status };
+}
+
+/**
+ * Automatically pushes real-time LINE OA notifications to a member whenever a circulation/account event occurs
+ * (checkout, return, renew, reserve, pickup_ready, fine, chat reply, etc.), matching OPAC Bell / Web Push behavior.
+ * Safe & non-throwing: silently skips if LINE OA is disabled, token is missing, or the member hasn't bound LINE yet.
+ */
+export async function dispatchLinePushForMemberNotification(
+  supabase: SupabaseClient,
+  params: {
+    mbrid: number;
+    type?: string;
+    title: string;
+    message: string;
+    skipLinePush?: boolean;
+  }
+): Promise<{ sent: boolean; reason?: string }> {
+  if (params.skipLinePush) return { sent: false, reason: 'skipped' };
+  const safeMbrid = Math.floor(Number(params.mbrid));
+  if (!Number.isFinite(safeMbrid) || safeMbrid <= 0) {
+    return { sent: false, reason: 'invalid_mbrid' };
+  }
+
+  try {
+    const [cfg, bindings] = await Promise.all([
+      loadLineOaRuntimeConfig(supabase),
+      loadMemberLineBindings(supabase),
+    ]);
+
+    if (!cfg.lineEnabled || cfg.lineProvider !== 'messaging_api' || !cfg.lineChannelAccessToken) {
+      return { sent: false, reason: 'line_not_configured' };
+    }
+
+    let lineUserId = normalizeLineUserId(bindings[String(safeMbrid)]?.line_user_id);
+    if (!lineUserId) {
+      try {
+        const { data: memberRow } = await supabase
+          .from('member')
+          .select('line_user_id')
+          .eq('mbrid', safeMbrid)
+          .maybeSingle();
+        lineUserId = normalizeLineUserId((memberRow as any)?.line_user_id);
+      } catch {
+        // Native member.line_user_id column might not exist yet
+      }
+    }
+
+    if (!lineUserId) {
+      return { sent: false, reason: 'not_bound' };
+    }
+
+    const senderPrefix = cfg.lineSenderName ? `[${cfg.lineSenderName}] ` : '';
+    const titleStr = String(params.title || 'แจ้งเตือนจากห้องสมุด').trim();
+    const messageStr = String(params.message || '').trim();
+    const textBody = `${senderPrefix}${titleStr}${messageStr ? `\n\n${messageStr}` : ''}`.slice(0, 4500);
+
+    const pushed = await pushLineMessages(
+      cfg.lineChannelAccessToken,
+      lineUserId,
+      [{ type: 'text', text: textBody }],
+      4500
+    );
+    return pushed.ok ? { sent: true } : { sent: false, reason: pushed.error || `http_${pushed.status}` };
+  } catch (err: any) {
+    return { sent: false, reason: String(err?.message || 'error') };
+  }
 }
 
 /**

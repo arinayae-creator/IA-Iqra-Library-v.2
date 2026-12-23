@@ -108,6 +108,7 @@ const SLUG_TO_MY_LIBRARY_TAB: Record<string, OpacMyLibraryTabType> = {
 
 const HOME_SUB_TO_SLUG: Record<string, string> = {
   home_overview: '',
+  home_daily_alerts: 'daily-alerts',
   home_opac: 'opac',
   home_rules: 'rules',
   home_attendance: 'attendance',
@@ -118,6 +119,8 @@ const HOME_SUB_TO_SLUG: Record<string, string> = {
 const SLUG_TO_HOME_SUB: Record<string, string> = {
   '': 'home_overview',
   overview: 'home_overview',
+  'daily-alerts': 'home_daily_alerts',
+  daily_alerts: 'home_daily_alerts',
   opac: 'home_opac',
   rules: 'home_rules',
   attendance: 'home_attendance',

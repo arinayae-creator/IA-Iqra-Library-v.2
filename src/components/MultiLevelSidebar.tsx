@@ -169,6 +169,14 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
             iconName: 'home'
           },
           {
+            id: 'home_daily_alerts',
+            label: 'รายการแจ้งเตือนรายวัน',
+            mainTab: 'home',
+            actionType: 'home_view',
+            payload: 'DAILY_ALERTS',
+            iconName: 'bell'
+          },
+          {
             id: 'home_opac',
             label: 'สืบค้นทรัพยากร (OPAC)',
             mainTab: 'home',

@@ -24,6 +24,7 @@ import {
   saveMemberPushSubscriptions,
   updateAdminNotificationsReadInStore,
 } from './highVolumeLogsStore';
+import { dispatchLinePushForMemberNotification } from './lineOaService';
 
 export interface MemberSessionPayload {
   sub: string;
@@ -1178,6 +1179,7 @@ export async function recordMemberNotification(
     message: string;
     bookId?: string;
     bookTitle?: string;
+    skipLinePush?: boolean;
   }
 ): Promise<void> {
   if (!params.mbrid || params.mbrid <= 0) return;
@@ -1195,18 +1197,27 @@ export async function recordMemberNotification(
       createdAt: nowIso,
     };
 
-    await insertMemberNotificationEvent(supabase, params.mbrid, entry, (subs) =>
-      dispatchWebPushToSubscriptions(
-        subs,
-        {
-          title: entry.title,
-          body: entry.message,
-          tag: id,
-          url: '/opac',
-        },
-        supabase
-      )
-    );
+    await Promise.all([
+      insertMemberNotificationEvent(supabase, params.mbrid, entry, (subs) =>
+        dispatchWebPushToSubscriptions(
+          subs,
+          {
+            title: entry.title,
+            body: entry.message,
+            tag: id,
+            url: '/opac',
+          },
+          supabase
+        )
+      ),
+      dispatchLinePushForMemberNotification(supabase, {
+        mbrid: params.mbrid,
+        type: params.type,
+        title: entry.title,
+        message: entry.message,
+        skipLinePush: params.skipLinePush,
+      }),
+    ]);
     invalidateMemberNotificationsCache(params.mbrid);
   } catch {
     // Non-fatal

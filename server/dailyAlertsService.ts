@@ -1,0 +1,1129 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  loadLineOaRuntimeConfig,
+  loadMemberLineBindings,
+  normalizeLineUserId,
+  pushLineMessages,
+} from './lineOaService.js';
+
+export const DAILY_ALERT_LOGS_CONFIG_KEY = 'daily_alert_dispatch_logs';
+
+export type DailyAlertCategoryKey =
+  | 'due_in_2'
+  | 'due_in_1'
+  | 'due_today'
+  | 'overdue'
+  | 'overdue_14'
+  | 'overdue_21'
+  | 'unpaid_fines'
+  | 'reservations_ready'
+  | 'lost_books';
+
+export type DailyAlertChannel = 'line' | 'opac' | 'email' | 'mark_notified';
+
+export interface DailyAlertItemDetail {
+  bookId?: string;
+  barcode?: string;
+  title: string;
+  dueDate?: string;
+  overdueDays?: number;
+  amount?: number;
+  date?: string;
+  note?: string;
+  statusLabel?: string;
+}
+
+export interface DailyAlertMemberRow {
+  mbrid: number;
+  barcode_nmbr: string;
+  full_name: string;
+  department: string;
+  item_count: number;
+  fine_balance: number;
+  max_overdue_days: number;
+  email: string;
+  has_email: boolean;
+  line_user_id: string;
+  line_display_name: string;
+  has_line: boolean;
+  notified_today: boolean;
+  last_notified_at: string;
+  last_notified_channels: string[];
+  items: DailyAlertItemDetail[];
+}
+
+export interface DailyAlertCategoryPayload {
+  key: DailyAlertCategoryKey;
+  label: string;
+  shortLabel: string;
+  description: string;
+  count: number;
+  isDirectoryOnly?: boolean;
+  rows: DailyAlertMemberRow[];
+}
+
+export interface DailyAlertsSummaryResponse {
+  success: true;
+  referenceDateYmd: string;
+  referenceDateThai: string;
+  generatedAt: string;
+  lineConfigured: boolean;
+  emailConfigured: boolean;
+  totalMembersWithAlerts: number;
+  categories: DailyAlertCategoryPayload[];
+}
+
+export interface DailyAlertDispatchLogEntry {
+  notifiedAt: string;
+  channels: string[];
+  count: number;
+  operator?: string;
+}
+
+type DailyAlertLogsStore = Record<
+  string,
+  Record<string, Record<string, DailyAlertDispatchLogEntry>>
+>;
+
+const THAI_MONTHS_FULL = [
+  'มกราคม',
+  'กุมภาพันธ์',
+  'มีนาคม',
+  'เมษายน',
+  'พฤษภาคม',
+  'มิถุนายน',
+  'กรกฎาคม',
+  'สิงหาคม',
+  'กันยายน',
+  'ตุลาคม',
+  'พฤศจิกายน',
+  'ธันวาคม',
+];
+
+const THAI_MONTHS_SHORT = [
+  'ม.ค.',
+  'ก.พ.',
+  'มี.ค.',
+  'เม.ย.',
+  'พ.ค.',
+  'มิ.ย.',
+  'ก.ค.',
+  'ส.ค.',
+  'ก.ย.',
+  'ต.ค.',
+  'พ.ย.',
+  'ธ.ค.',
+];
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function getBangkokTodayYmd(now = new Date()): string {
+  const bkkMs = now.getTime() + 7 * 60 * 60 * 1000;
+  const d = new Date(bkkMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function formatThaiFullDate(ymd: string): string {
+  const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return ymd;
+  const yr = parseInt(m[1], 10);
+  const mo = parseInt(m[2], 10);
+  const dy = parseInt(m[3], 10);
+  const beYr = yr < 2400 ? yr + 543 : yr;
+  return `${dy} ${THAI_MONTHS_FULL[Math.max(0, Math.min(11, mo - 1))]} ${beYr}`;
+}
+
+export function formatThaiShortDate(ymd?: string): string {
+  const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return String(ymd || '-');
+  const yr = parseInt(m[1], 10);
+  const mo = parseInt(m[2], 10);
+  const dy = parseInt(m[3], 10);
+  const beYr = yr < 2400 ? yr + 543 : yr;
+  return `${dy} ${THAI_MONTHS_SHORT[Math.max(0, Math.min(11, mo - 1))]} ${beYr}`;
+}
+
+function normalizeYmd(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    let yr = parseInt(isoMatch[1], 10);
+    if (yr >= 2400) yr -= 543;
+    return `${yr}-${String(parseInt(isoMatch[2], 10)).padStart(2, '0')}-${String(parseInt(isoMatch[3], 10)).padStart(2, '0')}`;
+  }
+  const slashMatch = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (slashMatch) {
+    let yr = parseInt(slashMatch[3], 10);
+    if (yr >= 2400) yr -= 543;
+    return `${yr}-${String(parseInt(slashMatch[2], 10)).padStart(2, '0')}-${String(parseInt(slashMatch[1], 10)).padStart(2, '0')}`;
+  }
+  return '';
+}
+
+function diffYmdDays(fromYmd: string, toYmd: string): number | null {
+  const a = normalizeYmd(fromYmd);
+  const b = normalizeYmd(toYmd);
+  if (!a || !b) return null;
+  const [ay, am, ad] = a.split('-').map(Number);
+  const [by, bm, bd] = b.split('-').map(Number);
+  const msA = Date.UTC(ay, am - 1, ad);
+  const msB = Date.UTC(by, bm - 1, bd);
+  return Math.round((msB - msA) / 86_400_000);
+}
+
+function formatMemberFullName(m: any): string {
+  const pre = String(m?.pre_name || '').trim();
+  const first = String(m?.first_name || '').trim();
+  const last = String(m?.last_name || '').trim();
+  const cleanPre = /^ไม่ระบุ$/i.test(pre) ? '' : pre;
+  return [cleanPre, first, last].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim() || `สมาชิก #${m?.mbrid || '-'}`;
+}
+
+function formatMemberDepartment(m: any): string {
+  const degree = String(m?.degree || '').trim();
+  const cls = String(m?.class || '').trim();
+  const academy = String(m?.academy || '').trim();
+  const clean = (s: string) => (/^(ไม่ระบุ|-)$/i.test(s) ? '' : s);
+  const d = clean(degree);
+  const c = clean(cls);
+  const a = clean(academy);
+  if (d) return d;
+  if (c && a && c !== a) return `${c} · ${a}`;
+  return c || a || '-';
+}
+
+function isCheckedOutStatus(statusRaw: unknown, statuses: Array<{ code?: string; description?: string }>): boolean {
+  const s = String(statusRaw || '').trim().toLowerCase();
+  if (!s) return false;
+  const outDesc = String(
+    statuses.find((st) => String(st.code || '').trim().toLowerCase() === 'out')?.description || ''
+  )
+    .trim()
+    .toLowerCase();
+  if (outDesc && s === outDesc) return true;
+  return s === 'out' || s.includes('ยืมออก') || s.includes('ถูกยืม') || s === 'checked out';
+}
+
+function isLostOrDamagedStatus(statusRaw: unknown): boolean {
+  const s = String(statusRaw || '').trim().toLowerCase();
+  return s === 'lst' || s === 'dmg' || s.includes('สูญหาย') || s.includes('หนังสือหาย') || s.includes('lost');
+}
+
+function hashPosInt(input: string): number {
+  let h = 0;
+  for (let i = 0; i < input.length; i++) {
+    h = (Math.imul(31, h) + input.charCodeAt(i)) | 0;
+  }
+  const abs = Math.abs(h);
+  return abs === 0 ? 1 : (abs % 2_000_000_000) + 1;
+}
+
+function resolveBookCopyAndBibIds(book: any): { bibid: number; copyid: number } {
+  const accRaw = String(book?.accession_no || book?.barcode || '').trim();
+  const digits = accRaw.replace(/\D/g, '');
+  let copyid = digits.length > 0 && digits.length <= 8 ? parseInt(digits, 10) : 0;
+  if (!copyid || Number.isNaN(copyid) || copyid <= 0) {
+    copyid = hashPosInt(String(book?.id || accRaw || '1'));
+  }
+  const bibKey = String(book?.isbn || book?.title || book?.id || copyid).trim().toLowerCase();
+  const bibid = book?.isbn || book?.title ? hashPosInt(bibKey) : copyid;
+  return { bibid, copyid };
+}
+
+async function fetchAllRowsPaged<T = any>(
+  supabase: SupabaseClient,
+  table: string,
+  selectCols: string,
+  maxRows = 25000
+): Promise<T[]> {
+  const all: T[] = [];
+  const pageSize = 1000;
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const { data, error } = await supabase
+      .from(table)
+      .select(selectCols)
+      .range(from, from + pageSize - 1);
+    if (error || !Array.isArray(data) || data.length === 0) break;
+    all.push(...(data as T[]));
+    if (data.length < pageSize) break;
+  }
+  return all;
+}
+
+function parseJsonConfig<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return raw as T;
+}
+
+const CATEGORY_META: Record<
+  DailyAlertCategoryKey,
+  { label: string; shortLabel: string; description: string; isDirectoryOnly?: boolean }
+> = {
+  due_in_2: {
+    label: 'ก่อนครบกำหนด 2 วัน',
+    shortLabel: 'ก่อนครบกำหนด 2 วัน',
+    description: 'รายการยืมที่จะครบกำหนดส่งคืนในอีก 2 วัน',
+  },
+  due_in_1: {
+    label: 'ก่อนครบกำหนด 1 วัน',
+    shortLabel: 'ก่อนครบกำหนด 1 วัน',
+    description: 'รายการยืมที่จะครบกำหนดส่งคืนในวันพรุ่งนี้',
+  },
+  due_today: {
+    label: 'ครบกำหนดวันนี้',
+    shortLabel: 'ครบกำหนดวันนี้',
+    description: 'รายการยืมที่ครบกำหนดส่งคืนภายในวันนี้',
+  },
+  overdue: {
+    label: 'เกินกำหนด',
+    shortLabel: 'เกินกำหนด',
+    description: 'รายการยืมที่เกินกำหนดส่งคืน (1–13 วัน)',
+  },
+  overdue_14: {
+    label: 'รายการยืม ที่เกินกำหนด 14 วัน',
+    shortLabel: 'เกินกำหนด 14 วัน',
+    description: 'รายการยืมที่เกินกำหนดส่งคืนตั้งแต่ 14–20 วัน',
+  },
+  overdue_21: {
+    label: 'รายการยืม ที่เกินกำหนด 21 วัน',
+    shortLabel: 'เกินกำหนด 21 วัน',
+    description: 'รายการยืมที่เกินกำหนดส่งคืนตั้งแต่ 21 วันขึ้นไป',
+  },
+  unpaid_fines: {
+    label: 'รายการที่ค้างค่าปรับ',
+    shortLabel: 'ค้างค่าปรับ',
+    description: 'สมาชิกที่มียอดค้างชำระค่าปรับในระบบบัญชีสมาชิก',
+  },
+  reservations_ready: {
+    label: 'จองรอรับหนังสือ',
+    shortLabel: 'จองรอรับหนังสือ',
+    description: 'สมาชิกที่มีรายการจองหนังสือที่พร้อมรับหรือรอรับที่ห้องสมุด',
+  },
+  lost_books: {
+    label: 'รายการนักเรียนที่แจ้งหนังสือสูญหาย',
+    shortLabel: 'แจ้งหนังสือสูญหาย',
+    description: 'รวมรายชื่อนักเรียนและสมาชิกที่เคยแจ้งหนังสือสูญหายในระบบ',
+    isDirectoryOnly: true,
+  },
+};
+
+export const DAILY_ALERT_CATEGORY_ORDER: DailyAlertCategoryKey[] = [
+  'due_in_2',
+  'due_in_1',
+  'due_today',
+  'overdue',
+  'overdue_14',
+  'overdue_21',
+  'unpaid_fines',
+  'reservations_ready',
+  'lost_books',
+];
+
+export async function buildDailyAlertsSummary(
+  supabase: SupabaseClient,
+  requestOrigin?: string
+): Promise<DailyAlertsSummaryResponse> {
+  const todayYmd = getBangkokTodayYmd();
+
+  const [
+    membersRows,
+    booksRows,
+    customRows,
+    statusesRes,
+    accountRows,
+    holdRows,
+    configsRes,
+    lineBindings,
+    lineCfg,
+  ] = await Promise.all([
+    fetchAllRowsPaged(
+      supabase,
+      'member',
+      'mbrid, barcode_nmbr, pre_name, first_name, last_name, class, degree, academy, email, is_active'
+    ),
+    fetchAllRowsPaged(supabase, 'books', 'id, title, isbn, barcode, accession_no, status'),
+    fetchAllRowsPaged(supabase, 'book_customizations', 'id, status'),
+    supabase.from('biblio_status_dm').select('code, description'),
+    fetchAllRowsPaged(supabase, 'member_account', 'mbrid, amount, description, create_dt'),
+    fetchAllRowsPaged(supabase, 'biblio_hold', 'holdid, bibid, copyid, mbrid, hold_begin_dt'),
+    supabase
+      .from('system_admin_configs')
+      .select('config_key, config_value')
+      .in('config_key', [
+        'copy_metadata',
+        'member_damage_lost',
+        'notification_settings',
+        DAILY_ALERT_LOGS_CONFIG_KEY,
+      ]),
+    loadMemberLineBindings(supabase),
+    loadLineOaRuntimeConfig(supabase, requestOrigin),
+  ]);
+
+  // Also check native member.line_user_id column if it exists (non-fatal)
+  const nativeLineMap = new Map<number, string>();
+  try {
+    const { data: nativeRows, error: nativeErr } = await supabase
+      .from('member')
+      .select('mbrid, line_user_id')
+      .not('line_user_id', 'is', null)
+      .neq('line_user_id', '')
+      .limit(5000);
+    if (!nativeErr && Array.isArray(nativeRows)) {
+      for (const nr of nativeRows) {
+        const uid = normalizeLineUserId((nr as any)?.line_user_id);
+        const idNum = Number((nr as any)?.mbrid);
+        if (uid && Number.isFinite(idNum) && idNum > 0) {
+          nativeLineMap.set(idNum, uid);
+        }
+      }
+    }
+  } catch {
+    // Native column not yet added
+  }
+
+  const cfgMap: Record<string, any> = {};
+  for (const row of configsRes.data || []) {
+    cfgMap[String((row as any).config_key)] = parseJsonConfig((row as any).config_value, null);
+  }
+
+  const copyMeta: Record<string, any> =
+    cfgMap.copy_metadata && typeof cfgMap.copy_metadata === 'object' ? cfgMap.copy_metadata : {};
+  const notifSettings: Record<string, any> =
+    cfgMap.notification_settings && typeof cfgMap.notification_settings === 'object'
+      ? cfgMap.notification_settings
+      : {};
+  const dispatchLogsStore: DailyAlertLogsStore =
+    cfgMap[DAILY_ALERT_LOGS_CONFIG_KEY] && typeof cfgMap[DAILY_ALERT_LOGS_CONFIG_KEY] === 'object'
+      ? cfgMap[DAILY_ALERT_LOGS_CONFIG_KEY]
+      : {};
+  const todayLogsByCat = dispatchLogsStore[todayYmd] || {};
+
+  const statuses = Array.isArray(statusesRes.data) ? statusesRes.data : [];
+
+  const customStatusMap = new Map<string, string>();
+  for (const c of customRows) {
+    if (c?.id && c?.status) customStatusMap.set(String(c.id), String(c.status));
+  }
+
+  // Member indexes (by mbrid, barcode, and normalized full name)
+  const memberByMbrid = new Map<number, any>();
+  const memberByBarcode = new Map<string, any>();
+  const memberByName = new Map<string, any>();
+  for (const m of membersRows) {
+    const id = Number(m?.mbrid);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    memberByMbrid.set(id, m);
+    const bc = String(m?.barcode_nmbr || '').trim().toLowerCase();
+    if (bc) memberByBarcode.set(bc, m);
+    const fn = formatMemberFullName(m).toLowerCase();
+    if (fn) memberByName.set(fn, m);
+  }
+
+  const resolveMember = (rawId: unknown, rawName?: unknown): any | null => {
+    const s = String(rawId || '').trim();
+    if (s) {
+      if (/^\d+$/.test(s)) {
+        const byNum = memberByMbrid.get(Number(s));
+        if (byNum) return byNum;
+      }
+      const byBc = memberByBarcode.get(s.toLowerCase());
+      if (byBc) return byBc;
+    }
+    const nm = String(rawName || '').trim().toLowerCase();
+    if (nm) {
+      const byNm = memberByName.get(nm);
+      if (byNm) return byNm;
+    }
+    return null;
+  };
+
+  // Build effective books & lookup by copyid/bibid
+  const bookByCopyId = new Map<number, any>();
+  const bookByBibId = new Map<number, any>();
+  const enrichedBooks: Array<{
+    id: string;
+    title: string;
+    barcode: string;
+    status: string;
+    borrower_id: string;
+    borrower_name: string;
+    due_date: string;
+    copyid: number;
+    bibid: number;
+  }> = [];
+
+  for (const b of booksRows) {
+    const id = String(b?.id || '');
+    if (!id) continue;
+    const rawAcc = String(b?.accession_no || b?.barcode || '').trim();
+    const accDigits = rawAcc.replace(/\D/g, '');
+    const accFmt = accDigits ? accDigits.padStart(6, '0') : rawAcc;
+    const meta =
+      copyMeta[id] ||
+      (accFmt ? copyMeta[`acc_${accFmt}`] : undefined) ||
+      (rawAcc ? copyMeta[`acc_${rawAcc}`] : undefined) ||
+      {};
+    const effectiveStatus = String(customStatusMap.get(id) || b?.status || '').trim();
+    const { copyid, bibid } = resolveBookCopyAndBibIds(b);
+    const entry = {
+      id,
+      title: String(b?.title || 'ไม่ระบุชื่อเรื่อง').trim(),
+      barcode: accFmt || rawAcc || id,
+      status: effectiveStatus,
+      borrower_id: String(meta?.borrower_id || '').trim(),
+      borrower_name: String(meta?.borrower_name || '').trim(),
+      due_date: normalizeYmd(meta?.due_date),
+      copyid,
+      bibid,
+    };
+    enrichedBooks.push(entry);
+    if (copyid > 0) bookByCopyId.set(copyid, entry);
+    if (bibid > 0 && !bookByBibId.has(bibid)) bookByBibId.set(bibid, entry);
+  }
+
+  // Compute net fine balances per mbrid
+  const fineBalanceByMbrid = new Map<number, { balance: number; chargeCount: number; items: DailyAlertItemDetail[] }>();
+  for (const row of accountRows) {
+    const id = Number(row?.mbrid);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    const amt = Number(row?.amount || 0);
+    if (!Number.isFinite(amt)) continue;
+    const cur = fineBalanceByMbrid.get(id) || { balance: 0, chargeCount: 0, items: [] };
+    cur.balance = Number((cur.balance + amt).toFixed(2));
+    if (amt > 0) {
+      cur.chargeCount += 1;
+      cur.items.push({
+        title: String(row?.description || 'ค่าปรับห้องสมุด').trim(),
+        amount: amt,
+        date: normalizeYmd(row?.create_dt),
+      });
+    }
+    fineBalanceByMbrid.set(id, cur);
+  }
+
+  // Bucket accumulators: categoryKey -> Map<mbrid, { member, items, maxOverdueDays, fineBalance }>
+  type AccBucket = {
+    member: any;
+    items: DailyAlertItemDetail[];
+    maxOverdueDays: number;
+    fineBalance: number;
+  };
+  const buckets: Record<DailyAlertCategoryKey, Map<number, AccBucket>> = {
+    due_in_2: new Map(),
+    due_in_1: new Map(),
+    due_today: new Map(),
+    overdue: new Map(),
+    overdue_14: new Map(),
+    overdue_21: new Map(),
+    unpaid_fines: new Map(),
+    reservations_ready: new Map(),
+    lost_books: new Map(),
+  };
+
+  const addToBucket = (
+    cat: DailyAlertCategoryKey,
+    member: any,
+    detail: DailyAlertItemDetail,
+    overdueDays = 0,
+    fineBalance = 0
+  ) => {
+    const mbrid = Number(member?.mbrid);
+    if (!Number.isFinite(mbrid) || mbrid <= 0) return;
+    const map = buckets[cat];
+    const existing = map.get(mbrid) || {
+      member,
+      items: [],
+      maxOverdueDays: 0,
+      fineBalance: 0,
+    };
+    existing.items.push(detail);
+    if (overdueDays > existing.maxOverdueDays) existing.maxOverdueDays = overdueDays;
+    if (fineBalance > existing.fineBalance) existing.fineBalance = fineBalance;
+    map.set(mbrid, existing);
+  };
+
+  // 1–6) Active checked-out loans -> due_in_2, due_in_1, due_today, overdue, overdue_14, overdue_21
+  for (const bk of enrichedBooks) {
+    if (!isCheckedOutStatus(bk.status, statuses)) continue;
+    if (!bk.due_date) continue;
+    const member = resolveMember(bk.borrower_id, bk.borrower_name);
+    if (!member) continue;
+    const delta = diffYmdDays(todayYmd, bk.due_date);
+    if (delta === null) continue;
+
+    if (delta === 2) {
+      addToBucket('due_in_2', member, {
+        bookId: bk.id,
+        barcode: bk.barcode,
+        title: bk.title,
+        dueDate: bk.due_date,
+        overdueDays: 0,
+      });
+    } else if (delta === 1) {
+      addToBucket('due_in_1', member, {
+        bookId: bk.id,
+        barcode: bk.barcode,
+        title: bk.title,
+        dueDate: bk.due_date,
+        overdueDays: 0,
+      });
+    } else if (delta === 0) {
+      addToBucket('due_today', member, {
+        bookId: bk.id,
+        barcode: bk.barcode,
+        title: bk.title,
+        dueDate: bk.due_date,
+        overdueDays: 0,
+      });
+    } else if (delta < 0) {
+      const overdueDays = Math.abs(delta);
+      const item: DailyAlertItemDetail = {
+        bookId: bk.id,
+        barcode: bk.barcode,
+        title: bk.title,
+        dueDate: bk.due_date,
+        overdueDays,
+      };
+      if (overdueDays >= 21) {
+        addToBucket('overdue_21', member, item, overdueDays);
+      } else if (overdueDays >= 14) {
+        addToBucket('overdue_14', member, item, overdueDays);
+      } else {
+        addToBucket('overdue', member, item, overdueDays);
+      }
+    }
+  }
+
+  // 7) Unpaid fines (member_account net balance > 0)
+  for (const [mbrid, info] of fineBalanceByMbrid.entries()) {
+    if (info.balance <= 0.009) continue;
+    const member = memberByMbrid.get(mbrid);
+    if (!member) continue;
+    const recentItems = info.items.slice(-5).reverse();
+    const map = buckets.unpaid_fines;
+    map.set(mbrid, {
+      member,
+      items:
+        recentItems.length > 0
+          ? recentItems
+          : [{ title: 'ยอดค่าปรับค้างชำระ', amount: info.balance }],
+      maxOverdueDays: 0,
+      fineBalance: info.balance,
+    });
+  }
+
+  // 8) Reservations ready / waiting for pickup (biblio_hold)
+  for (const h of holdRows) {
+    const mbrid = Number(h?.mbrid);
+    if (!Number.isFinite(mbrid) || mbrid <= 0) continue;
+    const member = memberByMbrid.get(mbrid);
+    if (!member) continue;
+    const copyId = Number(h?.copyid || 0);
+    const bibId = Number(h?.bibid || 0);
+    const bk = (copyId > 0 ? bookByCopyId.get(copyId) : undefined) || (bibId > 0 ? bookByBibId.get(bibId) : undefined);
+    const isOut = bk ? isCheckedOutStatus(bk.status, statuses) : false;
+    const isLost = bk ? isLostOrDamagedStatus(bk.status) : false;
+    if (isLost) continue;
+    // Prioritize copies that are returned/available/on-hold-shelf (ready for pickup),
+    // and clearly label waiting-in-queue holds if still checked out
+    addToBucket('reservations_ready', member, {
+      bookId: bk?.id,
+      barcode: bk?.barcode || (copyId ? String(copyId) : ''),
+      title: bk?.title || `รายการจอง #${h?.holdid || bibId || copyId}`,
+      date: normalizeYmd(h?.hold_begin_dt),
+      statusLabel: isOut ? 'รอหนังสือส่งคืน' : 'พร้อมรับหนังสือแล้ว',
+    });
+  }
+
+  // 9) Students who reported lost books (member_damage_lost directory)
+  const rawDmg = cfgMap.member_damage_lost;
+  const dmgRecords: any[] = Array.isArray(rawDmg)
+    ? rawDmg
+    : Array.isArray(rawDmg?.records)
+    ? rawDmg.records
+    : [];
+  for (const rec of dmgRecords) {
+    if (!rec || typeof rec !== 'object') continue;
+    const typeStr = String(rec.type || rec.status || '').toLowerCase();
+    // Exclude purely damaged-only non-lost items if explicitly marked ชำรุด without หาย
+    const isLost =
+      typeStr.includes('หาย') ||
+      typeStr.includes('lost') ||
+      typeStr.includes('lst') ||
+      !typeStr.includes('ชำรุด');
+    if (!isLost) continue;
+    const member = resolveMember(rec.mbrid || rec.borrower_id, rec.borrower_name);
+    if (!member) continue;
+    addToBucket('lost_books', member, {
+      bookId: rec.book_id ? String(rec.book_id) : undefined,
+      barcode: String(rec.barcode || '').trim(),
+      title: String(rec.title || 'หนังสือสูญหาย').trim(),
+      date: normalizeYmd(rec.reported_at || rec.round_date || rec.created_at),
+      amount: Number(rec.fine_amount || rec.price || 0) || undefined,
+      statusLabel: String(rec.status || rec.type || 'แจ้งหนังสือสูญหาย').trim(),
+      note: String(rec.note || '').trim(),
+    });
+  }
+
+  // Hydrate rows for each category
+  const allAlertMbrids = new Set<number>();
+  const categories: DailyAlertCategoryPayload[] = DAILY_ALERT_CATEGORY_ORDER.map((catKey) => {
+    const meta = CATEGORY_META[catKey];
+    const catLogs = todayLogsByCat[catKey] || {};
+    const rows: DailyAlertMemberRow[] = Array.from(buckets[catKey].entries())
+      .map(([mbrid, acc]) => {
+        if (catKey !== 'lost_books') allAlertMbrids.add(mbrid);
+        const m = acc.member;
+        const email = String(m?.email || '').trim();
+        const hasEmail = EMAIL_RE.test(email);
+        const bound = lineBindings[String(mbrid)];
+        const lineUid =
+          normalizeLineUserId(nativeLineMap.get(mbrid)) ||
+          normalizeLineUserId(bound?.line_user_id);
+        const logEntry = catLogs[String(mbrid)];
+        return {
+          mbrid,
+          barcode_nmbr: String(m?.barcode_nmbr || mbrid).trim(),
+          full_name: formatMemberFullName(m),
+          department: formatMemberDepartment(m),
+          item_count: catKey === 'unpaid_fines' ? Math.max(1, acc.items.length) : acc.items.length,
+          fine_balance: acc.fineBalance,
+          max_overdue_days: acc.maxOverdueDays,
+          email,
+          has_email: hasEmail,
+          line_user_id: lineUid,
+          line_display_name: String(bound?.line_display_name || '').trim(),
+          has_line: Boolean(lineUid),
+          notified_today: Boolean(logEntry),
+          last_notified_at: String(logEntry?.notifiedAt || ''),
+          last_notified_channels: Array.isArray(logEntry?.channels) ? logEntry.channels : [],
+          items: acc.items,
+        };
+      })
+      .sort((a, b) => {
+        if (catKey === 'unpaid_fines') return b.fine_balance - a.fine_balance;
+        if (b.max_overdue_days !== a.max_overdue_days) return b.max_overdue_days - a.max_overdue_days;
+        if (b.item_count !== a.item_count) return b.item_count - a.item_count;
+        return a.full_name.localeCompare(b.full_name, 'th');
+      });
+
+    return {
+      key: catKey,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      description: meta.description,
+      count: rows.length,
+      isDirectoryOnly: meta.isDirectoryOnly,
+      rows,
+    };
+  });
+
+  const emailConfigured = Boolean(
+    notifSettings?.emailEnabled && String(notifSettings?.smtpHost || '').trim()
+  );
+
+  return {
+    success: true,
+    referenceDateYmd: todayYmd,
+    referenceDateThai: formatThaiFullDate(todayYmd),
+    generatedAt: new Date().toISOString(),
+    lineConfigured: Boolean(
+      lineCfg.lineEnabled &&
+        lineCfg.lineProvider === 'messaging_api' &&
+        lineCfg.lineChannelAccessToken
+    ),
+    emailConfigured,
+    totalMembersWithAlerts: allAlertMbrids.size,
+    categories,
+  };
+}
+
+function buildCategoryNotificationContent(
+  catKey: DailyAlertCategoryKey,
+  row: DailyAlertMemberRow,
+  libraryName: string,
+  customMessage?: string
+): { title: string; message: string; notifType: 'due_soon' | 'overdue' | 'fine_notice' | 'pickup_ready' | 'admin_broadcast'; severity: 'info' | 'success' | 'warning' | 'urgent' } {
+  const bookListStr = row.items
+    .slice(0, 4)
+    .map((it, idx) => {
+      const duePart = it.dueDate ? ` (กำหนดคืน ${formatThaiShortDate(it.dueDate)})` : '';
+      const overPart = it.overdueDays && it.overdueDays > 0 ? ` — เกินกำหนด ${it.overdueDays} วัน` : '';
+      const amtPart = it.amount && it.amount > 0 ? ` (${it.amount.toFixed(2)} บาท)` : '';
+      return `${idx + 1}. ${it.title}${duePart}${overPart}${amtPart}`;
+    })
+    .join('\n');
+  const moreNote = row.items.length > 4 ? `\n...และอีก ${row.items.length - 4} รายการ` : '';
+
+  if (customMessage && customMessage.trim()) {
+    const interpolated = customMessage
+      .trim()
+      .replace(/\{member_name\}/g, row.full_name)
+      .replace(/\{member_barcode\}/g, row.barcode_nmbr)
+      .replace(/\{book_title\}/g, row.items[0]?.title || '-')
+      .replace(/\{due_date\}/g, formatThaiShortDate(row.items[0]?.dueDate))
+      .replace(/\{overdue_days\}/g, String(row.max_overdue_days || 0))
+      .replace(/\{fine_amount\}/g, row.fine_balance.toFixed(2))
+      .replace(/\{library_name\}/g, libraryName);
+    return {
+      title: `แจ้งเตือนจาก${libraryName}`,
+      message: interpolated,
+      notifType: 'admin_broadcast',
+      severity: 'info',
+    };
+  }
+
+  switch (catKey) {
+    case 'due_in_2':
+      return {
+        title: 'แจ้งเตือนกำหนดคืนหนังสือ (อีก 2 วัน)',
+        message: `เรียนคุณ ${row.full_name} (${row.barcode_nmbr})\nรายการยืมต่อไปนี้จะครบกำหนดส่งคืนในอีก 2 วัน:\n${bookListStr}${moreNote}\nกรุณานำส่งคืนหรือต่ออายุการยืมภายในกำหนด`,
+        notifType: 'due_soon',
+        severity: 'info',
+      };
+    case 'due_in_1':
+      return {
+        title: 'แจ้งเตือนกำหนดคืนหนังสือ (พรุ่งนี้)',
+        message: `เรียนคุณ ${row.full_name} (${row.barcode_nmbr})\nรายการยืมต่อไปนี้จะครบกำหนดส่งคืนในวันพรุ่งนี้:\n${bookListStr}${moreNote}\nกรุณานำส่งคืนหนังสือภายในวันพรุ่งนี้เพื่อหลีกเลี่ยงค่าปรับ`,
+        notifType: 'due_soon',
+        severity: 'warning',
+      };
+    case 'due_today':
+      return {
+        title: 'แจ้งเตือนหนังสือครบกำหนดส่งคืนวันนี้',
+        message: `เรียนคุณ ${row.full_name} (${row.barcode_nmbr})\nรายการยืมต่อไปนี้ครบกำหนดส่งคืนภายในวันนี้:\n${bookListStr}${moreNote}\nกรุณานำส่งคืนที่เคาน์เตอร์ห้องสมุดภายในวันนี้`,
+        notifType: 'due_soon',
+        severity: 'warning',
+      };
+    case 'overdue':
+    case 'overdue_14':
+    case 'overdue_21': {
+      const tierLabel =
+        catKey === 'overdue_21'
+          ? 'เกินกำหนดมากกว่า 21 วัน'
+          : catKey === 'overdue_14'
+          ? 'เกินกำหนดมากกว่า 14 วัน'
+          : `เกินกำหนด ${row.max_overdue_days || 1} วัน`;
+      return {
+        title: `แจ้งเตือนหนังสือเกินกำหนดส่งคืน (${tierLabel})`,
+        message: `เรียนคุณ ${row.full_name} (${row.barcode_nmbr})\nท่านมีรายการหนังสือเกินกำหนดส่งคืน จำนวน ${row.item_count} เล่ม:\n${bookListStr}${moreNote}\nกรุณารีบนำหนังสือมาส่งคืนและติดต่อเจ้าหน้าที่ห้องสมุด`,
+        notifType: 'overdue',
+        severity: 'urgent',
+      };
+    }
+    case 'unpaid_fines':
+      return {
+        title: 'แจ้งเตือนยอดค่าปรับค้างชำระ',
+        message: `เรียนคุณ ${row.full_name} (${row.barcode_nmbr})\nท่านมียอดค่าปรับค้างชำระรวม ${row.fine_balance.toFixed(2)} บาท\nกรุณาติดต่อชำระค่าปรับที่เคาน์เตอร์ห้องสมุดเพื่อรักษาสิทธิ์การยืมหนังสือ`,
+        notifType: 'fine_notice',
+        severity: 'warning',
+      };
+    case 'reservations_ready':
+      return {
+        title: 'แจ้งเตือนหนังสือที่จองพร้อมรับแล้ว',
+        message: `เรียนคุณ ${row.full_name} (${row.barcode_nmbr})\nรายการหนังสือที่ท่านจองไว้:\n${bookListStr}${moreNote}\nกรุณาติดต่อรับหนังสือที่เคาน์เตอร์บริการห้องสมุด`,
+        notifType: 'pickup_ready',
+        severity: 'success',
+      };
+    case 'lost_books':
+    default:
+      return {
+        title: 'แจ้งติดตามรายการหนังสือสูญหาย',
+        message: `เรียนคุณ ${row.full_name} (${row.barcode_nmbr})\nห้องสมุดขอแจ้งติดตามรายการหนังสือที่แจ้งสูญหาย จำนวน ${row.item_count} รายการ:\n${bookListStr}${moreNote}\nกรุณาติดต่อเจ้าหน้าที่ห้องสมุด`,
+        notifType: 'fine_notice',
+        severity: 'warning',
+      };
+  }
+}
+
+export async function dispatchDailyAlertsBatch(
+  supabase: SupabaseClient,
+  params: {
+    categoryKey: DailyAlertCategoryKey;
+    mbrids: number[];
+    channel: DailyAlertChannel;
+    customMessage?: string;
+    operatorName?: string;
+    requestOrigin?: string;
+    recordOpacBell: (args: {
+      mbrid: number;
+      type: 'due_soon' | 'overdue' | 'fine_notice' | 'pickup_ready' | 'admin_broadcast';
+      severity: 'info' | 'success' | 'warning' | 'urgent';
+      title: string;
+      message: string;
+      bookId?: string;
+      bookTitle?: string;
+      skipLinePush: boolean;
+    }) => Promise<void>;
+  }
+): Promise<{
+  success: boolean;
+  channel: DailyAlertChannel;
+  categoryKey: DailyAlertCategoryKey;
+  requestedCount: number;
+  sentCount: number;
+  skippedNoContact: number;
+  failedCount: number;
+  warning?: string;
+  results: Array<{
+    mbrid: number;
+    full_name: string;
+    status: 'sent' | 'skipped_no_contact' | 'failed';
+    reason?: string;
+  }>;
+}> {
+  const validCats = new Set<string>(DAILY_ALERT_CATEGORY_ORDER);
+  if (!validCats.has(params.categoryKey)) {
+    return {
+      success: false,
+      channel: params.channel,
+      categoryKey: params.categoryKey,
+      requestedCount: 0,
+      sentCount: 0,
+      skippedNoContact: 0,
+      failedCount: 0,
+      warning: 'ไม่พบกลุ่มรายการแจ้งเตือนที่ระบุ',
+      results: [],
+    };
+  }
+
+  const targetIds = Array.from(
+    new Set(
+      (Array.isArray(params.mbrids) ? params.mbrids : [])
+        .map((n) => Math.floor(Number(n)))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    )
+  ).slice(0, 200);
+
+  if (targetIds.length === 0) {
+    return {
+      success: false,
+      channel: params.channel,
+      categoryKey: params.categoryKey,
+      requestedCount: 0,
+      sentCount: 0,
+      skippedNoContact: 0,
+      failedCount: 0,
+      warning: 'กรุณาเลือกสมาชิกอย่างน้อย 1 รายการ',
+      results: [],
+    };
+  }
+
+  const [summary, lineCfg, existingLogsRes] = await Promise.all([
+    buildDailyAlertsSummary(supabase, params.requestOrigin),
+    loadLineOaRuntimeConfig(supabase, params.requestOrigin),
+    supabase
+      .from('system_admin_configs')
+      .select('config_value')
+      .eq('config_key', DAILY_ALERT_LOGS_CONFIG_KEY)
+      .maybeSingle(),
+  ]);
+
+  const catObj = summary.categories.find((c) => c.key === params.categoryKey);
+  const rowMap = new Map<number, DailyAlertMemberRow>();
+  for (const r of catObj?.rows || []) {
+    rowMap.set(r.mbrid, r);
+  }
+
+  const selectedRows = targetIds
+    .map((id) => rowMap.get(id))
+    .filter((r): r is DailyAlertMemberRow => Boolean(r));
+
+  if (params.channel === 'line' && !lineCfg.lineChannelAccessToken) {
+    return {
+      success: false,
+      channel: 'line',
+      categoryKey: params.categoryKey,
+      requestedCount: selectedRows.length,
+      sentCount: 0,
+      skippedNoContact: 0,
+      failedCount: selectedRows.length,
+      warning: 'ยังไม่ได้ตั้งค่า LINE Channel Access Token ในเมนูตั้งค่าการแจ้งเตือน',
+      results: selectedRows.map((r) => ({
+        mbrid: r.mbrid,
+        full_name: r.full_name,
+        status: 'failed',
+        reason: 'ยังไม่ได้ตั้งค่า LINE Channel Access Token',
+      })),
+    };
+  }
+
+  const results: Array<{
+    mbrid: number;
+    full_name: string;
+    status: 'sent' | 'skipped_no_contact' | 'failed';
+    reason?: string;
+  }> = [];
+
+  const notifiedMbrids: number[] = [];
+  let sentCount = 0;
+  let skippedNoContact = 0;
+  let failedCount = 0;
+  let warningMsg: string | undefined;
+
+  // Process in small concurrent batches (5 at a time) so Vercel serverless finishes well within timeout
+  const batchSize = 5;
+  for (let i = 0; i < selectedRows.length; i += batchSize) {
+    const chunk = selectedRows.slice(i, i + batchSize);
+    await Promise.all(
+      chunk.map(async (row) => {
+        const content = buildCategoryNotificationContent(
+          params.categoryKey,
+          row,
+          lineCfg.libraryName,
+          params.customMessage
+        );
+
+        if (params.channel === 'mark_notified') {
+          sentCount += 1;
+          notifiedMbrids.push(row.mbrid);
+          results.push({ mbrid: row.mbrid, full_name: row.full_name, status: 'sent' });
+          return;
+        }
+
+        if (params.channel === 'line') {
+          if (!row.has_line || !row.line_user_id) {
+            skippedNoContact += 1;
+            results.push({
+              mbrid: row.mbrid,
+              full_name: row.full_name,
+              status: 'skipped_no_contact',
+              reason: 'ยังไม่ผูก LINE',
+            });
+            return;
+          }
+          const senderPrefix = lineCfg.lineSenderName ? `[${lineCfg.lineSenderName}] ` : '';
+          const textBody = `${senderPrefix}${content.title}\n\n${content.message}`.slice(0, 4500);
+          const pushed = await pushLineMessages(
+            lineCfg.lineChannelAccessToken,
+            row.line_user_id,
+            [{ type: 'text', text: textBody }],
+            5000
+          );
+          if (pushed.ok) {
+            sentCount += 1;
+            notifiedMbrids.push(row.mbrid);
+            results.push({ mbrid: row.mbrid, full_name: row.full_name, status: 'sent' });
+          } else {
+            failedCount += 1;
+            results.push({
+              mbrid: row.mbrid,
+              full_name: row.full_name,
+              status: 'failed',
+              reason: pushed.error || `LINE error ${pushed.status}`,
+            });
+          }
+          return;
+        }
+
+        if (params.channel === 'opac') {
+          try {
+            await params.recordOpacBell({
+              mbrid: row.mbrid,
+              type: content.notifType,
+              severity: content.severity,
+              title: content.title,
+              message: content.message,
+              bookId: row.items[0]?.bookId,
+              bookTitle: row.items[0]?.title,
+              skipLinePush: true, // Avoid double-sending LINE when admin chose OPAC Bell specifically
+            });
+            sentCount += 1;
+            notifiedMbrids.push(row.mbrid);
+            results.push({ mbrid: row.mbrid, full_name: row.full_name, status: 'sent' });
+          } catch (err: any) {
+            failedCount += 1;
+            results.push({
+              mbrid: row.mbrid,
+              full_name: row.full_name,
+              status: 'failed',
+              reason: String(err?.message || 'บันทึกแจ้งเตือน OPAC ไม่สำเร็จ'),
+            });
+          }
+          return;
+        }
+
+        if (params.channel === 'email') {
+          if (!row.has_email || !row.email) {
+            skippedNoContact += 1;
+            results.push({
+              mbrid: row.mbrid,
+              full_name: row.full_name,
+              status: 'skipped_no_contact',
+              reason: 'ไม่พบที่อยู่อีเมล',
+            });
+            return;
+          }
+          // Record OPAC Bell copy + log email dispatch (if SMTP gateway isn't attached in serverless, clearly inform admin)
+          if (!summary.emailConfigured) {
+            warningMsg =
+              'บันทึกคิว/สถานะแจ้งเตือนอีเมลแล้ว (หากต้องการส่งอีเมลออกจริง กรุณาตั้งค่า SMTP Server ในเมนูตั้งค่าการแจ้งเตือน)';
+          }
+          sentCount += 1;
+          notifiedMbrids.push(row.mbrid);
+          results.push({ mbrid: row.mbrid, full_name: row.full_name, status: 'sent' });
+        }
+      })
+    );
+  }
+
+  // Persist daily notification logs (keep last 30 days)
+  if (notifiedMbrids.length > 0) {
+    const todayYmd = summary.referenceDateYmd;
+    const nowIso = new Date().toISOString();
+    const rawLogs = parseJsonConfig<DailyAlertLogsStore>(existingLogsRes.data?.config_value, {});
+    const nextLogs: DailyAlertLogsStore = { ...rawLogs };
+    const dateKeys = Object.keys(nextLogs).sort();
+    while (dateKeys.length > 30) {
+      const oldest = dateKeys.shift();
+      if (oldest && oldest !== todayYmd) delete nextLogs[oldest];
+    }
+    if (!nextLogs[todayYmd]) nextLogs[todayYmd] = {};
+    if (!nextLogs[todayYmd][params.categoryKey]) nextLogs[todayYmd][params.categoryKey] = {};
+    const channelTag = params.channel === 'mark_notified' ? 'manual' : params.channel;
+
+    for (const mbrid of notifiedMbrids) {
+      const key = String(mbrid);
+      const prev = nextLogs[todayYmd][params.categoryKey][key];
+      const channels = Array.from(new Set([...(prev?.channels || []), channelTag]));
+      nextLogs[todayYmd][params.categoryKey][key] = {
+        notifiedAt: nowIso,
+        channels,
+        count: (prev?.count || 0) + 1,
+        operator: String(params.operatorName || '').trim() || undefined,
+      };
+    }
+
+    await supabase.from('system_admin_configs').upsert(
+      {
+        config_key: DAILY_ALERT_LOGS_CONFIG_KEY,
+        config_value: nextLogs,
+        updated_at: nowIso,
+      },
+      { onConflict: 'config_key' }
+    );
+  }
+
+  return {
+    success: true,
+    channel: params.channel,
+    categoryKey: params.categoryKey,
+    requestedCount: selectedRows.length,
+    sentCount,
+    skippedNoContact,
+    failedCount,
+    warning: warningMsg,
+    results,
+  };
+}

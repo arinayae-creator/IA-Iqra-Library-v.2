@@ -7414,6 +7414,7 @@ export default function App() {
             bannerLogoUrl={sysScreenConfig.bannerImageUrl}
             resolvedAccent={resolvedSystemAccent}
             uiLang={uiLang}
+            adminAuthToken={adminSession?.token}
             onOpenBookDetail={(b) => openBookDetailPage(b)}
             onOpenArticlePage={(article) => {
               openBookDetailPage(null);
