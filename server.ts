@@ -108,6 +108,8 @@ import {
 import {
   buildDailyAlertsSummary,
   dispatchDailyAlertsBatch,
+  loadDailyAlertTemplates,
+  saveDailyAlertTemplates,
   type DailyAlertCategoryKey,
   type DailyAlertChannel,
 } from './server/dailyAlertsService';
@@ -12778,6 +12780,49 @@ app.post('/api/notifications/daily-alerts/dispatch', async (req, res) => {
     return res.status(500).json({
       success: false,
       error: 'ไม่สามารถส่งแจ้งเตือนแบบกลุ่มได้ในขณะนี้',
+    });
+  }
+});
+
+app.get('/api/notifications/daily-alerts/templates', async (_req, res) => {
+  try {
+    const loaded = await loadDailyAlertTemplates(supabase);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      success: true,
+      ...loaded,
+    });
+  } catch (err: any) {
+    console.error('[GET /api/notifications/daily-alerts/templates] error:', err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: 'ไม่สามารถโหลดรูปแบบข้อความแจ้งเตือนรายวันได้',
+    });
+  }
+});
+
+app.put('/api/notifications/daily-alerts/templates', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const templatesInput = body.templates ?? body;
+    const adminSession = verifyAdminBearerToken(req as any);
+    const saved = await saveDailyAlertTemplates(
+      supabase,
+      templatesInput,
+      adminSession?.fullName || adminSession?.sub || 'เจ้าหน้าที่ห้องสมุด'
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(saved.ok ? 200 : 500).json({
+      success: saved.ok,
+      nativeTableSynced: saved.nativeTableSynced,
+      templates: saved.templates,
+      error: saved.error,
+    });
+  } catch (err: any) {
+    console.error('[PUT /api/notifications/daily-alerts/templates] error:', err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: 'ไม่สามารถบันทึกรูปแบบข้อความแจ้งเตือนรายวันได้',
     });
   }
 });

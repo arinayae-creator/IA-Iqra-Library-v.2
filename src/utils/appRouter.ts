@@ -287,6 +287,7 @@ const SYSTEM_ROUTE_ENTRIES: SystemRouteEntry[] = [
   { slug: 'screen/theme', subTab: 'system_screen', subItemId: 'scr_theme' },
   { slug: 'screen/widgets', subTab: 'system_screen', subItemId: 'scr_widgets' },
   { slug: 'notifications/templates', subTab: 'notifications', subItemId: 'notif_templates' },
+  { slug: 'notifications/daily-alerts', subTab: 'notifications', subItemId: 'notif_daily_alerts' },
   { slug: 'notifications/duration', subTab: 'notifications', subItemId: 'notif_duration' },
   { slug: 'notifications/channels', subTab: 'notifications', subItemId: 'notif_channels' },
   { slug: 'notifications/chat', subTab: 'notifications', subItemId: 'notif_chat' },

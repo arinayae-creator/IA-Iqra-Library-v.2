@@ -52,6 +52,8 @@ import {
 import {
   buildDailyAlertsSummary,
   dispatchDailyAlertsBatch,
+  loadDailyAlertTemplates,
+  saveDailyAlertTemplates,
   type DailyAlertCategoryKey,
   type DailyAlertChannel,
 } from '../../../server/dailyAlertsService.js';
@@ -10063,6 +10065,33 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         },
       });
       res.status(result.success ? 200 : 400).json(result);
+      return;
+    }
+
+    if (routePath === '/api/notifications/daily-alerts/templates' && method === 'GET') {
+      const loaded = await loadDailyAlertTemplates(supabase);
+      res.status(200).json({
+        success: true,
+        ...loaded,
+      });
+      return;
+    }
+
+    if (routePath === '/api/notifications/daily-alerts/templates' && (method === 'PUT' || method === 'POST')) {
+      const body = req.body || {};
+      const templatesInput = body.templates ?? body;
+      const adminSession = verifyAdminBearerToken(req);
+      const saved = await saveDailyAlertTemplates(
+        supabase,
+        templatesInput,
+        adminSession?.fullName || adminSession?.sub || 'เจ้าหน้าที่ห้องสมุด'
+      );
+      res.status(saved.ok ? 200 : 500).json({
+        success: saved.ok,
+        nativeTableSynced: saved.nativeTableSynced,
+        templates: saved.templates,
+        error: saved.error,
+      });
       return;
     }
 

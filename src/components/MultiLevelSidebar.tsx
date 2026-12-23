@@ -1243,6 +1243,14 @@ export const PORTAL_SIDEBAR_NODES: Partial<Record<SystemAdminSubTab, MainMenuNod
             iconName: 'bell'
           },
           {
+            id: 'notif_daily_alerts',
+            label: 'รูปแบบข้อความแจ้งเตือนรายวัน',
+            mainTab: 'system_admin',
+            actionType: 'system_admin_subtab',
+            payload: 'notifications',
+            iconName: 'file_clock'
+          },
+          {
             id: 'notif_duration',
             label: 'กำหนดระยะเวลาแสดงการแจ้งเตือน',
             mainTab: 'system_admin',

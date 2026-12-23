@@ -657,6 +657,18 @@ export const DailyAlertsWorkspace: React.FC<DailyAlertsWorkspaceProps> = ({
                                 {row.max_overdue_days > 0 && (
                                   <span className="ml-2 text-rose-600 dark:text-rose-400 font-semibold">
                                     · เกินกำหนดสูงสุด {row.max_overdue_days} วัน
+                                    {row.fine_balance > 0 && (
+                                      <>
+                                        {' '}· ค่าปรับ{' '}
+                                        {Number.isInteger(row.fine_balance)
+                                          ? row.fine_balance.toLocaleString('th-TH')
+                                          : row.fine_balance.toLocaleString('th-TH', {
+                                              minimumFractionDigits: 2,
+                                              maximumFractionDigits: 2,
+                                            })}{' '}
+                                        บาท
+                                      </>
+                                    )}
                                   </span>
                                 )}
                               </div>
@@ -808,7 +820,7 @@ export const DailyAlertsWorkspace: React.FC<DailyAlertsWorkspaceProps> = ({
                                       </div>
                                     )}
                                   </div>
-                                  <div className="shrink-0 text-right tabular-nums">
+                                  <div className="shrink-0 text-right tabular-nums flex flex-col items-end gap-0.5">
                                     {typeof item.overdueDays === 'number' && item.overdueDays > 0 && (
                                       <span className="font-bold text-rose-600 dark:text-rose-400">
                                         เกิน {item.overdueDays} วัน
@@ -816,7 +828,7 @@ export const DailyAlertsWorkspace: React.FC<DailyAlertsWorkspaceProps> = ({
                                     )}
                                     {typeof item.amount === 'number' && item.amount > 0 && (
                                       <span className="font-bold text-amber-700 dark:text-amber-300">
-                                        ฿{item.amount.toFixed(2)}
+                                        ค่าปรับ {Number.isInteger(item.amount) ? item.amount : item.amount.toFixed(2)} บาท
                                       </span>
                                     )}
                                   </div>

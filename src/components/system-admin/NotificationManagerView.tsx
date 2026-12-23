@@ -36,6 +36,7 @@ import {
   savePortalConfigToDb
 } from '../../types/systemAdminPortal';
 import { recordNotificationDelivery } from '../../utils/systemActivityLog';
+import { DailyAlertTemplatesEditor } from './DailyAlertTemplatesEditor';
 
 interface NotificationManagerViewProps {
   activeSubItemId?: string;
@@ -703,6 +704,7 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
 
   const activeTemplatesCount = config.templates.filter(t => t.enabled).length;
   const effectiveSection =
+    activeSubItemId === 'notif_daily_alerts' ||
     activeSubItemId === 'notif_duration' ||
     activeSubItemId === 'notif_channels' ||
     activeSubItemId === 'notif_chat' ||
@@ -759,15 +761,17 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-            {effectiveSection === 'notif_duration'
-              ? 'กำหนดระยะเวลาแสดงการแจ้งเตือน (Auto-Expire Duration)'
-              : effectiveSection === 'notif_channels'
-                ? 'ตั้งค่าช่องทางส่งข้อความ LINE และอีเมล (Channels & SMTP)'
-                : effectiveSection === 'notif_chat'
-                  ? 'ตั้งค่าระบบแชตส่วนตัวและการแจ้งเตือนข้อความ (Private Chat)'
-                  : effectiveSection === 'notif_preview_test'
-                    ? 'ตัวอย่างข้อความแจ้งเตือนและทดสอบการส่ง (Live Preview & Test)'
-                    : 'ต้นแบบข้อความแจ้งเตือนอัตโนมัติ (LINE & Email Templates)'}
+            {effectiveSection === 'notif_daily_alerts'
+              ? 'รูปแบบข้อความแจ้งเตือนรายวัน (Daily Alerts Message Templates)'
+              : effectiveSection === 'notif_duration'
+                ? 'กำหนดระยะเวลาแสดงการแจ้งเตือน (Auto-Expire Duration)'
+                : effectiveSection === 'notif_channels'
+                  ? 'ตั้งค่าช่องทางส่งข้อความ LINE และอีเมล (Channels & SMTP)'
+                  : effectiveSection === 'notif_chat'
+                    ? 'ตั้งค่าระบบแชตส่วนตัวและการแจ้งเตือนข้อความ (Private Chat)'
+                    : effectiveSection === 'notif_preview_test'
+                      ? 'ตัวอย่างข้อความแจ้งเตือนและทดสอบการส่ง (Live Preview & Test)'
+                      : 'ต้นแบบข้อความแจ้งเตือนอัตโนมัติ (LINE & Email Templates)'}
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
             เปิดใช้งาน {activeTemplatesCount} จาก {config.templates.length} ต้นแบบ · LINE:{' '}
@@ -785,35 +789,48 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={handleResetAll}
-            className="px-3.5 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>คืนค่าเริ่มต้น</span>
-          </button>
-          {effectiveSection === 'notif_templates' && (
+        {effectiveSection !== 'notif_daily_alerts' && (
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
             <button
               type="button"
-              onClick={handleAddTemplate}
-              className="px-3.5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+              onClick={handleResetAll}
+              className="px-3.5 py-2 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700/80 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Plus className="w-3.5 h-3.5 text-amber-400" />
-              <span>เพิ่มต้นแบบข้อความ</span>
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>คืนค่าเริ่มต้น</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={handleSaveAll}
-            className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-xs whitespace-nowrap shrink-0"
-          >
-            <Save className="w-4 h-4" />
-            <span>บันทึกการตั้งค่าแจ้งเตือน</span>
-          </button>
-        </div>
+            {effectiveSection === 'notif_templates' && (
+              <button
+                type="button"
+                onClick={handleAddTemplate}
+                className="px-3.5 py-2 bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5 text-amber-400" />
+                <span>เพิ่มต้นแบบข้อความ</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleSaveAll}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-xs whitespace-nowrap shrink-0"
+            >
+              <Save className="w-4 h-4" />
+              <span>บันทึกการตั้งค่าแจ้งเตือน</span>
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Section 1A: Daily Alerts Message Templates (notif_daily_alerts) */}
+      {effectiveSection === 'notif_daily_alerts' && (
+        <DailyAlertTemplatesEditor
+          libraryName={libraryName}
+          opacUrl={opacUrl}
+          lineSenderName={config.lineSenderName}
+          adminAuthToken={adminAuthToken}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* Section 1B: Private Chat Settings (notif_chat) */}
       {effectiveSection === 'notif_chat' && (
