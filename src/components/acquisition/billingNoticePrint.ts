@@ -1278,6 +1278,65 @@ export function buildBillingNoticeA4Html(notice: BillingNoticeInvoice): string {
 </html>`;
 }
 
+export function buildBillingNoticesBatchA4Html(notices: BillingNoticeInvoice[]): string {
+  const validNotices = Array.isArray(notices) ? notices.filter(Boolean) : [];
+  const printedAtLabel = formatThaiDateLong(new Date().toISOString());
+  const defaultFooter = loadFinanceReportSettingsSync().noticeFooterNote;
+
+  const pagesHtml = validNotices
+    .map((notice) => {
+      const meta = NOTICE_TEMPLATE_META[notice.reasonType] || NOTICE_TEMPLATE_META.other;
+      const bodyContent =
+        notice.reasonType === 'damaged_lost' || notice.reasonType === 'overdue_14_warning'
+          ? renderDamagedLostModernBody(notice)
+          : renderStandardInvoiceModernBody(notice);
+      return `
+  <div class="page-a4 batch-notice-page">
+    ${renderModernHeaderHtml({
+      badgeText: notice.accountCategory || meta.shortLabel,
+      titleTh: meta.docTitle,
+      titleEn: meta.docTitleEn,
+      showTaxInfo: false
+    })}
+    ${bodyContent}
+    <div class="doc-footer-note">
+      <span>${escapeHtml(defaultFooter || meta.topNotice)}</span>
+      <span>พิมพ์เมื่อ ${escapeHtml(printedAtLabel)}</span>
+    </div>
+  </div>`;
+    })
+    .join('\n');
+
+  return `<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  ${getBaseHrefTag()}
+  <title>พิมพ์ใบแจ้งส่งคืนหนังสือเกินกำหนด 14 วัน (${validNotices.length} ฉบับ)</title>
+  ${buildPdfGoogleFontsLinks()}
+  <style>
+    ${getModernDocumentBaseCss()}
+    .batch-notice-page {
+      page-break-after: always;
+      break-after: page;
+    }
+    .batch-notice-page:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+    @media screen {
+      .batch-notice-page {
+        margin-bottom: 18px;
+      }
+    }
+  </style>
+</head>
+<body>
+  ${pagesHtml}
+</body>
+</html>`;
+}
+
 function getEnvelopeSubjectText(notice: BillingNoticeInvoice): string {
   if (notice.reasonType === 'overdue_14_warning') {
     return 'แจ้งส่งคืนหนังสือเกินกำหนด 14 วัน';
@@ -1810,6 +1869,18 @@ function triggerHiddenIframePrint(html: string, frameId: string): void {
 
 export function printBillingNoticeA4(notice: BillingNoticeInvoice): void {
   triggerHiddenIframePrint(buildBillingNoticeA4Html(notice), 'iab-billing-notice-print-frame');
+}
+
+export function printBillingNoticesBatchA4(notices: BillingNoticeInvoice[]): void {
+  if (!Array.isArray(notices) || notices.length === 0) return;
+  if (notices.length === 1) {
+    printBillingNoticeA4(notices[0]);
+    return;
+  }
+  triggerHiddenIframePrint(
+    buildBillingNoticesBatchA4Html(notices),
+    'iab-billing-notice-batch-print-frame'
+  );
 }
 
 export function printBillingEnvelope(notice: BillingNoticeInvoice): void {

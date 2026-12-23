@@ -2349,12 +2349,18 @@ export default function App() {
         }
       }
 
-      // 3. Client-side OpenLibrary fallback
+      // 3. Client-side OpenLibrary fallback (verify ?default=false to avoid 1x1 blank GIF)
       if (!coverFound && targetBook) {
         const cleanIsbn = String(targetBook.isbn || '').replace(/[^0-9X]/gi, '');
         if (cleanIsbn && cleanIsbn.length >= 10) {
-          coverFound = `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-L.jpg`;
-          coverSource = 'open_library';
+          try {
+            const olUrl = `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(cleanIsbn)}-L.jpg?default=false`;
+            const olRes = await fetch(olUrl, { method: 'HEAD' });
+            if (olRes.ok) {
+              coverFound = olUrl;
+              coverSource = 'open_library';
+            }
+          } catch {}
         }
       }
 
@@ -2613,8 +2619,14 @@ export default function App() {
           } catch {}
 
           if (!foundCover && cleanIsbn.length >= 10) {
-            foundCover = `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-L.jpg`;
-            foundSource = 'open_library';
+            try {
+              const olUrl = `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(cleanIsbn)}-L.jpg?default=false`;
+              const olRes = await fetch(olUrl, { method: 'HEAD' });
+              if (olRes.ok) {
+                foundCover = olUrl;
+                foundSource = 'open_library';
+              }
+            } catch {}
           }
 
           if (foundCover) {
@@ -4771,8 +4783,6 @@ export default function App() {
           let coverImage = '';
           if (illusVal && (illusVal.startsWith('https://') || illusVal.startsWith('http://'))) {
             coverImage = illusVal;
-          } else if (cleanIsbn.length >= 10) {
-            coverImage = `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-M.jpg`;
           }
 
           parsedBooks.push({
@@ -5156,10 +5166,7 @@ export default function App() {
         const status = cells[27]?.trim() || 'พร้อมให้บริการ';
         const copies = cells[28]?.trim() || '1';
 
-        let coverImage = (isbn.length >= 10)
-          ? `https://covers.openlibrary.org/b/isbn/${isbn}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`
-          : 'https://images.unsplash.com/photo-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600';
-
+        let coverImage = '';
         if (illustration && (illustration.startsWith('https://') || illustration.startsWith('http://'))) {
           coverImage = illustration;
         }
@@ -5258,9 +5265,7 @@ export default function App() {
           : (cleanIsbn ? `book_${cleanIsbn}_${i}_${Date.now()}` : `book_${Date.now()}_${i}`);
 
         const callNumber = (ddcVal && callSubVal) ? `${ddcVal} ${callSubVal}` : (ddcVal || callSubVal || '000');
-        const coverImage = (cleanIsbn.length >= 10)
-          ? `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`
-          : 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&q=80&w=600';
+        const coverImage = '';
 
         book = {
           id: bookId,
@@ -5870,6 +5875,9 @@ export default function App() {
       } else if (item.payload === 'ALL_BOOKS') {
         setActiveTab('admin');
         setActiveSubItemId('adm_all_books');
+      } else if (item.payload === 'CATALOG_HEALTH') {
+        setActiveTab('admin');
+        setActiveSubItemId('adm_catalog_health');
       }
     } else if (item.actionType === 'system_admin_subtab' && item.payload) {
       setActiveSystemAdminSubTab(item.payload as SystemAdminSubTab);

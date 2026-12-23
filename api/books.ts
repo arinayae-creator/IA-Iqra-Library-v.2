@@ -674,24 +674,29 @@ export default async function handler(req: any, res: any) {
       }
       if (bErr) throw new Error(bErr.message);
 
-      await supabase.from('book_customizations').upsert(
-        {
-          id: bookId,
-          cover_image: data.cover_image,
-          illustration: data.illustration || data.cover_image,
-          cover_source: data.cover_source || 'manual',
-          status: data.status,
-          title: data.title,
-          author: data.author,
-          publisher: data.publisher,
-          category: data.category,
-          call_number: data.call_number,
-          resource_type: data.resource_type,
-          storage_location: data.storage_location,
-          updated_at: nowIso,
-        },
-        { onConflict: 'id' }
-      );
+      const custPayload: Record<string, any> = {
+        id: bookId,
+        cover_image: data.cover_image,
+        illustration: data.illustration || data.cover_image,
+        cover_source: data.cover_source || 'manual',
+        status: data.status,
+        title: data.title,
+        author: data.author,
+        publisher: data.publisher,
+        category: data.category,
+        call_number: data.call_number,
+        updated_at: nowIso,
+      };
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const resCust = await supabase.from('book_customizations').upsert(custPayload, { onConflict: 'id' });
+        if (!resCust.error) break;
+        const m = resCust.error.message?.match(/Could not find the '([^']+)' column/);
+        if (resCust.error.code === 'PGRST204' && m && m[1]) {
+          delete custPayload[m[1]];
+          continue;
+        }
+        break;
+      }
 
       // Persist copy_metadata, recommended_book_ids, and marc21_records
       try {

@@ -34,7 +34,10 @@ import {
   Check,
   Eye,
   EyeOff,
-  FileText
+  FileText,
+  MessageCircle,
+  Send,
+  Copy
 } from 'lucide-react';
 import { MEMBER_DETAIL_SUB_IDS } from './MultiLevelSidebar';
 import { isCheckedOutStatus, resolveBiblioStatusDescription, isAvailableBiblioStatus, BiblioStatusItem } from '../utils/systemAdminSqlGenerator';
@@ -120,6 +123,10 @@ export interface MemberRecord {
   image_url?: string;
   expdate?: string | null;
   nfc?: string;
+  line_user_id?: string;
+  line_display_name?: string;
+  line_picture_url?: string;
+  line_linked_at?: string;
   fine_balance?: number;
   active_loans_count?: number;
 }
@@ -535,6 +542,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   const [editForm, setEditForm] = useState<Partial<MemberRecord>>({});
   const [showEditPassword, setShowEditPassword] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [isSendingMemberLineTest, setIsSendingMemberLineTest] = useState(false);
 
   // Add Member form (mbr_add)
   const [addForm, setAddForm] = useState({
@@ -556,6 +564,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     username: '',
     password: '',
     nfc: '',
+    line_user_id: '',
     expdate: addDaysYmd(365 * 3),
     image_url: ''
   });
@@ -1519,7 +1528,8 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     ...member,
     username: String(member.username || member.first_name || '').trim(),
     password: member.password_editable ?? (member.has_custom_password ? '' : (member.barcode_nmbr || '')),
-    nfc: member.nfc && member.nfc !== '0' ? member.nfc : ''
+    nfc: member.nfc && member.nfc !== '0' ? member.nfc : '',
+    line_user_id: String(member.line_user_id || '').trim()
   }), []);
 
   const loadMemberEbookLoans = useCallback(async (mbrid: number) => {
@@ -1761,7 +1771,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         } else if (keywordField === 'phone') {
           if (!`${m.home_phone || ''} ${m.work_phone || ''}`.toLowerCase().includes(kwQ)) return false;
         } else {
-          const hay = `${full} ${m.nickname || ''} ${m.barcode_nmbr || ''} ${m.mbrid} ${m.username || ''} ${m.class || ''} ${m.degree || ''} ${m.academy || ''} ${m.home_phone || ''}`.toLowerCase();
+          const hay = `${full} ${m.nickname || ''} ${m.barcode_nmbr || ''} ${m.mbrid} ${m.username || ''} ${m.class || ''} ${m.degree || ''} ${m.academy || ''} ${m.home_phone || ''} ${m.line_user_id || ''} ${m.line_display_name || ''}`.toLowerCase();
           if (!hay.includes(kwQ)) return false;
         }
       }
@@ -3242,6 +3252,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
         username: '',
         password: '',
         nfc: '',
+        line_user_id: '',
         image_url: ''
       }));
       setAddUsernameManual(false);
@@ -4029,6 +4040,18 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             <span>
                               <strong className="text-slate-900 dark:text-slate-100">ระดับชั้น / ตำแหน่ง:</strong> {m.degree || '-'}
                             </span>
+                            {m.line_user_id ? (
+                              <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                ผูก LINE OA แล้ว{m.line_display_name ? ` (${m.line_display_name})` : ''}
+                              </span>
+                            ) : null}
+                            {m.line_user_id ? (
+                              <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                ผูก LINE OA แล้ว{m.line_display_name ? ` (${m.line_display_name})` : ''}
+                              </span>
+                            ) : null}
                             {m.academy && (
                               <span>
                                 <strong className="text-slate-900 dark:text-slate-100">ห้อง/แผนก:</strong> {m.academy}
@@ -4273,6 +4296,158 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                 <div className="tabular-nums">
                   <span className="text-slate-500 dark:text-slate-400">วันหมดอายุบัตร:</span>{' '}
                   <span className="font-semibold text-slate-900 dark:text-slate-100">{formatThaiDate(selectedMember.expdate)}</span>
+                </div>
+
+                {/* LINE OA Member Binding Status & Direct Test Push */}
+                <div className="md:col-span-2 mt-1 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400 font-semibold">
+                      <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      LINE User ID:
+                    </span>
+                    {selectedMember.line_user_id ? (
+                      <>
+                        <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300 break-all">
+                          {selectedMember.line_user_id}
+                        </span>
+                        {selectedMember.line_display_name && (
+                          <span className="text-slate-500 dark:text-slate-400">
+                            ({selectedMember.line_display_name})
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        ยังไม่ผูกบัญชี LINE OA (นักเรียนผูกได้ผ่านปุ่มใน LINE OA หรือกรอกในหน้าแก้ไขสมาชิก)
+                      </span>
+                    )}
+                  </div>
+                  {selectedMember.line_user_id && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (navigator.clipboard && selectedMember.line_user_id) {
+                            void navigator.clipboard.writeText(selectedMember.line_user_id);
+                            showNotice('คัดลอก LINE User ID เรียบร้อยแล้ว');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        คัดลอก ID
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSendingMemberLineTest}
+                        onClick={async () => {
+                          setIsSendingMemberLineTest(true);
+                          try {
+                            const msg = `ทดสอบการแจ้งเตือนจากห้องสมุด\nเรียนคุณ ${getMemberFullName(selectedMember)} (รหัส ${selectedMember.barcode_nmbr})\nบัญชี LINE ของคุณเชื่อมต่อกับระบบห้องสมุดเรียบร้อยแล้ว`;
+                            const res = await fetch('/api/line/send-member', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                mbrid: selectedMember.mbrid,
+                                lineUserId: selectedMember.line_user_id,
+                                message: msg,
+                              }),
+                            });
+                            const data = await res.json();
+                            if (!res.ok || !data?.success) {
+                              showNotice(data?.error || 'ส่งข้อความ LINE ไม่สำเร็จ', 'error');
+                            } else {
+                              showNotice(`ส่งข้อความทดสอบ LINE ไปยัง ${getMemberFullName(selectedMember)} สำเร็จแล้ว`);
+                            }
+                          } catch {
+                            showNotice('ไม่สามารถติดต่อเซิร์ฟเวอร์เพื่อส่งข้อความ LINE ได้', 'error');
+                          } finally {
+                            setIsSendingMemberLineTest(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#06C755] hover:bg-[#05b24c] disabled:opacity-60 text-white font-semibold cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        {isSendingMemberLineTest ? 'กำลังส่ง...' : 'ส่ง LINE ทดสอบ'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* LINE OA Member Binding Status & Direct Test Push */}
+                <div className="md:col-span-2 mt-1 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400 font-semibold">
+                      <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      LINE User ID:
+                    </span>
+                    {selectedMember.line_user_id ? (
+                      <>
+                        <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300 break-all">
+                          {selectedMember.line_user_id}
+                        </span>
+                        {selectedMember.line_display_name && (
+                          <span className="text-slate-500 dark:text-slate-400">
+                            ({selectedMember.line_display_name})
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        ยังไม่ผูกบัญชี LINE OA (นักเรียนผูกได้ผ่านปุ่มใน LINE OA หรือกรอกในหน้าแก้ไขสมาชิก)
+                      </span>
+                    )}
+                  </div>
+                  {selectedMember.line_user_id && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (navigator.clipboard && selectedMember.line_user_id) {
+                            void navigator.clipboard.writeText(selectedMember.line_user_id);
+                            showNotice('คัดลอก LINE User ID เรียบร้อยแล้ว');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        คัดลอก ID
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSendingMemberLineTest}
+                        onClick={async () => {
+                          setIsSendingMemberLineTest(true);
+                          try {
+                            const msg = `ทดสอบการแจ้งเตือนจากห้องสมุด\nเรียนคุณ ${getMemberFullName(selectedMember)} (รหัส ${selectedMember.barcode_nmbr})\nบัญชี LINE ของคุณเชื่อมต่อกับระบบห้องสมุดเรียบร้อยแล้ว`;
+                            const res = await fetch('/api/line/send-member', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                mbrid: selectedMember.mbrid,
+                                lineUserId: selectedMember.line_user_id,
+                                message: msg,
+                              }),
+                            });
+                            const data = await res.json();
+                            if (!res.ok || !data?.success) {
+                              showNotice(data?.error || 'ส่งข้อความ LINE ไม่สำเร็จ', 'error');
+                            } else {
+                              showNotice(`ส่งข้อความทดสอบ LINE ไปยัง ${getMemberFullName(selectedMember)} สำเร็จแล้ว`);
+                            }
+                          } catch {
+                            showNotice('ไม่สามารถติดต่อเซิร์ฟเวอร์เพื่อส่งข้อความ LINE ได้', 'error');
+                          } finally {
+                            setIsSendingMemberLineTest(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#06C755] hover:bg-[#05b24c] disabled:opacity-60 text-white font-semibold cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        {isSendingMemberLineTest ? 'กำลังส่ง...' : 'ส่ง LINE ทดสอบ'}
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {memberPrivileges && (
@@ -5367,6 +5542,60 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                     {showEditPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+              </div>
+              <div className="sm:col-span-2 lg:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between gap-2 mb-1">
+                  <span className="inline-flex items-center gap-1.5">
+                    <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    LINE User ID (สำหรับแจ้งเตือน LINE OA):
+                  </span>
+                  {editForm.line_user_id && (
+                    <button
+                      type="button"
+                      onClick={() => setEditForm(prev => ({ ...prev, line_user_id: '' }))}
+                      className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                    >
+                      ล้างค่า / ยกเลิกการผูก
+                    </button>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  value={editForm.line_user_id || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, line_user_id: e.target.value.trim() }))}
+                  placeholder="เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (ผูกอัตโนมัติเมื่อนักเรียนกดผ่าน LINE OA / LIFF)"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-xs"
+                />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  ต้องขึ้นต้นด้วยตัว U ความยาว 33 ตัวอักษร (ไม่ใช่ @ID) — ระบบจะเติมให้อัตโนมัติเมื่อสมาชิกผูกบัญชีผ่าน LINE OA
+                </p>
+              </div>
+              <div className="sm:col-span-2 lg:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between gap-2 mb-1">
+                  <span className="inline-flex items-center gap-1.5">
+                    <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    LINE User ID (สำหรับแจ้งเตือน LINE OA):
+                  </span>
+                  {editForm.line_user_id && (
+                    <button
+                      type="button"
+                      onClick={() => setEditForm(prev => ({ ...prev, line_user_id: '' }))}
+                      className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                    >
+                      ล้างค่า / ยกเลิกการผูก
+                    </button>
+                  )}
+                </label>
+                <input
+                  type="text"
+                  value={editForm.line_user_id || ''}
+                  onChange={e => setEditForm(prev => ({ ...prev, line_user_id: e.target.value.trim() }))}
+                  placeholder="เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (ผูกอัตโนมัติเมื่อนักเรียนกดผ่าน LINE OA / LIFF)"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-xs"
+                />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  ต้องขึ้นต้นด้วยตัว U ความยาว 33 ตัวอักษร (ไม่ใช่ @ID) — ระบบจะเติมให้อัตโนมัติเมื่อสมาชิกผูกบัญชีผ่าน LINE OA
+                </p>
               </div>
               <div className="sm:col-span-2 lg:col-span-2">
                 <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">Note:</label>
@@ -7306,6 +7535,32 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                     {showAddPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 mb-1">
+                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  LINE User ID (ไม่บังคับ — ผูกอัตโนมัติผ่าน LINE OA ได้ภายหลัง):
+                </label>
+                <input
+                  type="text"
+                  value={addForm.line_user_id}
+                  onChange={e => setAddForm(prev => ({ ...prev, line_user_id: e.target.value.trim() }))}
+                  placeholder="เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (ปล่อยว่างได้)"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-xs"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 mb-1">
+                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  LINE User ID (ไม่บังคับ — ผูกอัตโนมัติผ่าน LINE OA ได้ภายหลัง):
+                </label>
+                <input
+                  type="text"
+                  value={addForm.line_user_id}
+                  onChange={e => setAddForm(prev => ({ ...prev, line_user_id: e.target.value.trim() }))}
+                  placeholder="เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (ปล่อยว่างได้)"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-xs"
+                />
               </div>
               <div className="sm:col-span-2">
                 <label className="font-bold text-slate-700 dark:text-slate-200 block mb-1">Note:</label>

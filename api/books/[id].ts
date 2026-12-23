@@ -1763,7 +1763,7 @@ export default async function handler(req: any, res: any) {
           .update({ status: newStatus, ...(finalPriceStr ? { price: finalPriceStr } : {}), updated_at: nowIso })
           .eq('id', bk.id),
         supabase.from('book_customizations').upsert(
-          { id: bk.id, status: newStatus, ...(finalPriceStr ? { price: finalPriceStr } : {}), updated_at: nowIso },
+          { id: bk.id, status: newStatus, updated_at: nowIso },
           { onConflict: 'id' }
         ),
         supabase.from('system_admin_configs').upsert(
@@ -1958,24 +1958,31 @@ export default async function handler(req: any, res: any) {
         return res.status(500).json({ success: false, error: `บันทึกข้อมูลหนังสือไม่สำเร็จ: ${bookErr.message}` });
       }
 
-      const { error: custUpdErr } = await supabase.from('book_customizations').upsert(
-        {
-          id: String(id),
-          cover_image: bookData.cover_image ?? existingRow?.cover_image,
-          illustration: bookData.illustration || bookData.cover_image || existingRow?.illustration,
-          cover_source: bookData.cover_source || existingRow?.cover_source || 'manual',
-          status: bookData.status ?? existingRow?.status,
-          title: bookData.title ?? existingRow?.title,
-          author: bookData.author ?? existingRow?.author,
-          publisher: bookData.publisher ?? existingRow?.publisher,
-          category: bookData.category ?? existingRow?.category,
-          call_number: bookData.call_number ?? existingRow?.call_number,
-          resource_type: bookData.resource_type ?? existingRow?.resource_type,
-          storage_location: bookData.storage_location ?? existingRow?.storage_location,
-          updated_at,
-        },
-        { onConflict: 'id' }
-      );
+      const custPayload: Record<string, any> = {
+        id: String(id),
+        cover_image: bookData.cover_image ?? existingRow?.cover_image,
+        illustration: bookData.illustration || bookData.cover_image || existingRow?.illustration,
+        cover_source: bookData.cover_source || existingRow?.cover_source || 'manual',
+        status: bookData.status ?? existingRow?.status,
+        title: bookData.title ?? existingRow?.title,
+        author: bookData.author ?? existingRow?.author,
+        publisher: bookData.publisher ?? existingRow?.publisher,
+        category: bookData.category ?? existingRow?.category,
+        call_number: bookData.call_number ?? existingRow?.call_number,
+        updated_at,
+      };
+      let custUpdErr: any = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const resCust = await supabase.from('book_customizations').upsert(custPayload, { onConflict: 'id' });
+        custUpdErr = resCust.error;
+        if (!custUpdErr) break;
+        const m = custUpdErr.message?.match(/Could not find the '([^']+)' column/);
+        if (custUpdErr.code === 'PGRST204' && m && m[1]) {
+          delete custPayload[m[1]];
+          continue;
+        }
+        break;
+      }
       if (custUpdErr) {
         return res.status(500).json({ success: false, error: `บันทึกสถานะตัวเล่มไม่สำเร็จ: ${custUpdErr.message}` });
       }

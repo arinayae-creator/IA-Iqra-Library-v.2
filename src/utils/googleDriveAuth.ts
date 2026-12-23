@@ -14,12 +14,29 @@ export const GOOGLE_DRIVE_EBOOK_FOLDER_URL =
 
 export const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive'];
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+let cachedAuth: ReturnType<typeof getAuth> | null = null;
+let cachedProvider: GoogleAuthProvider | null = null;
 
-const provider = new GoogleAuthProvider();
-for (const scope of GOOGLE_DRIVE_SCOPES) {
-  provider.addScope(scope);
+function getDriveAuth(): ReturnType<typeof getAuth> | null {
+  if (cachedAuth) return cachedAuth;
+  try {
+    const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    cachedAuth = getAuth(app);
+    return cachedAuth;
+  } catch (err) {
+    console.warn('Google Drive auth initialization skipped:', err);
+    return null;
+  }
+}
+
+function getDriveProvider(): GoogleAuthProvider {
+  if (!cachedProvider) {
+    cachedProvider = new GoogleAuthProvider();
+    for (const scope of GOOGLE_DRIVE_SCOPES) {
+      cachedProvider.addScope(scope);
+    }
+  }
+  return cachedProvider;
 }
 
 // Keep Google OAuth access token strictly in JS memory (never in localStorage or sessionStorage)
@@ -31,6 +48,11 @@ export const initGoogleDriveAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
+  const auth = getDriveAuth();
+  if (!auth) {
+    if (onAuthFailure) onAuthFailure();
+    return () => {};
+  }
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
       cachedUser = user;
@@ -49,9 +71,13 @@ export const initGoogleDriveAuth = (
 };
 
 export const signInGoogleDrive = async (): Promise<{ user: User; accessToken: string }> => {
+  const auth = getDriveAuth();
+  if (!auth) {
+    throw new Error('เบราว์เซอร์นี้ไม่รองรับการเชื่อมต่อ Google Drive ในโหมดพรีวิว');
+  }
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(auth, getDriveProvider());
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('ไม่สามารถรับสิทธิ์เชื่อมต่อ Google Drive ได้ กรุณาลองเข้าสู่ระบบอีกครั้ง');
@@ -68,7 +94,10 @@ export const getGoogleDriveAccessToken = (): string | null => cachedAccessToken;
 export const getGoogleDriveUser = (): User | null => cachedUser;
 
 export const signOutGoogleDrive = async (): Promise<void> => {
-  await auth.signOut();
+  const auth = getDriveAuth();
+  if (auth) {
+    await auth.signOut();
+  }
   cachedAccessToken = null;
   cachedUser = null;
 };

@@ -338,10 +338,7 @@ export default async function handler(req: any, res: any) {
 
         const rawIllustration = String(r[15] || '').trim();
         const cleanIsbn = isbn.replace(/[^a-zA-Z0-9]/g, '');
-        let coverImage =
-          cleanIsbn.length >= 10
-            ? `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`
-            : 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&q=80&w=600';
+        let coverImage = '';
 
         if (
           rawIllustration &&

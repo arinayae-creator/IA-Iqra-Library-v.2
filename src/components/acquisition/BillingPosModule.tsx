@@ -16,7 +16,8 @@ import {
   AlertCircle,
   Loader2,
   Pencil,
-  Mail
+  Mail,
+  Clock
 } from 'lucide-react';
 import {
   BillingNoticeBookItem,
@@ -57,9 +58,10 @@ import {
 } from '../../types/financeReportSettings';
 import { subscribeLibrarySync } from '../../utils/crossTabSync';
 import { TablePagination, useTablePagination } from './TablePagination';
+import { Overdue14BatchNoticePanel } from './Overdue14BatchNoticePanel';
 
 interface BillingPosModuleProps {
-  mode: 'pos_notices' | 'pos_receipts' | 'pos_void_waiver';
+  mode: 'pos_notices' | 'pos_overdue_14' | 'pos_receipts' | 'pos_void_waiver';
   billing: BillingPosState;
   masterSettings?: ProcurementMasterSettings;
   activeFiscalYear: string;
@@ -76,7 +78,7 @@ interface BillingPosModuleProps {
   onVoidReceipt: (receiptId: string, reason: string, approvedBy: string) => Promise<boolean> | void;
   onNavigateToReceipts: () => void;
   onOpenMemberProfile?: (target: { mbrid?: number; barcode?: string; name?: string }) => void | Promise<void>;
-  onNotify: (msg: string) => void;
+  onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
 const REASON_LABELS: Record<BillingReasonType, string> = {
@@ -155,6 +157,20 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
   onOpenMemberProfile,
   onNotify
 }) => {
+  const [noticesSubTab, setNoticesSubTab] = useState<'list' | 'overdue14'>(
+    mode === 'pos_overdue_14' ? 'overdue14' : 'list'
+  );
+
+  useEffect(() => {
+    if (mode === 'pos_overdue_14') {
+      setNoticesSubTab('overdue14');
+    } else if (mode === 'pos_notices') {
+      setNoticesSubTab('list');
+    }
+  }, [mode]);
+
+  const isNoticesMode = mode === 'pos_notices' || mode === 'pos_overdue_14';
+
   const incomeAccountCategories = useMemo(
     () =>
       normalizeIncomeCategoryList(
@@ -1472,18 +1488,24 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h2 className="text-2xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
-            {mode === 'pos_notices' && 'ออกใบแจ้งหนี้ / ใบแจ้งค่าปรับ (Billing Notices)'}
+            {isNoticesMode &&
+              (noticesSubTab === 'overdue14'
+                ? 'คัดกรองสมาชิกค้างส่งเกิน 14 วัน และพิมพ์ใบแจ้งเตือน A4 แบบกลุ่ม'
+                : 'ออกใบแจ้งหนี้ / ใบแจ้งค่าปรับ (Billing Notices)')}
             {mode === 'pos_receipts' && 'ออกใบเสร็จรับเงิน / e-Receipt (Point of Sale)'}
             {mode === 'pos_void_waiver' && 'ระบบยกเลิกใบเสร็จ และลดหย่อนค่าปรับ (Void & Waiver)'}
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            {mode === 'pos_notices' && 'สร้างใบแจ้งค่าปรับค้างส่ง ค่าหนังสือชำรุด/สูญหาย หรือค่าบริการ พร้อมเชื่อมต่อยอดค้างจากระบบยืม-คืน'}
+            {isNoticesMode &&
+              (noticesSubTab === 'overdue14'
+                ? 'ระบบคัดกรองสมาชิกที่ค้างส่งหนังสือเกินกำหนดอัตโนมัติ แยกตามชั้น/ห้องเรียน ออกใบแจ้งส่งคืนเกินกำหนด 14 วัน และพิมพ์ A4 ต่อเนื่องในครั้งเดียว'
+                : 'สร้างใบแจ้งค่าปรับค้างส่ง ค่าหนังสือชำรุด/สูญหาย หรือค่าบริการ พร้อมเชื่อมต่อยอดค้างจากระบบยืม-คืน')}
             {mode === 'pos_receipts' && 'ออกใบเสร็จรับเงินแบบกระดาษและ e-Receipt พร้อมเลขที่ Running Number อัตโนมัติ'}
             {mode === 'pos_void_waiver' && 'บันทึกการยกเว้น/ลดหย่อนค่าปรับโดยหัวหน้าบรรณารักษ์ และการยกเลิกใบเสร็จพร้อมประวัติตรวจสอบ'}
           </p>
         </div>
 
-        {mode === 'pos_notices' && (
+        {isNoticesMode && noticesSubTab === 'list' && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
@@ -1528,8 +1550,61 @@ export const BillingPosModule: React.FC<BillingPosModuleProps> = ({
         )}
       </div>
 
-      {/* VIEW 1: BILLING NOTICES */}
-      {mode === 'pos_notices' && (
+      {/* Sub-tab switcher between Billing Notices list and Automatic 14-day Overdue Screening */}
+      {isNoticesMode && (
+        <div className="border-b border-slate-200 dark:border-slate-700/80 flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setNoticesSubTab('list')}
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+              noticesSubTab === 'list'
+                ? 'border-slate-900 dark:border-amber-400 text-slate-900 dark:text-amber-300'
+                : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>รายการใบแจ้งหนี้ทั้งหมด</span>
+            <span className="font-mono tabular-nums text-[11px] opacity-75">
+              ({billing.notices.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setNoticesSubTab('overdue14')}
+            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
+              noticesSubTab === 'overdue14'
+                ? 'border-amber-600 dark:border-amber-400 text-amber-700 dark:text-amber-300'
+                : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>คัดกรองค้างส่งเกิน 14 วัน (ออกและพิมพ์ A4 แบบกลุ่ม)</span>
+          </button>
+        </div>
+      )}
+
+      {/* VIEW 1B: AUTOMATIC 14-DAY OVERDUE BATCH NOTICE & PRINT */}
+      {isNoticesMode && noticesSubTab === 'overdue14' && (
+        <Overdue14BatchNoticePanel
+          billing={billing}
+          activeFiscalYear={activeFiscalYear}
+          currentOperator={currentOperator}
+          onCreateNotice={async (notice) => {
+            const res = await onCreateNotice(notice);
+            return res ?? true;
+          }}
+          onOpenMemberProfile={
+            onOpenMemberProfile ? (mbrid) => onOpenMemberProfile({ mbrid }) : undefined
+          }
+          onPreviewNotice={(notice) => {
+            void openNoticePreviewWithCovers(notice, 'notice');
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* VIEW 1A: BILLING NOTICES */}
+      {isNoticesMode && noticesSubTab === 'list' && (
         <div className="space-y-4">
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 flex items-center justify-between gap-3">
             <div className="relative flex-1 max-w-md">

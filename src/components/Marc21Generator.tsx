@@ -3385,10 +3385,16 @@ export const Marc21Generator: React.FC<Marc21GeneratorProps> = ({ libraryBooks =
         }
       }
 
-      // 3. Fallback to OpenLibrary high-res cover
+      // 3. Fallback to OpenLibrary high-res cover (verify ?default=false to avoid 1x1 blank GIF)
       if (!foundUrl && cleanIsbn.length >= 10) {
-        foundUrl = `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-L.jpg`;
-        sourceName = 'OpenLibrary';
+        try {
+          const olUrl = `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(cleanIsbn)}-L.jpg?default=false`;
+          const olRes = await fetch(olUrl, { method: 'HEAD' });
+          if (olRes.ok) {
+            foundUrl = olUrl;
+            sourceName = 'OpenLibrary';
+          }
+        } catch {}
       }
 
       if (foundUrl) {

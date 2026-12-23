@@ -90,6 +90,21 @@ import {
 } from './server/supabaseProofStorage';
 import { registerAdminAuthRoutes, verifyAdminBearerToken } from './server/adminAuth';
 import { recordMemberNotification } from './server/opacMemberPortal';
+import {
+  bindLineUserToMemberByBarcode,
+  deployDefaultLineRichMenu,
+  findMemberByLineUserId,
+  handleLineWebhookEvents,
+  hydrateMemberWithLineBinding,
+  isValidLineUserId,
+  loadLineOaRuntimeConfig,
+  loadMemberLineBindings,
+  normalizeLineUserId,
+  pushLineMessages,
+  saveMemberLineBinding,
+  verifyLineCallerIdentity,
+  verifyLineWebhookSignature,
+} from './server/lineOaService';
 
 dotenv.config();
 process.env.TZ = 'Asia/Bangkok';
@@ -98,7 +113,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '50mb' }));
+app.use(
+  express.json({
+    limit: '50mb',
+    verify: (req: any, _res, buf) => {
+      if (buf && buf.length > 0) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 registerAdminAuthRoutes(app, {
   onBookRenewed: ({ bookId, dueDate, renewalCount, updatedAt }) => {
     try {
@@ -194,6 +218,9 @@ function isProtectedAdminApiRoute(method: string, reqPath: string): boolean {
   if (p.startsWith('/api/admin/')) return true;
   if (p === '/api/sheets/sync' && m === 'POST') return true;
   if (p === '/api/notifications/test-send' && m === 'POST') return true;
+  if (p === '/api/line/rich-menu/deploy' && m === 'POST') return true;
+  if (p === '/api/line/send-member' && m === 'POST') return true;
+  if (p === '/api/line/bindings' && m === 'GET') return true;
   if (p === '/api/recommended-books' && m === 'POST') return true;
   if ((p === '/api/authority-control' || p === '/api/authority-control/sync') && m === 'POST') return true;
   if ((p === '/api/attendance' || p.startsWith('/api/attendance/')) && m !== 'GET') return true;
@@ -2789,9 +2816,7 @@ async function initializeCache() {
           const bookId = rawAccession ? `book_reg_${rawAccession}` : (barcode ? `book_reg_${barcode}` : `book_${isbn.replace(/[^a-zA-Z0-9]/g, '')}`);
           const rawIllustration = String(r[15] || '').trim();
           const cleanIsbn = isbn.replace(/[^a-zA-Z0-9]/g, '');
-          let coverImage = (cleanIsbn.length >= 10)
-            ? `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`
-            : 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&q=80&w=600';
+          let coverImage = '';
             
           if (rawIllustration && (rawIllustration.startsWith('https://') || (rawIllustration.startsWith('http://') && !rawIllustration.includes('localhost')))) {
             coverImage = rawIllustration;
@@ -3553,7 +3578,7 @@ app.post('/api/barcode-lookup', async (req, res) => {
               call_number: '000',
               barcode: rawCode,
               accession_no: rawCode,
-              cover_image: vol.imageLinks?.thumbnail?.replace('http://', 'https://') || `https://covers.openlibrary.org/b/isbn/${cleanCode}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`,
+              cover_image: vol.imageLinks?.thumbnail?.replace('http://', 'https://') || '',
               description: vol.description || `ข้อมูลสืบค้นอัตโนมัติจากฐานข้อมูล ISBN ${rawCode}`,
               status: 'พร้อมให้บริการ',
               source: 'External ISBN Lookup (Google Books)'
@@ -3605,25 +3630,38 @@ app.post('/api/barcode-lookup', async (req, res) => {
   }
 });
 
-// Helper: Real Internet Book Cover Search via Google Books, DuckDuckGo Live Image & OpenLibrary
+// Helper: Real Internet Book Cover Search via Google Books, Bing Images, DuckDuckGo & Verified OpenLibrary
 async function searchInternetBookCover(title: string, author = '', publisher = '', isbn = ''): Promise<{ url: string; source: string } | null> {
   const cleanIsbn = (isbn || '').replace(/[^0-9X]/gi, '');
-  const cleanTitle = (title || '').split('/')[0].split('=')[0].replace(/[^\u0E00-\u0E7Fa-zA-Z0-9\s]/g, ' ').trim();
-  const cleanAuthor = (author || '').split('/')[0].replace(/[^\u0E00-\u0E7Fa-zA-Z0-9\s]/g, ' ').trim();
+  const cleanTitle = (title || '').split('/')[0].split('=')[0].replace(/[^\u0E00-\u0E7Fa-zA-Z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleanAuthor = (author || '').split('/')[0].replace(/[^\u0E00-\u0E7Fa-zA-Z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleanPublisher = (publisher || '').replace(/[^\u0E00-\u0E7Fa-zA-Z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 
-  // 1. Google Books API (High quality book covers)
+  const isUsableUrl = (url: string) => {
+    if (!url || !url.startsWith('https://')) return false;
+    const lower = url.toLowerCase();
+    return !lower.includes('.svg') && !lower.includes('avatar') && !lower.includes('favicon') && !lower.includes('logo');
+  };
+
+  // 1. Google Books API (ISBN first, then Title + Author, then Title)
   try {
-    const q = cleanIsbn.length >= 10 ? `isbn:${cleanIsbn}` : `intitle:${cleanTitle}${cleanAuthor ? `+inauthor:${cleanAuthor}` : ''}`;
-    const gbRes = await fetch(`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=3`);
-    if (gbRes.ok) {
-      const gbData = await gbRes.json();
-      if (gbData.items && gbData.items.length > 0) {
-        for (const item of gbData.items) {
-          const imgLinks = item.volumeInfo?.imageLinks;
-          if (imgLinks?.thumbnail || imgLinks?.smallThumbnail || imgLinks?.medium || imgLinks?.large) {
-            let imgUrl = (imgLinks.large || imgLinks.medium || imgLinks.thumbnail || imgLinks.smallThumbnail).replace('http://', 'https://');
-            imgUrl = imgUrl.replace('&edge=curl', '');
-            return { url: imgUrl, source: 'google_books' };
+    const gbQueries: string[] = [];
+    if (cleanIsbn.length >= 10) gbQueries.push(`isbn:${cleanIsbn}`);
+    if (cleanTitle && cleanAuthor && cleanAuthor !== '-') gbQueries.push(`intitle:${cleanTitle}+inauthor:${cleanAuthor}`);
+    if (cleanTitle) gbQueries.push(`intitle:${cleanTitle}`);
+    for (const q of gbQueries) {
+      const gbRes = await fetch(`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=5`);
+      if (gbRes.status === 429) break;
+      if (gbRes.ok) {
+        const gbData = await gbRes.json();
+        if (gbData.items && gbData.items.length > 0) {
+          for (const item of gbData.items) {
+            const imgLinks = item.volumeInfo?.imageLinks;
+            if (imgLinks?.thumbnail || imgLinks?.smallThumbnail || imgLinks?.medium || imgLinks?.large) {
+              let imgUrl = (imgLinks.large || imgLinks.medium || imgLinks.thumbnail || imgLinks.smallThumbnail).replace('http://', 'https://');
+              imgUrl = imgUrl.replace('&edge=curl', '');
+              return { url: imgUrl, source: 'google_books' };
+            }
           }
         }
       }
@@ -3632,32 +3670,55 @@ async function searchInternetBookCover(title: string, author = '', publisher = '
     console.error('Google Books API search notice:', e);
   }
 
-  // 2. DuckDuckGo Image Live Search
+  // 2. Bing Images Live Search (reliable across both GCP & Vercel datacenter IPs)
   try {
-    const query = `ปกหนังสือ "${cleanTitle}" ${cleanAuthor}`.trim();
-    const pageRes = await fetch(`https://duckduckgo.com/?q=${encodeURIComponent(query)}`, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
-    });
-    const html = await pageRes.text();
-    const vqdMatch = html.match(/vqd=([\d-]+)/) || html.match(/vqd="([\d-]+)"/);
-    if (vqdMatch) {
-      const vqd = vqdMatch[1];
-      const imgRes = await fetch(`https://duckduckgo.com/i.js?l=th-th&o=json&q=${encodeURIComponent(query)}&vqd=${vqd}&f=,,,`, {
+    const bingQuery = cleanTitle
+      ? `ปกหนังสือ "${cleanTitle}" ${cleanAuthor || cleanPublisher}`.trim()
+      : (cleanIsbn.length >= 10 ? `book cover ${cleanIsbn}` : '');
+    if (bingQuery) {
+      const bingRes = await fetch(`https://www.bing.com/images/search?q=${encodeURIComponent(bingQuery)}&form=HDRSC2&first=1`, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-          'Referer': 'https://duckduckgo.com/'
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'Accept-Language': 'th-TH,th;q=0.9,en;q=0.8'
         }
       });
-      const data = await imgRes.json();
-      if (data.results && data.results.length > 0) {
-        const valid = data.results.find((r: any) => 
-          r.image && 
-          r.image.startsWith('https://') && 
-          !r.image.includes('.svg') &&
-          !r.image.includes('avatar')
-        );
-        if (valid) {
-          return { url: valid.image, source: 'internet_search' };
+      if (bingRes.ok) {
+        const html = await bingRes.text();
+        const murls = [...html.matchAll(/murl&quot;:&quot;(https?:\/\/[^&]+?)&quot;/g)]
+          .map(m => m[1].replace(/&amp;/g, '&').replace(/^http:\/\//i, 'https://'))
+          .filter(isUsableUrl);
+        if (murls.length > 0) {
+          return { url: murls[0], source: 'bing_search' };
+        }
+      }
+    }
+  } catch (e) {
+    console.error('Bing image search notice:', e);
+  }
+
+  // 3. DuckDuckGo Image Live Search
+  try {
+    const query = `ปกหนังสือ "${cleanTitle}" ${cleanAuthor}`.trim();
+    if (cleanTitle) {
+      const pageRes = await fetch(`https://duckduckgo.com/?q=${encodeURIComponent(query)}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+      });
+      const html = await pageRes.text();
+      const vqdMatch = html.match(/vqd=([\d-]+)/) || html.match(/vqd="([\d-]+)"/);
+      if (vqdMatch) {
+        const vqd = vqdMatch[1];
+        const imgRes = await fetch(`https://duckduckgo.com/i.js?l=th-th&o=json&q=${encodeURIComponent(query)}&vqd=${vqd}&f=,,,`, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+            'Referer': 'https://duckduckgo.com/'
+          }
+        });
+        const data = await imgRes.json();
+        if (data.results && data.results.length > 0) {
+          const valid = data.results.find((r: any) => isUsableUrl(String(r?.image || '')));
+          if (valid) {
+            return { url: valid.image, source: 'internet_search' };
+          }
         }
       }
     }
@@ -3665,12 +3726,15 @@ async function searchInternetBookCover(title: string, author = '', publisher = '
     console.error('DuckDuckGo image search notice:', e);
   }
 
-  // 3. Open Library by ISBN fallback
+  // 4. Open Library by ISBN (verify with ?default=false before returning)
   if (cleanIsbn.length >= 10) {
-    return {
-      url: `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`,
-      source: 'open_library'
-    };
+    try {
+      const verifyUrl = `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(cleanIsbn)}-L.jpg?default=false`;
+      const headRes = await fetch(verifyUrl, { method: 'HEAD' });
+      if (headRes.ok) {
+        return { url: verifyUrl, source: 'open_library' };
+      }
+    } catch {}
   }
 
   return null;
@@ -4263,10 +4327,7 @@ app.post('/api/sheets/sync', async (req, res) => {
         coverImage = preserved.cover_image;
         coverSource = preserved.cover_source || 'database';
       } else {
-        // Fallback default only if no cover exists anywhere in database
-        coverImage = (cleanIsbn.length >= 10)
-          ? `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`
-          : 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&q=80&w=600';
+        coverImage = '';
       }
 
       // Preserve status if previously recorded as borrowed
@@ -6005,7 +6066,6 @@ app.post('/api/books/report-lost', async (req, res) => {
         {
           id: updatedBook.id,
           status: lostStatusDesc,
-          price: finalPriceStr,
           updated_at: nowIso
         },
         { onConflict: 'id' }
@@ -8748,9 +8808,10 @@ app.get('/api/members', async (req, res) => {
     await ensureCacheLoaded();
     await loadCopyMetadataFromSupabase();
     const statuses = await fetchServerBiblioStatuses();
-    const [memRows, accRows] = await Promise.all([
+    const [memRows, accRows, lineBindings] = await Promise.all([
       fetchAllSupaTable('member'),
-      fetchAllSupaTable('member_account')
+      fetchAllSupaTable('member_account'),
+      loadMemberLineBindings(supabase),
     ]);
 
     const balanceMap = new Map<number, number>();
@@ -8770,7 +8831,7 @@ app.get('/api/members', async (req, res) => {
     }
 
     let members = memRows.map(raw => {
-      const m = normalizeMemberRecord(raw);
+      const m = hydrateMemberWithLineBinding(normalizeMemberRecord(raw), lineBindings);
       const byMbrid = loanCountMap.get(String(m.mbrid)) || 0;
       const byBar = m.barcode_nmbr ? loanCountMap.get(m.barcode_nmbr.toLowerCase()) || 0 : 0;
       return {
@@ -8785,7 +8846,7 @@ app.get('/api/members', async (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     if (q) {
       members = members.filter(m =>
-        `${m.pre_name} ${m.first_name} ${m.last_name} ${m.nickname || ''} ${m.barcode_nmbr} ${m.username || ''} ${m.home_phone || ''} ${m.degree || ''} ${m.academy || ''} ${m.class || ''}`
+        `${m.pre_name} ${m.first_name} ${m.last_name} ${m.nickname || ''} ${m.barcode_nmbr} ${m.username || ''} ${m.home_phone || ''} ${m.degree || ''} ${m.academy || ''} ${m.class || ''} ${m.line_user_id || ''} ${m.line_display_name || ''}`
           .toLowerCase()
           .includes(q)
       );
@@ -9405,7 +9466,7 @@ app.get('/api/members/:mbrid', async (req, res) => {
       return res.status(400).json({ success: false, error: 'รหัสสมาชิกไม่ถูกต้อง' });
     }
 
-    const [memberRes, statuses, histRes, accResInitial, memberReservations, staffRowsRes] = await Promise.all([
+    const [memberRes, statuses, histRes, accResInitial, memberReservations, staffRowsRes, lineBindings] = await Promise.all([
       supabase.from('member').select('*').eq('mbrid', mbrid).single(),
       fetchServerBiblioStatuses(),
       supabase
@@ -9420,13 +9481,14 @@ app.get('/api/members/:mbrid', async (req, res) => {
         .eq('mbrid', mbrid)
         .order('transid', { ascending: false }),
       fetchBiblioHoldRecords({ mbrid, orderBy: 'desc' }),
-      supabase.from('staff').select('userid, username, first_name, last_name')
+      supabase.from('staff').select('userid, username, first_name, last_name'),
+      loadMemberLineBindings(supabase),
     ]);
 
     if (memberRes.error || !memberRes.data) {
       return res.status(404).json({ success: false, error: 'ไม่พบข้อมูลสมาชิกนี้ในระบบ' });
     }
-    const member = normalizeMemberRecord(memberRes.data);
+    const member = hydrateMemberWithLineBinding(normalizeMemberRecord(memberRes.data), lineBindings);
     const privConfig = await resolveMemberPrivilegeConfig(member);
 
     const accounts = accResInitial.data || [];
@@ -9778,8 +9840,21 @@ app.post('/api/members', async (req, res) => {
     if (error) {
       return res.status(400).json({ success: false, error: error.message });
     }
+    const rawLineUid = String(body.line_user_id || '').trim();
+    if (rawLineUid) {
+      await saveMemberLineBinding(supabase, {
+        mbrid: Number(inserted.mbrid),
+        barcode_nmbr: barcodeNmbr,
+        line_user_id: rawLineUid,
+        linked_via: 'admin',
+      });
+    }
+    const freshBindings = await loadMemberLineBindings(supabase);
     void mysqlUpsertMember(inserted).catch(() => {});
-    res.json({ success: true, member: normalizeMemberRecord(inserted) });
+    res.json({
+      success: true,
+      member: hydrateMemberWithLineBinding(normalizeMemberRecord(inserted), freshBindings),
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -9845,8 +9920,27 @@ app.put('/api/members/:mbrid', async (req, res) => {
     if (error) {
       return res.status(400).json({ success: false, error: error.message });
     }
+    if (body.line_user_id !== undefined) {
+      const rawLineUid = String(body.line_user_id || '').trim();
+      if (rawLineUid && !isValidLineUserId(rawLineUid)) {
+        return res.status(400).json({
+          success: false,
+          error: 'รูปแบบ LINE User ID ไม่ถูกต้อง (ต้องขึ้นต้นด้วยตัว U ยาว 33 ตัวอักษร เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx หรือปล่อยว่างเพื่อยกเลิกการผูก)',
+        });
+      }
+      await saveMemberLineBinding(supabase, {
+        mbrid,
+        barcode_nmbr: String(updated.barcode_nmbr || body.barcode_nmbr || '').trim(),
+        line_user_id: rawLineUid,
+        linked_via: 'admin',
+      });
+    }
+    const freshBindings = await loadMemberLineBindings(supabase);
     void mysqlUpsertMember(updated).catch(() => {});
-    res.json({ success: true, member: normalizeMemberRecord(updated) });
+    res.json({
+      success: true,
+      member: hydrateMemberWithLineBinding(normalizeMemberRecord(updated), freshBindings),
+    });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -11933,7 +12027,7 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
     // Active overdue & lost/damaged books by member id / barcode
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const overdueByKey = new Map<string, { count: number; estFine: number }>();
+    const overdueByKey = new Map<string, { count: number; estFine: number; maxDays: number; books: any[] }>();
     const lostBookByKey = new Map<string, 'lost' | 'damaged'>();
 
     for (const rawB of cachedBooks || []) {
@@ -11948,14 +12042,32 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
       }
 
       if (isServerCheckedOutStatus(b.status, statuses) && b.due_date) {
-        const dueDt = new Date(String(b.due_date).slice(0, 10));
+        const dueStr = String(b.due_date).slice(0, 10);
+        const dueDt = new Date(dueStr);
         if (!Number.isNaN(dueDt.getTime())) {
           dueDt.setHours(0, 0, 0, 0);
           const diffDays = Math.floor((today.getTime() - dueDt.getTime()) / (1000 * 60 * 60 * 24));
           if (diffDays > 0) {
-            const cur = overdueByKey.get(bid) || { count: 0, estFine: 0 };
+            const rate = Number(b.fine_per_day ?? b.daily_fine_rate ?? 1) || 1;
+            const bookFine = Number((diffDays * rate).toFixed(2));
+            const cur = overdueByKey.get(bid) || { count: 0, estFine: 0, maxDays: 0, books: [] };
             cur.count += 1;
-            cur.estFine = Number((cur.estFine + diffDays * Number(b.daily_fine_rate || 1)).toFixed(2));
+            cur.estFine = Number((cur.estFine + bookFine).toFixed(2));
+            if (diffDays > cur.maxDays) cur.maxDays = diffDays;
+            cur.books.push({
+              bookId: String(b.id || ''),
+              barcode: String(b.accession_no || b.barcode || '-'),
+              title: String(b.title || '-'),
+              author: String(b.author || ''),
+              isbn: String(b.isbn || '-'),
+              publisher: String(b.publisher || '-'),
+              publicationYear: String(b.publication_year || '-'),
+              price: Number(b.price || 0) || 0,
+              dueDate: dueStr,
+              overdueDays: diffDays,
+              overdueFine: bookFine,
+              coverImage: b.cover_image && b.cover_image !== '-' ? String(b.cover_image) : undefined
+            });
             overdueByKey.set(bid, cur);
           }
         }
@@ -11974,6 +12086,8 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
       const hasUnpaidBalance = fineBalance > 0.009;
       const overdueCount = ov?.count || 0;
       const overdueEstimated = ov?.estFine || 0;
+      const maxOverdueDays = ov?.maxDays || 0;
+      const overdueBooks = ov?.books || [];
       const chargeCount = hasUnpaidBalance ? stat?.chargeCount || 0 : 0;
 
       // Only treat as active lost/damaged candidate if member currently has an UNPAID lost/damaged charge
@@ -12011,6 +12125,8 @@ app.get('/api/fines/member-billing-candidates', async (_req, res) => {
         incident_subtype: hasLost ? 'lost' : hasDamaged ? 'damaged' : null,
         overdue_count: overdueCount,
         overdue_estimated: overdueEstimated,
+        max_overdue_days: maxOverdueDays,
+        overdue_books: overdueBooks,
         latest_charge_desc: stat?.latestChargeDesc || stat?.latestChargeTypeDesc || '',
         latest_charge_dt: stat?.latestChargeDt || '',
         suggested_reason_type: suggestedReason,
@@ -12649,6 +12765,12 @@ app.post('/api/notifications/test-send', async (req, res) => {
         }
 
         if (recipientId) {
+          if (!isValidLineUserId(recipientId)) {
+            return res.status(400).json({
+              success: false,
+              message: `ค่า "${recipientId}" ไม่ใช่ LINE User ID ที่ถูกต้อง (Messaging API ต้องใช้ User ID ที่ขึ้นต้นด้วยตัว U ยาว 33 ตัวอักษร ไม่ใช่ @ID — ให้นักเรียน/เจ้าหน้าที่ผูกบัญชีผ่าน LINE OA ก่อน)`,
+            });
+          }
           const lineRes = await fetch('https://api.line.me/v2/bot/message/push', {
             method: 'POST',
             headers: {
@@ -12697,6 +12819,310 @@ app.post('/api/notifications/test-send', async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ success: false, message: err.message || 'เกิดข้อผิดพลาดระหว่างทดสอบการแจ้งเตือน' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// LINE OA Webhook, LIFF Member Binding, Rich Menu & Direct Push Routes
+// ---------------------------------------------------------------------------
+function resolveExpressRequestOrigin(req: express.Request): string {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (host) return `${proto}://${host}`;
+  return String(process.env.APP_URL || 'https://iabslibrary.vercel.app').replace(/\/+$/, '');
+}
+
+// Public safe config for LIFF binding page (/line-link) — NEVER returns secrets/tokens
+app.get('/api/line/config', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = await loadLineOaRuntimeConfig(supabase, resolveExpressRequestOrigin(req));
+    res.json({
+      success: true,
+      lineEnabled: cfg.lineEnabled,
+      lineLiffId: cfg.lineLiffId,
+      lineSenderName: cfg.lineSenderName,
+      libraryName: cfg.libraryName,
+      opacUrl: cfg.opacUrl,
+      lineWelcomeTitle: cfg.lineWelcomeTitle,
+      lineWelcomeSubtitle: cfg.lineWelcomeSubtitle,
+      lineRichMenuId: cfg.lineRichMenuId,
+      hasChannelAccessToken: Boolean(cfg.lineChannelAccessToken),
+      hasWebhookSecret: Boolean(cfg.lineChannelSecret),
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ไม่สามารถโหลดการตั้งค่า LINE OA ได้' });
+  }
+});
+
+// LINE Messaging API Webhook endpoint (verifies x-line-signature with HMAC-SHA256)
+app.post('/api/line/webhook', async (req: any, res) => {
+  try {
+    const origin = resolveExpressRequestOrigin(req);
+    const cfg = await loadLineOaRuntimeConfig(supabase, origin);
+    const rawBody: Buffer | string = req.rawBody || JSON.stringify(req.body || {});
+    const signature = req.headers['x-line-signature'] as string | undefined;
+
+    if (!verifyLineWebhookSignature(rawBody, signature, cfg.lineChannelSecret)) {
+      return res.status(401).json({ success: false, error: 'Invalid LINE webhook signature' });
+    }
+
+    const result = await handleLineWebhookEvents(supabase, req.body || {}, origin);
+    return res.status(200).json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Webhook error' });
+  }
+});
+
+// Verify LIFF caller & return current member binding status
+app.post('/api/line/status', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = await loadLineOaRuntimeConfig(supabase, resolveExpressRequestOrigin(req));
+    const identity = await verifyLineCallerIdentity(
+      { accessToken: req.body?.accessToken, linkToken: req.body?.linkToken },
+      cfg
+    );
+    if (!identity.ok) {
+      return res.status(401).json({ success: false, error: identity.error });
+    }
+
+    const found = await findMemberByLineUserId(supabase, identity.userId);
+    if (!found) {
+      return res.json({
+        success: true,
+        linked: false,
+        profile: {
+          userId: identity.userId,
+          displayName: identity.displayName || '',
+          pictureUrl: identity.pictureUrl || '',
+          method: identity.method,
+        },
+        member: null,
+        activeLoansCount: 0,
+      });
+    }
+
+    await ensureCacheLoaded();
+    const statuses = await fetchServerBiblioStatuses();
+    const activeLoans = getMemberCheckedOutBooks(normalizeMemberRecord(found.member), statuses);
+    const fullName = `${found.member.pre_name || ''} ${found.member.first_name || ''} ${found.member.last_name || ''}`
+      .replace(/^ไม่ระบุ\s*/i, '')
+      .trim();
+
+    return res.json({
+      success: true,
+      linked: true,
+      profile: {
+        userId: identity.userId,
+        displayName: identity.displayName || found.binding.line_display_name || '',
+        pictureUrl: identity.pictureUrl || found.binding.line_picture_url || '',
+        method: identity.method,
+      },
+      member: {
+        mbrid: Number(found.member.mbrid),
+        barcode_nmbr: String(found.member.barcode_nmbr || ''),
+        full_name: fullName,
+        member_class: [found.member.class, found.member.degree].filter(Boolean).join(' · '),
+        line_user_id: identity.userId,
+        linked_at: found.binding.linked_at,
+      },
+      activeLoansCount: activeLoans.length,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ตรวจสอบสถานะไม่สำเร็จ' });
+  }
+});
+
+// Bind verified LINE userId to a library member via barcode_nmbr
+app.post('/api/line/bind-member', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = await loadLineOaRuntimeConfig(supabase, resolveExpressRequestOrigin(req));
+    const identity = await verifyLineCallerIdentity(
+      { accessToken: req.body?.accessToken, linkToken: req.body?.linkToken },
+      cfg
+    );
+    if (!identity.ok) {
+      return res.status(401).json({ success: false, error: identity.error });
+    }
+
+    const result = await bindLineUserToMemberByBarcode(
+      supabase,
+      {
+        lineUserId: identity.userId,
+        displayName: identity.displayName,
+        pictureUrl: identity.pictureUrl,
+        barcode: String(req.body?.barcode || ''),
+        verifyName: String(req.body?.verifyName || ''),
+        linkedVia: identity.method,
+      },
+      cfg
+    );
+
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    return res.json({
+      success: true,
+      member: result.member,
+      nativeColumnUpdated: result.nativeColumnUpdated,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ผูกบัญชีสมาชิกไม่สำเร็จ' });
+  }
+});
+
+// Unlink verified LINE userId from current library member
+app.post('/api/line/unlink-member', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = await loadLineOaRuntimeConfig(supabase, resolveExpressRequestOrigin(req));
+    const identity = await verifyLineCallerIdentity(
+      { accessToken: req.body?.accessToken, linkToken: req.body?.linkToken },
+      cfg
+    );
+    if (!identity.ok) {
+      return res.status(401).json({ success: false, error: identity.error });
+    }
+    const found = await findMemberByLineUserId(supabase, identity.userId);
+    if (found?.member) {
+      await saveMemberLineBinding(supabase, {
+        mbrid: Number(found.member.mbrid),
+        barcode_nmbr: String(found.member.barcode_nmbr || ''),
+        line_user_id: '',
+        linked_via: identity.method,
+      });
+    }
+    return res.json({ success: true });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ยกเลิกการผูกบัญชีไม่สำเร็จ' });
+  }
+});
+
+// Admin: list all LINE-linked members
+app.get('/api/line/bindings', async (_req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const [bindingsMap, memRows] = await Promise.all([
+      loadMemberLineBindings(supabase),
+      fetchAllSupaTable('member'),
+    ]);
+    const memberById = new Map<number, any>();
+    for (const m of memRows) memberById.set(Number(m.mbrid), m);
+
+    const list: any[] = [];
+    const seenMbrids = new Set<number>();
+    for (const rec of Object.values(bindingsMap)) {
+      if (!rec?.line_user_id) continue;
+      const m = memberById.get(Number(rec.mbrid));
+      seenMbrids.add(Number(rec.mbrid));
+      list.push({
+        mbrid: Number(rec.mbrid),
+        barcode_nmbr: m?.barcode_nmbr || rec.barcode_nmbr || '',
+        full_name: m
+          ? `${m.pre_name || ''} ${m.first_name || ''} ${m.last_name || ''}`.replace(/^ไม่ระบุ\s*/i, '').trim()
+          : rec.barcode_nmbr || `สมาชิก #${rec.mbrid}`,
+        class: m?.class || '',
+        degree: m?.degree || '',
+        line_user_id: rec.line_user_id,
+        line_display_name: rec.line_display_name || '',
+        linked_at: rec.linked_at || '',
+        linked_via: rec.linked_via || 'liff',
+      });
+    }
+    for (const m of memRows) {
+      const uid = normalizeLineUserId(m?.line_user_id);
+      if (uid && !seenMbrids.has(Number(m.mbrid))) {
+        list.push({
+          mbrid: Number(m.mbrid),
+          barcode_nmbr: m.barcode_nmbr || '',
+          full_name: `${m.pre_name || ''} ${m.first_name || ''} ${m.last_name || ''}`.replace(/^ไม่ระบุ\s*/i, '').trim(),
+          class: m.class || '',
+          degree: m.degree || '',
+          line_user_id: uid,
+          line_display_name: '',
+          linked_at: m.last_change_dt || '',
+          linked_via: 'admin',
+        });
+      }
+    }
+    list.sort((a, b) => String(b.linked_at || '').localeCompare(String(a.linked_at || '')));
+    res.json({ success: true, total: list.length, bindings: list });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'โหลดรายการสมาชิกที่ผูก LINE ไม่สำเร็จ' });
+  }
+});
+
+// Admin: 1-click deploy default Rich Menu (2500x843 PNG) to LINE OA
+app.post('/api/line/rich-menu/deploy', async (req, res) => {
+  try {
+    const origin = resolveExpressRequestOrigin(req);
+    const result = await deployDefaultLineRichMenu(
+      supabase,
+      {
+        imageBase64Png: String(req.body?.imageBase64Png || ''),
+        channelAccessToken: req.body?.channelAccessToken,
+        liffId: req.body?.liffId,
+        opacUrl: req.body?.opacUrl,
+      },
+      origin
+    );
+    if (!result.ok) {
+      return res.status(400).json({ success: false, error: result.error });
+    }
+    return res.json({
+      success: true,
+      richMenuId: result.richMenuId,
+      bindUrl: result.bindUrl,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ติดตั้ง Rich Menu ไม่สำเร็จ' });
+  }
+});
+
+// Admin: send a real LINE push message to a specific member's line_user_id
+app.post('/api/line/send-member', async (req, res) => {
+  try {
+    const cfg = await loadLineOaRuntimeConfig(supabase, resolveExpressRequestOrigin(req));
+    const token = String(req.body?.lineChannelAccessToken || cfg.lineChannelAccessToken || '').trim();
+    const messageText = String(req.body?.message || '').trim();
+    if (!messageText) {
+      return res.status(400).json({ success: false, error: 'กรุณาระบุข้อความที่ต้องการส่ง' });
+    }
+
+    let targetUid = normalizeLineUserId(req.body?.lineUserId);
+    const mbrid = req.body?.mbrid ? Number(req.body.mbrid) : 0;
+    if (!targetUid && mbrid > 0) {
+      const bindings = await loadMemberLineBindings(supabase);
+      targetUid = normalizeLineUserId(bindings[String(mbrid)]?.line_user_id);
+      if (!targetUid) {
+        const { data: mRow } = await supabase.from('member').select('*').eq('mbrid', mbrid).maybeSingle();
+        targetUid = normalizeLineUserId((mRow as any)?.line_user_id);
+      }
+    }
+
+    if (!targetUid) {
+      return res.status(400).json({
+        success: false,
+        error: 'สมาชิกนี้ยังไม่ได้ผูกบัญชี LINE OA (ยังไม่มี LINE User ID)',
+      });
+    }
+
+    const pushed = await pushLineMessages(token, targetUid, [{ type: 'text', text: messageText }]);
+    if (!pushed.ok) {
+      return res.status(400).json({
+        success: false,
+        error: `ส่งข้อความ LINE ไม่สำเร็จ (${pushed.status}): ${pushed.error || 'ไม่สามารถติดต่อ LINE API ได้'}`,
+      });
+    }
+    return res.json({
+      success: true,
+      to: targetUid,
+      message: `ส่งข้อความผ่าน LINE ไปยัง ${targetUid} เรียบร้อยแล้ว`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'ส่งข้อความ LINE ไม่สำเร็จ' });
   }
 });
 

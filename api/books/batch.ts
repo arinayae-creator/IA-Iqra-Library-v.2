@@ -222,7 +222,7 @@ export default async function handler(req: any, res: any) {
         ddc: String(b.ddc || '').trim(),
         barcode: accFmt || `B${Math.random().toString().substring(2, 9)}`,
         accession_no: accFmt,
-        cover_image: String(b.cover_image || 'https://images.unsplash.com/photo-1544947950-fa07a98d237f?auto=format&fit=crop&q=80&w=600').trim(),
+        cover_image: String(b.cover_image || '').trim(),
         description: String(b.description || 'นำเข้าจากระบบพอร์ตไฟล์').trim(),
         '505 Contents': String(b['505 Contents'] || b.note_contents_505 || '').trim() || null,
         status: String(b.status || '').trim() || 'พร้อมให้บริการ',

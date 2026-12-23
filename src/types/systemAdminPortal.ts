@@ -175,6 +175,11 @@ export interface NotificationSettingsConfig {
   lineEnabled: boolean;
   lineProvider: 'messaging_api' | 'line_notify';
   lineChannelAccessToken: string;
+  lineChannelSecret?: string;
+  lineLiffId?: string;
+  lineRichMenuId?: string;
+  lineWelcomeTitle?: string;
+  lineWelcomeSubtitle?: string;
   lineSenderName: string;
   lineTestRecipientId: string;
   emailEnabled: boolean;
@@ -524,6 +529,12 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettingsConfig = {
   lineEnabled: true,
   lineProvider: 'messaging_api',
   lineChannelAccessToken: '',
+  lineChannelSecret: '',
+  lineLiffId: '',
+  lineRichMenuId: '',
+  lineWelcomeTitle: 'ยินดีต้อนรับสู่ห้องสมุด',
+  lineWelcomeSubtitle:
+    'ผูกบัญชีสมาชิกด้วยรหัสสมาชิก เพื่อรับแจ้งเตือนกำหนดคืนหนังสือ ค่าปรับ และสถานะการจองได้ทันทีผ่าน LINE',
   lineSenderName: 'IAB Library Bot',
   lineTestRecipientId: '',
   emailEnabled: true,

@@ -2379,7 +2379,7 @@ ${Object.keys(backgroundClues).length > 0 ? `ข้อมูลเบื้อ�
         const storageFinal = normalizeStorageLocation(rawStorage);
         const ddcAutoRt = getAutoResourceTypeForDdc(ddcFinal);
         const resourceTypeFinal = ddcAutoRt || aiRecord.resource_type || getAutoResourceTypeForStorageLocation(storageFinal, ddcFinal);
-        const coverFinal = aiRecord.cover_image || uctalData?.cover_image || matchedBook?.cover_image || onlineMeta.coverImage || ((isbnFinal.length >= 10) ? `https://covers.openlibrary.org/b/isbn/${isbnFinal}-M.jpg` : '-');
+        const coverFinal = aiRecord.cover_image || uctalData?.cover_image || matchedBook?.cover_image || onlineMeta.coverImage || '-';
 
         const derivedSubs = deriveFallbackThaiSubjects(titleFinal, aiRecord.subject_650a || uctalData?.subject_650a || '', ddcFinal);
         const sub1 = (aiRecord.subject_650a && aiRecord.subject_650a !== '-' && aiRecord.subject_650a !== 'ทั่วไป') ? aiRecord.subject_650a : (uctalData?.subject_650a && uctalData.subject_650a !== '-' ? uctalData.subject_650a : derivedSubs[0] || 'การ์ตูนความรู้');

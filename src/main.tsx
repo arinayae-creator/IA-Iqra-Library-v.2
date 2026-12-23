@@ -1,6 +1,7 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
+import { LineLiffBindPage } from './components/LineLiffBindPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { initThailandTimeDefaults } from './utils/thailandTime';
 import './index.css';
@@ -26,10 +27,13 @@ if (typeof window !== 'undefined') {
   }, true);
 }
 
+const isLineLiffRoute =
+  typeof window !== 'undefined' && /^\/line-link(?:\/|$)/i.test(window.location.pathname);
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary fallbackTitle="เกิดข้อผิดพลาดในการโหลดระบบห้องสมุด">
-      <App />
+      {isLineLiffRoute ? <LineLiffBindPage /> : <App />}
     </ErrorBoundary>
   </StrictMode>,
 );

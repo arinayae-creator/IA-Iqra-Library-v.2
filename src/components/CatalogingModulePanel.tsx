@@ -110,6 +110,7 @@ import {
 } from './Marc21Generator';
 import { DdcClassificationModal } from './DdcClassificationModal';
 import { ReturnBookScanView } from './ReturnBookScanView';
+import { CatalogHealthCenter } from './CatalogHealthCenter';
 import { supabase } from '../../supabaseClient';
 
 export interface AdvancedConditionRow {
@@ -1998,8 +1999,14 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
       }
 
       if (!foundUrl && cleanIsbn.length >= 10) {
-        foundUrl = `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-L.jpg`;
-        sourceName = 'OpenLibrary';
+        try {
+          const olUrl = `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(cleanIsbn)}-L.jpg?default=false`;
+          const olCheck = await fetch(olUrl, { method: 'HEAD' });
+          if (olCheck.ok) {
+            foundUrl = olUrl;
+            sourceName = 'OpenLibrary';
+          }
+        } catch {}
       }
 
       if (foundUrl) {
@@ -4364,7 +4371,7 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
         status,
         col3,
         resource_type: col3,
-        cover_image: cleanIsbn.length >= 10 ? `https://covers.openlibrary.org/b/isbn/${cleanIsbn}-M.jpg` : '',
+        cover_image: '',
         language: 'ไทย'
       });
     }
@@ -8104,8 +8111,10 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                   </div>
                   {selectedBook.cover_image && selectedBook.cover_image !== '-' && (
                     <img
+                      key={selectedBook.cover_image}
                       src={selectedBook.cover_image}
                       alt="ตัวอย่างปกหนังสือ"
+                      referrerPolicy="no-referrer"
                       className="w-16 h-22 object-cover rounded border border-slate-300 dark:border-slate-600 shadow-2xs"
                       onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
                     />
@@ -11064,8 +11073,10 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
                       </div>
                       {bibForm.cover_image.trim() && (
                         <img
+                          key={bibForm.cover_image.trim()}
                           src={bibForm.cover_image.trim()}
                           alt="ตัวอย่างหน้าปก"
+                          referrerPolicy="no-referrer"
                           className="w-16 h-22 object-cover rounded-lg border border-slate-200 dark:border-slate-700/80 shadow-2xs shrink-0"
                           onError={e => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
                         />
@@ -12439,6 +12450,24 @@ export const CatalogingModulePanel: React.FC<CatalogingModulePanelProps> = ({
           onViewBookDetail={book => {
             setSelectedBook(book);
             onSelectSubItemId('adm_manage_bib');
+          }}
+          onNotice={msg => showNotice(msg)}
+        />
+      )}
+
+      {/* =====================================================================
+          VIEW 7B: ศูนย์ตรวจสุขภาพฐานข้อมูลหนังสือ (adm_catalog_health)
+         ===================================================================== */}
+      {activeSubItemId === 'adm_catalog_health' && (
+        <CatalogHealthCenter
+          books={books}
+          biblioStatuses={localBiblioStatuses}
+          onEditBook={onEditBook}
+          onBulkDeleteBooks={onBulkDeleteBooks}
+          onBookUpdatedDirectly={onBookUpdatedDirectly}
+          onOpenEditBook={book => {
+            setSelectedBook(book);
+            onSelectSubItemId('adm_edit_bib');
           }}
           onNotice={msg => showNotice(msg)}
         />

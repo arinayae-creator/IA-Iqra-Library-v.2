@@ -33,6 +33,21 @@ import {
   getBangkokTodayYmd,
   isPaymentTransactionCodeOrDesc,
 } from '../../../src/utils/lostBookBillingRules.js';
+import {
+  bindLineUserToMemberByBarcode,
+  deployDefaultLineRichMenu,
+  findMemberByLineUserId,
+  handleLineWebhookEvents,
+  hydrateMemberWithLineBinding,
+  isValidLineUserId,
+  loadLineOaRuntimeConfig,
+  loadMemberLineBindings,
+  normalizeLineUserId,
+  pushLineMessages,
+  saveMemberLineBinding,
+  verifyLineCallerIdentity,
+  verifyLineWebhookSignature,
+} from '../../../server/lineOaService.js';
 
 const webpush: typeof webpushModule = (webpushModule as any).default || webpushModule;
 
@@ -867,6 +882,8 @@ function resolveActionFromRequest(req: any): string {
     urlPath === '/api/books/auto-enrich-covers' ||
     urlPath === '/api/books/auto-enrich-status' ||
     urlPath === '/api/biblio-statuses' ||
+    urlPath === '/api/categories' ||
+    urlPath === '/api/publishers' ||
     urlPath === '/api/recommended-books' ||
     urlPath === '/api/fines' ||
     urlPath.startsWith('/api/fines/') ||
@@ -883,6 +900,7 @@ function resolveActionFromRequest(req: any): string {
     urlPath === '/api/usmarc-schema' ||
     urlPath.startsWith('/api/admin/') ||
     urlPath.startsWith('/api/notifications/') ||
+    urlPath.startsWith('/api/line/') ||
     /^\/api\/books\/[^/]+\/history\/?$/i.test(urlPath) ||
     /^\/api\/books\/[^/]+\/search-cover\/?$/i.test(urlPath)
   ) {
@@ -913,6 +931,7 @@ export default async function handler(req: any, res: any) {
   }
 
   if (typeof req.body === 'string' && req.body.trim()) {
+    req.rawBody = req.body;
     try {
       req.body = JSON.parse(req.body);
     } catch {
@@ -3475,8 +3494,8 @@ async function opacFetchPagedBooks(supabase: SupabaseClient, selectCols: string)
   const cached = opacPagedBooksCache.get(selectCols);
   const includesCover = selectCols.includes('cover_image');
   const customSelect = includesCover
-    ? 'id, status, title, author, cover_image, call_number, category, resource_type, storage_location, accession_no, barcode, updated_at'
-    : 'id, status, title, author, call_number, category, resource_type, storage_location, accession_no, barcode, updated_at';
+    ? 'id, status, title, author, cover_image, call_number, category, updated_at'
+    : 'id, status, title, author, call_number, category, updated_at';
 
   if (cached && now - cached.ts < OPAC_BOOKS_CACHE_TTL_MS) {
     // Delta-refresh rows mutated in ANY serverless instance since cache timestamp (~15ms)
@@ -7508,7 +7527,11 @@ function vercelRequiresAdminAuth(method: string, routePath: string): boolean {
   if (p === '/api/reservations' || p.startsWith('/api/reservations/')) return true;
   if (p.startsWith('/api/admin/')) return true;
   if (p === '/api/notifications/test-send' && m === 'POST') return true;
+  if (p === '/api/line/rich-menu/deploy' && m === 'POST') return true;
+  if (p === '/api/line/send-member' && m === 'POST') return true;
+  if (p === '/api/line/bindings' && m === 'GET') return true;
   if (p === '/api/recommended-books' && m === 'POST') return true;
+  if (p === '/api/categories' && m === 'POST') return true;
   if ((p === '/api/authority-control' || p === '/api/authority-control/sync') && m === 'POST') return true;
   if ((p === '/api/attendance' || p.startsWith('/api/attendance/')) && m !== 'GET') return true;
   if ((p === '/api/computer-usage' || p.startsWith('/api/computer-usage/')) && m !== 'GET') return true;
@@ -7606,6 +7629,76 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
       const { data, error } = await supabase.from('biblio_status_dm').select('*').order('code', { ascending: true });
       const list = !error && Array.isArray(data) && data.length > 0 ? data : fallbackStatuses;
       res.status(200).json({ success: true, statuses: list });
+      return;
+    }
+
+    // 0d-2. GET & POST /api/categories (consolidated to save Vercel function quota)
+    if (routePath === '/api/categories') {
+      if (method === 'GET') {
+        let supaCategories: any[] = [];
+        try {
+          const { data, error } = await supabase.from('categories').select('*');
+          if (!error && Array.isArray(data)) supaCategories = data;
+        } catch {}
+        const mergedMap = new Map<string, any>();
+        const fallbackCategories = [
+          { id: 'cat_1', name: 'วรรณกรรมเยาวชน', description: 'หนังสือและเรื่องสั้นสำหรับเด็กและเยาวชน' },
+          { id: 'cat_2', name: 'นวนิยายแฟนตาซี', description: 'นิยายจินตนาการ เวทมนตร์ คาถา' },
+          { id: 'cat_3', name: 'พัฒนาตนเอง', description: 'เทคนิคการคิด การจัดระเบียบชีวิต' },
+        ];
+        fallbackCategories.forEach((c) => mergedMap.set(c.name, c));
+        supaCategories.forEach((c: any) => {
+          if (c?.name) mergedMap.set(String(c.name), c);
+        });
+        const categories = Array.from(mergedMap.values()).sort((a, b) =>
+          String(a.name || '').localeCompare(String(b.name || ''), 'th')
+        );
+        res.status(200).json({ success: true, categories });
+        return;
+      }
+      if (method === 'POST') {
+        const { name, description } = req.body || {};
+        if (!name || !String(name).trim()) {
+          res.status(400).json({ success: false, error: 'Name is required' });
+          return;
+        }
+        const catId = `cat_${Date.now()}`;
+        const data = {
+          id: catId,
+          name: String(name).trim(),
+          description: String(description || '').trim(),
+        };
+        const { error } = await supabase.from('categories').upsert(data, { onConflict: 'name' });
+        if (error) {
+          res.status(500).json({ success: false, error: error.message });
+          return;
+        }
+        res.status(201).json({ success: true, id: catId, category: data });
+        return;
+      }
+    }
+
+    // 0d-3. GET /api/publishers (consolidated to save Vercel function quota)
+    if (routePath === '/api/publishers' && method === 'GET') {
+      const pubSet = new Set<string>();
+      const pageSize = 1000;
+      try {
+        for (let from = 0; from < 25000; from += pageSize) {
+          const { data, error } = await supabase
+            .from('books')
+            .select('publisher')
+            .order('id', { ascending: true })
+            .range(from, from + pageSize - 1);
+          if (error || !Array.isArray(data) || data.length === 0) break;
+          for (const row of data) {
+            const p = String((row as any)?.publisher || '').trim();
+            if (p && p !== 'ไม่ระบุสำนักพิมพ์' && p !== '-') pubSet.add(p);
+          }
+          if (data.length < pageSize) break;
+        }
+      } catch {}
+      const publishers = Array.from(pubSet).sort((a, b) => a.localeCompare(b, 'th'));
+      res.status(200).json({ success: true, publishers });
       return;
     }
 
@@ -8783,7 +8876,7 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         const [memRows, accRows, booksRaw, copyMeta, statusRes, txTypeRes, clsRes, libCal] = await Promise.all([
           vercelFetchAllRows(supabase, 'member'),
           vercelFetchAllRows(supabase, 'member_account'),
-          opacFetchPagedBooks(supabase, 'id, title, status, accession_no, barcode, library_branch'),
+          opacFetchPagedBooks(supabase, 'id, title, author, isbn, publisher, publication_year, price, cover_image, status, accession_no, barcode, library_branch'),
           vercelLoadCopyMetadata(supabase),
           supabase.from('biblio_status_dm').select('code, description'),
           supabase.from('transaction_type_dm').select('code, description'),
@@ -8870,7 +8963,7 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
             ) || analysis.unpaidRounds.some((r) => r.overdueRemaining > 0.009);
         }
 
-        const overdueByKey = new Map<string, { count: number; estFine: number }>();
+        const overdueByKey = new Map<string, { count: number; estFine: number; maxDays: number; books: any[] }>();
         const lostBookByKey = new Map<string, 'lost' | 'damaged'>();
         for (const rawB of booksRaw) {
           const b = opacApplyCopyMeta(rawB, copyMeta);
@@ -8888,9 +8981,25 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
               const days = opacCountOverdueFineDays(dueYmd, todayYmd, libCal, b.library_branch);
               if (days > 0) {
                 const rate = Number(b.fine_per_day ?? b.daily_fine_rate ?? 1) || 1;
-                const cur = overdueByKey.get(bid) || { count: 0, estFine: 0 };
+                const bookFine = Number((days * rate).toFixed(2));
+                const cur = overdueByKey.get(bid) || { count: 0, estFine: 0, maxDays: 0, books: [] };
                 cur.count += 1;
-                cur.estFine = Number((cur.estFine + days * rate).toFixed(2));
+                cur.estFine = Number((cur.estFine + bookFine).toFixed(2));
+                if (days > cur.maxDays) cur.maxDays = days;
+                cur.books.push({
+                  bookId: String(b.id || ''),
+                  barcode: opacFormatAcc(b.accession_no || b.barcode) || String(b.accession_no || b.barcode || '-'),
+                  title: String(b.title || '-'),
+                  author: String(b.author || ''),
+                  isbn: String(b.isbn || '-'),
+                  publisher: String(b.publisher || '-'),
+                  publicationYear: String(b.publication_year || '-'),
+                  price: Number(b.price || 0) || 0,
+                  dueDate: dueYmd,
+                  overdueDays: days,
+                  overdueFine: bookFine,
+                  coverImage: b.cover_image && b.cover_image !== '-' ? String(b.cover_image) : undefined,
+                });
                 overdueByKey.set(bid, cur);
               }
             }
@@ -8909,6 +9018,8 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
             const hasUnpaidBalance = fineBalance > 0.009;
             const overdueCount = ov?.count || 0;
             const overdueEstimated = ov?.estFine || 0;
+            const maxOverdueDays = ov?.maxDays || 0;
+            const overdueBooks = ov?.books || [];
             const chargeCount = hasUnpaidBalance ? stat?.chargeCount || 0 : 0;
             const hasLost = hasUnpaidBalance && Boolean(stat?.hasLost || lostFromBook === 'lost');
             const hasDamaged = hasUnpaidBalance && Boolean(stat?.hasDamaged || lostFromBook === 'damaged');
@@ -8934,6 +9045,8 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
               incident_subtype: hasLost ? 'lost' : hasDamaged ? 'damaged' : null,
               overdue_count: overdueCount,
               overdue_estimated: overdueEstimated,
+              max_overdue_days: maxOverdueDays,
+              overdue_books: overdueBooks,
               latest_charge_desc: stat?.latestChargeDesc || stat?.latestChargeTypeDesc || '',
               latest_charge_dt: stat?.latestChargeDt || '',
               suggested_reason_type: suggestedReason,
@@ -9921,6 +10034,13 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
             return;
           }
           if (recipientId) {
+            if (!isValidLineUserId(recipientId)) {
+              res.status(400).json({
+                success: false,
+                message: `ค่า "${recipientId}" ไม่ใช่ LINE User ID ที่ถูกต้อง (Messaging API ต้องใช้ User ID ที่ขึ้นต้นด้วยตัว U ยาว 33 ตัวอักษร ไม่ใช่ @ID — ให้นักเรียน/เจ้าหน้าที่ผูกบัญชีผ่าน LINE OA ก่อน)`,
+              });
+              return;
+            }
             const lineRes = await fetch('https://api.line.me/v2/bot/message/push', {
               method: 'POST',
               headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -9962,6 +10082,272 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         message: `ตรวจสอบและจำลองอีเมล "${templateTitle}" สำหรับ ${emailRecipient || 'สมาชิกตัวอย่าง'} เรียบร้อยแล้ว`,
       });
       return;
+    }
+
+    // LINE OA Webhook, LIFF Binding, Rich Menu & Direct Push Routes
+    if (routePath.startsWith('/api/line/')) {
+      const proto = String(req.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim();
+      const host = String(req.headers?.['x-forwarded-host'] || req.headers?.host || '').split(',')[0].trim();
+      const requestOrigin = host
+        ? `${proto}://${host}`
+        : String(process.env.APP_URL || 'https://iabslibrary.vercel.app').replace(/\/+$/, '');
+
+      if (routePath === '/api/line/config' && method === 'GET') {
+        const cfg = await loadLineOaRuntimeConfig(supabase, requestOrigin);
+        res.status(200).json({
+          success: true,
+          lineEnabled: cfg.lineEnabled,
+          lineLiffId: cfg.lineLiffId,
+          lineSenderName: cfg.lineSenderName,
+          libraryName: cfg.libraryName,
+          opacUrl: cfg.opacUrl,
+          lineWelcomeTitle: cfg.lineWelcomeTitle,
+          lineWelcomeSubtitle: cfg.lineWelcomeSubtitle,
+          lineRichMenuId: cfg.lineRichMenuId,
+          hasChannelAccessToken: Boolean(cfg.lineChannelAccessToken),
+          hasWebhookSecret: Boolean(cfg.lineChannelSecret),
+        });
+        return;
+      }
+
+      if (routePath === '/api/line/webhook' && method === 'POST') {
+        const cfg = await loadLineOaRuntimeConfig(supabase, requestOrigin);
+        const signature = req.headers?.['x-line-signature'] as string | undefined;
+        const rawCandidate = req.rawBody || JSON.stringify(req.body || {});
+        const sigValid =
+          verifyLineWebhookSignature(rawCandidate, signature, cfg.lineChannelSecret) ||
+          (req.rawBody && verifyLineWebhookSignature(JSON.stringify(req.body || {}), signature, cfg.lineChannelSecret));
+        if (!sigValid) {
+          res.status(401).json({ success: false, error: 'Invalid LINE webhook signature' });
+          return;
+        }
+        const result = await handleLineWebhookEvents(supabase, req.body || {}, requestOrigin);
+        res.status(200).json({ success: true, ...result });
+        return;
+      }
+
+      if (routePath === '/api/line/status' && method === 'POST') {
+        const cfg = await loadLineOaRuntimeConfig(supabase, requestOrigin);
+        const identity = await verifyLineCallerIdentity(
+          { accessToken: req.body?.accessToken, linkToken: req.body?.linkToken },
+          cfg
+        );
+        if (!identity.ok) {
+          res.status(401).json({ success: false, error: identity.error });
+          return;
+        }
+        const found = await findMemberByLineUserId(supabase, identity.userId);
+        if (!found) {
+          res.status(200).json({
+            success: true,
+            linked: false,
+            profile: {
+              userId: identity.userId,
+              displayName: identity.displayName || '',
+              pictureUrl: identity.pictureUrl || '',
+              method: identity.method,
+            },
+            member: null,
+            activeLoansCount: 0,
+          });
+          return;
+        }
+        const [booksRaw, copyMeta, statusRes] = await Promise.all([
+          opacFetchPagedBooks(supabase, 'id, status, accession_no, barcode'),
+          vercelLoadCopyMetadata(supabase),
+          supabase.from('biblio_status_dm').select('code, description'),
+        ]);
+        const safeMem = opacSafeMember(found.member);
+        const statuses = statusRes.data || [];
+        const activeLoansCount = booksRaw
+          .map((b) => opacApplyCopyMeta(b, copyMeta))
+          .filter((b) => opacIsCheckedOut(b.status, statuses) && opacLoanMatchesMember(b, safeMem)).length;
+        const fullName = `${found.member.pre_name || ''} ${found.member.first_name || ''} ${found.member.last_name || ''}`
+          .replace(/^ไม่ระบุ\s*/i, '')
+          .trim();
+        res.status(200).json({
+          success: true,
+          linked: true,
+          profile: {
+            userId: identity.userId,
+            displayName: identity.displayName || found.binding.line_display_name || '',
+            pictureUrl: identity.pictureUrl || found.binding.line_picture_url || '',
+            method: identity.method,
+          },
+          member: {
+            mbrid: Number(found.member.mbrid),
+            barcode_nmbr: String(found.member.barcode_nmbr || ''),
+            full_name: fullName,
+            member_class: [found.member.class, found.member.degree].filter(Boolean).join(' · '),
+            line_user_id: identity.userId,
+            linked_at: found.binding.linked_at,
+          },
+          activeLoansCount,
+        });
+        return;
+      }
+
+      if (routePath === '/api/line/bind-member' && method === 'POST') {
+        const cfg = await loadLineOaRuntimeConfig(supabase, requestOrigin);
+        const identity = await verifyLineCallerIdentity(
+          { accessToken: req.body?.accessToken, linkToken: req.body?.linkToken },
+          cfg
+        );
+        if (!identity.ok) {
+          res.status(401).json({ success: false, error: identity.error });
+          return;
+        }
+        const result = await bindLineUserToMemberByBarcode(
+          supabase,
+          {
+            lineUserId: identity.userId,
+            displayName: identity.displayName,
+            pictureUrl: identity.pictureUrl,
+            barcode: String(req.body?.barcode || ''),
+            verifyName: String(req.body?.verifyName || ''),
+            linkedVia: identity.method,
+          },
+          cfg
+        );
+        if (!result.ok) {
+          res.status(result.status).json({ success: false, error: result.error });
+          return;
+        }
+        res.status(200).json({
+          success: true,
+          member: result.member,
+          nativeColumnUpdated: result.nativeColumnUpdated,
+        });
+        return;
+      }
+
+      if (routePath === '/api/line/unlink-member' && method === 'POST') {
+        const cfg = await loadLineOaRuntimeConfig(supabase, requestOrigin);
+        const identity = await verifyLineCallerIdentity(
+          { accessToken: req.body?.accessToken, linkToken: req.body?.linkToken },
+          cfg
+        );
+        if (!identity.ok) {
+          res.status(401).json({ success: false, error: identity.error });
+          return;
+        }
+        const found = await findMemberByLineUserId(supabase, identity.userId);
+        if (found?.member) {
+          await saveMemberLineBinding(supabase, {
+            mbrid: Number(found.member.mbrid),
+            barcode_nmbr: String(found.member.barcode_nmbr || ''),
+            line_user_id: '',
+            linked_via: identity.method,
+          });
+        }
+        res.status(200).json({ success: true });
+        return;
+      }
+
+      if (routePath === '/api/line/bindings' && method === 'GET') {
+        const [bindingsMap, memRows] = await Promise.all([
+          loadMemberLineBindings(supabase),
+          vercelFetchAllRows(supabase, 'member'),
+        ]);
+        const memberById = new Map<number, any>();
+        for (const m of memRows) memberById.set(Number(m.mbrid), m);
+        const list: any[] = [];
+        const seenMbrids = new Set<number>();
+        for (const rec of Object.values(bindingsMap)) {
+          if (!rec?.line_user_id) continue;
+          const m = memberById.get(Number(rec.mbrid));
+          seenMbrids.add(Number(rec.mbrid));
+          list.push({
+            mbrid: Number(rec.mbrid),
+            barcode_nmbr: m?.barcode_nmbr || rec.barcode_nmbr || '',
+            full_name: m
+              ? `${m.pre_name || ''} ${m.first_name || ''} ${m.last_name || ''}`.replace(/^ไม่ระบุ\s*/i, '').trim()
+              : rec.barcode_nmbr || `สมาชิก #${rec.mbrid}`,
+            class: m?.class || '',
+            degree: m?.degree || '',
+            line_user_id: rec.line_user_id,
+            line_display_name: rec.line_display_name || '',
+            linked_at: rec.linked_at || '',
+            linked_via: rec.linked_via || 'liff',
+          });
+        }
+        for (const m of memRows) {
+          const uid = normalizeLineUserId(m?.line_user_id);
+          if (uid && !seenMbrids.has(Number(m.mbrid))) {
+            list.push({
+              mbrid: Number(m.mbrid),
+              barcode_nmbr: m.barcode_nmbr || '',
+              full_name: `${m.pre_name || ''} ${m.first_name || ''} ${m.last_name || ''}`.replace(/^ไม่ระบุ\s*/i, '').trim(),
+              class: m.class || '',
+              degree: m.degree || '',
+              line_user_id: uid,
+              line_display_name: '',
+              linked_at: m.last_change_dt || '',
+              linked_via: 'admin',
+            });
+          }
+        }
+        list.sort((a, b) => String(b.linked_at || '').localeCompare(String(a.linked_at || '')));
+        res.status(200).json({ success: true, total: list.length, bindings: list });
+        return;
+      }
+
+      if (routePath === '/api/line/rich-menu/deploy' && method === 'POST') {
+        const result = await deployDefaultLineRichMenu(
+          supabase,
+          {
+            imageBase64Png: String(req.body?.imageBase64Png || ''),
+            channelAccessToken: req.body?.channelAccessToken,
+            liffId: req.body?.liffId,
+            opacUrl: req.body?.opacUrl,
+          },
+          requestOrigin
+        );
+        if (!result.ok) {
+          res.status(400).json({ success: false, error: result.error });
+          return;
+        }
+        res.status(200).json({ success: true, richMenuId: result.richMenuId, bindUrl: result.bindUrl });
+        return;
+      }
+
+      if (routePath === '/api/line/send-member' && method === 'POST') {
+        const cfg = await loadLineOaRuntimeConfig(supabase, requestOrigin);
+        const token = String(req.body?.lineChannelAccessToken || cfg.lineChannelAccessToken || '').trim();
+        const messageText = String(req.body?.message || '').trim();
+        if (!messageText) {
+          res.status(400).json({ success: false, error: 'กรุณาระบุข้อความที่ต้องการส่ง' });
+          return;
+        }
+        let targetUid = normalizeLineUserId(req.body?.lineUserId);
+        const mbrid = req.body?.mbrid ? Number(req.body.mbrid) : 0;
+        if (!targetUid && mbrid > 0) {
+          const bindings = await loadMemberLineBindings(supabase);
+          targetUid = normalizeLineUserId(bindings[String(mbrid)]?.line_user_id);
+          if (!targetUid) {
+            const { data: mRow } = await supabase.from('member').select('*').eq('mbrid', mbrid).maybeSingle();
+            targetUid = normalizeLineUserId((mRow as any)?.line_user_id);
+          }
+        }
+        if (!targetUid) {
+          res.status(400).json({ success: false, error: 'สมาชิกนี้ยังไม่ได้ผูกบัญชี LINE OA (ยังไม่มี LINE User ID)' });
+          return;
+        }
+        const pushed = await pushLineMessages(token, targetUid, [{ type: 'text', text: messageText }]);
+        if (!pushed.ok) {
+          res.status(400).json({
+            success: false,
+            error: `ส่งข้อความ LINE ไม่สำเร็จ (${pushed.status}): ${pushed.error || 'ไม่สามารถติดต่อ LINE API ได้'}`,
+          });
+          return;
+        }
+        res.status(200).json({
+          success: true,
+          to: targetUid,
+          message: `ส่งข้อความผ่าน LINE ไปยัง ${targetUid} เรียบร้อยแล้ว`,
+        });
+        return;
+      }
     }
 
     // 1. GET /api/transaction-types
@@ -10141,12 +10527,13 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
 
     // 6. GET /api/members
     if (routePath === '/api/members' && method === 'GET') {
-      const [memRows, accRows, booksRaw, copyMeta, statusRes] = await Promise.all([
+      const [memRows, accRows, booksRaw, copyMeta, statusRes, lineBindings] = await Promise.all([
         vercelFetchAllRows(supabase, 'member'),
         vercelFetchAllRows(supabase, 'member_account', 'mbrid, amount'),
         opacFetchPagedBooks(supabase, 'id, status, accession_no, barcode'),
         vercelLoadCopyMetadata(supabase),
         supabase.from('biblio_status_dm').select('code, description'),
+        loadMemberLineBindings(supabase),
       ]);
       const statuses = statusRes.data || [];
       const balanceMap = new Map<number, number>();
@@ -10162,7 +10549,7 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         if (bid) loanCountMap.set(bid, (loanCountMap.get(bid) || 0) + 1);
       }
       let members = memRows.map((raw) => {
-        const m = vercelNormalizeMemberRecord(raw);
+        const m = hydrateMemberWithLineBinding(vercelNormalizeMemberRecord(raw), lineBindings);
         const byMbrid = loanCountMap.get(String(m.mbrid)) || 0;
         const byBar = m.barcode_nmbr ? loanCountMap.get(m.barcode_nmbr.toLowerCase()) || 0 : 0;
         return {
@@ -10176,7 +10563,7 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
       const q = String(req.query?.q || '').trim().toLowerCase();
       if (q) {
         members = members.filter((m) =>
-          `${m.pre_name} ${m.first_name} ${m.last_name} ${m.nickname || ''} ${m.barcode_nmbr} ${m.username || ''} ${m.home_phone || ''} ${m.degree || ''} ${m.academy || ''} ${m.class || ''}`
+          `${m.pre_name} ${m.first_name} ${m.last_name} ${m.nickname || ''} ${m.barcode_nmbr} ${m.username || ''} ${m.home_phone || ''} ${m.degree || ''} ${m.academy || ''} ${m.class || ''} ${m.line_user_id || ''} ${m.line_display_name || ''}`
             .toLowerCase()
             .includes(q)
         );
@@ -10250,7 +10637,20 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
         res.status(400).json({ success: false, error: error.message });
         return;
       }
-      res.status(200).json({ success: true, member: vercelNormalizeMemberRecord(inserted) });
+      const rawLineUid = String(body.line_user_id || '').trim();
+      if (rawLineUid) {
+        await saveMemberLineBinding(supabase, {
+          mbrid: Number(inserted.mbrid),
+          barcode_nmbr: barcodeNmbr,
+          line_user_id: rawLineUid,
+          linked_via: 'admin',
+        });
+      }
+      const freshBindings = await loadMemberLineBindings(supabase);
+      res.status(200).json({
+        success: true,
+        member: hydrateMemberWithLineBinding(vercelNormalizeMemberRecord(inserted), freshBindings),
+      });
       return;
     }
 
@@ -10543,12 +10943,15 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
       // 11a. GET /api/members/:mbrid
       if (!subAction && method === 'GET') {
         res.setHeader('Cache-Control', 'no-store');
-        const { data: mData, error: mErr } = await supabase.from('member').select('*').eq('mbrid', mbrid).single();
+        const [{ data: mData, error: mErr }, lineBindings] = await Promise.all([
+          supabase.from('member').select('*').eq('mbrid', mbrid).single(),
+          loadMemberLineBindings(supabase),
+        ]);
         if (mErr || !mData) {
           res.status(404).json({ success: false, error: 'ไม่พบข้อมูลสมาชิกนี้ในระบบ' });
           return;
         }
-        const member = vercelNormalizeMemberRecord(mData);
+        const member = hydrateMemberWithLineBinding(vercelNormalizeMemberRecord(mData), lineBindings);
         const safeMem = opacSafeMember(mData);
         const [booksRaw, copyMeta, statusRes, histRes, accRes, holdsRes, staffRes, privConfig, memberLibCal] = await Promise.all([
           opacFetchPagedBooks(supabase, 'id, title, author, accession_no, barcode, call_number, status, category, resource_type, storage_location, cover_image'),
@@ -10796,7 +11199,27 @@ ${series && series !== '-' ? `ชุดหนังสือ: "${series}"` : ''}
           res.status(400).json({ success: false, error: error.message });
           return;
         }
-        res.status(200).json({ success: true, member: vercelNormalizeMemberRecord(updated) });
+        if (body.line_user_id !== undefined) {
+          const rawLineUid = String(body.line_user_id || '').trim();
+          if (rawLineUid && !isValidLineUserId(rawLineUid)) {
+            res.status(400).json({
+              success: false,
+              error: 'รูปแบบ LINE User ID ไม่ถูกต้อง (ต้องขึ้นต้นด้วยตัว U ยาว 33 ตัวอักษร หรือปล่อยว่างเพื่อยกเลิกการผูก)',
+            });
+            return;
+          }
+          await saveMemberLineBinding(supabase, {
+            mbrid,
+            barcode_nmbr: String(updated.barcode_nmbr || body.barcode_nmbr || '').trim(),
+            line_user_id: rawLineUid,
+            linked_via: 'admin',
+          });
+        }
+        const freshBindings = await loadMemberLineBindings(supabase);
+        res.status(200).json({
+          success: true,
+          member: hydrateMemberWithLineBinding(vercelNormalizeMemberRecord(updated), freshBindings),
+        });
         return;
       }
 

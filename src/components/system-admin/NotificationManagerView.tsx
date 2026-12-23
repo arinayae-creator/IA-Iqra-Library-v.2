@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   MessageSquare,
@@ -12,7 +12,15 @@ import {
   CheckCircle,
   Clock,
   Trash2,
-  Sliders
+  Sliders,
+  Copy,
+  Check,
+  Smartphone,
+  LayoutGrid,
+  Users,
+  Database,
+  AlertTriangle,
+  Loader2
 } from 'lucide-react';
 import {
   DEFAULT_NOTIFICATION_DISPLAY_DURATIONS,
@@ -82,11 +90,27 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
   const [previewChannel, setPreviewChannel] = useState<'line' | 'email'>('line');
   const [activeFieldTarget, setActiveFieldTarget] = useState<'line' | 'emailSubject' | 'emailBody'>('line');
   const [showToken, setShowToken] = useState(false);
+  const [showSecret, setShowSecret] = useState(false);
   const [isTestingSend, setIsTestingSend] = useState(false);
   const [testEmailTarget, setTestEmailTarget] = useState('library@iabs.ac.th');
   const [opacTargetMode, setOpacTargetMode] = useState<'all' | 'member'>('all');
   const [opacMemberTarget, setOpacMemberTarget] = useState('');
   const [isSendingOpac, setIsSendingOpac] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string>('');
+  const [isDeployingRichMenu, setIsDeployingRichMenu] = useState(false);
+  const [linkedLineMembers, setLinkedLineMembers] = useState<
+    Array<{
+      mbrid: number;
+      barcode_nmbr: string;
+      full_name: string;
+      class?: string;
+      degree?: string;
+      line_user_id: string;
+      line_display_name?: string;
+      linked_at?: string;
+    }>
+  >([]);
+  const [selectedTestLineUid, setSelectedTestLineUid] = useState<string>('');
   const [testResultLog, setTestResultLog] = useState<{
     ok: boolean;
     channel: string;
@@ -98,6 +122,195 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
   const lineTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const emailSubjectRef = useRef<HTMLInputElement | null>(null);
   const emailBodyRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const resolvedOrigin = useMemo(() => {
+    const cleanProp = String(opacUrl || '').trim();
+    if (cleanProp && /^https?:\/\//i.test(cleanProp)) {
+      try {
+        return new URL(cleanProp).origin;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (typeof window !== 'undefined' && window.location?.origin) return window.location.origin;
+    return 'https://iabslibrary.vercel.app';
+  }, [opacUrl]);
+
+  const webhookUrl = `${resolvedOrigin}/api/line/webhook`;
+  const liffEndpointUrl = `${resolvedOrigin}/line-link`;
+  const liffLaunchUrl = config.lineLiffId?.trim()
+    ? `https://liff.line.me/${config.lineLiffId.trim()}`
+    : liffEndpointUrl;
+  const lineSqlMigration =
+    'ALTER TABLE public.member ADD COLUMN IF NOT EXISTS line_user_id TEXT;\nCREATE INDEX IF NOT EXISTS idx_member_line_user_id ON public.member (line_user_id);';
+
+  const copyTextValue = (key: string, text: string, label: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(prev => (prev === key ? '' : prev)), 2000);
+      onNotify(`คัดลอก ${label} เรียบร้อยแล้ว`);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    const loadLinkedMembers = async () => {
+      try {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (adminAuthToken) headers.Authorization = `Bearer ${adminAuthToken}`;
+        const resp = await fetch('/api/line/bindings', { headers });
+        const json = await resp.json().catch(() => ({}));
+        if (active && resp.ok && json?.success && Array.isArray(json.bindings)) {
+          setLinkedLineMembers(json.bindings);
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+    void loadLinkedMembers();
+    return () => {
+      active = false;
+    };
+  }, [adminAuthToken, activeSubItemId]);
+
+  const buildRichMenuPngDataUrl = (): string => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2500;
+    canvas.height = 843;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+
+    const zones = [
+      {
+        x: 0,
+        w: 833,
+        bg: '#06C755',
+        accent: '#FFFFFF',
+        sub: '#ECFDF5',
+        badge: 'LIFF IN-APP',
+        title: 'ผูกบัญชีสมาชิก',
+        desc: 'เชื่อมรหัสสมาชิกเพื่อรับแจ้งเตือน',
+        symbol: 'ID',
+      },
+      {
+        x: 833,
+        w: 834,
+        bg: '#0F172A',
+        accent: '#FFFFFF',
+        sub: '#CBD5E1',
+        badge: 'OPAC SEARCH',
+        title: 'สืบค้นหนังสือ',
+        desc: 'ค้นหาชื่อเรื่อง ผู้แต่ง และสถานะเล่ม',
+        symbol: 'OPAC',
+      },
+      {
+        x: 1667,
+        w: 833,
+        bg: '#1E293B',
+        accent: '#FFFFFF',
+        sub: '#CBD5E1',
+        badge: 'MY LIBRARY',
+        title: 'ประวัติการยืมของฉัน',
+        desc: 'เช็กกำหนดคืนและค่าปรับออนไลน์',
+        symbol: 'LOAN',
+      },
+    ];
+
+    zones.forEach((z, idx) => {
+      ctx.fillStyle = z.bg;
+      ctx.fillRect(z.x, 0, z.w, 843);
+
+      // Subtle vertical divider between zones
+      if (idx > 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.16)';
+        ctx.fillRect(z.x, 48, 4, 747);
+      }
+
+      const cx = z.x + z.w / 2;
+
+      // Crisp rounded emblem tile
+      const tileW = 240;
+      const tileH = 140;
+      const rx = cx - tileW / 2;
+      const ry = 175;
+      ctx.fillStyle = idx === 0 ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.10)';
+      ctx.beginPath();
+      ctx.roundRect(rx, ry, tileW, tileH, 32);
+      ctx.fill();
+
+      ctx.fillStyle = z.accent;
+      ctx.font = 'bold 58px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(z.symbol, cx, ry + tileH / 2 + 2);
+
+      // Main Thai title
+      ctx.fillStyle = z.accent;
+      ctx.font = 'bold 74px sans-serif';
+      ctx.fillText(z.title, cx, 445);
+
+      // Subtitle
+      ctx.fillStyle = z.sub;
+      ctx.font = '500 40px sans-serif';
+      ctx.fillText(z.desc, cx, 535);
+
+      // Bottom subtle bar label
+      ctx.fillStyle = idx === 0 ? 'rgba(0,0,0,0.16)' : 'rgba(255,255,255,0.08)';
+      ctx.beginPath();
+      ctx.roundRect(cx - 210, 635, 420, 74, 37);
+      ctx.fill();
+      ctx.fillStyle = z.accent;
+      ctx.font = 'bold 34px sans-serif';
+      ctx.fillText(z.badge, cx, 674);
+    });
+
+    return canvas.toDataURL('image/png');
+  };
+
+  const handleDeployRichMenu = async () => {
+    if (!config.lineChannelAccessToken.trim()) {
+      onNotify('กรุณากรอก Channel Access Token (LINE OA) ก่อนติดตั้ง Rich Menu', true);
+      return;
+    }
+    setIsDeployingRichMenu(true);
+    try {
+      const pngDataUrl = buildRichMenuPngDataUrl();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (adminAuthToken) headers.Authorization = `Bearer ${adminAuthToken}`;
+      const resp = await fetch('/api/line/rich-menu/deploy', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          imageBase64Png: pngDataUrl,
+          channelAccessToken: config.lineChannelAccessToken.trim(),
+          liffId: (config.lineLiffId || '').trim(),
+          opacUrl: resolvedOrigin,
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || !json?.success) {
+        onNotify(json?.error || 'ติดตั้ง Rich Menu ไม่สำเร็จ', true);
+        return;
+      }
+      const nextCfg: NotificationSettingsConfig = {
+        ...config,
+        lineRichMenuId: String(json.richMenuId || ''),
+      };
+      setConfig(nextCfg);
+      await savePortalConfigToDb(
+        'notification_settings',
+        'iab_sys_notification_settings',
+        nextCfg,
+        'iab_notification_settings_updated'
+      );
+      onNotify(`สร้างและติดตั้ง Rich Menu ลง LINE OA สำเร็จแล้ว (${json.richMenuId})`);
+    } catch {
+      onNotify('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์เพื่อติดตั้ง Rich Menu ได้', true);
+    } finally {
+      setIsDeployingRichMenu(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -301,6 +514,8 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
     const renderedSubject = interpolateNotificationTemplate(selectedTemplate.emailSubject, libraryName, opacUrl);
     const renderedEmailBody = interpolateNotificationTemplate(selectedTemplate.emailBody, libraryName, opacUrl);
 
+    const effectiveTestLineRecipient = (selectedTestLineUid || config.lineTestRecipientId || '').trim();
+
     try {
       const resp = await fetch('/api/notifications/test-send', {
         method: 'POST',
@@ -311,7 +526,7 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
           templateTitle: selectedTemplate.title,
           lineProvider: config.lineProvider,
           lineChannelAccessToken: config.lineChannelAccessToken,
-          lineTestRecipientId: config.lineTestRecipientId,
+          lineTestRecipientId: effectiveTestLineRecipient,
           emailSenderName: config.emailSenderName,
           emailSenderAddress: config.emailSenderAddress,
           emailRecipient: testEmailTarget,
@@ -821,15 +1036,65 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
           </div>
 
           {config.lineProvider === 'messaging_api' && (
-            <div className="space-y-1 text-xs">
-              <label className="font-semibold text-slate-700 dark:text-slate-200 block">LINE User ID สำหรับทดสอบส่ง (Test Recipient)</label>
-              <input
-                type="text"
-                value={config.lineTestRecipientId}
-                onChange={e => setConfig({ ...config, lineTestRecipientId: e.target.value })}
-                placeholder="เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-600"
-              />
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="font-semibold text-slate-700 dark:text-slate-200 block">
+                    Channel Secret (สำหรับตรวจลายเซ็น Webhook)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type={showSecret ? 'text' : 'password'}
+                      value={config.lineChannelSecret || ''}
+                      onChange={e => setConfig({ ...config, lineChannelSecret: e.target.value })}
+                      placeholder="คัดลอกจาก Basic settings ใน LINE Console"
+                      className="flex-1 min-w-0 px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSecret(prev => !prev)}
+                      className="p-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+                      title={showSecret ? 'ซ่อน Secret' : 'แสดง Secret'}
+                    >
+                      {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <label className="font-semibold text-slate-700 dark:text-slate-200 block">
+                    LINE LIFF ID (เปิดหน้าผูกบัญชีในแอป LINE)
+                  </label>
+                  <input
+                    type="text"
+                    value={config.lineLiffId || ''}
+                    onChange={e => setConfig({ ...config, lineLiffId: e.target.value.trim() })}
+                    placeholder="เช่น 2006123456-AbCdEfGh"
+                    className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-600"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-semibold text-slate-700 dark:text-slate-200 block">
+                  LINE User ID สำหรับทดสอบส่ง (Test Recipient)
+                </label>
+                <input
+                  type="text"
+                  value={config.lineTestRecipientId}
+                  onChange={e => setConfig({ ...config, lineTestRecipientId: e.target.value.trim() })}
+                  placeholder="ต้องขึ้นต้นด้วยตัว U ยาว 33 ตัวอักษร เช่น Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-600"
+                />
+                {config.lineTestRecipientId.trim() &&
+                  !/^[UCR][0-9a-fA-F]{32}$/.test(config.lineTestRecipientId.trim()) && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400 flex items-center gap-1 pt-0.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        ค่านี้ไม่ใช่ User ID ของ Messaging API (ห้ามใส่ @ID หรือชื่อเล่น — ให้ผูกบัญชีผ่าน LINE OA แล้วคัดลอก User ID ที่ขึ้นต้นด้วยตัว U)
+                      </span>
+                    </p>
+                  )}
+              </div>
             </div>
           )}
         </div>
@@ -910,6 +1175,268 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
             </div>
           </div>
         </div>
+
+        {/* Full-Width: LINE OA Member Binding (Type 1: Welcome Flex + LIFF + Rich Menu) */}
+        {config.lineProvider === 'messaging_api' && (
+          <div className="lg:col-span-2 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700/80 p-5 space-y-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                  <Smartphone className="w-5 h-5" />
+                </div>
+                <div>
+                  <h4 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+                    ระบบผูกบัญชีสมาชิก LINE OA อัตโนมัติ (Flex Welcome + LIFF + Rich Menu)
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    เมื่อนักเรียนแอดเพื่อน LINE OA ระบบจะส่ง Flex Message ปุ่มผูกบัญชีทันที และเปิดหน้าเว็บซ้อนในแอป LINE (LIFF) เพื่อดึง User ID บันทึกลงข้อมูลสมาชิกอัตโนมัติ
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>สมาชิกที่ผูก LINE OA แล้ว:</span>
+                <strong className="text-emerald-700 dark:text-emerald-300">{linkedLineMembers.length} คน</strong>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+              {/* Left 7 cols: Webhook & LIFF URLs + Flex Customization + Setup Steps */}
+              <div className="xl:col-span-7 space-y-4 text-xs">
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-3">
+                  <h5 className="font-bold text-slate-900 dark:text-slate-100">
+                    ลิงก์สำหรับวางตั้งค่าใน LINE Developers Console
+                  </h5>
+
+                  <div className="space-y-1">
+                    <label className="font-semibold text-slate-700 dark:text-slate-300 block">
+                      1. Webhook URL (วางใน Messaging API &rarr; Webhook URL แล้วเปิด Use webhook)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={webhookUrl}
+                        className="flex-1 px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyTextValue('webhook', webhookUrl, 'Webhook URL')}
+                        className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        {copiedKey === 'webhook' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>คัดลอก</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="font-semibold text-slate-700 dark:text-slate-300 block">
+                      2. LIFF Endpoint URL (วางใน LINE Login &rarr; LIFF &rarr; Endpoint URL ขนาด Tall/Full)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={liffEndpointUrl}
+                        className="flex-1 px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-mono text-slate-800 dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyTextValue('liff_endpoint', liffEndpointUrl, 'LIFF Endpoint URL')}
+                        className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        {copiedKey === 'liff_endpoint' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>คัดลอก</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="font-semibold text-slate-700 dark:text-slate-300 block">
+                      3. ลิงก์เปิดหน้าผูกบัญชีสำหรับ Rich Menu (LIFF URL)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={liffLaunchUrl}
+                        className="flex-1 px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 font-mono text-emerald-700 dark:text-emerald-300"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyTextValue('liff_launch', liffLaunchUrl, 'LIFF URL')}
+                        className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        {copiedKey === 'liff_launch' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>คัดลอก</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Flex Welcome Text Customization */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-3">
+                  <h5 className="font-bold text-slate-900 dark:text-slate-100">
+                    ปรับแต่งข้อความต้อนรับ Flex Message (ส่งทันทีเมื่อแอดเพื่อน)
+                  </h5>
+                  <div className="space-y-1">
+                    <label className="font-semibold text-slate-700 dark:text-slate-300 block">หัวข้อการ์ดต้อนรับ</label>
+                    <input
+                      type="text"
+                      value={config.lineWelcomeTitle ?? DEFAULT_NOTIFICATION_SETTINGS.lineWelcomeTitle ?? ''}
+                      onChange={e => setConfig({ ...config, lineWelcomeTitle: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-semibold text-slate-700 dark:text-slate-300 block">คำอธิบายในการ์ดต้อนรับ</label>
+                    <textarea
+                      rows={2}
+                      value={config.lineWelcomeSubtitle ?? DEFAULT_NOTIFICATION_SETTINGS.lineWelcomeSubtitle ?? ''}
+                      onChange={e => setConfig({ ...config, lineWelcomeSubtitle: e.target.value })}
+                      className="w-full px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900"
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    หมายเหตุ: นักเรียนยังสามารถพิมพ์คำว่า <strong>“ผูกบัญชี”</strong>, <strong>“ลงทะเบียน รหัสสมาชิก”</strong> หรือ <strong>“สถานะ”</strong> ในแชต LINE OA เพื่อเรียกการ์ดผูกบัญชีหรือตรวจสิทธิ์ซ้ำได้ตลอดเวลา
+                  </p>
+                </div>
+
+                {/* Optional Native SQL Column Migration */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/60 dark:bg-slate-800/30 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                      SQL เพิ่มคอลัมน์ line_user_id ในตาราง member บน Supabase (แนะนำ)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyTextValue('sql_line', lineSqlMigration, 'คำสั่ง SQL')}
+                      className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === 'sql_line' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                      <span>คัดลอก SQL</span>
+                    </button>
+                  </div>
+                  <pre className="p-2.5 rounded-lg bg-slate-900 text-emerald-300 font-mono text-[11px] overflow-x-auto leading-relaxed">
+                    {lineSqlMigration}
+                  </pre>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    ระบบผูกบัญชีใช้งานได้ทันทีตั้งแต่วันแรก (เก็บข้อมูลซ้ำซ้อนปลอดภัย) และเมื่อรัน SQL นี้บน Supabase จะซิงก์ค่าเข้าคอลัมน์ <code className="font-mono">member.line_user_id</code> โดยตรงด้วย
+                  </p>
+                </div>
+              </div>
+
+              {/* Right 5 cols: Live Welcome Flex Preview + 1-Click Rich Menu Deploy */}
+              <div className="xl:col-span-5 space-y-4">
+                {/* Flex Welcome Message Live Preview */}
+                <div className="rounded-xl bg-[#8cabd9]/25 border border-slate-200 dark:border-slate-700/80 p-4 space-y-2.5">
+                  <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                    ตัวอย่าง Flex Message ต้อนรับ (เมื่อนักเรียนแอดเพื่อน LINE OA)
+                  </div>
+                  <div className="max-w-[290px] mx-auto rounded-2xl overflow-hidden bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-sm">
+                    <div className="bg-slate-900 text-white p-4 space-y-1">
+                      <div className="text-[10px] font-bold text-emerald-400">
+                        {config.lineSenderName || 'IAB Library'}
+                      </div>
+                      <div className="text-sm font-bold leading-snug">
+                        {config.lineWelcomeTitle || 'ยินดีต้อนรับสู่ห้องสมุด'}
+                      </div>
+                      <div className="text-[11px] text-slate-300">
+                        {libraryName || 'ห้องสมุดอิกเราะอฺ โรงเรียนอิบนูอัฟฟานบูรณวิทย์'}
+                      </div>
+                    </div>
+                    <div className="p-4 space-y-2.5 text-xs text-slate-700 dark:text-slate-200">
+                      <p className="leading-relaxed">
+                        {config.lineWelcomeSubtitle ||
+                          'ผูกบัญชีสมาชิกด้วยรหัสสมาชิก เพื่อรับแจ้งเตือนกำหนดคืนหนังสือ ค่าปรับ และสถานะการจองได้ทันทีผ่าน LINE'}
+                      </p>
+                      <div className="border-t border-slate-100 dark:border-slate-800 pt-2 space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="font-bold text-slate-800 dark:text-slate-100">สิทธิประโยชน์เมื่อผูกบัญชีแล้ว</div>
+                        <div>• แจ้งเตือนก่อนครบกำหนดคืนและรายการค้างส่ง</div>
+                        <div>• แจ้งเตือนหนังสือจองพร้อมรับและยอดค่าปรับ</div>
+                        <div>• พิมพ์ “สถานะ” ในแชตเพื่อตรวจสอบสิทธิ์ได้ทุกเวลา</div>
+                      </div>
+                    </div>
+                    <div className="px-4 pb-4 space-y-2">
+                      <div className="w-full py-2.5 rounded-lg bg-[#06C755] text-white text-center text-xs font-bold">
+                        ผูกบัญชีสมาชิกด้วยรหัสสมาชิก
+                      </div>
+                      <div className="w-full py-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-center text-[11px] font-semibold">
+                        สืบค้นหนังสือห้องสมุด (OPAC)
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 1-Click Rich Menu Setup & Deploy */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <LayoutGrid className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <h5 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                        Rich Menu ด้านล่างแชต LINE OA (3 ปุ่ม)
+                      </h5>
+                    </div>
+                    {config.lineRichMenuId ? (
+                      <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                        ติดตั้งแล้ว
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* Scaled Rich Menu Preview */}
+                  <div className="grid grid-cols-3 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 text-center text-white">
+                    <div className="bg-[#06C755] p-3 space-y-1">
+                      <div className="text-[10px] font-bold opacity-85">LIFF</div>
+                      <div className="text-xs font-bold leading-tight">ผูกบัญชีสมาชิก</div>
+                      <div className="text-[10px] opacity-90">เปิดในแอป LINE</div>
+                    </div>
+                    <div className="bg-slate-900 p-3 space-y-1 border-l border-white/15">
+                      <div className="text-[10px] font-bold text-slate-400">OPAC</div>
+                      <div className="text-xs font-bold leading-tight">สืบค้นหนังสือ</div>
+                      <div className="text-[10px] text-slate-300">หน้าค้นหา OPAC</div>
+                    </div>
+                    <div className="bg-slate-800 p-3 space-y-1 border-l border-white/15">
+                      <div className="text-[10px] font-bold text-slate-400">LOAN</div>
+                      <div className="text-xs font-bold leading-tight">ประวัติการยืม</div>
+                      <div className="text-[10px] text-slate-300">เช็กกำหนดคืน</div>
+                    </div>
+                  </div>
+
+                  {config.lineRichMenuId && (
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                      Active ID: {config.lineRichMenuId}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={isDeployingRichMenu}
+                    onClick={handleDeployRichMenu}
+                    className="w-full py-2.5 px-4 rounded-xl bg-[#06C755] hover:bg-[#05b24c] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-2 transition cursor-pointer"
+                  >
+                    {isDeployingRichMenu ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>กำลังสร้างและติดตั้ง Rich Menu ลง LINE OA...</span>
+                      </>
+                    ) : (
+                      <>
+                        <LayoutGrid className="w-4 h-4" />
+                        <span>สร้างและติดตั้ง Rich Menu ลง LINE OA อัตโนมัติ</span>
+                      </>
+                    )}
+                  </button>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    ปุ่มแรก (“ผูกบัญชีสมาชิก”) จะชี้ไปยัง LIFF URL โดยอัตโนมัติ เพื่อให้เพื่อนทุกคนกดผูกบัญชีซ้อนในแอป LINE ได้ตลอดเวลาแม้จะพลาดข้อความต้อนรับครั้งแรก
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
       )}
 
@@ -1311,15 +1838,42 @@ export const NotificationManagerView: React.FC<NotificationManagerViewProps> = (
 
               {/* Test Send Bar */}
               <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-slate-100 dark:border-slate-800">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-semibold text-slate-700 dark:text-slate-200">อีเมลทดสอบ:</span>
-                  <input
-                    type="email"
-                    value={testEmailTarget}
-                    onChange={e => setTestEmailTarget(e.target.value)}
-                    className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-xs text-slate-800 dark:text-slate-100 w-56"
-                  />
-                </div>
+                {previewChannel === 'line' ? (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">ผู้รับทดสอบ LINE:</span>
+                    <select
+                      value={selectedTestLineUid}
+                      onChange={e => setSelectedTestLineUid(e.target.value)}
+                      className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 max-w-xs"
+                    >
+                      <option value="">
+                        {config.lineTestRecipientId
+                          ? `ค่าเริ่มต้น (${config.lineTestRecipientId.slice(0, 14)}${config.lineTestRecipientId.length > 14 ? '…' : ''})`
+                          : 'ค่าเริ่มต้น (ยังไม่ได้กรอก LINE User ID)'}
+                      </option>
+                      {linkedLineMembers.map(m => (
+                        <option key={`${m.mbrid}_${m.line_user_id}`} value={m.line_user_id}>
+                          {m.full_name} ({m.barcode_nmbr}){m.line_display_name ? ` · ${m.line_display_name}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    {linkedLineMembers.length === 0 && (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        (ยังไม่มีสมาชิกผูก LINE OA)
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">อีเมลทดสอบ:</span>
+                    <input
+                      type="email"
+                      value={testEmailTarget}
+                      onChange={e => setTestEmailTarget(e.target.value)}
+                      className="px-3 py-1.5 border border-slate-300 dark:border-slate-600 rounded-lg font-mono text-xs text-slate-800 dark:text-slate-100 w-56"
+                    />
+                  </div>
+                )}
                 <div className="flex items-center gap-2">
                   <button
                     type="button"

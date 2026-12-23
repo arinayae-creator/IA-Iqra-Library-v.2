@@ -205,6 +205,7 @@ const CATALOGING_SUB_TO_SLUG: Record<string, string> = {
   adm_marc21_ai: 'marc21-ai',
   adm_cover_scanner: 'scanner',
   adm_damaged_status: 'damaged-status',
+  adm_catalog_health: 'catalog-health',
   adm_all_books: 'all-books',
 };
 
@@ -226,6 +227,7 @@ const SLUG_TO_CATALOGING_SUB: Record<string, string> = {
   'marc21-ai': 'adm_marc21_ai',
   scanner: 'adm_cover_scanner',
   'damaged-status': 'adm_damaged_status',
+  'catalog-health': 'adm_catalog_health',
   'all-books': 'adm_all_books',
 };
 

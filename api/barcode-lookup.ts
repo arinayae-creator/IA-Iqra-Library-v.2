@@ -221,7 +221,7 @@ export default async function handler(req: any, res: any) {
               call_number: '000',
               barcode: rawCode,
               accession_no: rawCode,
-              cover_image: vol.imageLinks?.thumbnail?.replace('http://', 'https://') || `https://covers.openlibrary.org/b/isbn/${cleanCode}-M.jpg?default=https%3A%2F%2Fimages.unsplash.com%2Fphoto-1544947950-fa07a98d237f%3Fauto%3Dformat%26fit%3Dcrop%26q%3D80%26w%3D600`,
+              cover_image: vol.imageLinks?.thumbnail?.replace('http://', 'https://') || '',
               description: vol.description || `ข้อมูลสืบค้นอัตโนมัติจากระบบสืบค้น ISBN ${rawCode}`,
               status: 'พร้อมให้บริการ',
               source: 'External ISBN Lookup (Google Books)'

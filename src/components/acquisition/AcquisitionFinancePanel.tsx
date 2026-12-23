@@ -797,6 +797,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       invalidatePortalConfigCache('acq_billing_pos_data');
       const isPosTab =
         activeSubItemIdRef.current === 'pos_notices' ||
+        activeSubItemIdRef.current === 'pos_overdue_14' ||
         activeSubItemIdRef.current === 'pos_receipts' ||
         activeSubItemIdRef.current === 'pos_void_waiver';
       if (isPosTab || evt?.type === 'iab-member-account-updated') {
@@ -913,6 +914,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     }
     if (
       activeSubItemId === 'pos_notices' ||
+      activeSubItemId === 'pos_overdue_14' ||
       activeSubItemId === 'pos_receipts' ||
       activeSubItemId === 'pos_void_waiver'
     ) {
@@ -2848,6 +2850,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       )}
 
       {(activeSubItemId === 'pos_notices' ||
+        activeSubItemId === 'pos_overdue_14' ||
         activeSubItemId === 'pos_receipts' ||
         activeSubItemId === 'pos_void_waiver') && (
         <BillingPosModule

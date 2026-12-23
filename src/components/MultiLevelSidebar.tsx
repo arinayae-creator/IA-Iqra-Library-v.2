@@ -77,6 +77,7 @@ export const REPORT_FINANCE_SUB_IDS: string[] = [
   'fin_daily_closing',
   'fin_history',
   'pos_notices',
+  'pos_overdue_14',
   'pos_receipts',
   'pos_void_waiver'
 ];
@@ -648,6 +649,14 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
             iconName: 'alert'
           },
           {
+            id: 'adm_catalog_health',
+            label: 'ตรวจสุขภาพข้อมูลหนังสือ',
+            mainTab: 'admin',
+            actionType: 'admin_action',
+            payload: 'CATALOG_HEALTH',
+            iconName: 'shield'
+          },
+          {
             id: 'adm_all_books',
             label: 'หนังสือทั้งหมด',
             mainTab: 'admin',
@@ -1067,6 +1076,7 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
                 iconName: 'receipt',
                 children: [
                   { id: 'pos_notices', label: 'ใบแจ้งหนี้ / ใบแจ้งค่าปรับ', mainTab: 'reports', actionType: 'reports_view', payload: 'pos_notices', iconName: 'flag' },
+                  { id: 'pos_overdue_14', label: 'คัดกรองค้างส่งเกิน 14 วัน', mainTab: 'reports', actionType: 'reports_view', payload: 'pos_overdue_14', iconName: 'file_clock' },
                   { id: 'pos_receipts', label: 'ออกใบเสร็จรับเงิน / e-Receipt', mainTab: 'reports', actionType: 'reports_view', payload: 'pos_receipts', iconName: 'receipt' },
                   { id: 'pos_void_waiver', label: 'ระบบยกเลิกหรือลดหย่อน', mainTab: 'reports', actionType: 'reports_view', payload: 'pos_void_waiver', iconName: 'ban' }
                 ]

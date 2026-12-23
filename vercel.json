@@ -43,6 +43,14 @@
       "destination": "/api/auth/admin/members-proxy?__route=/api/biblio-statuses"
     },
     {
+      "source": "/api/categories",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/categories"
+    },
+    {
+      "source": "/api/publishers",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/publishers"
+    },
+    {
       "source": "/api/recommended-books",
       "destination": "/api/auth/admin/members-proxy?__route=/api/recommended-books"
     },
@@ -105,6 +113,10 @@
     {
       "source": "/api/notifications/:path*",
       "destination": "/api/auth/admin/members-proxy?__route=/api/notifications/:path*"
+    },
+    {
+      "source": "/api/line/:path*",
+      "destination": "/api/auth/admin/members-proxy?__route=/api/line/:path*"
     },
     {
       "source": "/api/books/:bookId/history",
