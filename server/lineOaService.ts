@@ -141,7 +141,7 @@ async function readPortalConfigJson<T>(
 ): Promise<T | null> {
   try {
     const { data, error } = await supabase
-      .from('portal_config')
+      .from('system_admin_configs')
       .select('config_value')
       .eq('config_key', configKey)
       .maybeSingle();
@@ -168,7 +168,7 @@ async function writePortalConfigJson(
 ): Promise<boolean> {
   try {
     const { error } = await supabase
-      .from('portal_config')
+      .from('system_admin_configs')
       .upsert(
         {
           config_key: configKey,
