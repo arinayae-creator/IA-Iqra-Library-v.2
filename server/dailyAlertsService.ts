@@ -214,12 +214,12 @@ function isLostOrDamagedStatus(statusRaw: unknown): boolean {
 }
 
 function hashPosInt(input: string): number {
-  let h = 0;
+  let hash = 2166136261;
   for (let i = 0; i < input.length; i++) {
-    h = (Math.imul(31, h) + input.charCodeAt(i)) | 0;
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
   }
-  const abs = Math.abs(h);
-  return abs === 0 ? 1 : (abs % 2_000_000_000) + 1;
+  return 100000000 + (Math.abs(hash) % 1900000000);
 }
 
 function resolveBookCopyAndBibIds(book: any): { bibid: number; copyid: number } {
@@ -288,17 +288,17 @@ const CATEGORY_META: Record<
   overdue: {
     label: 'เกินกำหนด',
     shortLabel: 'เกินกำหนด',
-    description: 'รายการยืมที่เกินกำหนดส่งคืน (1–13 วัน)',
+    description: 'รายการยืมที่เกินกำหนดส่งคืนทั้งหมด (คำนวณวันทำการตรงกับหน้าข้อมูลสมาชิก)',
   },
   overdue_14: {
     label: 'รายการยืม ที่เกินกำหนด 14 วัน',
     shortLabel: 'เกินกำหนด 14 วัน',
-    description: 'รายการยืมที่เกินกำหนดส่งคืนตั้งแต่ 14–20 วัน',
+    description: 'รายการยืมที่เกินกำหนดส่งคืนตั้งแต่ 14 วันทำการขึ้นไป',
   },
   overdue_21: {
     label: 'รายการยืม ที่เกินกำหนด 21 วัน',
     shortLabel: 'เกินกำหนด 21 วัน',
-    description: 'รายการยืมที่เกินกำหนดส่งคืนตั้งแต่ 21 วันขึ้นไป',
+    description: 'รายการยืมที่เกินกำหนดส่งคืนตั้งแต่ 21 วันทำการขึ้นไป',
   },
   unpaid_fines: {
     label: 'รายการที่ค้างค่าปรับ',
@@ -344,6 +344,8 @@ export async function buildDailyAlertsSummary(
     accountRows,
     holdRows,
     configsRes,
+    settingsRes,
+    calendarRes,
     lineBindings,
     lineCfg,
   ] = await Promise.all([
@@ -352,7 +354,7 @@ export async function buildDailyAlertsSummary(
       'member',
       'mbrid, barcode_nmbr, pre_name, first_name, last_name, class, degree, academy, email, is_active'
     ),
-    fetchAllRowsPaged(supabase, 'books', 'id, title, isbn, barcode, accession_no, status'),
+    fetchAllRowsPaged(supabase, 'books', 'id, title, isbn, barcode, accession_no, status, library_branch'),
     fetchAllRowsPaged(supabase, 'book_customizations', 'id, status'),
     supabase.from('biblio_status_dm').select('code, description'),
     fetchAllRowsPaged(supabase, 'member_account', 'mbrid, amount, description, create_dt'),
@@ -364,8 +366,12 @@ export async function buildDailyAlertsSummary(
         'copy_metadata',
         'member_damage_lost',
         'notification_settings',
+        'holidays',
+        'library_settings',
         DAILY_ALERT_LOGS_CONFIG_KEY,
       ]),
+    supabase.from('settings').select('*').limit(1),
+    supabase.from('calendar').select('*').limit(2000),
     loadMemberLineBindings(supabase),
     loadLineOaRuntimeConfig(supabase, requestOrigin),
   ]);
@@ -410,6 +416,76 @@ export async function buildDailyAlertsSummary(
   const todayLogsByCat = dispatchLogsStore[todayYmd] || {};
 
   const statuses = Array.isArray(statusesRes.data) ? statusesRes.data : [];
+  const settingsRow: any = Array.isArray(settingsRes.data) && settingsRes.data.length > 0 ? settingsRes.data[0] : null;
+  const calendarRows: any[] = Array.isArray(calendarRes.data) ? calendarRes.data : [];
+  const adminLibSettings: any =
+    cfgMap.library_settings && typeof cfgMap.library_settings === 'object' ? cfgMap.library_settings : null;
+  const adminHolidays: any[] = Array.isArray(cfgMap.holidays) ? cfgMap.holidays : [];
+
+  // Exact same holiday/working-day rule as CirculationMemberPanel & server.ts (calculateServerOverdueFine)
+  const closedWeekdays = new Set<number>();
+  if (adminLibSettings?.workingDays && typeof adminLibSettings.workingDays === 'object') {
+    const wd = adminLibSettings.workingDays;
+    if (wd.sunday === false) closedWeekdays.add(0);
+    if (wd.monday === false) closedWeekdays.add(1);
+    if (wd.tuesday === false) closedWeekdays.add(2);
+    if (wd.wednesday === false) closedWeekdays.add(3);
+    if (wd.thursday === false) closedWeekdays.add(4);
+    if (wd.friday === false) closedWeekdays.add(5);
+    if (wd.saturday === false) closedWeekdays.add(6);
+  } else if (settingsRow) {
+    if (String(settingsRow.opensunday || 'N').toUpperCase() === 'N') closedWeekdays.add(0);
+    if (String(settingsRow.openmonday || 'Y').toUpperCase() === 'N') closedWeekdays.add(1);
+    if (String(settingsRow.opentuesday || 'Y').toUpperCase() === 'N') closedWeekdays.add(2);
+    if (String(settingsRow.openwednesday || 'Y').toUpperCase() === 'N') closedWeekdays.add(3);
+    if (String(settingsRow.openthursday || 'Y').toUpperCase() === 'N') closedWeekdays.add(4);
+    if (String(settingsRow.openfriday || 'Y').toUpperCase() === 'N') closedWeekdays.add(5);
+    if (String(settingsRow.opensaturday || 'N').toUpperCase() === 'N') closedWeekdays.add(6);
+  }
+
+  const useHolidayForFine =
+    adminLibSettings?.useHolidayForFine !== undefined
+      ? Boolean(adminLibSettings.useHolidayForFine)
+      : settingsRow
+      ? String(settingsRow.is_holiday || 'Y').toUpperCase() !== 'N'
+      : true;
+
+  const getFineHolidaySetForBranch = (branch?: string): Set<string> => {
+    const set = new Set<string>();
+    const bookBranch = String(branch || '').trim();
+    for (const h of calendarRows) {
+      const ymd = normalizeYmd(h?.create_dt || h?.date);
+      if (!ymd) continue;
+      if (h?.skip_fine !== false) set.add(ymd);
+    }
+    for (const h of adminHolidays) {
+      const hBranch = String(h?.branch || 'ทุกสาขา').trim();
+      if (hBranch !== 'ทุกสาขา' && bookBranch && hBranch !== bookBranch) continue;
+      const ymd = normalizeYmd(h?.date || h?.create_dt);
+      if (!ymd) continue;
+      if (h?.skipFine !== false && h?.skip_fine !== false) set.add(ymd);
+    }
+    return set;
+  };
+
+  const countWorkingOverdueDays = (dueYmd: string, branch?: string): number => {
+    if (!dueYmd || todayYmd <= dueYmd) return 0;
+    const fineHolidays = getFineHolidaySetForBranch(branch);
+    let overdueDays = 0;
+    const cursor = new Date(`${dueYmd}T00:00:00Z`);
+    const end = new Date(`${todayYmd}T00:00:00Z`);
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    let safety = 0;
+    while (cursor <= end && safety < 3650) {
+      const curYmd = cursor.toISOString().slice(0, 10);
+      const dow = cursor.getUTCDay();
+      const skip = useHolidayForFine && (fineHolidays.has(curYmd) || closedWeekdays.has(dow));
+      if (!skip) overdueDays += 1;
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+      safety += 1;
+    }
+    return overdueDays;
+  };
 
   const customStatusMap = new Map<string, string>();
   for (const c of customRows) {
@@ -448,7 +524,8 @@ export async function buildDailyAlertsSummary(
     return null;
   };
 
-  // Build effective books & lookup by copyid/bibid
+  // Build effective books & lookup by copyid/bibid/idHash
+  const bookByBibCopy = new Map<string, any>();
   const bookByCopyId = new Map<number, any>();
   const bookByBibId = new Map<number, any>();
   const enrichedBooks: Array<{
@@ -456,6 +533,7 @@ export async function buildDailyAlertsSummary(
     title: string;
     barcode: string;
     status: string;
+    library_branch: string;
     borrower_id: string;
     borrower_name: string;
     due_date: string;
@@ -481,6 +559,7 @@ export async function buildDailyAlertsSummary(
       title: String(b?.title || 'ไม่ระบุชื่อเรื่อง').trim(),
       barcode: accFmt || rawAcc || id,
       status: effectiveStatus,
+      library_branch: String(b?.library_branch || '').trim(),
       borrower_id: String(meta?.borrower_id || '').trim(),
       borrower_name: String(meta?.borrower_name || '').trim(),
       due_date: normalizeYmd(meta?.due_date),
@@ -488,8 +567,22 @@ export async function buildDailyAlertsSummary(
       bibid,
     };
     enrichedBooks.push(entry);
-    if (copyid > 0) bookByCopyId.set(copyid, entry);
+    if (bibid > 0 && copyid > 0 && !bookByBibCopy.has(`${bibid}_${copyid}`)) {
+      bookByBibCopy.set(`${bibid}_${copyid}`, entry);
+    }
+    if (copyid > 0 && !bookByCopyId.has(copyid)) bookByCopyId.set(copyid, entry);
     if (bibid > 0 && !bookByBibId.has(bibid)) bookByBibId.set(bibid, entry);
+    if (accDigits.length > 0 && accDigits.length <= 10) {
+      const parsedNum = parseInt(accDigits, 10);
+      if (parsedNum > 0 && !Number.isNaN(parsedNum)) {
+        if (!bookByCopyId.has(parsedNum)) bookByCopyId.set(parsedNum, entry);
+        if (bibid > 0 && !bookByBibCopy.has(`${bibid}_${parsedNum}`)) {
+          bookByBibCopy.set(`${bibid}_${parsedNum}`, entry);
+        }
+      }
+    }
+    const idHash = hashPosInt(id);
+    if (!bookByCopyId.has(idHash)) bookByCopyId.set(idHash, entry);
   }
 
   // Compute net fine balances per mbrid
@@ -587,7 +680,8 @@ export async function buildDailyAlertsSummary(
         overdueDays: 0,
       });
     } else if (delta < 0) {
-      const overdueDays = Math.abs(delta);
+      const overdueDays = countWorkingOverdueDays(bk.due_date, bk.library_branch);
+      if (overdueDays <= 0) continue;
       const item: DailyAlertItemDetail = {
         bookId: bk.id,
         barcode: bk.barcode,
@@ -595,12 +689,13 @@ export async function buildDailyAlertsSummary(
         dueDate: bk.due_date,
         overdueDays,
       };
+      // Include ALL overdue loans in 'overdue' so counts & LINE notifications always match the Member page!
+      addToBucket('overdue', member, item, overdueDays);
+      if (overdueDays >= 14) {
+        addToBucket('overdue_14', member, item, overdueDays);
+      }
       if (overdueDays >= 21) {
         addToBucket('overdue_21', member, item, overdueDays);
-      } else if (overdueDays >= 14) {
-        addToBucket('overdue_14', member, item, overdueDays);
-      } else {
-        addToBucket('overdue', member, item, overdueDays);
       }
     }
   }
@@ -631,7 +726,10 @@ export async function buildDailyAlertsSummary(
     if (!member) continue;
     const copyId = Number(h?.copyid || 0);
     const bibId = Number(h?.bibid || 0);
-    const bk = (copyId > 0 ? bookByCopyId.get(copyId) : undefined) || (bibId > 0 ? bookByBibId.get(bibId) : undefined);
+    const bk =
+      (bibId > 0 && copyId > 0 ? bookByBibCopy.get(`${bibId}_${copyId}`) : undefined) ||
+      (copyId > 0 ? bookByCopyId.get(copyId) : undefined) ||
+      (bibId > 0 ? bookByBibId.get(bibId) : undefined);
     const isOut = bk ? isCheckedOutStatus(bk.status, statuses) : false;
     const isLost = bk ? isLostOrDamagedStatus(bk.status) : false;
     if (isLost) continue;
@@ -755,8 +853,9 @@ function buildCategoryNotificationContent(
   libraryName: string,
   customMessage?: string
 ): { title: string; message: string; notifType: 'due_soon' | 'overdue' | 'fine_notice' | 'pickup_ready' | 'admin_broadcast'; severity: 'info' | 'success' | 'warning' | 'urgent' } {
+  const maxListedItems = 15;
   const bookListStr = row.items
-    .slice(0, 4)
+    .slice(0, maxListedItems)
     .map((it, idx) => {
       const duePart = it.dueDate ? ` (กำหนดคืน ${formatThaiShortDate(it.dueDate)})` : '';
       const overPart = it.overdueDays && it.overdueDays > 0 ? ` — เกินกำหนด ${it.overdueDays} วัน` : '';
@@ -764,7 +863,8 @@ function buildCategoryNotificationContent(
       return `${idx + 1}. ${it.title}${duePart}${overPart}${amtPart}`;
     })
     .join('\n');
-  const moreNote = row.items.length > 4 ? `\n...และอีก ${row.items.length - 4} รายการ` : '';
+  const moreNote =
+    row.items.length > maxListedItems ? `\n...และอีก ${row.items.length - maxListedItems} รายการ` : '';
 
   if (customMessage && customMessage.trim()) {
     const interpolated = customMessage
