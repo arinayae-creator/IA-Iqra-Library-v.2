@@ -3766,95 +3766,140 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     void publishStudentDisplayState(nextState);
   }, [buildCurrentStudentDisplayState, memberDetailLoading, selectedMember]);
 
-  // Load persisted student confirmations & listen for instant BroadcastChannel / localStorage alerts
+  const buildDisplayStateRef = useRef(buildCurrentStudentDisplayState);
+  buildDisplayStateRef.current = buildCurrentStudentDisplayState;
+  const showNoticeRef = useRef(showNotice);
+  showNoticeRef.current = showNotice;
+  const initialConfirmSeededRef = useRef(false);
+
+  // Stable single-mount realtime subscription + continuous cross-device confirmation sync
   useEffect(() => {
     let active = true;
-    loadStudentLoanConfirmations(true).then(records => {
-      if (!active) return;
-      records.forEach(r => seenConfirmIdsRef.current.add(r.id));
-      setLoanConfirmations(prev => mergeConfirmationRecords(records, prev));
-    });
+
+    const triggerStudentConfirmAlert = (
+      records: StudentLoanConfirmationRecord[],
+      fallbackMeta?: {
+        memberName?: string;
+        memberDegree?: string;
+        confirmedCount?: number;
+        confirmedAt?: string;
+        bookTitles?: string[];
+      }
+    ) => {
+      const latest = records[0];
+      const confirmedAt = fallbackMeta?.confirmedAt || latest?.confirmedAt || new Date().toISOString();
+      if (!confirmedAt || lastStudentConfirmTsRef.current === confirmedAt) return;
+      lastStudentConfirmTsRef.current = confirmedAt;
+
+      const batch = records.filter(r => r?.confirmedAt === confirmedAt);
+      const effectiveList = batch.length > 0 ? batch : records;
+      const memberName = fallbackMeta?.memberName || latest?.memberName || 'สมาชิกห้องสมุด';
+      const memberDegree = fallbackMeta?.memberDegree || latest?.memberDegree || '';
+      const confirmedCount = fallbackMeta?.confirmedCount || effectiveList.length || 1;
+      const bookTitles =
+        fallbackMeta?.bookTitles && fallbackMeta.bookTitles.length > 0
+          ? fallbackMeta.bookTitles
+          : effectiveList.map(r => r.bookTitle).filter(Boolean);
+
+      playStudentConfirmChime();
+      setStudentConfirmBanner({
+        memberName,
+        memberDegree,
+        confirmedCount,
+        confirmedAt,
+        bookTitles
+      });
+      showNoticeRef.current(
+        `นักเรียนกดยืนยันแล้ว — ${memberName} ยืนยันการยืม ${confirmedCount} เล่ม (${formatThaiConfirmDateTime(confirmedAt)})`,
+        'success'
+      );
+    };
+
+    const syncConfirmationsFromRemote = async (isInitialSeed = false) => {
+      try {
+        const records = await loadStudentLoanConfirmations(true);
+        if (!active || !Array.isArray(records)) return;
+
+        // Always merge into React state so active loans table flips to ✓ ยืนยันแล้ว immediately
+        setLoanConfirmations(prev => mergeConfirmationRecords(records, prev));
+
+        if (isInitialSeed || !initialConfirmSeededRef.current) {
+          records.forEach(r => {
+            if (r?.id) seenConfirmIdsRef.current.add(r.id);
+          });
+          initialConfirmSeededRef.current = true;
+          return;
+        }
+
+        const nowMs = Date.now();
+        const newlyConfirmed = records.filter(r => {
+          if (!r?.id || seenConfirmIdsRef.current.has(r.id)) return false;
+          const ts = Date.parse(r.confirmedAt || '');
+          // Notify for any newly persisted confirmation within the last 5 minutes
+          return Number.isNaN(ts) ? true : nowMs - ts < 5 * 60 * 1000;
+        });
+
+        records.forEach(r => {
+          if (r?.id) seenConfirmIdsRef.current.add(r.id);
+        });
+
+        if (newlyConfirmed.length > 0) {
+          triggerStudentConfirmAlert(newlyConfirmed);
+        }
+      } catch {}
+    };
+
+    void syncConfirmationsFromRemote(true);
 
     const unsubscribe = subscribeStudentDisplayMessages(msg => {
+      if (!active) return;
       if (msg.type === 'REQUEST_LATEST_STATE') {
-        const snapshot = latestDisplayStateRef.current || buildCurrentStudentDisplayState();
+        const snapshot = latestDisplayStateRef.current || buildDisplayStateRef.current();
         void publishStudentDisplayState(snapshot, { persistToDb: false });
         return;
       }
       if (msg.type === 'STUDENT_CONFIRMED') {
         const incoming = Array.isArray(msg.records) ? msg.records : [];
-        incoming.forEach(r => seenConfirmIdsRef.current.add(r.id));
-        setLoanConfirmations(prev => mergeConfirmationRecords(incoming, prev));
-
-        if (msg.confirmedAt && lastStudentConfirmTsRef.current !== msg.confirmedAt) {
-          lastStudentConfirmTsRef.current = msg.confirmedAt;
-          playStudentConfirmChime();
-          setStudentConfirmBanner({
-            memberName: msg.memberName,
-            memberDegree: msg.memberDegree,
-            confirmedCount: msg.confirmedCount || incoming.length || 1,
-            confirmedAt: msg.confirmedAt,
-            bookTitles: msg.bookTitles || incoming.map(r => r.bookTitle).filter(Boolean)
-          });
-          showNotice(
-            `นักเรียนกดยืนยันแล้ว — ${msg.memberName} ยืนยันการยืม ${msg.confirmedCount || incoming.length || 1} เล่ม (${formatThaiConfirmDateTime(msg.confirmedAt)})`,
-            'success'
-          );
+        incoming.forEach(r => {
+          if (r?.id) seenConfirmIdsRef.current.add(r.id);
+        });
+        initialConfirmSeededRef.current = true;
+        if (incoming.length > 0) {
+          setLoanConfirmations(prev => mergeConfirmationRecords(incoming, prev));
         }
+        triggerStudentConfirmAlert(incoming, {
+          memberName: msg.memberName,
+          memberDegree: msg.memberDegree,
+          confirmedCount: msg.confirmedCount || incoming.length || 1,
+          confirmedAt: msg.confirmedAt,
+          bookTitles: msg.bookTitles
+        });
       }
     });
+
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        void syncConfirmationsFromRemote(false);
+      }
+    };
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
+
+    // Lightweight 2s zero-cache fallback sync across devices (guards against WebSocket/Realtime firewalls)
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncConfirmationsFromRemote(false);
+      }
+    }, 2000);
 
     return () => {
       active = false;
       unsubscribe();
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+      window.clearInterval(pollTimer);
     };
-  }, [buildCurrentStudentDisplayState, showNotice]);
-
-  // Cross-device polling (e.g., separate tablet/iPad running /student-display) while viewing a member with active loans
-  useEffect(() => {
-    if (!selectedMember || activeLoans.length === 0) return;
-    let active = true;
-    const timer = window.setInterval(() => {
-      loadStudentLoanConfirmations(true).then(records => {
-        if (!active || !Array.isArray(records)) return;
-        const newlyConfirmedForMember = records.filter(r => {
-          if (!r || !r.id || seenConfirmIdsRef.current.has(r.id)) return false;
-          const sameMember =
-            (Number(selectedMember.mbrid || 0) > 0 && Number(r.mbrid || 0) === Number(selectedMember.mbrid)) ||
-            (Boolean(selectedMember.barcode_nmbr) &&
-              String(r.memberBarcode || '').trim().toLowerCase() ===
-                String(selectedMember.barcode_nmbr || '').trim().toLowerCase());
-          return sameMember;
-        });
-
-        records.forEach(r => seenConfirmIdsRef.current.add(r.id));
-        if (newlyConfirmedForMember.length > 0) {
-          setLoanConfirmations(prev => mergeConfirmationRecords(records, prev));
-          const latest = newlyConfirmedForMember[0];
-          if (latest.confirmedAt && lastStudentConfirmTsRef.current !== latest.confirmedAt) {
-            lastStudentConfirmTsRef.current = latest.confirmedAt;
-            playStudentConfirmChime();
-            const confirmedName = latest.memberName || getMemberFullName(selectedMember);
-            setStudentConfirmBanner({
-              memberName: confirmedName,
-              memberDegree: latest.memberDegree || selectedMember.degree || '',
-              confirmedCount: newlyConfirmedForMember.length,
-              confirmedAt: latest.confirmedAt,
-              bookTitles: newlyConfirmedForMember.map(r => r.bookTitle).filter(Boolean)
-            });
-            showNotice(
-              `นักเรียนกดยืนยันแล้ว — ${confirmedName} ยืนยันการยืม ${newlyConfirmedForMember.length} เล่ม (${formatThaiConfirmDateTime(latest.confirmedAt)})`,
-              'success'
-            );
-          }
-        }
-      });
-    }, 3000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [activeLoans.length, selectedMember, showNotice]);
+  }, []);
 
   // Auto-dismiss student confirmation banner after 12 seconds
   useEffect(() => {
@@ -3869,27 +3914,27 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Instant Alert Banner when Student Confirms Checkout on Second Screen */}
+      {/* Floating Viewport Toast Alert so Teacher Always Sees Confirmation Even When Scrolled Down */}
       {studentConfirmBanner && (
         <div
           role="status"
           aria-live="polite"
-          className="px-4 py-3.5 rounded-xl border-2 border-emerald-500 bg-emerald-600 text-white shadow-lg flex items-center justify-between gap-3 print:hidden"
+          className="fixed top-4 right-4 z-[95] w-[min(440px,calc(100vw-2rem))] px-4 py-3.5 rounded-2xl border-2 border-emerald-400 bg-emerald-600 text-white shadow-2xl flex items-start justify-between gap-3 print:hidden"
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center shrink-0 mt-0.5">
               <CheckCircle2 className="w-6 h-6 text-white" />
             </div>
             <div className="min-w-0">
               <div className="text-sm font-extrabold tracking-tight flex items-center gap-2 flex-wrap">
                 <span>นักเรียนกดยืนยันแล้ว</span>
-                <span className="text-emerald-100 font-semibold text-xs">
+                <span className="text-emerald-100 font-semibold text-xs tabular-nums">
                   ({formatThaiConfirmDateTime(studentConfirmBanner.confirmedAt)})
                 </span>
               </div>
-              <div className="text-xs text-emerald-50 font-medium truncate">
+              <div className="text-xs text-emerald-50 font-medium mt-0.5 leading-relaxed">
                 {studentConfirmBanner.memberName}
-                {studentConfirmBanner.memberDegree ? ` (${studentConfirmBanner.memberDegree})` : ''} ยืนยันรายการยืมจำนวน{' '}
+                {studentConfirmBanner.memberDegree ? ` (${studentConfirmBanner.memberDegree})` : ''} ยืนยันการยืมจำนวน{' '}
                 <span className="font-extrabold underline">{studentConfirmBanner.confirmedCount} เล่ม</span>
                 {studentConfirmBanner.bookTitles.length > 0
                   ? ` — ${studentConfirmBanner.bookTitles.slice(0, 2).join(', ')}${studentConfirmBanner.bookTitles.length > 2 ? ` และอีก ${studentConfirmBanner.bookTitles.length - 2} เล่ม` : ''}`

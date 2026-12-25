@@ -7770,6 +7770,7 @@ async function handleVercelMembersProxy(req: any, res: any, supabase: SupabaseCl
         return;
       }
       if (method === 'GET') {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         if (VERCEL_ADMIN_SENSITIVE_CONFIG_KEYS.has(configKey) && !verifyAdminBearerToken(req)) {
           res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนอ่านข้อมูลตั้งค่าส่วนนี้' });
           return;

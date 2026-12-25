@@ -14026,28 +14026,14 @@ app.post('/api/mysql/init-schema', async (_req, res) => {
   }
 });
 
-const liveStudentDisplayMemory = new Map<string, { value: any; updatedAt: string }>();
-
 app.get('/api/db/config/:configKey', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const configKey = String(req.params.configKey || '').trim();
   if (!isValidConfigKey(configKey)) {
     return res.status(400).json({ success: false, error: 'Invalid config key' });
   }
   if (ADMIN_SENSITIVE_CONFIG_KEYS.has(configKey) && !verifyAdminBearerToken(req as any)) {
     return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนอ่านข้อมูลตั้งค่าส่วนนี้' });
-  }
-  if (
-    (configKey === 'student_checkout_display_state' || configKey === 'student_checkout_confirmations') &&
-    liveStudentDisplayMemory.has(configKey)
-  ) {
-    const mem = liveStudentDisplayMemory.get(configKey)!;
-    return res.json({
-      success: true,
-      source: 'memory',
-      updatedAt: mem.updatedAt,
-      value: mem.value,
-    });
   }
   try {
     const withTimeout = <T,>(promise: Promise<T | null>, ms: number): Promise<T | null> =>
@@ -14129,7 +14115,6 @@ app.put('/api/mysql/config/:configKey', async (req, res) => {
   try {
     const nowIso = new Date().toISOString();
     if (configKey === 'student_checkout_display_state' || configKey === 'student_checkout_confirmations') {
-      liveStudentDisplayMemory.set(configKey, { value: req.body.value, updatedAt: nowIso });
       broadcastRealtime({
         type:
           configKey === 'student_checkout_display_state'
