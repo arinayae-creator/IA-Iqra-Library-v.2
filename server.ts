@@ -14026,6 +14026,8 @@ app.post('/api/mysql/init-schema', async (_req, res) => {
   }
 });
 
+const liveStudentDisplayMemory = new Map<string, { value: any; updatedAt: string }>();
+
 app.get('/api/db/config/:configKey', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const configKey = String(req.params.configKey || '').trim();
@@ -14034,6 +14036,18 @@ app.get('/api/db/config/:configKey', async (req, res) => {
   }
   if (ADMIN_SENSITIVE_CONFIG_KEYS.has(configKey) && !verifyAdminBearerToken(req as any)) {
     return res.status(401).json({ success: false, error: 'กรุณาเข้าสู่ระบบเจ้าหน้าที่ก่อนอ่านข้อมูลตั้งค่าส่วนนี้' });
+  }
+  if (
+    (configKey === 'student_checkout_display_state' || configKey === 'student_checkout_confirmations') &&
+    liveStudentDisplayMemory.has(configKey)
+  ) {
+    const mem = liveStudentDisplayMemory.get(configKey)!;
+    return res.json({
+      success: true,
+      source: 'memory',
+      updatedAt: mem.updatedAt,
+      value: mem.value,
+    });
   }
   try {
     const withTimeout = <T,>(promise: Promise<T | null>, ms: number): Promise<T | null> =>
@@ -14113,6 +14127,18 @@ app.put('/api/mysql/config/:configKey', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Missing value in request body' });
   }
   try {
+    const nowIso = new Date().toISOString();
+    if (configKey === 'student_checkout_display_state' || configKey === 'student_checkout_confirmations') {
+      liveStudentDisplayMemory.set(configKey, { value: req.body.value, updatedAt: nowIso });
+      broadcastRealtime({
+        type:
+          configKey === 'student_checkout_display_state'
+            ? 'STUDENT_DISPLAY_UPDATED'
+            : 'STUDENT_CONFIRMATIONS_UPDATED',
+        payload: req.body.value,
+      });
+    }
+
     const [supaRes, mysqlRes] = await Promise.allSettled([
       supabaseSaveConfigAndSync(configKey, req.body.value),
       isMySqlConfigured() ? mysqlSaveConfigAndSync(configKey, req.body.value) : Promise.resolve(false),
@@ -14124,15 +14150,17 @@ app.put('/api/mysql/config/:configKey', async (req, res) => {
       'articles_news',
       'articles_news_taxonomy',
       'system_screen_settings',
+      'student_checkout_display_state',
+      'student_checkout_confirmations',
     ]);
     if ((supabaseSynced || mysqlSynced) && PUBLIC_REALTIME_CONFIG_KEYS.has(configKey)) {
       broadcastRealtime({
         type: 'CONFIG_UPDATED',
-        payload: { key: configKey, updatedAt: new Date().toISOString() },
+        payload: { key: configKey, updatedAt: nowIso },
       });
     }
     res.json({
-      success: supabaseSynced || mysqlSynced,
+      success: supabaseSynced || mysqlSynced || configKey === 'student_checkout_display_state',
       configured: isMySqlConfigured(),
       synced: supabaseSynced || mysqlSynced,
       supabaseSynced,

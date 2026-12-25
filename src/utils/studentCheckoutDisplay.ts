@@ -1,10 +1,12 @@
-import { loadPortalConfigFromDb, savePortalConfigToDb } from '../types/systemAdminPortal';
+import { supabase } from '../../supabaseClient';
+import { invalidatePortalConfigCache, savePortalConfigToDb } from '../types/systemAdminPortal';
 
 export const STUDENT_DISPLAY_STATE_CONFIG_KEY = 'student_checkout_display_state';
 export const STUDENT_DISPLAY_STATE_LOCAL_KEY = 'iab_student_checkout_display_state';
 export const STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY = 'student_checkout_confirmations';
 export const STUDENT_DISPLAY_CONFIRMATIONS_LOCAL_KEY = 'iab_student_checkout_confirmations';
 export const STUDENT_DISPLAY_CHANNEL_NAME = 'iab_student_checkout_display_v1';
+export const STUDENT_DISPLAY_SUPABASE_CHANNEL = 'iab_student_checkout_display_rt_v1';
 export const STUDENT_DISPLAY_CONFIRM_EVENT = 'iab-student-checkout-confirmed';
 
 export interface StudentDisplayBookLoan {
@@ -104,6 +106,259 @@ function ymdDayDiff(a: string, b: string): number {
   return Math.abs(Math.round((da - db) / 86400000));
 }
 
+/**
+ * Strip overly large inline base64 images (>48KB) from realtime broadcast payloads
+ * so Supabase Realtime Broadcast stays ultra-fast (<150ms) and well under frame size limits.
+ * Normal HTTP/HTTPS URLs and small images pass through untouched.
+ */
+function sanitizeStateForRealtime(state: StudentCheckoutDisplayState): StudentCheckoutDisplayState {
+  const keepOrEmpty = (url?: string) => {
+    const s = String(url || '').trim();
+    if (!s) return '';
+    if (s.startsWith('data:') && s.length > 48000) return '';
+    return s;
+  };
+  return {
+    ...state,
+    libraryLogoUrl: keepOrEmpty(state.libraryLogoUrl),
+    member: state.member
+      ? {
+          ...state.member,
+          imageUrl: keepOrEmpty(state.member.imageUrl),
+        }
+      : null,
+    activeLoans: (state.activeLoans || []).map((loan) => ({
+      ...loan,
+      coverImage: keepOrEmpty(loan.coverImage),
+    })),
+  };
+}
+
+// ============================================================================
+// Shared Cross-Device Supabase Realtime Channel (Singleton with ref-counting)
+// Works across separate PC & Tablet even on Vercel Serverless deployments!
+// ============================================================================
+type RealtimeHandler = (msg: StudentDisplayBroadcastMessage) => void;
+type ConnectionStatusHandler = (connected: boolean) => void;
+
+const realtimeHandlers = new Set<RealtimeHandler>();
+const connectionStatusHandlers = new Set<ConnectionStatusHandler>();
+let sharedSupabaseChannel: ReturnType<typeof supabase.channel> | null = null;
+let supabaseChannelSubscribed = false;
+let pendingRealtimeMessages: StudentDisplayBroadcastMessage[] = [];
+let sharedWs: WebSocket | null = null;
+let wsReconnectTimer: number | null = null;
+let wsConnected = false;
+
+function notifyConnectionStatus() {
+  const online = supabaseChannelSubscribed || wsConnected;
+  connectionStatusHandlers.forEach((cb) => {
+    try {
+      cb(online);
+    } catch {}
+  });
+}
+
+function dispatchToHandlers(msg: StudentDisplayBroadcastMessage) {
+  realtimeHandlers.forEach((fn) => {
+    try {
+      fn(msg);
+    } catch {}
+  });
+}
+
+function ensureSupabaseRealtimeChannel() {
+  if (typeof window === 'undefined' || !supabase || sharedSupabaseChannel) return;
+  try {
+    const ch = supabase.channel(STUDENT_DISPLAY_SUPABASE_CHANNEL, {
+      config: {
+        broadcast: { self: false, ack: false },
+      },
+    });
+
+    ch.on('broadcast', { event: 'student_display_msg' }, ({ payload }) => {
+      if (payload && typeof payload === 'object' && (payload as any).type) {
+        const msg = payload as StudentDisplayBroadcastMessage;
+        if (msg.type === 'DISPLAY_STATE_UPDATED' && msg.state) {
+          try {
+            localStorage.setItem(STUDENT_DISPLAY_STATE_LOCAL_KEY, JSON.stringify(msg.state));
+          } catch {}
+        }
+        dispatchToHandlers(msg);
+      }
+    });
+
+    // Also listen to postgres_changes on system_admin_configs if Supabase Realtime replication is enabled on the table
+    ch.on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'system_admin_configs',
+        filter: `config_key=eq.${STUDENT_DISPLAY_STATE_CONFIG_KEY}`,
+      },
+      (payload: any) => {
+        const nextVal = payload?.new?.config_value;
+        if (nextVal && typeof nextVal === 'object') {
+          dispatchToHandlers({
+            type: 'DISPLAY_STATE_UPDATED',
+            state: nextVal as StudentCheckoutDisplayState,
+            sentAt: Date.now(),
+          });
+        }
+      }
+    );
+
+    ch.on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'system_admin_configs',
+        filter: `config_key=eq.${STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY}`,
+      },
+      (payload: any) => {
+        const nextVal = payload?.new?.config_value;
+        if (Array.isArray(nextVal) && nextVal.length > 0) {
+          const latest = nextVal[0] as StudentLoanConfirmationRecord;
+          if (latest && latest.confirmedAt) {
+            const batch = nextVal.filter((r: any) => r?.confirmedAt === latest.confirmedAt);
+            dispatchToHandlers({
+              type: 'STUDENT_CONFIRMED',
+              mbrid: latest.mbrid,
+              memberBarcode: latest.memberBarcode,
+              memberName: latest.memberName,
+              memberDegree: latest.memberDegree,
+              confirmedCount: batch.length || 1,
+              confirmedAt: latest.confirmedAt,
+              bookTitles: batch.map((r: any) => r.bookTitle).filter(Boolean),
+              records: batch,
+              sentAt: Date.now(),
+            });
+          }
+        }
+      }
+    );
+
+    ch.subscribe((status) => {
+      supabaseChannelSubscribed = status === 'SUBSCRIBED';
+      notifyConnectionStatus();
+      if (supabaseChannelSubscribed && pendingRealtimeMessages.length > 0) {
+        const queue = [...pendingRealtimeMessages];
+        pendingRealtimeMessages = [];
+        queue.forEach((msg) => {
+          void sendViaSupabaseBroadcast(msg);
+        });
+      }
+    });
+
+    sharedSupabaseChannel = ch;
+  } catch {
+    sharedSupabaseChannel = null;
+    supabaseChannelSubscribed = false;
+  }
+}
+
+async function sendViaSupabaseBroadcast(msg: StudentDisplayBroadcastMessage): Promise<void> {
+  if (typeof window === 'undefined' || !supabase) return;
+  ensureSupabaseRealtimeChannel();
+  const payload =
+    msg.type === 'DISPLAY_STATE_UPDATED'
+      ? { ...msg, state: sanitizeStateForRealtime(msg.state) }
+      : msg;
+
+  if (!sharedSupabaseChannel || !supabaseChannelSubscribed) {
+    pendingRealtimeMessages = [...pendingRealtimeMessages.slice(-4), payload];
+    return;
+  }
+  try {
+    await sharedSupabaseChannel.send({
+      type: 'broadcast',
+      event: 'student_display_msg',
+      payload,
+    });
+  } catch {
+    // Non-fatal; DB sync & polling cover fallback
+  }
+}
+
+function ensureExpressWebSocket() {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (sharedWs && (sharedWs.readyState === WebSocket.OPEN || sharedWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  try {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    sharedWs = ws;
+
+    ws.onopen = () => {
+      wsConnected = true;
+      notifyConnectionStatus();
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (!data || typeof data !== 'object') return;
+        if (data.type === 'STUDENT_DISPLAY_UPDATED' && data.payload && typeof data.payload === 'object') {
+          dispatchToHandlers({
+            type: 'DISPLAY_STATE_UPDATED',
+            state: data.payload as StudentCheckoutDisplayState,
+            sentAt: Date.now(),
+          });
+        } else if (data.type === 'STUDENT_CONFIRMATIONS_UPDATED' && Array.isArray(data.payload) && data.payload.length > 0) {
+          const latest = data.payload[0] as StudentLoanConfirmationRecord;
+          if (latest?.confirmedAt) {
+            const batch = data.payload.filter((r: any) => r?.confirmedAt === latest.confirmedAt);
+            dispatchToHandlers({
+              type: 'STUDENT_CONFIRMED',
+              mbrid: latest.mbrid,
+              memberBarcode: latest.memberBarcode,
+              memberName: latest.memberName,
+              memberDegree: latest.memberDegree,
+              confirmedCount: batch.length || 1,
+              confirmedAt: latest.confirmedAt,
+              bookTitles: batch.map((r: any) => r.bookTitle).filter(Boolean),
+              records: batch,
+              sentAt: Date.now(),
+            });
+          }
+        }
+      } catch {}
+    };
+
+    ws.onclose = () => {
+      wsConnected = false;
+      notifyConnectionStatus();
+      sharedWs = null;
+      if (realtimeHandlers.size > 0 && wsReconnectTimer === null) {
+        wsReconnectTimer = window.setTimeout(() => {
+          wsReconnectTimer = null;
+          if (realtimeHandlers.size > 0) {
+            ensureExpressWebSocket();
+          }
+        }, 5000);
+      }
+    };
+
+    ws.onerror = () => {
+      // Silently ignore on serverless platforms without /ws
+    };
+  } catch {
+    sharedWs = null;
+  }
+}
+
+export function subscribeRealtimeConnectionStatus(handler: ConnectionStatusHandler): () => void {
+  connectionStatusHandlers.add(handler);
+  ensureSupabaseRealtimeChannel();
+  handler(supabaseChannelSubscribed || wsConnected);
+  return () => {
+    connectionStatusHandlers.delete(handler);
+  };
+}
+
 export function postStudentDisplayMessage(msg: StudentDisplayBroadcastMessage): void {
   if (typeof window === 'undefined') return;
   try {
@@ -120,12 +375,18 @@ export function postStudentDisplayMessage(msg: StudentDisplayBroadcastMessage): 
   } catch {
     // Ignore storage quota errors
   }
+  // Immediately push over Supabase Realtime Broadcast for instant cross-device tablet sync!
+  void sendViaSupabaseBroadcast(msg);
 }
 
 export function subscribeStudentDisplayMessages(
   handler: (msg: StudentDisplayBroadcastMessage) => void
 ): () => void {
   if (typeof window === 'undefined') return () => {};
+
+  realtimeHandlers.add(handler);
+  ensureSupabaseRealtimeChannel();
+  ensureExpressWebSocket();
 
   let channel: BroadcastChannel | null = null;
   try {
@@ -166,6 +427,7 @@ export function subscribeStudentDisplayMessages(
 
   window.addEventListener('storage', onStorage);
   return () => {
+    realtimeHandlers.delete(handler);
     window.removeEventListener('storage', onStorage);
     if (channel) {
       try {
@@ -188,57 +450,72 @@ export function readStudentDisplayStateLocal(): StudentCheckoutDisplayState | nu
   return null;
 }
 
+/**
+ * Always fetch fresh state directly from /api/db/config (bypassing portalConfigCache!)
+ * with direct Supabase table fallback so cross-device tablets NEVER receive stale cached data.
+ */
 export async function loadStudentDisplayStateFromDb(): Promise<StudentCheckoutDisplayState | null> {
-  const local = readStudentDisplayStateLocal();
   try {
-    const res = await fetch(`/api/mysql/config/${STUDENT_DISPLAY_STATE_CONFIG_KEY}?_t=${Date.now()}`, {
-      cache: 'no-store',
-    });
+    const res = await fetch(
+      `/api/db/config/${STUDENT_DISPLAY_STATE_CONFIG_KEY}?_t=${Date.now()}`,
+      { cache: 'no-store' }
+    );
     if (res.ok) {
       const json = await res.json();
-      if (json?.found && json.value && typeof json.value === 'object') {
+      if (json?.success && json.value && typeof json.value === 'object') {
         const remote = json.value as StudentCheckoutDisplayState;
-        if (!local) return remote;
-        const remoteTs = new Date(remote.updatedAt || 0).getTime();
-        const localTs = new Date(local.updatedAt || 0).getTime();
-        return remoteTs >= localTs ? remote : local;
+        try {
+          localStorage.setItem(STUDENT_DISPLAY_STATE_LOCAL_KEY, JSON.stringify(remote));
+        } catch {}
+        return remote;
       }
     }
   } catch {
-    // Fallback to portal config loader or local
+    // Fallback to direct Supabase query below
   }
-  const fromPortal = await loadPortalConfigFromDb<StudentCheckoutDisplayState | null>(
-    STUDENT_DISPLAY_STATE_CONFIG_KEY,
-    STUDENT_DISPLAY_STATE_LOCAL_KEY,
-    local
-  );
-  if (fromPortal && local) {
-    const remoteTs = new Date(fromPortal.updatedAt || 0).getTime();
-    const localTs = new Date(local.updatedAt || 0).getTime();
-    return remoteTs >= localTs ? fromPortal : local;
-  }
-  return fromPortal || local;
+
+  try {
+    if (supabase) {
+      const { data, error } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', STUDENT_DISPLAY_STATE_CONFIG_KEY)
+        .maybeSingle();
+      if (!error && data?.config_value && typeof data.config_value === 'object') {
+        const remote = data.config_value as StudentCheckoutDisplayState;
+        try {
+          localStorage.setItem(STUDENT_DISPLAY_STATE_LOCAL_KEY, JSON.stringify(remote));
+        } catch {}
+        return remote;
+      }
+    }
+  } catch {}
+
+  return readStudentDisplayStateLocal();
 }
 
 export async function publishStudentDisplayState(
   state: StudentCheckoutDisplayState,
   options?: { persistToDb?: boolean }
 ): Promise<void> {
+  const cleanState = sanitizeStateForRealtime(state);
   try {
-    localStorage.setItem(STUDENT_DISPLAY_STATE_LOCAL_KEY, JSON.stringify(state));
+    localStorage.setItem(STUDENT_DISPLAY_STATE_LOCAL_KEY, JSON.stringify(cleanState));
   } catch {}
 
+  // Broadcast immediately (same-PC BroadcastChannel + cross-device Supabase Realtime Broadcast)
   postStudentDisplayMessage({
     type: 'DISPLAY_STATE_UPDATED',
-    state,
+    state: cleanState,
     sentAt: Date.now(),
   });
 
   if (options?.persistToDb !== false) {
+    invalidatePortalConfigCache(STUDENT_DISPLAY_STATE_CONFIG_KEY);
     await savePortalConfigToDb(
       STUDENT_DISPLAY_STATE_CONFIG_KEY,
       STUDENT_DISPLAY_STATE_LOCAL_KEY,
-      state
+      cleanState
     ).catch(() => false);
   }
 }
@@ -258,29 +535,44 @@ export function readStudentLoanConfirmationsLocal(): StudentLoanConfirmationReco
 export async function loadStudentLoanConfirmations(forceFresh = false): Promise<StudentLoanConfirmationRecord[]> {
   const local = readStudentLoanConfirmationsLocal();
   if (forceFresh) {
-    try {
-      const res = await fetch(`/api/mysql/config/${STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY}?_t=${Date.now()}`, {
-        cache: 'no-store',
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json?.found && Array.isArray(json.value)) {
-          const merged = mergeConfirmationRecords(json.value, local);
-          try {
-            localStorage.setItem(STUDENT_DISPLAY_CONFIRMATIONS_LOCAL_KEY, JSON.stringify(merged));
-          } catch {}
-          return merged;
-        }
-      }
-    } catch {}
+    invalidatePortalConfigCache(STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY);
   }
 
-  const loaded = await loadPortalConfigFromDb<StudentLoanConfirmationRecord[]>(
-    STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY,
-    STUDENT_DISPLAY_CONFIRMATIONS_LOCAL_KEY,
-    local
-  );
-  return mergeConfirmationRecords(Array.isArray(loaded) ? loaded : [], local);
+  try {
+    const res = await fetch(
+      `/api/db/config/${STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY}?_t=${Date.now()}`,
+      { cache: 'no-store' }
+    );
+    if (res.ok) {
+      const json = await res.json();
+      if (json?.success && Array.isArray(json.value)) {
+        const merged = mergeConfirmationRecords(json.value, local);
+        try {
+          localStorage.setItem(STUDENT_DISPLAY_CONFIRMATIONS_LOCAL_KEY, JSON.stringify(merged));
+        } catch {}
+        return merged;
+      }
+    }
+  } catch {}
+
+  try {
+    if (supabase) {
+      const { data, error } = await supabase
+        .from('system_admin_configs')
+        .select('config_value')
+        .eq('config_key', STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY)
+        .maybeSingle();
+      if (!error && Array.isArray(data?.config_value)) {
+        const merged = mergeConfirmationRecords(data.config_value as StudentLoanConfirmationRecord[], local);
+        try {
+          localStorage.setItem(STUDENT_DISPLAY_CONFIRMATIONS_LOCAL_KEY, JSON.stringify(merged));
+        } catch {}
+        return merged;
+      }
+    }
+  } catch {}
+
+  return local;
 }
 
 export function mergeConfirmationRecords(
@@ -335,6 +627,7 @@ export async function recordStudentLoanConfirmations(
     localStorage.setItem(STUDENT_DISPLAY_CONFIRMATIONS_LOCAL_KEY, JSON.stringify(merged));
   } catch {}
 
+  // Broadcast immediately across same-PC + Supabase Realtime to notify teacher screen in <150ms!
   postStudentDisplayMessage({
     type: 'STUDENT_CONFIRMED',
     mbrid: member.mbrid,
@@ -364,6 +657,7 @@ export async function recordStudentLoanConfirmations(
   }
 
   // Persist to database (MySQL / Supabase via config endpoint)
+  invalidatePortalConfigCache(STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY);
   await savePortalConfigToDb(
     STUDENT_DISPLAY_CONFIRMATIONS_CONFIG_KEY,
     STUDENT_DISPLAY_CONFIRMATIONS_LOCAL_KEY,
@@ -420,11 +714,9 @@ export function findLoanConfirmation(
       const checkoutDiff = recCheckoutYmd ? ymdDayDiff(targetCheckoutYmd, recCheckoutYmd) : 9999;
       const confirmedDiff = recConfirmedYmd ? ymdDayDiff(targetCheckoutYmd, recConfirmedYmd) : 9999;
       if (checkoutDiff > 1 && confirmedDiff > 1) {
-        // Allow active loan confirmed on a later day after checkout (e.g. confirmed today for book borrowed earlier)
         if (!recConfirmedYmd || recConfirmedYmd < targetCheckoutYmd) {
           continue;
         }
-        // Only allow confirmed-after-checkout if checkoutDate on record matches targetCheckoutYmd
         if (recCheckoutYmd && checkoutDiff > 1) {
           continue;
         }

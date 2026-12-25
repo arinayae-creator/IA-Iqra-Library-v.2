@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { BookOpen, Check, CheckCircle2, Clock, Loader2, Maximize2, Minimize2, Sparkles } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, Check, CheckCircle2, Clock, Loader2, Maximize2, Minimize2, Wifi } from 'lucide-react';
 import {
   findLoanConfirmation,
   formatThaiConfirmDateTime,
   loadStudentDisplayStateFromDb,
   loadStudentLoanConfirmations,
+  mergeConfirmationRecords,
   playStudentConfirmChime,
   postStudentDisplayMessage,
   readStudentDisplayStateLocal,
@@ -12,11 +13,12 @@ import {
   recordStudentLoanConfirmations,
   StudentCheckoutDisplayState,
   StudentLoanConfirmationRecord,
+  subscribeRealtimeConnectionStatus,
   subscribeStudentDisplayMessages,
 } from '../utils/studentCheckoutDisplay';
 import { resolveStaffAvatarSrc } from '../utils/staffAvatars';
 
-function formatThaiShortDate(raw: string | undefined | null): string {
+function formatThaiCompactDate(raw: string | undefined | null): string {
   const s = String(raw || '').trim();
   if (!s) return '-';
   const normalized = /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00` : s.replace(' ', 'T');
@@ -25,7 +27,7 @@ function formatThaiShortDate(raw: string | undefined | null): string {
   return dt.toLocaleDateString('th-TH', {
     day: 'numeric',
     month: 'short',
-    year: 'numeric',
+    year: '2-digit',
   });
 }
 
@@ -47,6 +49,7 @@ export const StudentCheckoutDisplayPage: React.FC = () => {
   const [confirmations, setConfirmations] = useState<StudentLoanConfirmationRecord[]>(() =>
     readStudentLoanConfirmationsLocal()
   );
+  const [isRealtimeLive, setIsRealtimeLive] = useState(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const [justConfirmedAt, setJustConfirmedAt] = useState<string | null>(null);
   const [justConfirmedCount, setJustConfirmedCount] = useState<number>(0);
@@ -55,25 +58,66 @@ export const StudentCheckoutDisplayPage: React.FC = () => {
   const [nowClock, setNowClock] = useState<Date>(() => new Date());
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Live clock for idle & header display
+  // Track last realtime push so an older in-flight HTTP poll never reverts a fresher realtime push
+  const lastRealtimeStateAtRef = useRef<number>(0);
+  const lastAppliedUpdatedAtRef = useRef<string>(displayState?.updatedAt || '');
+
+  // Live clock for idle screen
   useEffect(() => {
-    const timer = window.setInterval(() => setNowClock(new Date()), 15000);
+    const timer = window.setInterval(() => setNowClock(new Date()), 10000);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Track fullscreen changes
+  // Track fullscreen state
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Reset avatar fallback whenever member changes
+  // Reset per-member UI state whenever active member changes
   useEffect(() => {
     setAvatarFailed(false);
     setJustConfirmedAt(null);
     setJustConfirmedCount(0);
+    setBrokenCoverIds(new Set());
   }, [displayState?.member?.mbrid, displayState?.member?.imageUrl]);
+
+  const applyIncomingState = useCallback((incoming: StudentCheckoutDisplayState | null, source: 'realtime' | 'poll') => {
+    if (!incoming) return;
+    const now = Date.now();
+    if (source === 'realtime') {
+      lastRealtimeStateAtRef.current = now;
+      lastAppliedUpdatedAtRef.current = incoming.updatedAt || '';
+      setDisplayState(incoming);
+      return;
+    }
+    // For HTTP poll: skip if a realtime push arrived within the last 1200ms and has a newer/different updatedAt
+    if (now - lastRealtimeStateAtRef.current < 1200 && incoming.updatedAt === lastAppliedUpdatedAtRef.current) {
+      return;
+    }
+    setDisplayState((prev) => {
+      if (!prev) {
+        lastAppliedUpdatedAtRef.current = incoming.updatedAt || '';
+        return incoming;
+      }
+      // Always accept remote update whenever updatedAt or session/member/loan count differs (no clock-skew blocking)
+      const sameUpdatedAt = Boolean(incoming.updatedAt && prev.updatedAt === incoming.updatedAt);
+      const sameMember = (prev.member?.mbrid || 0) === (incoming.member?.mbrid || 0);
+      const sameLoanCount = (prev.activeLoans?.length || 0) === (incoming.activeLoans?.length || 0);
+      if (sameUpdatedAt && sameMember && sameLoanCount) {
+        return prev;
+      }
+      // If a realtime push just arrived < 1.5s ago, only accept poll if incoming timestamp is strictly >= prev
+      if (now - lastRealtimeStateAtRef.current < 1500) {
+        const prevMs = Date.parse(prev.updatedAt || '') || 0;
+        const nextMs = Date.parse(incoming.updatedAt || '') || 0;
+        if (nextMs < prevMs) return prev;
+      }
+      lastAppliedUpdatedAtRef.current = incoming.updatedAt || '';
+      return incoming;
+    });
+  }, []);
 
   const refreshFromRemote = useCallback(async () => {
     const [remoteState, remoteConfirmations] = await Promise.all([
@@ -81,42 +125,59 @@ export const StudentCheckoutDisplayPage: React.FC = () => {
       loadStudentLoanConfirmations(true),
     ]);
     if (remoteState) {
-      setDisplayState((prev) => {
-        if (!prev) return remoteState;
-        const prevTs = new Date(prev.updatedAt || 0).getTime();
-        const nextTs = new Date(remoteState.updatedAt || 0).getTime();
-        return nextTs >= prevTs ? remoteState : prev;
-      });
+      applyIncomingState(remoteState, 'poll');
     }
     if (Array.isArray(remoteConfirmations)) {
-      setConfirmations(remoteConfirmations);
+      setConfirmations((prev) => mergeConfirmationRecords(remoteConfirmations, prev));
     }
-  }, []);
+  }, [applyIncomingState]);
 
-  // Initial load + instant BroadcastChannel subscription + lightweight cross-device polling
+  // Subscribe to instant cross-device realtime channels + resilient zero-cache polling
   useEffect(() => {
     void refreshFromRemote();
     postStudentDisplayMessage({ type: 'REQUEST_LATEST_STATE', sentAt: Date.now() });
 
-    const unsubscribe = subscribeStudentDisplayMessages((msg) => {
-      if (msg.type === 'DISPLAY_STATE_UPDATED' && msg.state) {
-        setDisplayState(msg.state);
-      } else if (msg.type === 'STUDENT_CONFIRMED' && Array.isArray(msg.records)) {
-        setConfirmations((prev) => [...msg.records, ...prev]);
+    const unsubConn = subscribeRealtimeConnectionStatus((connected) => {
+      setIsRealtimeLive(connected);
+      if (connected) {
+        postStudentDisplayMessage({ type: 'REQUEST_LATEST_STATE', sentAt: Date.now() });
       }
     });
 
+    const unsubscribe = subscribeStudentDisplayMessages((msg) => {
+      if (msg.type === 'DISPLAY_STATE_UPDATED' && msg.state) {
+        applyIncomingState(msg.state, 'realtime');
+      } else if (msg.type === 'STUDENT_CONFIRMED' && Array.isArray(msg.records)) {
+        setConfirmations((prev) => mergeConfirmationRecords(msg.records, prev));
+      }
+    });
+
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshFromRemote();
+        postStudentDisplayMessage({ type: 'REQUEST_LATEST_STATE', sentAt: Date.now() });
+      }
+    };
+    window.addEventListener('focus', onWake);
+    window.addEventListener('online', onWake);
+    document.addEventListener('visibilitychange', onWake);
+
+    // Lightweight 1.8s zero-cache fallback poll in case school Wi-Fi blocks WebSockets
     const pollTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void refreshFromRemote();
       }
-    }, 2500);
+    }, 1800);
 
     return () => {
+      unsubConn();
       unsubscribe();
+      window.removeEventListener('focus', onWake);
+      window.removeEventListener('online', onWake);
+      document.removeEventListener('visibilitychange', onWake);
       window.clearInterval(pollTimer);
     };
-  }, [refreshFromRemote]);
+  }, [applyIncomingState, refreshFromRemote]);
 
   const member = displayState?.member || null;
   const activeLoans = displayState?.activeLoans || [];
@@ -184,15 +245,7 @@ export const StudentCheckoutDisplayPage: React.FC = () => {
 
   const libraryName = displayState?.libraryName || 'ห้องสมุดโรงเรียน';
   const resolvedAvatar = member?.imageUrl ? resolveStaffAvatarSrc(member.imageUrl) : '';
-
-  const gridColsClass =
-    loansWithStatus.length <= 1
-      ? 'grid-cols-1 max-w-md mx-auto'
-      : loansWithStatus.length === 2
-        ? 'grid-cols-1 sm:grid-cols-2 max-w-3xl mx-auto'
-        : loansWithStatus.length === 3
-          ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 max-w-5xl mx-auto'
-          : 'grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4';
+  const loanCount = loansWithStatus.length;
 
   const dateLine = nowClock.toLocaleDateString('th-TH', {
     weekday: 'long',
@@ -205,107 +258,139 @@ export const StudentCheckoutDisplayPage: React.FC = () => {
     minute: '2-digit',
   });
 
+  // Single-row adaptive container & card sizing for 11×17 cm landscape tablet (zero vertical scroll!)
+  const useHorizontalScroll = loanCount > 5;
+  const rowContainerClass =
+    loanCount === 1
+      ? 'justify-center'
+      : loanCount === 2
+        ? 'justify-center max-w-[660px] mx-auto w-full'
+        : loanCount === 3
+          ? 'justify-center max-w-[920px] mx-auto w-full'
+          : useHorizontalScroll
+            ? 'justify-start overflow-x-auto snap-x snap-mandatory pb-1'
+            : 'justify-center w-full';
+
+  const cardWidthClass =
+    loanCount === 1
+      ? 'w-[250px] sm:w-[290px] md:w-[320px] shrink-0'
+      : useHorizontalScroll
+        ? 'w-[164px] sm:w-[184px] md:w-[200px] shrink-0 snap-start'
+        : 'flex-1 min-w-0';
+
+  const isCompactCard = loanCount >= 4;
+
   // ============================================================================
-  // IDLE / STANDBY VIEW (No student selected at desk yet)
+  // IDLE / STANDBY VIEW (Fixed 100dvh Landscape, Zero Scroll)
   // ============================================================================
   if (!member) {
     return (
-      <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col justify-between p-6 sm:p-10 select-none">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+      <div className="h-dvh w-screen overflow-hidden bg-slate-50 text-slate-900 flex flex-col justify-between px-5 sm:px-8 py-4 sm:py-5 select-none">
+        {/* Top Minimal Brand + Live Clock */}
+        <div className="flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
             {displayState?.libraryLogoUrl ? (
               <img
                 src={displayState.libraryLogoUrl}
                 alt={libraryName}
                 referrerPolicy="no-referrer"
-                className="w-11 h-11 rounded-xl object-contain bg-white border border-slate-200 p-1"
+                className="w-10 h-10 rounded-xl object-contain bg-white border border-slate-200 p-1 shrink-0"
               />
             ) : (
-              <div className="w-11 h-11 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
-                <BookOpen className="w-6 h-6" />
+              <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                <BookOpen className="w-5 h-5" />
               </div>
             )}
-            <div className="text-lg sm:text-xl font-bold text-slate-900">{libraryName}</div>
+            <div className="min-w-0">
+              <div className="text-base sm:text-lg font-bold text-slate-900 truncate leading-tight">
+                {libraryName}
+              </div>
+              <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                <Wifi className={`w-3.5 h-3.5 ${isRealtimeLive ? 'text-emerald-600' : 'text-slate-400'}`} />
+                <span>{isRealtimeLive ? 'เชื่อมต่อเรียลไทม์พร้อมรับข้อมูล' : 'กำลังเชื่อมต่ออัตโนมัติ'}</span>
+              </div>
+            </div>
           </div>
 
-          <div className="flex items-center gap-3">
-            <div className="text-right text-xs sm:text-sm text-slate-500 tabular-nums">
-              <div>{dateLine}</div>
-              <div className="font-bold text-slate-700 text-base">{timeLine} น.</div>
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="text-right tabular-nums">
+              <div className="text-xl sm:text-2xl font-extrabold text-slate-900 leading-none">{timeLine} น.</div>
+              <div className="text-xs text-slate-500 mt-0.5">{dateLine}</div>
             </div>
             <button
               type="button"
               onClick={toggleFullscreen}
               title={isFullscreen ? 'ออกจากเต็มหน้าจอ' : 'ขยายเต็มหน้าจอ'}
-              className="w-11 h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 flex items-center justify-center transition cursor-pointer"
+              className="w-11 h-11 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
             >
               {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
             </button>
           </div>
         </div>
 
-        <main className="flex-1 flex flex-col items-center justify-center text-center max-w-2xl mx-auto py-12 space-y-6">
-          <div className="w-28 h-28 rounded-3xl bg-white border border-slate-200 shadow-sm flex items-center justify-center text-emerald-600">
-            <BookOpen className="w-14 h-14" strokeWidth={1.75} />
-          </div>
-          <div className="space-y-3">
-            <h1 className="text-3xl sm:text-5xl font-bold text-slate-900 tracking-tight text-balance">
-              ยินดีต้อนรับสู่ห้องสมุด
-            </h1>
-            <p className="text-lg sm:text-xl text-slate-600 leading-relaxed">
-              หน้าจอตรวจสอบรายการยืมหนังสือสำหรับนักเรียนและสมาชิก
-            </p>
-            <p className="text-sm sm:text-base text-slate-500">
-              เมื่อคุณครูหรือบรรณารักษ์เปิดข้อมูลสมาชิกและสแกนหนังสือ รายชื่อและปกหนังสือจะแสดงบนหน้าจอนี้โดยอัตโนมัติ
-            </p>
+        {/* Center Serene Welcome Card */}
+        <main className="flex-1 min-h-0 flex items-center justify-center px-2">
+          <div className="max-w-2xl w-full bg-white rounded-3xl border border-slate-200/90 shadow-xs px-8 py-7 sm:py-10 flex items-center gap-6 sm:gap-8">
+            <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-emerald-50 border border-emerald-100 text-emerald-600 flex items-center justify-center shrink-0">
+              <BookOpen className="w-10 h-10 sm:w-12 sm:h-12" strokeWidth={1.75} />
+            </div>
+            <div className="min-w-0 space-y-2 text-left">
+              <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight text-balance">
+                ยินดีต้อนรับสู่ห้องสมุด
+              </h1>
+              <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
+                เมื่อคุณครูเปิดข้อมูลสมาชิกหรือสแกนบาร์โค้ดหนังสือ หน้าจอนี้จะแสดงชื่อและหน้าปกหนังสือให้อัตโนมัติทันทีเพื่อให้นักเรียนตรวจสอบและกดยืนยันการยืม
+              </p>
+            </div>
           </div>
         </main>
 
-        <footer className="text-center text-xs text-slate-400">
-          จอเสริมตรวจสอบและยืนยันการยืมหนังสือด้วยตนเอง · {libraryName}
+        {/* Quiet Footer */}
+        <footer className="text-center text-[11px] text-slate-400 shrink-0">
+          จอเสริมตรวจสอบและยืนยันการยืมหนังสือด้วยตนเอง · อัปเดตอัตโนมัติแบบเรียลไทม์
         </footer>
       </div>
     );
   }
 
   // ============================================================================
-  // ACTIVE STUDENT CHECKOUT CONFIRMATION VIEW
+  // ACTIVE STUDENT LANDSCAPE VIEW (11×17 cm Tablet: Fixed 100dvh, Single-Row Books, Zero Vertical Scroll)
   // ============================================================================
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Student Profile Section (No Nav Bar, Pure Identity Banner) */}
-      <section className="bg-white border-b border-slate-200 px-5 sm:px-8 py-5 sm:py-6">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-5">
-          <div className="flex items-center gap-4 sm:gap-6 min-w-0">
+    <div className="h-dvh w-screen overflow-hidden bg-slate-100/80 text-slate-900 flex flex-col select-none">
+      {/* BAND 1: Compact Modern Student Identity Bar */}
+      <header className="shrink-0 bg-white border-b border-slate-200/90 px-4 sm:px-6 py-2.5 sm:py-3">
+        <div className="flex items-center justify-between gap-4">
+          {/* Student Photo + Identity */}
+          <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
             {resolvedAvatar && !avatarFailed ? (
               <img
                 src={resolvedAvatar}
                 alt={member.fullName}
                 referrerPolicy="no-referrer"
                 onError={() => setAvatarFailed(true)}
-                className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl object-cover border-2 border-slate-200 bg-slate-100 shrink-0 shadow-xs"
+                className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover border border-slate-200 bg-slate-100 shrink-0 shadow-2xs"
               />
             ) : (
-              <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl bg-indigo-600 text-white flex items-center justify-center text-3xl sm:text-4xl font-bold shrink-0 shadow-xs">
+              <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-slate-900 text-white flex items-center justify-center text-xl sm:text-2xl font-bold shrink-0">
                 {getMemberInitials(member.fullName)}
               </div>
             )}
 
-            <div className="min-w-0 space-y-1.5">
-              <div className="text-xs sm:text-sm font-medium text-slate-500">
-                สวัสดี! กรุณาตรวจสอบชื่อและหนังสือที่ยืมให้ถูกต้อง
-              </div>
-              <h1 className="text-2xl sm:text-4xl font-bold text-slate-900 leading-tight truncate">
-                {member.fullName}
+            <div className="min-w-0">
+              <div className="flex items-baseline gap-2 min-w-0">
+                <h1 className="text-xl sm:text-2xl lg:text-3xl font-extrabold text-slate-900 leading-tight truncate">
+                  {member.fullName}
+                </h1>
                 {member.nickname ? (
-                  <span className="text-slate-500 font-semibold text-xl sm:text-2xl ml-2">
+                  <span className="text-sm sm:text-lg font-semibold text-slate-500 shrink-0">
                     ({member.nickname})
                   </span>
                 ) : null}
-              </h1>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm sm:text-base text-slate-600 tabular-nums">
+              </div>
+              <div className="flex items-center gap-2 text-xs sm:text-sm text-slate-600 mt-0.5 tabular-nums truncate">
                 <span>
-                  รหัสสมาชิก <strong className="font-mono text-slate-900">{member.barcode || `#${member.mbrid}`}</strong>
+                  รหัส <strong className="font-mono text-slate-900">{member.barcode || `#${member.mbrid}`}</strong>
                 </span>
                 {member.degree && (
                   <>
@@ -316,199 +401,212 @@ export const StudentCheckoutDisplayPage: React.FC = () => {
                 {member.classifyDescription && (
                   <>
                     <span aria-hidden="true" className="text-slate-300">·</span>
-                    <span>{member.classifyDescription}</span>
+                    <span className="truncate">{member.classifyDescription}</span>
                   </>
                 )}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center justify-between md:justify-end gap-5 shrink-0 border-t md:border-t-0 border-slate-100 pt-3 md:pt-0">
-            <div className="text-left md:text-right tabular-nums">
-              <div className="text-xs sm:text-sm text-slate-500">หนังสือที่กำลังยืมทั้งหมด</div>
-              <div className="text-3xl sm:text-4xl font-extrabold text-slate-900 leading-none mt-1">
-                {loansWithStatus.length} <span className="text-lg font-bold text-slate-500">เล่ม</span>
+          {/* Right Summary Metrics + Realtime Status + Fullscreen */}
+          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+            <div className="text-right tabular-nums">
+              <div className="flex items-baseline justify-end gap-1.5">
+                <span className="text-xs sm:text-sm text-slate-500 font-medium">กำลังยืม</span>
+                <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 leading-none">
+                  {loanCount}
+                </span>
+                <span className="text-xs sm:text-sm font-bold text-slate-600">เล่ม</span>
               </div>
-              {loansWithStatus.length > 0 && (
-                <div className="text-xs sm:text-sm mt-1 font-medium text-slate-600">
-                  {allConfirmed
-                    ? 'ยืนยันครบทุกรายการแล้ว'
-                    : `ยืนยันแล้ว ${confirmedCount} เล่ม · รอยืนยัน ${unconfirmedLoans.length} เล่ม`}
-                </div>
-              )}
+              <div className="flex items-center justify-end gap-2 text-[11px] sm:text-xs text-slate-500 mt-0.5">
+                {loanCount > 0 ? (
+                  <span className={allConfirmed ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                    {allConfirmed
+                      ? 'ยืนยันครบแล้ว'
+                      : `ยืนยันแล้ว ${confirmedCount} · รอยืนยัน ${unconfirmedLoans.length}`}
+                  </span>
+                ) : (
+                  <span>รอสแกนหนังสือ</span>
+                )}
+                <span aria-hidden="true" className="text-slate-300">·</span>
+                <span className="inline-flex items-center gap-1 text-slate-500">
+                  <Wifi className={`w-3 h-3 ${isRealtimeLive ? 'text-emerald-600' : 'text-slate-400'}`} />
+                  <span className="hidden sm:inline">{isRealtimeLive ? 'เรียลไทม์' : 'ซิงค์อัตโนมัติ'}</span>
+                </span>
+              </div>
             </div>
 
             <button
               type="button"
               onClick={toggleFullscreen}
               title={isFullscreen ? 'ออกจากเต็มหน้าจอ' : 'ขยายเต็มหน้าจอ'}
-              className="w-11 h-11 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 flex items-center justify-center transition cursor-pointer shrink-0"
+              className="w-11 h-11 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 flex items-center justify-center transition cursor-pointer shrink-0"
             >
               {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
             </button>
           </div>
         </div>
-      </section>
+      </header>
 
-      {/* Main Book Covers Display Area */}
-      <main className="flex-1 px-5 sm:px-8 py-6 sm:py-8 pb-36 sm:pb-40">
-        <div className="max-w-7xl mx-auto">
-          {loansWithStatus.length === 0 ? (
-            <div className="bg-white rounded-3xl border border-slate-200 p-12 sm:p-16 text-center max-w-2xl mx-auto mt-6 space-y-4">
-              <div className="w-20 h-20 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
-                <BookOpen className="w-10 h-10" />
+      {/* BAND 2: Fixed-Height Single-Row Book Stage (ALL Books in ONE Horizontal Row, Zero Vertical Scroll) */}
+      <main className="flex-1 min-h-0 px-4 sm:px-6 py-3 sm:py-4 flex flex-col">
+        {loanCount === 0 ? (
+          <div className="flex-1 min-h-0 flex items-center justify-center">
+            <div className="bg-white rounded-3xl border border-slate-200/90 px-8 py-7 max-w-xl w-full flex items-center gap-5 shadow-2xs">
+              <div className="w-16 h-16 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center shrink-0">
+                <BookOpen className="w-8 h-8" />
               </div>
-              <h2 className="text-2xl font-bold text-slate-800">
-                ยังไม่มีหนังสือที่กำลังยืมอยู่
-              </h2>
-              <p className="text-base text-slate-500">
-                เมื่อคุณครูสแกนบาร์โค้ดหนังสือที่ต้องการยืม ปกหนังสือและรายการจะแสดงขึ้นมาทันที
-              </p>
+              <div className="text-left space-y-1">
+                <h2 className="text-lg sm:text-xl font-bold text-slate-900">
+                  ยังไม่มีหนังสือที่กำลังยืมอยู่
+                </h2>
+                <p className="text-sm text-slate-500">
+                  เมื่อคุณครูสแกนบาร์โค้ดหนังสือ ปกหนังสือจะปรากฏขึ้นมาบนหน้าจอนี้ทันที
+                </p>
+              </div>
             </div>
-          ) : (
-            <div className={`grid gap-5 sm:gap-6 ${gridColsClass}`}>
-              {loansWithStatus.map(({ loan, confirmation }, index) => {
-                const isConfirmed = Boolean(confirmation);
-                const coverKey = `${loan.bookId}_${loan.barcode}`;
-                const hasCover = Boolean(loan.coverImage && loan.coverImage.trim() && !brokenCoverIds.has(coverKey));
+          </div>
+        ) : (
+          <div className={`flex-1 min-h-0 flex flex-nowrap items-stretch gap-3 sm:gap-4 ${rowContainerClass}`}>
+            {loansWithStatus.map(({ loan, confirmation }, index) => {
+              const isConfirmed = Boolean(confirmation);
+              const coverKey = `${loan.bookId}_${loan.barcode}`;
+              const hasCover = Boolean(loan.coverImage && loan.coverImage.trim() && !brokenCoverIds.has(coverKey));
 
-                return (
-                  <article
-                    key={`${loan.bookId || loan.barcode}_${index}`}
-                    className={`rounded-3xl bg-white border-2 overflow-hidden flex flex-col transition-all ${
-                      isConfirmed
-                        ? 'border-emerald-400 shadow-sm'
-                        : 'border-slate-200 shadow-md'
-                    }`}
-                  >
-                    {/* Large Book Cover Area */}
-                    <div className="relative h-64 sm:h-72 bg-slate-100/90 flex items-center justify-center p-4 overflow-hidden">
-                      {hasCover ? (
-                        <img
-                          src={loan.coverImage}
-                          alt={loan.title}
-                          referrerPolicy="no-referrer"
-                          onError={() =>
-                            setBrokenCoverIds((prev) => {
-                              const next = new Set(prev);
-                              next.add(coverKey);
-                              return next;
-                            })
-                          }
-                          className="h-full w-auto max-w-full object-contain rounded-xl shadow-md"
-                        />
-                      ) : (
-                        <div className="w-44 h-56 rounded-xl bg-gradient-to-br from-indigo-600 via-indigo-700 to-slate-800 text-white p-4 flex flex-col justify-between shadow-md">
-                          <div className="flex items-center justify-between text-indigo-200 text-xs font-mono">
-                            <span>#{index + 1}</span>
-                            <BookOpen className="w-4 h-4" />
-                          </div>
-                          <div className="text-sm font-bold leading-snug line-clamp-4">
-                            {loan.title}
-                          </div>
-                          <div className="text-[11px] text-indigo-200 truncate">
-                            {loan.author || libraryName}
-                          </div>
+              return (
+                <article
+                  key={`${loan.bookId || loan.barcode}_${index}`}
+                  className={`${cardWidthClass} h-full min-h-0 rounded-2xl bg-white border-2 overflow-hidden flex flex-col transition-all ${
+                    isConfirmed
+                      ? 'border-emerald-400 shadow-xs'
+                      : 'border-slate-200/95 shadow-sm'
+                  }`}
+                >
+                  {/* Adaptive Full-Height Book Cover Zone */}
+                  <div className="relative flex-1 min-h-0 bg-slate-50 flex items-center justify-center p-2.5 sm:p-3 overflow-hidden">
+                    {hasCover ? (
+                      <img
+                        src={loan.coverImage}
+                        alt={loan.title}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setBrokenCoverIds((prev) => {
+                            const next = new Set(prev);
+                            next.add(coverKey);
+                            return next;
+                          })
+                        }
+                        className="max-h-full max-w-full w-auto h-full object-contain rounded-lg shadow-sm"
+                      />
+                    ) : (
+                      <div className="h-full max-h-full aspect-[3/4] max-w-full rounded-xl bg-gradient-to-br from-slate-800 via-slate-900 to-indigo-950 text-white p-3 flex flex-col justify-between shadow-sm">
+                        <div className="flex items-center justify-between text-slate-300 text-[11px] font-mono">
+                          <span>#{index + 1}</span>
+                          <BookOpen className="w-3.5 h-3.5" />
                         </div>
-                      )}
-
-                      {/* Confirmation Check Overlay on Confirmed Book */}
-                      {isConfirmed && (
-                        <div className="absolute top-3 right-3 w-11 h-11 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-lg">
-                          <Check className="w-6 h-6" strokeWidth={3} />
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Book Information */}
-                    <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-3">
-                      <div className="space-y-1.5">
-                        <h2 className="text-lg sm:text-xl font-bold text-slate-900 leading-snug line-clamp-2">
+                        <div className="text-xs sm:text-sm font-bold leading-snug line-clamp-3">
                           {loan.title}
-                        </h2>
-                        <div className="text-sm text-slate-500 truncate">
-                          {loan.author || 'ไม่ระบุผู้แต่ง'}
-                          {loan.accessionNo || loan.barcode ? (
-                            <span className="font-mono text-xs text-slate-400 ml-2">
-                              ({loan.accessionNo || loan.barcode})
-                            </span>
-                          ) : null}
+                        </div>
+                        <div className="text-[10px] text-slate-300 truncate">
+                          {loan.author || libraryName}
                         </div>
                       </div>
+                    )}
 
-                      <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-sm tabular-nums">
-                        <div className="text-slate-600">
-                          กำหนดคืน{' '}
-                          <strong className="text-slate-900 font-bold">
-                            {formatThaiShortDate(loan.dueDate)}
-                          </strong>
-                        </div>
-                        {isConfirmed ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-bold whitespace-nowrap">
-                            <CheckCircle2 className="w-4 h-4" />
-                            <span>ยืนยันแล้ว</span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-amber-700 font-semibold whitespace-nowrap">
-                            <Clock className="w-4 h-4" />
-                            <span>รอยืนยัน</span>
-                          </span>
-                        )}
+                    {/* Confirmed Check Overlay */}
+                    {isConfirmed && (
+                      <div className="absolute top-2 right-2 w-8 h-8 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-md">
+                        <Check className="w-4 h-4" strokeWidth={3} />
                       </div>
+                    )}
+                  </div>
+
+                  {/* Compact Clean Book Footer */}
+                  <div className="shrink-0 px-3 py-2 sm:py-2.5 border-t border-slate-100 bg-white space-y-1">
+                    <h2
+                      title={loan.title}
+                      className={`${
+                        isCompactCard ? 'text-xs sm:text-sm line-clamp-1' : 'text-sm sm:text-base line-clamp-2'
+                      } font-bold text-slate-900 leading-snug`}
+                    >
+                      {loan.title}
+                    </h2>
+                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs tabular-nums">
+                      <span className="text-slate-500 truncate">
+                        คืน <strong className="text-slate-800 font-semibold">{formatThaiCompactDate(loan.dueDate)}</strong>
+                      </span>
+                      {isConfirmed ? (
+                        <span className="inline-flex items-center gap-1 text-emerald-700 font-bold shrink-0">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>ยืนยันแล้ว</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-amber-700 font-semibold shrink-0">
+                          <Clock className="w-3.5 h-3.5 shrink-0" />
+                          <span>รอยืนยัน</span>
+                        </span>
+                      )}
                     </div>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
       </main>
 
-      {/* Fixed Bottom Giant Confirmation CTA Bar */}
-      {loansWithStatus.length > 0 && (
-        <div className="fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-5 sm:px-8 py-4 sm:py-5 shadow-[0_-8px_30px_rgba(15,23,42,0.08)]">
-          <div className="max-w-4xl mx-auto">
-            {unconfirmedLoans.length > 0 ? (
+      {/* BAND 3: Ergonomic Fixed-in-Layout Bottom Action Dock (Never Overlaps Books) */}
+      {loanCount > 0 && (
+        <footer className="shrink-0 bg-white border-t border-slate-200/90 px-4 sm:px-6 py-2.5 sm:py-3">
+          {unconfirmedLoans.length > 0 ? (
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                  ตรวจสอบชื่อและปกหนังสือของหนูให้ครบทุกเล่ม
+                </div>
+                <div className="text-xs sm:text-sm text-slate-500 tabular-nums truncate">
+                  รายการรอยืนยัน <strong className="text-slate-800">{unconfirmedLoans.length} เล่ม</strong> · กดปุ่มสีเขียวเพื่อยืนยันว่ายืมด้วยตนเอง
+                </div>
+              </div>
+
               <button
                 type="button"
                 disabled={isConfirming}
                 onClick={handleConfirmLoans}
-                className="w-full min-h-[76px] sm:min-h-[88px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.985] disabled:opacity-60 text-white font-extrabold transition-all shadow-xl shadow-emerald-600/25 flex items-center justify-center gap-4 px-6 py-4 cursor-pointer focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300"
+                className="min-h-[54px] sm:min-h-[60px] px-7 sm:px-10 rounded-2xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-60 text-white font-extrabold text-lg sm:text-2xl shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-3 whitespace-nowrap shrink-0 cursor-pointer transition-all focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300"
               >
                 {isConfirming ? (
-                  <Loader2 className="w-9 h-9 animate-spin shrink-0" />
+                  <Loader2 className="w-6 h-6 sm:w-7 sm:h-7 animate-spin shrink-0" />
                 ) : (
-                  <CheckCircle2 className="w-9 h-9 sm:w-11 sm:h-11 shrink-0" strokeWidth={2.5} />
+                  <CheckCircle2 className="w-6 h-6 sm:w-7 sm:h-7 shrink-0" strokeWidth={2.5} />
                 )}
-                <div className="text-left">
-                  <div className="text-2xl sm:text-4xl leading-none tracking-tight">
-                    {isConfirming ? 'กำลังบันทึกการยืนยัน...' : 'ยืนยันการยืม'}
-                  </div>
-                  <div className="text-sm sm:text-base font-medium text-emerald-100 mt-1 tabular-nums">
-                    ตรวจสอบแล้วว่าเป็นหนังสือของฉันจริง ({unconfirmedLoans.length} เล่ม) — กดปุ่มนี้เพื่อยืนยัน
-                  </div>
-                </div>
+                <span>{isConfirming ? 'กำลังบันทึก...' : 'ยืนยันการยืม'}</span>
               </button>
-            ) : (
-              <div className="w-full min-h-[76px] sm:min-h-[84px] rounded-2xl bg-emerald-50 border-2 border-emerald-400 px-6 py-4 flex items-center justify-center gap-4 text-emerald-900">
-                <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                  <Check className="w-7 h-7 sm:w-8 sm:h-8" strokeWidth={3} />
+            </div>
+          ) : (
+            <div className="w-full rounded-2xl bg-emerald-50 border border-emerald-200 px-4 sm:px-6 py-2.5 sm:py-3 flex items-center justify-between gap-4 text-emerald-900">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <Check className="w-5 h-5 sm:w-6 sm:h-6" strokeWidth={3} />
                 </div>
-                <div className="text-left">
-                  <div className="text-xl sm:text-3xl font-extrabold text-emerald-800 flex items-center gap-2">
-                    <span>ยืนยันการยืมเรียบร้อยแล้ว!</span>
-                    <Sparkles className="w-6 h-6 text-emerald-600 hidden sm:inline" />
+                <div className="min-w-0">
+                  <div className="text-base sm:text-xl font-extrabold text-emerald-900 truncate">
+                    ยืนยันการยืมเรียบร้อยแล้ว
                   </div>
-                  <div className="text-sm sm:text-base text-emerald-700 mt-0.5 tabular-nums">
+                  <div className="text-xs sm:text-sm text-emerald-700 truncate">
                     ขอบคุณครับ/ค่ะ ขอให้สนุกกับการอ่านหนังสือ
                     {justConfirmedCount > 0 ? ` (ยืนยัน ${justConfirmedCount} เล่ม)` : ''}
-                    {latestConfirmationTime ? ` · เวลา ${formatThaiConfirmDateTime(latestConfirmationTime)}` : ''}
                   </div>
                 </div>
               </div>
-            )}
-          </div>
-        </div>
+              {latestConfirmationTime && (
+                <div className="text-right text-xs sm:text-sm font-semibold text-emerald-800 tabular-nums shrink-0">
+                  {formatThaiConfirmDateTime(latestConfirmationTime)}
+                </div>
+              )}
+            </div>
+          )}
+        </footer>
       )}
     </div>
   );

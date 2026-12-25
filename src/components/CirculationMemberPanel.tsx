@@ -3758,12 +3758,9 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     selectedMember
   ]);
 
-  // Publish live student checkout state to Monitor 2 whenever member or active loans change
+  // Publish live student checkout state to Monitor 2 / Tablet whenever member or active loans change
   useEffect(() => {
-    const isSwitchingMember = Boolean(
-      selectedMember && memberDetailLoading && loadedMemberIdRef.current !== selectedMember.mbrid
-    );
-    if (isSwitchingMember) return;
+    if (selectedMember && memberDetailLoading) return;
     const nextState = buildCurrentStudentDisplayState();
     latestDisplayStateRef.current = nextState;
     void publishStudentDisplayState(nextState);
