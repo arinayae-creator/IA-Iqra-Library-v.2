@@ -46,10 +46,10 @@ export const SYSTEM_MENU_PERMISSIONS: SystemMenuPermissionDef[] = [
   },
   {
     key: 'acquisition',
-    label: 'งานจัดหาทรัพยากรสารสนเทศ',
-    shortLabel: 'งานจัดหาฯ',
-    enLabel: 'Acquisitions',
-    description: 'ควบคุมงบประมาณ จัดซื้อจัดจ้าง ใบสั่งซื้อ (PO) และตรวจรับหนังสือ',
+    label: 'บริหารงานห้องสมุด',
+    shortLabel: 'บริหารงานฯ',
+    enLabel: 'Library Mgmt',
+    description: 'จัดหา บริหารงบและแผน งานเทคนิค งานพิมพ์ ส่งเสริมการอ่าน งานบริการ และสารบรรณ',
   },
   {
     key: 'system_admin',
@@ -63,7 +63,7 @@ export const SYSTEM_MENU_PERMISSIONS: SystemMenuPermissionDef[] = [
     label: 'รายงาน',
     shortLabel: 'รายงาน',
     enLabel: 'Reports',
-    description: 'รายงานสถิติ บาร์โค้ด การเงิน และเอกสารราชการ',
+    description: 'รายงานสถิติ ทรัพยากร การยืม-คืน การเงิน และเอกสารราชการ',
   },
 ];
 
@@ -144,13 +144,13 @@ export function normalizeMenuPermissions(
         migrated.add('จัดการหนังสือ');
       } else if (item === 'ตั้งค่าดูแลระบบ' || item === 'งานดูแลระบบ') {
         migrated.add('งานดูแลระบบ');
-        migrated.add('งานจัดหาทรัพยากรสารสนเทศ');
+        migrated.add('บริหารงานห้องสมุด');
       } else if (item === 'รายงานสถิติ' || item === 'รายงาน') {
         migrated.add('รายงาน');
       } else if (item === 'สืบค้น OPAC') {
         migrated.add('หน้าแรก');
-      } else if (item.includes('จัดหา')) {
-        migrated.add('งานจัดหาทรัพยากรสารสนเทศ');
+      } else if (item.includes('จัดหา') || item.includes('บริหารงาน')) {
+        migrated.add('บริหารงานห้องสมุด');
       }
     }
     return ALL_CANONICAL_MENU_LABELS.filter((label) => migrated.has(label));
@@ -168,7 +168,7 @@ export function deriveMenuPermissionsFromFlags(flags: LegacyStaffGroupFlags): st
   if (isFlagYes(flags.circ_mbr_flg)) result.add('จัดการสมาชิก');
   if (isFlagYes(flags.catalog_flg)) result.add('จัดการหนังสือ');
   if (isFlagYes(flags.admin_flg)) {
-    result.add('งานจัดหาทรัพยากรสารสนเทศ');
+    result.add('บริหารงานห้องสมุด');
     result.add('งานดูแลระบบ');
   }
   if (isFlagYes(flags.reports_flg)) result.add('รายงาน');

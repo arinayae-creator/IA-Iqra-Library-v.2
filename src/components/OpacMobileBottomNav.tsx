@@ -10,6 +10,7 @@ import {
   X,
   BookOpen,
   BookMarked,
+  BookPlus,
   BookmarkCheck,
   History,
   AlertCircle,
@@ -296,6 +297,14 @@ export const OpacMobileBottomNav: React.FC<OpacMobileBottomNavProps> = ({
       icon: <AlertCircle className="w-[22px] h-[22px]" strokeWidth={2} />,
       active: publicOpacView === 'my_library' && opacMyLibraryTab === 'overdue_history',
       onClick: () => handleSelectMyLibraryTab('overdue_history'),
+    },
+    {
+      key: 'book_suggestions',
+      labelTh: 'เสนอซื้อของฉัน',
+      labelEn: 'Suggestions',
+      icon: <BookPlus className="w-[22px] h-[22px]" strokeWidth={2} />,
+      active: publicOpacView === 'my_library' && opacMyLibraryTab === 'book_suggestions',
+      onClick: () => handleSelectMyLibraryTab('book_suggestions'),
     },
     {
       key: 'usage_history',

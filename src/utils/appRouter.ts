@@ -20,6 +20,7 @@ export type PublicOpacViewType =
 export type OpacMyLibraryTabType =
   | 'active_loans'
   | 'reservations'
+  | 'book_suggestions'
   | 'borrowing_history'
   | 'overdue_history'
   | 'usage_history'
@@ -78,6 +79,7 @@ const SLUG_TO_PROFILE_TAB: Record<string, StaffProfileTab> = {
 const MY_LIBRARY_TAB_TO_SLUG: Record<OpacMyLibraryTabType, string> = {
   active_loans: 'loans',
   reservations: 'holds',
+  book_suggestions: 'suggestions',
   borrowing_history: 'history',
   overdue_history: 'overdue',
   usage_history: 'usage',
@@ -91,6 +93,9 @@ const SLUG_TO_MY_LIBRARY_TAB: Record<string, OpacMyLibraryTabType> = {
   ebooks: 'active_loans',
   holds: 'reservations',
   reservations: 'reservations',
+  suggestions: 'book_suggestions',
+  'book-suggestions': 'book_suggestions',
+  book_suggestions: 'book_suggestions',
   history: 'borrowing_history',
   'borrowing-history': 'borrowing_history',
   borrowing_history: 'borrowing_history',
@@ -235,22 +240,76 @@ const SLUG_TO_CATALOGING_SUB: Record<string, string> = {
 };
 
 const ACQUISITION_SUB_TO_SLUG: Record<string, string> = {
+  // 1. งานจัดหา บริหารงบและแผน
+  acq_suggestions: 'suggestions',
   fin_budgets: 'budgets',
   acq_po: 'po',
   acq_receipt_invoice: 'receipt-invoice',
-  acq_reports: 'reports',
   acq_project_management: 'projects',
+  acq_reports: 'reports',
   acq_budget_docs: 'budget-docs',
+  // 2. งานเทคนิคและซ่อมบำรุง
+  tech_repair_weeding: 'tech-repair',
+  tech_cover_design: 'tech-cover-design',
+  tech_stocktaking: 'tech-stocktaking',
+  // 3. งานพิมพ์และสนับสนุน
+  rpt_bcd_horizontal: 'print-barcode-horizontal',
+  rpt_bcd_qr_4col: 'print-qr-4col',
+  rpt_bcd_qr_5col: 'print-qr-5col',
+  rpt_bcd_vertical: 'print-barcode-vertical',
+  rpt_bcd_callno: 'print-callno',
+  rpt_bcd_callno_color: 'print-callno-color',
+  prt_member_cards: 'print-member-cards',
+  prt_shelf_guides: 'print-shelf-guides',
+  // 4. งานส่งเสริมการอ่าน
+  promo_activities: 'promo-activities',
+  promo_reading_points: 'promo-reading-points',
+  promo_leaderboard: 'promo-leaderboard',
+  promo_certificates: 'promo-certificates',
+  // 5. งานบริการ
+  svc_opac_cms: 'svc-opac-cms',
+  svc_room_booking: 'svc-room-booking',
+  svc_book_suggestions: 'svc-book-suggestions',
+  svc_pc_logs: 'svc-pc-logs',
+  svc_gate_counter: 'svc-gate-counter',
+  // 6. งานเอกสารและสารบรรณ
+  doc_registry: 'doc-registry',
+  doc_templates: 'doc-templates',
+  doc_inventory: 'doc-inventory',
 };
 
 const SLUG_TO_ACQUISITION_SUB: Record<string, string> = {
   '': 'fin_budgets',
+  suggestions: 'acq_suggestions',
   budgets: 'fin_budgets',
   po: 'acq_po',
   'receipt-invoice': 'acq_receipt_invoice',
-  reports: 'acq_reports',
   projects: 'acq_project_management',
+  reports: 'acq_reports',
   'budget-docs': 'acq_budget_docs',
+  'tech-repair': 'tech_repair_weeding',
+  'tech-cover-design': 'tech_cover_design',
+  'tech-stocktaking': 'tech_stocktaking',
+  'print-barcode-horizontal': 'rpt_bcd_horizontal',
+  'print-qr-4col': 'rpt_bcd_qr_4col',
+  'print-qr-5col': 'rpt_bcd_qr_5col',
+  'print-barcode-vertical': 'rpt_bcd_vertical',
+  'print-callno': 'rpt_bcd_callno',
+  'print-callno-color': 'rpt_bcd_callno_color',
+  'print-member-cards': 'prt_member_cards',
+  'print-shelf-guides': 'prt_shelf_guides',
+  'promo-activities': 'promo_activities',
+  'promo-reading-points': 'promo_reading_points',
+  'promo-leaderboard': 'promo_leaderboard',
+  'promo-certificates': 'promo_certificates',
+  'svc-opac-cms': 'svc_opac_cms',
+  'svc-room-booking': 'svc_room_booking',
+  'svc-book-suggestions': 'svc_book_suggestions',
+  'svc-pc-logs': 'svc_pc_logs',
+  'svc-gate-counter': 'svc_gate_counter',
+  'doc-registry': 'doc_registry',
+  'doc-templates': 'doc_templates',
+  'doc-inventory': 'doc_inventory',
 };
 
 interface SystemRouteEntry {
@@ -619,7 +678,7 @@ export function parseAppPath(
       };
     }
 
-    if (section === 'acquisition') {
+    if (section === 'acquisition' || section === 'management') {
       const subId = SLUG_TO_ACQUISITION_SUB[rest] || 'fin_budgets';
       return {
         ...base,
@@ -655,6 +714,15 @@ export function parseAppPath(
 
     if (section === 'reports') {
       const subId = reportSlugToId(rest);
+      if (subId.startsWith('rpt_bcd_')) {
+        return {
+          ...base,
+          routeMode: 'admin',
+          activeTab: 'acquisition',
+          activeSubItemId: subId,
+          hasExplicitAdminSubRoute: true,
+        };
+      }
       return {
         ...base,
         routeMode: 'admin',

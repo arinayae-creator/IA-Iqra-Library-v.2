@@ -58,13 +58,30 @@ import { BudgetDocumentsModule } from './BudgetDocumentsModule';
 import { ProjectManagementModule } from './ProjectManagementModule';
 import { loadFinanceReportSettingsSync } from '../../types/financeReportSettings';
 import { getLastPortalConfigSaveError, getPortalAdminAuthToken, invalidatePortalConfigCache } from '../../types/systemAdminPortal';
-import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, X } from 'lucide-react';
+import {
+  BookSuggestionItem,
+  LIBRARY_MANAGEMENT_SQL,
+  LM_CONFIG_KEYS,
+  loadLmData,
+  saveLmData
+} from '../../types/libraryManagement';
+import { BookSuggestionsModule } from '../library-mgmt/BookSuggestionsModule';
+import { TechnicalConservationModule } from '../library-mgmt/TechnicalConservationModule';
+import { PrintingSupportModule } from '../library-mgmt/PrintingSupportModule';
+import { ReadingPromotionModule } from '../library-mgmt/ReadingPromotionModule';
+import { LibraryServicesModule } from '../library-mgmt/LibraryServicesModule';
+import { DocumentsAdminModule } from '../library-mgmt/DocumentsAdminModule';
+import { AlertTriangle, Check, CheckCircle2, Copy, Database, Loader2, RefreshCw, X } from 'lucide-react';
 
 interface AcquisitionFinancePanelProps {
   activeSubItemId: string;
   onSelectSubItemId: (id: string) => void;
   currentOperator: string;
   onOpenMemberProfile?: (target: { mbrid?: number; barcode?: string; name?: string }) => void | Promise<void>;
+  books?: any[];
+  storageLocations?: any[];
+  librarySettings?: any;
+  resolvedAccent?: string;
 }
 
 const FINANCE_CONFIG_KEYS = new Set([
@@ -79,8 +96,14 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   activeSubItemId,
   onSelectSubItemId,
   currentOperator,
-  onOpenMemberProfile
+  onOpenMemberProfile,
+  books = [],
+  storageLocations = [],
+  librarySettings,
+  resolvedAccent = '#2563eb'
 }) => {
+  const [showSqlModal, setShowSqlModal] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
   const initialCachedProcurementRef = useRef<AcquisitionProcurementState | null>(loadProcurementDataSync());
   const [procurement, setProcurement] = useState<AcquisitionProcurementState>(
     () => initialCachedProcurementRef.current || EMPTY_PROCUREMENT_STATE
@@ -962,6 +985,90 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
     }
   }, [activeSubItemId, sanitizeUniqueBillingState]);
 
+  // --- Auto-Sync Helpers: Book Suggestions <-> Purchase Orders <-> Goods Receipt ---
+  const collectPoLinkedSuggestionIds = (po?: PurchaseOrder | null): Set<string> => {
+    const ids = new Set<string>();
+    if (!po) return ids;
+    (po.linkedSuggestionIds || []).forEach(id => {
+      if (id) ids.add(id);
+    });
+    (po.items || []).forEach(it => {
+      if (it?.linkedSuggestionId) ids.add(it.linkedSuggestionId);
+    });
+    return ids;
+  };
+
+  const syncLinkedSuggestionsForPo = useCallback(
+    async (
+      po: PurchaseOrder | undefined,
+      action: 'link_ordered' | 'mark_received' | 'unlink_deleted' | 'revert_ordered'
+    ) => {
+      if (!po) return;
+      try {
+        const linkedIds = collectPoLinkedSuggestionIds(po);
+        const existing = await loadLmData<BookSuggestionItem[]>(LM_CONFIG_KEYS.BOOK_SUGGESTIONS, []);
+        if (!Array.isArray(existing) || existing.length === 0) return;
+
+        let changed = false;
+        const nowIso = new Date().toISOString();
+        const next = existing.map(item => {
+          const isMatch =
+            linkedIds.has(item.id) ||
+            (Boolean(po.poNumber) && item.linkedPoNumber === po.poNumber);
+          if (!isMatch) return item;
+
+          if (action === 'link_ordered') {
+            const nextStatus = item.status === 'received' ? 'received' : 'ordered';
+            if (item.linkedPoNumber !== po.poNumber || item.status !== nextStatus) {
+              changed = true;
+              return {
+                ...item,
+                linkedPoNumber: po.poNumber,
+                status: nextStatus,
+                updatedAt: nowIso
+              };
+            }
+          } else if (action === 'mark_received') {
+            if (item.status !== 'received' || item.linkedPoNumber !== po.poNumber) {
+              changed = true;
+              return {
+                ...item,
+                linkedPoNumber: po.poNumber,
+                status: 'received' as const,
+                updatedAt: nowIso
+              };
+            }
+          } else if (action === 'unlink_deleted') {
+            changed = true;
+            return {
+              ...item,
+              linkedPoNumber: undefined,
+              status: item.status === 'ordered' ? ('approved' as const) : item.status,
+              updatedAt: nowIso
+            };
+          } else if (action === 'revert_ordered') {
+            if (item.status === 'received') {
+              changed = true;
+              return {
+                ...item,
+                status: 'ordered' as const,
+                updatedAt: nowIso
+              };
+            }
+          }
+          return item;
+        });
+
+        if (changed) {
+          await saveLmData(LM_CONFIG_KEYS.BOOK_SUGGESTIONS, next);
+        }
+      } catch {
+        // Non-blocking sync
+      }
+    },
+    []
+  );
+
   // --- Procurement & Budget Handlers ---
 
   const handleCreatePurchaseOrder = (po: PurchaseOrder) => {
@@ -977,6 +1084,10 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       funds: nextFunds,
       purchaseOrders: [po, ...procurement.purchaseOrders]
     });
+
+    if (collectPoLinkedSuggestionIds(po).size > 0) {
+      void syncLinkedSuggestionsForPo(po, 'link_ordered');
+    }
   };
 
   const handleUpdatePurchaseOrder = (updatedPo: PurchaseOrder) => {
@@ -1014,6 +1125,10 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         i.poId === updatedPo.id ? { ...i, vendorName: updatedPo.vendorName, poNumber: updatedPo.poNumber } : i
       )
     });
+
+    if (collectPoLinkedSuggestionIds(updatedPo).size > 0) {
+      void syncLinkedSuggestionsForPo(updatedPo, updatedPo.status === 'received' ? 'mark_received' : 'link_ordered');
+    }
   };
 
   const handleDeletePurchaseOrder = (poId: string) => {
@@ -1055,6 +1170,8 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         entries: cashflow.entries.filter(e => e.linkedPoId !== poId)
       });
     }
+
+    void syncLinkedSuggestionsForPo(targetPo, 'unlink_deleted');
 
     notify(`ลบใบสั่งซื้อ ${targetPo.poNumber} และรายการที่เกี่ยวข้องเรียบร้อยแล้ว`);
   };
@@ -1114,6 +1231,7 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
   };
 
   const handleCreateGoodsReceiptWithSync = (gr: GoodsReceipt, markPoReceived: boolean) => {
+    const targetPo = procurement.purchaseOrders.find(p => p.id === gr.poId);
     updateProcurement({
       ...procurement,
       goodsReceipts: [gr, ...procurement.goodsReceipts],
@@ -1132,9 +1250,13 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         };
       })
     });
+    if (targetPo) {
+      void syncLinkedSuggestionsForPo(targetPo, markPoReceived ? 'mark_received' : 'link_ordered');
+    }
   };
 
   const handleUpdateGoodsReceipt = (updatedGr: GoodsReceipt, markPoReceived: boolean) => {
+    const targetPo = procurement.purchaseOrders.find(p => p.id === updatedGr.poId);
     updateProcurement({
       ...procurement,
       goodsReceipts: procurement.goodsReceipts.map(g => (g.id === updatedGr.id ? updatedGr : g)),
@@ -1153,11 +1275,15 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
         };
       })
     });
+    if (targetPo && markPoReceived) {
+      void syncLinkedSuggestionsForPo(targetPo, 'mark_received');
+    }
   };
 
   const handleDeleteGoodsReceipt = (grId: string) => {
     const targetGr = procurement.goodsReceipts.find(g => g.id === grId);
     if (!targetGr) return;
+    const targetPo = procurement.purchaseOrders.find(p => p.id === targetGr.poId);
     const remainingGrs = procurement.goodsReceipts.filter(g => g.id !== grId);
     const hasOtherComplete = remainingGrs.some(g => g.poId === targetGr.poId && g.condition === 'complete');
 
@@ -1170,6 +1296,9 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           : p
       )
     });
+    if (targetPo && !hasOtherComplete) {
+      void syncLinkedSuggestionsForPo(targetPo, 'revert_ordered');
+    }
     notify(`ลบรายการใบตรวจรับ / ใบส่งของ ${targetGr.receiptNo} เรียบร้อยแล้ว`);
   };
 
@@ -1407,6 +1536,10 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
       paymentVouchers: nextPaymentVouchers,
       substituteReceipts: nextSubstituteReceipts
     });
+
+    if (payload.markPoReceived || payload.goodsReceipt) {
+      void syncLinkedSuggestionsForPo(targetPo, 'mark_received');
+    }
 
     if (payload.paymentVoucher) {
       const pv = payload.paymentVoucher;
@@ -2941,6 +3074,147 @@ export const AcquisitionFinancePanel: React.FC<AcquisitionFinancePanelProps> = (
           onOpenMemberProfile={onOpenMemberProfile}
           onNotify={notify}
         />
+      )}
+
+      {/* Group 1 (Suggestions) & Group 5 (Book Suggestions Intake) */}
+      {(activeSubItemId === 'acq_suggestions' || activeSubItemId === 'svc_book_suggestions') && (
+        <BookSuggestionsModule
+          mode={activeSubItemId === 'acq_suggestions' ? 'selection' : 'intake'}
+          books={books}
+          currentOperator={currentOperator}
+          activeFiscalYear={procurement.activeFiscalYear}
+          onChangeFiscalYear={(fy) => updateProcurement({ ...procurement, activeFiscalYear: fy })}
+          funds={procurement.funds}
+          annualBudgetCaps={procurement.annualBudgetCaps}
+          projectAnnualBudgetCaps={procurement.projectAnnualBudgetCaps}
+          masterSettings={masterSettings || DEFAULT_PROCUREMENT_MASTER_SETTINGS}
+          onNotify={notify}
+          onNavigateToPo={() => onSelectSubItemId('acq_po')}
+        />
+      )}
+
+      {/* Group 2: Technical & Conservation */}
+      {(activeSubItemId === 'tech_repair_weeding' ||
+        activeSubItemId === 'tech_cover_design' ||
+        activeSubItemId === 'tech_stocktaking') && (
+        <TechnicalConservationModule
+          mode={activeSubItemId}
+          books={books}
+          storageLocations={storageLocations}
+          currentOperator={currentOperator}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Group 3: Printing & Support (Spine/Barcodes, Member Cards, Shelf Guides) */}
+      {(activeSubItemId === 'prt_spine_barcodes' ||
+        activeSubItemId.startsWith('rpt_bcd_') ||
+        activeSubItemId === 'prt_member_cards' ||
+        activeSubItemId === 'prt_shelf_guides') && (
+        <PrintingSupportModule
+          activeSubItemId={activeSubItemId}
+          books={books}
+          storageLocations={storageLocations}
+          librarySettings={librarySettings}
+          resolvedAccent={resolvedAccent}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Group 4: Reading Promotion */}
+      {(activeSubItemId === 'promo_activities' ||
+        activeSubItemId === 'promo_reading_points' ||
+        activeSubItemId === 'promo_leaderboard' ||
+        activeSubItemId === 'promo_certificates') && (
+        <ReadingPromotionModule
+          activeSubItemId={activeSubItemId}
+          onSelectSubItemId={onSelectSubItemId}
+          currentOperator={currentOperator}
+          librarySettings={librarySettings}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Group 5: Library Services (OPAC CMS, Room Booking, PC Logs, Gate Counter) */}
+      {(activeSubItemId === 'svc_opac_cms' ||
+        activeSubItemId === 'svc_room_booking' ||
+        activeSubItemId === 'svc_pc_logs' ||
+        activeSubItemId === 'svc_gate_counter') && (
+        <LibraryServicesModule
+          activeSubItemId={activeSubItemId}
+          currentOperator={currentOperator}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Group 6: Documents & Administration */}
+      {(activeSubItemId === 'doc_registry' ||
+        activeSubItemId === 'doc_templates' ||
+        activeSubItemId === 'doc_inventory') && (
+        <DocumentsAdminModule
+          activeSubItemId={activeSubItemId}
+          onSelectSubItemId={onSelectSubItemId}
+          currentOperator={currentOperator}
+          librarySettings={librarySettings}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Utility Footer Bar: Database SQL Schema Copy Helper */}
+      {(activeSubItemId.startsWith('acq_suggestions') ||
+        activeSubItemId.startsWith('tech_') ||
+        activeSubItemId.startsWith('prt_') ||
+        activeSubItemId.startsWith('promo_') ||
+        activeSubItemId.startsWith('svc_') ||
+        activeSubItemId.startsWith('doc_')) && (
+        <div className="flex justify-end pt-2 print:hidden">
+          <button
+            type="button"
+            onClick={() => setShowSqlModal(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            <Database className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+            ดูคำสั่ง SQL สร้างตารางฐานข้อมูล (Supabase / PostgreSQL)
+          </button>
+        </div>
+      )}
+
+      {showSqlModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-white">
+                <Database className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                คำสั่ง SQL สร้างตารางฐานข้อมูลระบบบริหารงานห้องสมุด (19 ตาราง)
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(LIBRARY_MANAGEMENT_SQL);
+                    setCopiedSql(true);
+                    notify('คัดลอกคำสั่ง SQL ลงคลิปบอร์ดแล้ว', 'success');
+                    setTimeout(() => setCopiedSql(false), 2500);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white"
+                >
+                  {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedSql ? 'คัดลอกแล้ว' : 'คัดลอก SQL ทั้งหมด'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSqlModal(false)}
+                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 overflow-auto flex-1 bg-slate-950 text-slate-100">
+              <pre className="text-xs font-mono leading-relaxed whitespace-pre-wrap">{LIBRARY_MANAGEMENT_SQL}</pre>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

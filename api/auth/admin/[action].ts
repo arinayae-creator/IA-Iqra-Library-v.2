@@ -7578,7 +7578,10 @@ function vercelRequiresAdminAuth(method: string, routePath: string): boolean {
   }
   if (p === '/api/books/auto-enrich-covers' && m === 'POST') return true;
   if (/^\/api\/books\/[^/]+\/search-cover$/i.test(p) && m === 'POST') return true;
-  if (p.startsWith('/api/mysql/config/') && m !== 'GET') return true;
+  if (p.startsWith('/api/mysql/config/') && m !== 'GET') {
+    if (p === '/api/mysql/config/student_checkout_confirmations') return false;
+    return true;
+  }
   return false;
 }
 

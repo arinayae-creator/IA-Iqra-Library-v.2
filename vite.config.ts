@@ -38,13 +38,16 @@ function copyPublicExcludingAistudio(): Plugin {
   };
 }
 
-export default defineConfig(() => {
+export default defineConfig(({ command }) => {
+  const isBuild = command === 'build';
   return {
     plugins: [
       react(),
       tailwindcss(),
-      copyPublicExcludingAistudio(),
-      VitePWA({
+      ...(isBuild
+        ? [
+            copyPublicExcludingAistudio(),
+            VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.json',
         includeAssets: [
@@ -135,11 +138,13 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
+          ]
+        : []),
     ],
     build: {
       copyPublicDir: false,
       reportCompressedSize: false,
-      chunkSizeWarningLimit: 2000,
+      chunkSizeWarningLimit: 3000,
       rolldownOptions: {
         output: {
           codeSplitting: {
@@ -152,10 +157,13 @@ export default defineConfig(() => {
               { name: 'vendor-supabase', test: /node_modules[\\/](@supabase)[\\/]/, priority: 25 },
               { name: 'vendor-icons', test: /node_modules[\\/](lucide-react)[\\/]/, priority: 20 },
               { name: 'vendor-misc', test: /node_modules[\\/]/, priority: 10 },
-              { name: 'app-cataloging', test: /src[\\/]components[\\/](CatalogingModulePanel|Marc21Generator)\./, priority: 15 },
+              { name: 'app-data', test: /src[\\/]data[\\/]/, priority: 18 },
+              { name: 'app-cataloging', test: /src[\\/]components[\\/]CatalogingModulePanel\./, priority: 16 },
+              { name: 'app-marc21', test: /src[\\/]components[\\/]Marc21Generator\./, priority: 16 },
               { name: 'app-circulation', test: /src[\\/]components[\\/]CirculationMemberPanel\./, priority: 15 },
               { name: 'app-acquisition', test: /src[\\/]components[\\/]acquisition[\\/]/, priority: 15 },
-              { name: 'app-admin-reports', test: /src[\\/]components[\\/](SystemAdminPanel|ReportsModulePanel)\./, priority: 15 },
+              { name: 'app-system-admin', test: /src[\\/]components[\\/]SystemAdminPanel\./, priority: 15 },
+              { name: 'app-reports', test: /src[\\/]components[\\/]ReportsModulePanel\./, priority: 15 },
             ],
           },
         },
@@ -167,10 +175,10 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio.
+      // HMR is disabled in AI Studio; disable Chokidar watcher to avoid CPU/memory spikes on large workspaces and builds.
       hmr: false as const,
       ws: false as const,
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch: null,
     },
   };
 });

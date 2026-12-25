@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   BookOpen,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -73,6 +74,16 @@ import {
   downloadReportTablePdf,
   printReportTableA4
 } from '../utils/reportPdfExporter';
+import {
+  STUDENT_DISPLAY_CONFIRM_EVENT,
+  StudentLoanConfirmationRecord,
+  findLoanConfirmation,
+  formatThaiConfirmDateTime,
+  loadStudentLoanConfirmations,
+  mergeConfirmationRecords,
+  readStudentLoanConfirmationsLocal,
+  subscribeStudentDisplayMessages
+} from '../utils/studentCheckoutDisplay';
 
 function extractPlainTextFromNode(node: React.ReactNode): string {
   if (node === null || node === undefined || typeof node === 'boolean') return '';
@@ -483,6 +494,9 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
   );
   const [cashFlowState, setCashFlowState] = useState<CashFlowBudgetState>(DEFAULT_CASHFLOW_STATE);
   const [, setPosState] = useState<BillingPosState>(DEFAULT_BILLING_POS_STATE);
+  const [studentLoanConfirmations, setStudentLoanConfirmations] = useState<StudentLoanConfirmationRecord[]>(() =>
+    readStudentLoanConfirmationsLocal()
+  );
   const [isLoading, setIsLoading] = useState(false);
 
   // Common Filter States
@@ -648,12 +662,13 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
   const loadAllReportData = async () => {
     setIsLoading(true);
     try {
-      const [circRes, attRes, pcRes, cfData, posData] = await Promise.all([
+      const [circRes, attRes, pcRes, cfData, posData, confirmRecords] = await Promise.all([
         fetch(`/api/reports/circulation-data?_t=${Date.now()}`, { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch('/api/attendance', { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         fetch('/api/computer-usage', { cache: 'no-store' }).then(r => r.json()).catch(() => null),
         loadCashFlowData().catch(() => DEFAULT_CASHFLOW_STATE),
-        loadBillingPosData().catch(() => DEFAULT_BILLING_POS_STATE)
+        loadBillingPosData().catch(() => DEFAULT_BILLING_POS_STATE),
+        loadStudentLoanConfirmations(true).catch(() => readStudentLoanConfirmationsLocal())
       ]);
       if (circRes?.success) {
         setCircData({
@@ -673,6 +688,9 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
       }
       setCashFlowState(cfData);
       setPosState(posData);
+      if (Array.isArray(confirmRecords)) {
+        setStudentLoanConfirmations(prev => mergeConfirmationRecords(confirmRecords, prev));
+      }
     } finally {
       setIsLoading(false);
     }
@@ -683,17 +701,60 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
     const handleFinanceSync = () => {
       void loadAllReportData();
     };
+    const handleConfirmSync = () => {
+      loadStudentLoanConfirmations(true)
+        .then(records => {
+          if (Array.isArray(records)) {
+            setStudentLoanConfirmations(prev => mergeConfirmationRecords(records, prev));
+          }
+        })
+        .catch(() => {});
+    };
+    const unsubStudentDisplay = subscribeStudentDisplayMessages(msg => {
+      if (msg.type === 'STUDENT_CONFIRMED' && Array.isArray(msg.records)) {
+        setStudentLoanConfirmations(prev => mergeConfirmationRecords(msg.records, prev));
+      }
+    });
     window.addEventListener('iab-member-account-updated', handleFinanceSync);
     window.addEventListener('iab-cashflow-updated', handleFinanceSync);
     window.addEventListener('iab-billing-pos-updated', handleFinanceSync);
     window.addEventListener('iab-book-status-updated', handleFinanceSync);
+    window.addEventListener(STUDENT_DISPLAY_CONFIRM_EVENT, handleConfirmSync);
     return () => {
+      unsubStudentDisplay();
       window.removeEventListener('iab-member-account-updated', handleFinanceSync);
       window.removeEventListener('iab-cashflow-updated', handleFinanceSync);
       window.removeEventListener('iab-billing-pos-updated', handleFinanceSync);
       window.removeEventListener('iab-book-status-updated', handleFinanceSync);
+      window.removeEventListener(STUDENT_DISPLAY_CONFIRM_EVENT, handleConfirmSync);
     };
   }, []);
+
+  const getHistoryRowConfirmation = (r: any) =>
+    findLoanConfirmation(studentLoanConfirmations, {
+      mbrid: r.mbrid,
+      memberBarcode: r.member_barcode,
+      memberName: r.member_name,
+      bookId: r.book_id || r.bibid,
+      bookBarcode: r.book_barcode || r.copyid,
+      checkoutDate: r.checkout_dt || r.status_begin_dt
+    });
+
+  const renderStudentConfirmCell = (r: any) => {
+    const confirmRec = getHistoryRowConfirmation(r);
+    if (!confirmRec) {
+      return <span className="text-slate-300 dark:text-slate-600">-</span>;
+    }
+    return (
+      <span
+        title={`ผู้ยืมกดยืนยันด้วยตนเองเมื่อ ${formatThaiConfirmDateTime(confirmRec.confirmedAt)}`}
+        className="inline-flex items-center justify-center text-emerald-600 dark:text-emerald-400"
+      >
+        <CheckCircle2 className="w-4 h-4 shrink-0" />
+        <span className="sr-only">✓</span>
+      </span>
+    );
+  };
 
   const exportRowsToExcel = (rows: Array<Record<string, any>>, filenamePrefix: string) => {
     if (!rows || rows.length === 0) return;
@@ -3615,24 +3676,34 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
                   return <span className={cls}>{label}</span>;
                 }
               },
+              {
+                key: 'student_confirmed',
+                label: 'ยืนยันการยืม',
+                align: 'center',
+                render: r => renderStudentConfirmCell(r)
+              },
               { key: 'operator_name', label: 'ผู้ให้บริการ', render: r => r.operator_name || '-' }
             ],
             rows,
-            r => ({
-              รหัสบาร์โค้ด: r.book_barcode || '-',
-              เลขเรียกหนังสือ: r.call_number || '-',
-              ชื่อเรื่อง: r.book_title || '-',
-              ผู้แต่ง: r.book_author || '-',
-              ประเภททรัพยากร: r.resource_type || '-',
-              สถานที่จัดเก็บ: r.storage_location || '-',
-              สาขาห้องสมุด: r.library_branch && r.library_branch !== '-' ? r.library_branch : defaultBranchLabel,
-              ชื่อสมาชิก: r.member_name || '-',
-              วันที่ยืม: formatThaiShortDateTime(r.checkout_dt || (['out', 'rnw'].includes(String(r.status_cd)) ? r.status_begin_dt : null)),
-              กำหนดคืน: formatThaiShortDateTime(r.due_back_dt, false),
-              วันที่คืน: formatThaiShortDateTime(r.return_dt),
-              สถานะ: r.status_description || resolveBiblioStatusDescription(r.status_cd, biblioStatuses) || '-',
-              ผู้ให้บริการ: r.operator_name || '-'
-            })
+            r => {
+              const confirmRec = getHistoryRowConfirmation(r);
+              return {
+                รหัสบาร์โค้ด: r.book_barcode || '-',
+                เลขเรียกหนังสือ: r.call_number || '-',
+                ชื่อเรื่อง: r.book_title || '-',
+                ผู้แต่ง: r.book_author || '-',
+                ประเภททรัพยากร: r.resource_type || '-',
+                สถานที่จัดเก็บ: r.storage_location || '-',
+                สาขาห้องสมุด: r.library_branch && r.library_branch !== '-' ? r.library_branch : defaultBranchLabel,
+                ชื่อสมาชิก: r.member_name || '-',
+                วันที่ยืม: formatThaiShortDateTime(r.checkout_dt || (['out', 'rnw'].includes(String(r.status_cd)) ? r.status_begin_dt : null)),
+                กำหนดคืน: formatThaiShortDateTime(r.due_back_dt, false),
+                วันที่คืน: formatThaiShortDateTime(r.return_dt),
+                สถานะ: r.status_description || resolveBiblioStatusDescription(r.status_cd, biblioStatuses) || '-',
+                ยืนยันการยืม: confirmRec ? `✓ (${formatThaiConfirmDateTime(confirmRec.confirmedAt)})` : '-',
+                ผู้ให้บริการ: r.operator_name || '-'
+              };
+            }
           )}
         </div>
       );
@@ -3792,18 +3863,28 @@ export const ReportsModulePanel: React.FC<ReportsModulePanelProps> = ({
                 label: 'วันที่คืน',
                 render: r => formatThaiShortDateTime(r.return_dt || (reportId === 'rpt_ret_history' ? r.status_begin_dt : null))
               },
+              {
+                key: 'student_confirmed',
+                label: 'ยืนยันการยืม',
+                align: 'center',
+                render: r => renderStudentConfirmCell(r)
+              },
               { key: 'operator_name', label: 'ผู้ให้บริการ', render: r => r.operator_name || '-' }
             ],
             rows,
-            r => ({
-              เลขทะเบียน: r.book_barcode || '-',
-              ชื่อเรื่อง: r.book_title || '-',
-              ชื่อสมาชิก: r.member_name || '-',
-              'ระดับชั้น/แผนก': r.member_degree || '-',
-              วันที่ยืม: formatThaiShortDateTime(r.checkout_dt || (reportId !== 'rpt_ret_history' ? r.status_begin_dt : null)),
-              วันที่คืน: formatThaiShortDateTime(r.return_dt || (reportId === 'rpt_ret_history' ? r.status_begin_dt : null)),
-              ผู้ให้บริการ: r.operator_name || '-'
-            })
+            r => {
+              const confirmRec = getHistoryRowConfirmation(r);
+              return {
+                เลขทะเบียน: r.book_barcode || '-',
+                ชื่อเรื่อง: r.book_title || '-',
+                ชื่อสมาชิก: r.member_name || '-',
+                'ระดับชั้น/แผนก': r.member_degree || '-',
+                วันที่ยืม: formatThaiShortDateTime(r.checkout_dt || (reportId !== 'rpt_ret_history' ? r.status_begin_dt : null)),
+                วันที่คืน: formatThaiShortDateTime(r.return_dt || (reportId === 'rpt_ret_history' ? r.status_begin_dt : null)),
+                ยืนยันการยืม: confirmRec ? `✓ (${formatThaiConfirmDateTime(confirmRec.confirmedAt)})` : '-',
+                ผู้ให้บริการ: r.operator_name || '-'
+              };
+            }
           )}
         </div>
       );

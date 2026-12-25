@@ -36,6 +36,7 @@ import {
   EyeOff,
   FileText,
   MessageCircle,
+  Monitor,
   Send,
   Copy
 } from 'lucide-react';
@@ -92,6 +93,19 @@ import {
 import { printOfficialReceiptA4 } from './acquisition/billingNoticePrint';
 import { printReportTableA4 } from '../utils/reportPdfExporter';
 import { invalidatePortalConfigCache } from '../types/systemAdminPortal';
+import {
+  StudentCheckoutDisplayState,
+  StudentDisplayBookLoan,
+  StudentLoanConfirmationRecord,
+  findLoanConfirmation,
+  formatThaiConfirmDateTime,
+  loadStudentLoanConfirmations,
+  mergeConfirmationRecords,
+  playStudentConfirmChime,
+  publishStudentDisplayState,
+  readStudentLoanConfirmationsLocal,
+  subscribeStudentDisplayMessages
+} from '../utils/studentCheckoutDisplay';
 
 export interface MemberRecord {
   mbrid: number;
@@ -479,6 +493,23 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
   const [privilegeMatrix, setPrivilegeMatrix] = useState<PrivilegeMatrixRule[]>([]);
   const [memberReservations, setMemberReservations] = useState<BookReservationItem[]>([]);
   const [showPrivilegeMatrixTable, setShowPrivilegeMatrixTable] = useState(false);
+
+  // Student second-screen checkout confirmation state
+  const [loanConfirmations, setLoanConfirmations] = useState<StudentLoanConfirmationRecord[]>(() =>
+    readStudentLoanConfirmationsLocal()
+  );
+  const [studentConfirmBanner, setStudentConfirmBanner] = useState<{
+    memberName: string;
+    memberDegree?: string;
+    confirmedCount: number;
+    confirmedAt: string;
+    bookTitles: string[];
+  } | null>(null);
+  const lastStudentConfirmTsRef = useRef<string>('');
+  const seenConfirmIdsRef = useRef<Set<string>>(
+    new Set(readStudentLoanConfirmationsLocal().map(r => r.id))
+  );
+  const latestDisplayStateRef = useRef<StudentCheckoutDisplayState | null>(null);
 
   // Search states (mbr_search)
   const [barcodeInput, setBarcodeInput] = useState('');
@@ -3641,8 +3672,245 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
     });
   }, [books, biblioStatuses]);
 
+  // Build fast catalog lookup so active loans pushed to Monitor 2 always carry full coverImage & metadata
+  const catalogBookLookup = useMemo(() => {
+    const map = new Map<string, any>();
+    for (const bk of books || []) {
+      if (!bk) continue;
+      if (bk.id) map.set(String(bk.id).trim().toLowerCase(), bk);
+      if (bk.barcode) map.set(String(bk.barcode).trim().toLowerCase(), bk);
+      if (bk.accession_no) map.set(String(bk.accession_no).trim().toLowerCase(), bk);
+    }
+    return map;
+  }, [books]);
+
+  const buildCurrentStudentDisplayState = useCallback((): StudentCheckoutDisplayState => {
+    const docSettings = getLibraryDocumentSettings();
+    const resolvedLibName = docSettings.libraryNameTh || libraryName || 'ห้องสมุด IAB IQRA';
+    const resolvedLogo = docSettings.headerLogoUrl || '';
+    const operatorLabel = currentOperatorDisplayName || currentOperatorUsername || '';
+
+    if (!selectedMember) {
+      return {
+        sessionId: 'idle',
+        updatedAt: new Date().toISOString(),
+        libraryName: resolvedLibName,
+        libraryLogoUrl: resolvedLogo,
+        operatorName: operatorLabel,
+        member: null,
+        activeLoans: []
+      };
+    }
+
+    const memberFullName = getMemberFullName(selectedMember);
+    const classifyLabel = String(
+      memberPrivileges?.classifyDescription || selectedMember.class || ''
+    ).trim();
+
+    const mappedLoans: StudentDisplayBookLoan[] = (activeLoans || []).map((loan: any) => {
+      const idKey = String(loan.id || '').trim().toLowerCase();
+      const barcodeKey = String(loan.barcode || loan.accession_no || '').trim().toLowerCase();
+      const catalogMatch = catalogBookLookup.get(idKey) || catalogBookLookup.get(barcodeKey);
+      const resolvedCover =
+        loan.cover_image ||
+        loan.coverImage ||
+        catalogMatch?.cover_image ||
+        catalogMatch?.coverImage ||
+        '';
+      return {
+        bookId: String(loan.id || catalogMatch?.id || ''),
+        barcode: String(loan.barcode || loan.accession_no || catalogMatch?.barcode || ''),
+        accessionNo: String(loan.accession_no || loan.barcode || catalogMatch?.accession_no || ''),
+        title: String(loan.title || catalogMatch?.title || 'ไม่ระบุชื่อหนังสือ'),
+        author: String(loan.author || catalogMatch?.author || ''),
+        coverImage: String(resolvedCover || ''),
+        callNumber: String(loan.call_number || catalogMatch?.call_number || ''),
+        resourceType: String(loan.resource_type || catalogMatch?.resource_type || ''),
+        checkoutDate: String(loan.checkout_date || ''),
+        dueDate: String(loan.due_date || '')
+      };
+    });
+
+    return {
+      sessionId: `mbr_${selectedMember.mbrid}_${mappedLoans.length}`,
+      updatedAt: new Date().toISOString(),
+      libraryName: resolvedLibName,
+      libraryLogoUrl: resolvedLogo,
+      operatorName: operatorLabel,
+      member: {
+        mbrid: Number(selectedMember.mbrid || 0),
+        barcode: String(selectedMember.barcode_nmbr || ''),
+        fullName: memberFullName,
+        nickname: selectedMember.nickname || '',
+        classifyDescription: classifyLabel,
+        degree: String(selectedMember.degree || ''),
+        imageUrl: String(selectedMember.image_url || '')
+      },
+      activeLoans: mappedLoans
+    };
+  }, [
+    activeLoans,
+    catalogBookLookup,
+    currentOperatorDisplayName,
+    currentOperatorUsername,
+    libraryName,
+    memberPrivileges?.classifyDescription,
+    selectedMember
+  ]);
+
+  // Publish live student checkout state to Monitor 2 whenever member or active loans change
+  useEffect(() => {
+    const isSwitchingMember = Boolean(
+      selectedMember && memberDetailLoading && loadedMemberIdRef.current !== selectedMember.mbrid
+    );
+    if (isSwitchingMember) return;
+    const nextState = buildCurrentStudentDisplayState();
+    latestDisplayStateRef.current = nextState;
+    void publishStudentDisplayState(nextState);
+  }, [buildCurrentStudentDisplayState, memberDetailLoading, selectedMember]);
+
+  // Load persisted student confirmations & listen for instant BroadcastChannel / localStorage alerts
+  useEffect(() => {
+    let active = true;
+    loadStudentLoanConfirmations(true).then(records => {
+      if (!active) return;
+      records.forEach(r => seenConfirmIdsRef.current.add(r.id));
+      setLoanConfirmations(prev => mergeConfirmationRecords(records, prev));
+    });
+
+    const unsubscribe = subscribeStudentDisplayMessages(msg => {
+      if (msg.type === 'REQUEST_LATEST_STATE') {
+        const snapshot = latestDisplayStateRef.current || buildCurrentStudentDisplayState();
+        void publishStudentDisplayState(snapshot, { persistToDb: false });
+        return;
+      }
+      if (msg.type === 'STUDENT_CONFIRMED') {
+        const incoming = Array.isArray(msg.records) ? msg.records : [];
+        incoming.forEach(r => seenConfirmIdsRef.current.add(r.id));
+        setLoanConfirmations(prev => mergeConfirmationRecords(incoming, prev));
+
+        if (msg.confirmedAt && lastStudentConfirmTsRef.current !== msg.confirmedAt) {
+          lastStudentConfirmTsRef.current = msg.confirmedAt;
+          playStudentConfirmChime();
+          setStudentConfirmBanner({
+            memberName: msg.memberName,
+            memberDegree: msg.memberDegree,
+            confirmedCount: msg.confirmedCount || incoming.length || 1,
+            confirmedAt: msg.confirmedAt,
+            bookTitles: msg.bookTitles || incoming.map(r => r.bookTitle).filter(Boolean)
+          });
+          showNotice(
+            `นักเรียนกดยืนยันแล้ว — ${msg.memberName} ยืนยันการยืม ${msg.confirmedCount || incoming.length || 1} เล่ม (${formatThaiConfirmDateTime(msg.confirmedAt)})`,
+            'success'
+          );
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [buildCurrentStudentDisplayState, showNotice]);
+
+  // Cross-device polling (e.g., separate tablet/iPad running /student-display) while viewing a member with active loans
+  useEffect(() => {
+    if (!selectedMember || activeLoans.length === 0) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      loadStudentLoanConfirmations(true).then(records => {
+        if (!active || !Array.isArray(records)) return;
+        const newlyConfirmedForMember = records.filter(r => {
+          if (!r || !r.id || seenConfirmIdsRef.current.has(r.id)) return false;
+          const sameMember =
+            (Number(selectedMember.mbrid || 0) > 0 && Number(r.mbrid || 0) === Number(selectedMember.mbrid)) ||
+            (Boolean(selectedMember.barcode_nmbr) &&
+              String(r.memberBarcode || '').trim().toLowerCase() ===
+                String(selectedMember.barcode_nmbr || '').trim().toLowerCase());
+          return sameMember;
+        });
+
+        records.forEach(r => seenConfirmIdsRef.current.add(r.id));
+        if (newlyConfirmedForMember.length > 0) {
+          setLoanConfirmations(prev => mergeConfirmationRecords(records, prev));
+          const latest = newlyConfirmedForMember[0];
+          if (latest.confirmedAt && lastStudentConfirmTsRef.current !== latest.confirmedAt) {
+            lastStudentConfirmTsRef.current = latest.confirmedAt;
+            playStudentConfirmChime();
+            const confirmedName = latest.memberName || getMemberFullName(selectedMember);
+            setStudentConfirmBanner({
+              memberName: confirmedName,
+              memberDegree: latest.memberDegree || selectedMember.degree || '',
+              confirmedCount: newlyConfirmedForMember.length,
+              confirmedAt: latest.confirmedAt,
+              bookTitles: newlyConfirmedForMember.map(r => r.bookTitle).filter(Boolean)
+            });
+            showNotice(
+              `นักเรียนกดยืนยันแล้ว — ${confirmedName} ยืนยันการยืม ${newlyConfirmedForMember.length} เล่ม (${formatThaiConfirmDateTime(latest.confirmedAt)})`,
+              'success'
+            );
+          }
+        }
+      });
+    }, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [activeLoans.length, selectedMember, showNotice]);
+
+  // Auto-dismiss student confirmation banner after 12 seconds
+  useEffect(() => {
+    if (!studentConfirmBanner) return;
+    const timer = window.setTimeout(() => {
+      setStudentConfirmBanner(prev =>
+        prev?.confirmedAt === studentConfirmBanner.confirmedAt ? null : prev
+      );
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [studentConfirmBanner]);
+
   return (
     <div className="space-y-5">
+      {/* Instant Alert Banner when Student Confirms Checkout on Second Screen */}
+      {studentConfirmBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-4 py-3.5 rounded-xl border-2 border-emerald-500 bg-emerald-600 text-white shadow-lg flex items-center justify-between gap-3 print:hidden"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-6 h-6 text-white" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-extrabold tracking-tight flex items-center gap-2 flex-wrap">
+                <span>นักเรียนกดยืนยันแล้ว</span>
+                <span className="text-emerald-100 font-semibold text-xs">
+                  ({formatThaiConfirmDateTime(studentConfirmBanner.confirmedAt)})
+                </span>
+              </div>
+              <div className="text-xs text-emerald-50 font-medium truncate">
+                {studentConfirmBanner.memberName}
+                {studentConfirmBanner.memberDegree ? ` (${studentConfirmBanner.memberDegree})` : ''} ยืนยันรายการยืมจำนวน{' '}
+                <span className="font-extrabold underline">{studentConfirmBanner.confirmedCount} เล่ม</span>
+                {studentConfirmBanner.bookTitles.length > 0
+                  ? ` — ${studentConfirmBanner.bookTitles.slice(0, 2).join(', ')}${studentConfirmBanner.bookTitles.length > 2 ? ` และอีก ${studentConfirmBanner.bookTitles.length - 2} เล่ม` : ''}`
+                  : ''}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStudentConfirmBanner(null)}
+            className="p-1.5 rounded-lg hover:bg-white/15 text-white shrink-0 cursor-pointer"
+            title="ปิดการแจ้งเตือน"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Persistent Inline Notification */}
       {notice && (
         <div
@@ -4615,8 +4883,18 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
               <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
                 รายการหนังสือที่กำลังยืมอยู่ ({activeLoans.length} เล่ม)
               </h3>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 {memberDetailLoading && <span className="text-xs text-slate-500 dark:text-slate-400">กำลังโหลด...</span>}
+                <a
+                  href="/student-display"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="เปิดหน้าจอเสริมฝั่งผู้ยืม เพื่อให้นักเรียนตรวจสอบรายการและกดยืนยันการยืมด้วยตนเอง"
+                  className="px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/45 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700/80 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>จอเสริมผู้ยืม</span>
+                </a>
                 <button
                   type="button"
                   disabled={activeLoans.length === 0}
@@ -4669,6 +4947,14 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                       const storageLocationText = b.storage_location || b.category || '-';
                       const operatorDisplay =
                         b.checked_out_by || currentOperatorDisplayName || currentOperatorUsername || '-';
+                      const loanConfirmation = findLoanConfirmation(loanConfirmations, {
+                        mbrid: selectedMember?.mbrid,
+                        memberBarcode: selectedMember?.barcode_nmbr,
+                        memberName: getMemberFullName(selectedMember),
+                        bookId: b.id,
+                        bookBarcode: b.barcode || b.accession_no,
+                        checkoutDate: b.checkout_date
+                      });
 
                       return (
                         <tr key={b.id} className={overdue > 0 ? 'bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100/70 dark:hover:bg-rose-900/45' : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'}>
@@ -4716,6 +5002,22 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                            {loanConfirmation ? (
+                              <span
+                                title={`ผู้ยืมกดยืนยันด้วยตนเองเมื่อ ${formatThaiConfirmDateTime(loanConfirmation.confirmedAt)}`}
+                                className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-bold mr-1.5 align-middle"
+                              >
+                                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                                <span>ยืนยันแล้ว</span>
+                              </span>
+                            ) : (
+                              <span
+                                title="รอผู้ยืมกดยืนยันที่หน้าจอเสริม"
+                                className="inline-flex items-center text-[11px] text-slate-400 dark:text-slate-500 font-medium mr-1.5 align-middle"
+                              >
+                                รอยืนยัน
+                              </span>
+                            )}
                             <button
                               type="button"
                               disabled={renewExhausted}
@@ -7021,6 +7323,7 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                         <th className="py-2.5 px-3">สถานที่จัดเก็บ</th>
                         <th className="py-2.5 px-3">กำหนดส่งคืน</th>
                         <th className="py-2.5 px-3 text-center">ครั้งที่ยืมต่อ</th>
+                        <th className="py-2.5 px-3 text-center">ยืนยันการยืม</th>
                         <th className="py-2.5 px-3">ผู้ให้บริการ</th>
                       </tr>
                     </thead>
@@ -7033,6 +7336,14 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                             ? 'ยืมต่อ'
                             : resolveBiblioStatusDescription(code, biblioStatuses));
                         const isCheckedOutOrRenew = code === 'out' || code === 'rnw';
+                        const histConfirm = findLoanConfirmation(loanConfirmations, {
+                          mbrid: selectedMember.mbrid,
+                          memberBarcode: selectedMember.barcode_nmbr,
+                          memberName: getMemberFullName(selectedMember),
+                          bookId: h.bibid || h.copyid,
+                          bookBarcode: h.book_barcode || String(h.copyid || ''),
+                          checkoutDate: h.status_begin_dt
+                        });
                         return (
                           <tr key={`${h.bibid}_${h.copyid}_${h.status_begin_dt}_${i}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/70">
                             <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200 whitespace-nowrap">{formatThaiDateTime(h.status_begin_dt)}</td>
@@ -7063,6 +7374,18 @@ export const CirculationMemberPanel: React.FC<CirculationMemberPanelProps> = ({
                               {isCheckedOutOrRenew && h.due_back_dt ? formatThaiDate(h.due_back_dt) : '-'}
                             </td>
                             <td className="py-2.5 px-3 text-center font-mono">{h.renewal_count || 0}</td>
+                            <td className="py-2.5 px-3 text-center">
+                              {histConfirm ? (
+                                <span
+                                  title={`ผู้ยืมกดยืนยันด้วยตนเองเมื่อ ${formatThaiConfirmDateTime(histConfirm.confirmedAt)}`}
+                                  className="inline-flex items-center justify-center text-emerald-600 dark:text-emerald-400"
+                                >
+                                  <CheckCircle2 className="w-4 h-4" />
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 dark:text-slate-600">-</span>
+                              )}
+                            </td>
                             <td className="py-2.5 px-3 text-slate-700 dark:text-slate-200">{h.operator_name || '-'}</td>
                           </tr>
                         );

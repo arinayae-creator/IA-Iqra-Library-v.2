@@ -2,6 +2,7 @@ import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import { LineLiffBindPage } from './components/LineLiffBindPage';
+import { StudentCheckoutDisplayPage } from './components/StudentCheckoutDisplayPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { initThailandTimeDefaults } from './utils/thailandTime';
 import './index.css';
@@ -30,10 +31,21 @@ if (typeof window !== 'undefined') {
 const isLineLiffRoute =
   typeof window !== 'undefined' && /^\/line-link(?:\/|$)/i.test(window.location.pathname);
 
+const isStudentDisplayRoute =
+  typeof window !== 'undefined' &&
+  (/^\/student-display(?:\/|$)/i.test(window.location.pathname) ||
+    new URLSearchParams(window.location.search).get('display') === 'student');
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary fallbackTitle="เกิดข้อผิดพลาดในการโหลดระบบห้องสมุด">
-      {isLineLiffRoute ? <LineLiffBindPage /> : <App />}
+      {isLineLiffRoute ? (
+        <LineLiffBindPage />
+      ) : isStudentDisplayRoute ? (
+        <StudentCheckoutDisplayPage />
+      ) : (
+        <App />
+      )}
     </ErrorBoundary>
   </StrictMode>,
 );

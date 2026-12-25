@@ -96,6 +96,14 @@ import {
 } from './types/systemAdminPortal';
 import { CatalogingModulePanel } from './components/CatalogingModulePanel';
 import { AcquisitionFinancePanel } from './components/acquisition/AcquisitionFinancePanel';
+import {
+  BookSuggestionItem,
+  DEFAULT_OPAC_SERVICE_PAGES,
+  LM_CONFIG_KEYS,
+  OpacServicePageItem,
+  loadLmData,
+  saveLmData
+} from './types/libraryManagement';
 import { HomePortalView } from './components/HomePortalView';
 import { OpacMemberMyLibrary, type OpacMemberProfile, type OpacMemberSession } from './components/OpacMemberMyLibrary';
 import { OpacMemberProfilePanel } from './components/OpacMemberProfilePanel';
@@ -378,6 +386,55 @@ export default function App() {
       window.removeEventListener('keydown', handleEscape);
     };
   }, [isServicesMenuOpen]);
+
+  // OPAC Service Menu CMS pages + Front-End Book Suggestion Modal
+  const [opacCmsPages, setOpacCmsPages] = useState<OpacServicePageItem[]>(DEFAULT_OPAC_SERVICE_PAGES);
+  const [activeOpacCmsPage, setActiveOpacCmsPage] = useState<OpacServicePageItem | null>(null);
+  const [showOpacSuggestModal, setShowOpacSuggestModal] = useState(false);
+  const [opacSuggestSubmitting, setOpacSuggestSubmitting] = useState(false);
+  const [opacSuggestFeedback, setOpacSuggestFeedback] = useState<string | null>(null);
+  const [opacSuggestForm, setOpacSuggestForm] = useState({
+    title: '',
+    author: '',
+    isbn: '',
+    publisher: '',
+    estimatedPrice: '',
+    requesterName: '',
+    requesterRole: 'student' as 'student' | 'teacher' | 'staff',
+    requesterClassOrDept: '',
+    reason: ''
+  });
+
+  useEffect(() => {
+    let mounted = true;
+    loadLmData<OpacServicePageItem[]>(LM_CONFIG_KEYS.SVC_OPAC_CMS, DEFAULT_OPAC_SERVICE_PAGES)
+      .then((saved) => {
+        if (mounted && Array.isArray(saved) && saved.length > 0) {
+          setOpacCmsPages([...saved].sort((a, b) => a.sortOrder - b.sortOrder));
+        }
+      })
+      .catch(() => {});
+    const onCmsUpdate = (evt: Event) => {
+      const detail = (evt as CustomEvent)?.detail;
+      if (Array.isArray(detail)) {
+        setOpacCmsPages([...detail].sort((a, b) => a.sortOrder - b.sortOrder));
+      } else {
+        loadLmData<OpacServicePageItem[]>(LM_CONFIG_KEYS.SVC_OPAC_CMS, DEFAULT_OPAC_SERVICE_PAGES)
+          .then((saved) => {
+            if (mounted && Array.isArray(saved)) {
+              setOpacCmsPages([...saved].sort((a, b) => a.sortOrder - b.sortOrder));
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener('iab-opac-cms-updated', onCmsUpdate);
+    return () => {
+      mounted = false;
+      window.removeEventListener('iab-opac-cms-updated', onCmsUpdate);
+    };
+  }, []);
+
   const [opacMyLibraryTab, setOpacMyLibraryTab] = useState<OpacMyLibraryTabType>(
     initialParsedRoute.opacMyLibraryTab
   );
@@ -409,6 +466,129 @@ export default function App() {
   const handleOpacMemberProfileUpdated = React.useCallback((updatedMember: OpacMemberProfile) => {
     setOpacMemberSession((prev) => (prev ? { ...prev, member: updatedMember } : prev));
   }, []);
+
+  const inferOpacMemberSuggestionRole = React.useCallback(
+    (member: OpacMemberProfile): 'student' | 'teacher' | 'staff' => {
+      const desc = `${member.classifyDescription || ''} ${member.class_name || ''}`.toLowerCase();
+      if (
+        desc.includes('ครู') ||
+        desc.includes('อาจารย์') ||
+        desc.includes('teacher') ||
+        desc.includes('faculty')
+      ) {
+        return 'teacher';
+      }
+      if (
+        desc.includes('เจ้าหน้าที่') ||
+        desc.includes('บุคลากร') ||
+        desc.includes('ผู้บริหาร') ||
+        desc.includes('บรรณารักษ์') ||
+        desc.includes('staff') ||
+        desc.includes('admin')
+      ) {
+        return 'staff';
+      }
+      return 'student';
+    },
+    []
+  );
+
+  const inferOpacMemberClassOrDept = React.useCallback((member: OpacMemberProfile): string => {
+    return String(member.degree || member.class_name || member.academy || '').trim();
+  }, []);
+
+  const inferOpacMemberFullName = React.useCallback((member: OpacMemberProfile): string => {
+    if (member.fullName && member.fullName.trim()) return member.fullName.trim();
+    return [member.pre_name, member.first_name, member.last_name].filter(Boolean).join(' ').trim();
+  }, []);
+
+  useEffect(() => {
+    const member = opacMemberSession?.member;
+    if (!member) return;
+    setOpacSuggestForm((prev) => ({
+      ...prev,
+      requesterName: inferOpacMemberFullName(member),
+      requesterRole: inferOpacMemberSuggestionRole(member),
+      requesterClassOrDept: inferOpacMemberClassOrDept(member),
+    }));
+  }, [
+    opacMemberSession?.member,
+    showOpacSuggestModal,
+    inferOpacMemberFullName,
+    inferOpacMemberSuggestionRole,
+    inferOpacMemberClassOrDept,
+  ]);
+
+  const handleOpenOpacBookSuggestionModal = React.useCallback(() => {
+    setOpacSuggestFeedback(null);
+    const member = opacMemberSession?.member;
+    if (member) {
+      setOpacSuggestForm((prev) => ({
+        ...prev,
+        requesterName: inferOpacMemberFullName(member),
+        requesterRole: inferOpacMemberSuggestionRole(member),
+        requesterClassOrDept: inferOpacMemberClassOrDept(member),
+      }));
+    }
+    setShowOpacSuggestModal(true);
+  }, [
+    opacMemberSession?.member,
+    inferOpacMemberFullName,
+    inferOpacMemberSuggestionRole,
+    inferOpacMemberClassOrDept,
+  ]);
+
+  const handleSubmitOpacBookSuggestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!opacSuggestForm.title.trim() || !opacSuggestForm.requesterName.trim()) return;
+    setOpacSuggestSubmitting(true);
+    try {
+      const existing = await loadLmData<BookSuggestionItem[]>(LM_CONFIG_KEYS.BOOK_SUGGESTIONS, []);
+      const nowIso = new Date().toISOString();
+      const loggedInMember = opacMemberSession?.member;
+      const newItem: BookSuggestionItem = {
+        id: `sug_${Date.now()}`,
+        title: opacSuggestForm.title.trim(),
+        author: opacSuggestForm.author.trim(),
+        isbn: opacSuggestForm.isbn.trim(),
+        publisher: opacSuggestForm.publisher.trim(),
+        category: 'ทั่วไป',
+        estimatedPrice: Math.max(0, Number(opacSuggestForm.estimatedPrice) || 0),
+        quantity: 1,
+        requesterName: opacSuggestForm.requesterName.trim(),
+        requesterRole: opacSuggestForm.requesterRole,
+        requesterClassOrDept: opacSuggestForm.requesterClassOrDept.trim(),
+        requesterContact: loggedInMember
+          ? String(loggedInMember.email || loggedInMember.home_phone || '').trim()
+          : '',
+        requesterMemberId: loggedInMember ? String(loggedInMember.mbrid) : undefined,
+        requesterBarcode: loggedInMember ? String(loggedInMember.barcode_nmbr || '').trim() : undefined,
+        reason: opacSuggestForm.reason.trim(),
+        sourceChannel: 'opac',
+        status: 'pending',
+        fiscalYear: String(new Date().getFullYear() + 543),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await saveLmData(LM_CONFIG_KEYS.BOOK_SUGGESTIONS, [newItem, ...(Array.isArray(existing) ? existing : [])]);
+      setOpacSuggestFeedback('ส่งคำขอเสนอซื้อหนังสือเรียบร้อยแล้ว เจ้าหน้าที่ห้องสมุดจะตรวจสอบและดำเนินการต่อไป');
+      setOpacSuggestForm({
+        title: '',
+        author: '',
+        isbn: '',
+        publisher: '',
+        estimatedPrice: '',
+        requesterName: loggedInMember ? inferOpacMemberFullName(loggedInMember) : opacSuggestForm.requesterName,
+        requesterRole: loggedInMember ? inferOpacMemberSuggestionRole(loggedInMember) : opacSuggestForm.requesterRole,
+        requesterClassOrDept: loggedInMember
+          ? inferOpacMemberClassOrDept(loggedInMember)
+          : opacSuggestForm.requesterClassOrDept,
+        reason: '',
+      });
+    } finally {
+      setOpacSuggestSubmitting(false);
+    }
+  };
 
   // E-Book public metadata index (safe metadata only — never contains raw URLs or Drive IDs)
   type PublicEbookMeta = {
@@ -6378,6 +6558,53 @@ export default function App() {
                                 </div>
                               </div>
                             </button>
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setIsServicesMenuOpen(false);
+                                handleOpenOpacBookSuggestionModal();
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left flex items-start gap-3 transition cursor-pointer text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 border-t border-slate-100 dark:border-slate-800"
+                            >
+                              <BookOpen className="w-4 h-4 mt-0.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-xs sm:text-sm font-bold leading-snug">
+                                  {isEn ? 'Recommend a Book' : 'เสนอซื้อหนังสือเข้าห้องสมุด'}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  ครูและนักเรียนส่งรายชื่อหนังสือที่ต้องการให้ห้องสมุดจัดซื้อ
+                                </div>
+                              </div>
+                            </button>
+
+                            {opacCmsPages
+                              .filter((p) => p.isVisible && p.slug !== 'rules')
+                              .map((cmsPage) => (
+                                <button
+                                  key={cmsPage.id}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setIsServicesMenuOpen(false);
+                                    setActiveOpacCmsPage(cmsPage);
+                                  }}
+                                  className="w-full px-3.5 py-2.5 text-left flex items-start gap-3 transition cursor-pointer text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70 border-t border-slate-100 dark:border-slate-800"
+                                >
+                                  <FileText className="w-4 h-4 mt-0.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                                  <div className="min-w-0">
+                                    <div className="text-xs sm:text-sm font-bold leading-snug">
+                                      {isEn && cmsPage.titleEn ? cmsPage.titleEn : cmsPage.titleTh}
+                                    </div>
+                                    {cmsPage.summary && (
+                                      <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">
+                                        {cmsPage.summary}
+                                      </div>
+                                    )}
+                                  </div>
+                                </button>
+                              ))}
                           </div>
                         )}
                       </>
@@ -6595,6 +6822,7 @@ export default function App() {
                   chatEnabled={publicChatEnabled}
                   memberChatUnreadCount={memberChatUnreadCount}
                   onMemberChatUnreadCountChange={setMemberChatUnreadCount}
+                  onOpenBookSuggestionModal={handleOpenOpacBookSuggestionModal}
                 />
               </ErrorBoundary>
             ) : publicOpacView === 'opac_analytics' ? (
@@ -6841,7 +7069,7 @@ export default function App() {
                   : undefined
               }
             >
-              <Wallet className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Acquisitions' : 'งานจัดหาทรัพยากรสารสนเทศ'}
+              <Wallet className="h-[17px] w-[17px] xl:h-[19px] xl:w-[19px]" /> {isEn ? 'Library Mgmt' : 'บริหารงานห้องสมุด'}
             </button>
             )}
 
@@ -7070,7 +7298,7 @@ export default function App() {
             style={!isProfileViewOpen && activeTab === 'acquisition' ? { color: resolvedSystemAccent } : undefined}
           >
             <Wallet className="h-5 w-5 mb-0.5" />
-            <span>{isEn ? 'Acquisitions' : 'งานจัดหาฯ'}</span>
+            <span>{isEn ? 'Library Mgmt' : 'บริหารงานฯ'}</span>
           </button>
           )}
           {allowedMenuKeys.has('system_admin') && (
@@ -8883,13 +9111,17 @@ export default function App() {
           )
         )}
 
-        {/* TAB 5: ACQUISITION & BUDGET PROCUREMENT (งานจัดหาทรัพยากรสารสนเทศ) */}
+        {/* TAB 5: LIBRARY MANAGEMENT (บริหารงานห้องสมุด) */}
         {!isProfileViewOpen && activeTab === 'acquisition' && allowedMenuKeys.has('acquisition') && (
           <AcquisitionFinancePanel
             activeSubItemId={activeSubItemId}
             onSelectSubItemId={setActiveSubItemId}
             currentOperator={loggedInUser || 'admin.fosiiz'}
             onOpenMemberProfile={handleOpenMemberProfileFromFinance}
+            books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+            storageLocations={sysStorageLocations}
+            librarySettings={sysLibrarySettings}
+            resolvedAccent={resolvedSystemAccent}
           />
         )}
 
@@ -8923,7 +9155,7 @@ export default function App() {
           />
         )}
 
-        {/* TAB 7: REPORTS, BARCODE PRINTING, CASH FLOW & POS BILLING (รายงาน) */}
+        {/* TAB 7: REPORTS, CASH FLOW & POS BILLING (รายงาน) */}
         {!isProfileViewOpen && activeTab === 'reports' && allowedMenuKeys.has('reports') && (
           REPORT_FINANCE_SUB_IDS.includes(activeSubItemId) ? (
             <AcquisitionFinancePanel
@@ -8931,6 +9163,10 @@ export default function App() {
               onSelectSubItemId={setActiveSubItemId}
               currentOperator={loggedInUser || 'admin.fosiiz'}
               onOpenMemberProfile={handleOpenMemberProfileFromFinance}
+              books={allLibraryBooks.length > 0 ? allLibraryBooks : books}
+              storageLocations={sysStorageLocations}
+              librarySettings={sysLibrarySettings}
+              resolvedAccent={resolvedSystemAccent}
             />
           ) : (
             <ReportsModulePanel
@@ -9045,6 +9281,195 @@ export default function App() {
             </span>
           )}
         </button>
+      )}
+
+      {/* OPAC Custom Service Page Modal (managed via บริหารงานห้องสมุด -> งานบริการ -> OPAC CMS) */}
+      {isPublicOpacMode && activeOpacCmsPage && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  {activeOpacCmsPage.titleTh}
+                </h3>
+                {activeOpacCmsPage.summary && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{activeOpacCmsPage.summary}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveOpacCmsPage(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 overflow-y-auto text-sm text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-line">
+              {activeOpacCmsPage.content}
+            </div>
+            <div className="px-6 py-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setActiveOpacCmsPage(null)}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900"
+              >
+                ปิดหน้าต่าง
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* OPAC Front-End Book Suggestion Modal (writes to LM_CONFIG_KEYS.BOOK_SUGGESTIONS) */}
+      {isPublicOpacMode && showOpacSuggestModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">เสนอซื้อหนังสือเข้าห้องสมุด</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  แนะนำหนังสือที่อยากให้อ่านในห้องสมุด ข้อมูลจะถูกส่งตรงถึงฝ่ายจัดหาทันที
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOpacSuggestModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitOpacBookSuggestion} className="p-6 overflow-y-auto space-y-3.5 text-xs">
+              {opacSuggestFeedback && (
+                <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-semibold">
+                  {opacSuggestFeedback}
+                </div>
+              )}
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">ชื่อหนังสือที่เสนอซื้อ *</label>
+                <input
+                  type="text"
+                  required
+                  value={opacSuggestForm.title}
+                  onChange={(e) => setOpacSuggestForm((f) => ({ ...f, title: e.target.value }))}
+                  placeholder="ระบุชื่อเรื่องหนังสือ"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">ชื่อผู้แต่ง</label>
+                  <input
+                    type="text"
+                    value={opacSuggestForm.author}
+                    onChange={(e) => setOpacSuggestForm((f) => ({ ...f, author: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">ISBN (ถ้าทราบ)</label>
+                  <input
+                    type="text"
+                    value={opacSuggestForm.isbn}
+                    onChange={(e) => setOpacSuggestForm((f) => ({ ...f, isbn: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">สำนักพิมพ์</label>
+                  <input
+                    type="text"
+                    value={opacSuggestForm.publisher}
+                    onChange={(e) => setOpacSuggestForm((f) => ({ ...f, publisher: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">ราคาโดยประมาณ (บาท)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={opacSuggestForm.estimatedPrice}
+                    onChange={(e) => setOpacSuggestForm((f) => ({ ...f, estimatedPrice: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+              {opacMemberSession?.member && (
+                <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 text-[11px] text-slate-600 dark:text-slate-300 flex items-center justify-between gap-2">
+                  <span>ดึงข้อมูลผู้เสนอซื้อจากบัญชีสมาชิกที่เข้าสู่ระบบอัตโนมัติ</span>
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-100 tabular-nums">
+                    {opacMemberSession.member.barcode_nmbr || `#${opacMemberSession.member.mbrid}`}
+                  </span>
+                </div>
+              )}
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-2">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">ชื่อ-สกุลผู้เสนอ *</label>
+                  <input
+                    type="text"
+                    required
+                    value={opacSuggestForm.requesterName}
+                    onChange={(e) => setOpacSuggestForm((f) => ({ ...f, requesterName: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">สถานะ</label>
+                  <select
+                    value={opacSuggestForm.requesterRole}
+                    onChange={(e) => setOpacSuggestForm((f) => ({ ...f, requesterRole: e.target.value as any }))}
+                    className="w-full px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  >
+                    <option value="student">นักเรียน</option>
+                    <option value="teacher">ครูผู้สอน</option>
+                    <option value="staff">บุคลากร</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  ชั้นเรียน / กลุ่มสาระการเรียนรู้ (ระดับชั้น / แผนก)
+                </label>
+                <input
+                  type="text"
+                  value={opacSuggestForm.requesterClassOrDept}
+                  onChange={(e) => setOpacSuggestForm((f) => ({ ...f, requesterClassOrDept: e.target.value }))}
+                  placeholder="เช่น ม.3/1 หรือ กลุ่มสาระวิทยาศาสตร์"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">เหตุผลที่แนะนำ</label>
+                <textarea
+                  rows={2}
+                  value={opacSuggestForm.reason}
+                  onChange={(e) => setOpacSuggestForm((f) => ({ ...f, reason: e.target.value }))}
+                  placeholder="เช่น ใช้ประกอบการเรียนการสอน หรือเนื้อหาน่าสนใจ"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowOpacSuggestModal(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                >
+                  ปิด
+                </button>
+                <button
+                  type="submit"
+                  disabled={opacSuggestSubmitting}
+                  className="px-5 py-2 font-semibold rounded-lg bg-amber-500 hover:bg-amber-600 text-white disabled:opacity-50"
+                >
+                  {opacSuggestSubmitting ? 'กำลังส่ง...' : 'ส่งคำขอเสนอซื้อ'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* MOBILE-ONLY CURVED BOTTOM NAVIGATION BAR (Public OPAC, < 768px) */}

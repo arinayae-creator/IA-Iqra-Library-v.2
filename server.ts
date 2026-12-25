@@ -243,7 +243,10 @@ function isProtectedAdminApiRoute(method: string, reqPath: string): boolean {
   ) {
     return true;
   }
-  if (p.startsWith('/api/mysql/config/') && m !== 'GET') return true;
+  if (p.startsWith('/api/mysql/config/') && m !== 'GET') {
+    if (p === '/api/mysql/config/student_checkout_confirmations') return false;
+    return true;
+  }
   if (p === '/api/categories' && m === 'POST') return true;
   if (p === '/api/books' && m !== 'GET') return true;
   if (p.startsWith('/api/books/') && m !== 'GET') return true;
@@ -14405,6 +14408,7 @@ if (process.env.NODE_ENV !== 'production') {
       middlewareMode: true,
       hmr: false,
       ws: false,
+      watch: null,
     },
     appType: 'custom',
   });

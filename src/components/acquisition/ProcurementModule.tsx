@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   Printer,
@@ -20,7 +20,10 @@ import {
   Pencil,
   ChevronDown,
   ChevronUp,
-  Loader2
+  Loader2,
+  BookPlus,
+  CheckSquare,
+  Square
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
@@ -45,6 +48,11 @@ import {
   nextRunningNumber,
   normalizeFundProjectCategory
 } from '../../types/acquisitionFinance';
+import {
+  BookSuggestionItem,
+  LM_CONFIG_KEYS,
+  loadLmData
+} from '../../types/libraryManagement';
 import { TablePagination, useTablePagination } from './TablePagination';
 import {
   buildLibraryContactLine,
@@ -239,6 +247,89 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
   const [poItems, setPoItems] = useState<PurchaseOrderItem[]>([
     { id: 'item_1', title: '', author: '', isbn: '', quantity: 1, unitPrice: 250, discountPercent: 0, lineTotal: 250 }
   ]);
+  const [approvedSuggestions, setApprovedSuggestions] = useState<BookSuggestionItem[]>([]);
+  const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
+  const [showSuggestionPicker, setShowSuggestionPicker] = useState(false);
+  const [suggestionPickerSearch, setSuggestionPickerSearch] = useState('');
+  const [selectedSuggestionIds, setSelectedSuggestionIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!showPoModal) {
+      setShowSuggestionPicker(false);
+      setSelectedSuggestionIds(new Set());
+      setSuggestionPickerSearch('');
+      return;
+    }
+    let active = true;
+    setIsLoadingSuggestions(true);
+    loadLmData<BookSuggestionItem[]>(LM_CONFIG_KEYS.BOOK_SUGGESTIONS, [])
+      .then((list) => {
+        if (!active) return;
+        const approved = (Array.isArray(list) ? list : []).filter(
+          (item) => item.status === 'approved'
+        );
+        setApprovedSuggestions(approved);
+      })
+      .catch(() => {
+        if (active) setApprovedSuggestions([]);
+      })
+      .finally(() => {
+        if (active) setIsLoadingSuggestions(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showPoModal]);
+
+  const availableApprovedSuggestions = useMemo(() => {
+    const alreadyInPo = new Set(
+      poItems.map((it) => it.linkedSuggestionId).filter(Boolean) as string[]
+    );
+    const q = suggestionPickerSearch.trim().toLowerCase();
+    return approvedSuggestions.filter((s) => {
+      if (alreadyInPo.has(s.id)) return false;
+      if (!q) return true;
+      return (
+        s.title.toLowerCase().includes(q) ||
+        s.isbn.toLowerCase().includes(q) ||
+        s.author.toLowerCase().includes(q) ||
+        s.requesterName.toLowerCase().includes(q)
+      );
+    });
+  }, [approvedSuggestions, poItems, suggestionPickerSearch]);
+
+  const handleImportSelectedSuggestions = () => {
+    if (selectedSuggestionIds.size === 0) return;
+    const picked = approvedSuggestions.filter((s) => selectedSuggestionIds.has(s.id));
+    if (picked.length === 0) return;
+
+    const newRows: PurchaseOrderItem[] = picked.map((s, idx) => {
+      const qty = Math.max(1, Math.floor(Number(s.quantity) || 1));
+      const price = Math.max(0, Number(s.estimatedPrice) || 0);
+      return {
+        id: `poi_sug_${Date.now()}_${idx}`,
+        title: s.title,
+        author: s.author || '',
+        isbn: s.isbn || '',
+        quantity: qty,
+        unitPrice: price,
+        discountPercent: 0,
+        lineTotal: Number((qty * price).toFixed(2)),
+        linkedSuggestionId: s.id
+      };
+    });
+
+    setPoItems((prev) => {
+      const existingIds = new Set(prev.map((r) => r.linkedSuggestionId).filter(Boolean));
+      const dedupedNew = newRows.filter((r) => !r.linkedSuggestionId || !existingIds.has(r.linkedSuggestionId));
+      const hasOnlyBlankRow =
+        prev.length === 1 && !prev[0].title.trim() && !prev[0].isbn.trim() && !prev[0].linkedSuggestionId;
+      return hasOnlyBlankRow ? dedupedNew : [...prev, ...dedupedNew];
+    });
+    setSelectedSuggestionIds(new Set());
+    setShowSuggestionPicker(false);
+    onNotify(`ดึงรายการเสนอซื้อที่อนุมัติเข้าใบสั่งซื้อ ${picked.length} รายการเรียบร้อยแล้ว`);
+  };
 
   // Goods Receipt Modal State
   const [showGrModal, setShowGrModal] = useState(false);
@@ -738,6 +829,10 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
           ? 'approved'
           : 'pending_approval';
 
+      const linkedIds = Array.from(
+        new Set(validItems.map(i => i.linkedSuggestionId).filter(Boolean) as string[])
+      );
+
       const updatedPo: PurchaseOrder = {
         ...editingPo,
         vendorName: poVendorName.trim(),
@@ -755,6 +850,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
         notes: poNotes.trim(),
         createdBy: resolvedCreatedBy,
         approvedBy: resolvedApprovedBy,
+        linkedSuggestionIds: linkedIds.length > 0 ? linkedIds : editingPo.linkedSuggestionIds,
         ...((nextStatus === 'approved' || nextStatus === 'ordered') && !editingPo.approvedAt
           ? { approvedAt: new Date().toISOString() }
           : {})
@@ -770,6 +866,10 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       'PO',
       procurement.purchaseOrders.map(p => p.poNumber),
       procurement.activeFiscalYear
+    );
+
+    const linkedIds = Array.from(
+      new Set(validItems.map(i => i.linkedSuggestionId).filter(Boolean) as string[])
     );
 
     const newPo: PurchaseOrder = {
@@ -791,6 +891,7 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
       notes: poNotes.trim(),
       createdBy: resolvedCreatedBy,
       approvedBy: resolvedApprovedBy,
+      ...(linkedIds.length > 0 ? { linkedSuggestionIds: linkedIds } : {}),
       ...(poApproveImmediately ? { approvedAt: new Date().toISOString() } : {})
     };
 
@@ -3159,34 +3260,186 @@ export const ProcurementModule: React.FC<ProcurementModuleProps> = ({
               </div>
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-bold text-slate-800 dark:text-slate-100">รายการทรัพยากรที่สั่งซื้อ</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPoItems(prev => [
-                        ...prev,
-                        { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 200, discountPercent: 0, lineTotal: 200 }
-                      ])
-                    }
-                    className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-semibold inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" /> เพิ่มแถว
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowSuggestionPicker((v) => !v)}
+                      className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 rounded-md font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <BookPlus className="w-3.5 h-3.5" />
+                      <span>
+                        เลือกรายการที่อนุมัติ
+                        {availableApprovedSuggestions.length > 0 ? ` (${availableApprovedSuggestions.length})` : ''}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPoItems(prev => [
+                          ...prev,
+                          { id: `poi_${Date.now()}`, title: '', author: '', isbn: '', quantity: 1, unitPrice: 200, discountPercent: 0, lineTotal: 200 }
+                        ])
+                      }
+                      className="px-2.5 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> เพิ่มแถว
+                    </button>
+                  </div>
                 </div>
+
+                {showSuggestionPicker && (
+                  <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/40 dark:bg-indigo-950/20 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                          ดึงรายการหนังสือจากหน้าเสนอซื้อที่อนุมัติแล้ว
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          เลือกหนังสือที่ต้องการสั่งซื้อ ระบบจะดึงชื่อเรื่อง ISBN จำนวน และราคาเข้าใบ PO และผูกเลข PO อัตโนมัติเมื่อบันทึก
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowSuggestionPicker(false)}
+                        className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="relative flex-1 min-w-[200px]">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={suggestionPickerSearch}
+                          onChange={(e) => setSuggestionPickerSearch(e.target.value)}
+                          placeholder="ค้นหาชื่อหนังสือ, ISBN, ผู้แต่ง หรือผู้เสนอซื้อ..."
+                          className="w-full pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        />
+                      </div>
+                      {availableApprovedSuggestions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const allPicked = availableApprovedSuggestions.every((s) => selectedSuggestionIds.has(s.id));
+                            if (allPicked) {
+                              setSelectedSuggestionIds(new Set());
+                            } else {
+                              setSelectedSuggestionIds(new Set(availableApprovedSuggestions.map((s) => s.id)));
+                            }
+                          }}
+                          className="px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                        >
+                          {availableApprovedSuggestions.every((s) => selectedSuggestionIds.has(s.id))
+                            ? 'ยกเลิกเลือกทั้งหมด'
+                            : `เลือกทั้งหมด (${availableApprovedSuggestions.length})`}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-48 overflow-y-auto bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-700 divide-y divide-slate-100 dark:divide-slate-800">
+                      {isLoadingSuggestions ? (
+                        <div className="p-4 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" /> กำลังโหลดรายการที่อนุมัติ...
+                        </div>
+                      ) : availableApprovedSuggestions.length === 0 ? (
+                        <div className="p-4 text-center text-xs text-slate-500 dark:text-slate-400">
+                          ไม่มีรายการเสนอซื้อสถานะ &quot;อนุมัติจัดซื้อ&quot; ที่รอออกใบสั่งซื้อ
+                        </div>
+                      ) : (
+                        availableApprovedSuggestions.map((s) => {
+                          const checked = selectedSuggestionIds.has(s.id);
+                          return (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedSuggestionIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(s.id)) next.delete(s.id);
+                                  else next.add(s.id);
+                                  return next;
+                                });
+                              }}
+                              className={`w-full px-3 py-2 text-left flex items-center gap-2.5 transition cursor-pointer ${
+                                checked
+                                  ? 'bg-indigo-50/70 dark:bg-indigo-950/40'
+                                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                              }`}
+                            >
+                              {checked ? (
+                                <CheckSquare className="w-4 h-4 text-indigo-600 shrink-0" />
+                              ) : (
+                                <Square className="w-4 h-4 text-slate-300 dark:text-slate-600 shrink-0" />
+                              )}
+                              <div className="flex-1 min-w-0">
+                                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {s.title}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                  {s.isbn ? `ISBN: ${s.isbn} · ` : ''}
+                                  {s.author ? `ผู้แต่ง: ${s.author} · ` : ''}
+                                  ผู้เสนอ: {s.requesterName}
+                                  {s.fiscalYear ? ` · ปีงบ ${s.fiscalYear}` : ''}
+                                  {s.projectName ? ` · ${s.projectName}` : ''}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0 tabular-nums">
+                                <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                                  {s.quantity} เล่ม × ฿{s.estimatedPrice.toLocaleString('th-TH')}
+                                </div>
+                                <div className="text-[11px] text-indigo-600 dark:text-indigo-400 font-semibold">
+                                  รวม ฿{(s.quantity * s.estimatedPrice).toLocaleString('th-TH')}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowSuggestionPicker(false)}
+                        className="px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 cursor-pointer"
+                      >
+                        ปิด
+                      </button>
+                      <button
+                        type="button"
+                        disabled={selectedSuggestionIds.size === 0}
+                        onClick={handleImportSelectedSuggestions}
+                        className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white cursor-pointer"
+                      >
+                        นำเข้าใบสั่งซื้อ ({selectedSuggestionIds.size} รายการ)
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-2">
                   {poItems.map((it, idx) => (
                     <div key={it.id} className="grid grid-cols-12 gap-2 items-center bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-lg border border-slate-200 dark:border-slate-700/80">
-                      <input
-                        type="text"
-                        placeholder="ชื่อเรื่องหนังสือ *"
-                        value={it.title}
-                        onChange={(e) =>
-                          setPoItems(prev => prev.map((r, i) => (i === idx ? { ...r, title: e.target.value } : r)))
-                        }
-                        className="col-span-4 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md"
-                      />
+                      <div className="col-span-4 space-y-0.5">
+                        <input
+                          type="text"
+                          placeholder="ชื่อเรื่องหนังสือ *"
+                          value={it.title}
+                          onChange={(e) =>
+                            setPoItems(prev => prev.map((r, i) => (i === idx ? { ...r, title: e.target.value } : r)))
+                          }
+                          className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-md"
+                        />
+                        {it.linkedSuggestionId && (
+                          <div className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 pl-0.5">
+                            ดึงจากรายการเสนอซื้อที่อนุมัติ (ผูกเลข PO อัตโนมัติ)
+                          </div>
+                        )}
+                      </div>
                       <input
                         type="text"
                         placeholder="ISBN"

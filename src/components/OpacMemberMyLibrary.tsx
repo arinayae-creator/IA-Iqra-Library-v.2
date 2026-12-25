@@ -5,6 +5,7 @@ import {
   Bookmark,
   BookMarked,
   BookOpen,
+  BookPlus,
   Calendar,
   CheckCircle2,
   Clock,
@@ -18,6 +19,7 @@ import {
   MessageSquare,
   Monitor,
   PenLine,
+  Plus,
   RefreshCw,
   RotateCw,
   Search,
@@ -43,6 +45,12 @@ import {
   OpacMemberFineMobileList,
   OpacOverdueFineRecord,
 } from './OpacMemberFineDocuments';
+import {
+  BookSuggestionItem,
+  BookSuggestionStatus,
+  LM_CONFIG_KEYS,
+  loadLmData,
+} from '../types/libraryManagement';
 export interface OpacCatalogBook {
   id: string;
   title: string;
@@ -231,6 +239,7 @@ interface OpacMemberMyLibraryProps {
   chatEnabled?: boolean;
   memberChatUnreadCount?: number;
   onMemberChatUnreadCountChange?: (count: number) => void;
+  onOpenBookSuggestionModal?: () => void;
 }
 
 export type MemberPrimarySection = 'profile' | 'bookshelf' | 'my_list' | 'chat';
@@ -238,9 +247,78 @@ export type MemberPrimarySection = 'profile' | 'bookshelf' | 'my_list' | 'chat';
 type MyLibraryTab =
   | 'active_loans'
   | 'reservations'
+  | 'book_suggestions'
   | 'borrowing_history'
   | 'overdue_history'
   | 'usage_history';
+
+const SUGGESTION_STATUS_UI: Record<
+  BookSuggestionStatus,
+  { labelTh: string; labelEn: string; barClass: string; textClass: string }
+> = {
+  pending: {
+    labelTh: 'รอตรวจสอบ',
+    labelEn: 'Pending Review',
+    barClass: 'bg-amber-500',
+    textClass: 'text-amber-600 dark:text-amber-400',
+  },
+  reviewing: {
+    labelTh: 'กำลังพิจารณาคัดเลือก',
+    labelEn: 'Under Review',
+    barClass: 'bg-sky-500',
+    textClass: 'text-sky-600 dark:text-sky-400',
+  },
+  approved: {
+    labelTh: 'อนุมัติจัดซื้อ',
+    labelEn: 'Approved',
+    barClass: 'bg-emerald-500',
+    textClass: 'text-emerald-600 dark:text-emerald-400',
+  },
+  ordered: {
+    labelTh: 'สั่งซื้อแล้ว',
+    labelEn: 'Ordered',
+    barClass: 'bg-indigo-500',
+    textClass: 'text-indigo-600 dark:text-indigo-400',
+  },
+  received: {
+    labelTh: 'ตรวจรับหนังสือแล้ว',
+    labelEn: 'Received',
+    barClass: 'bg-teal-500',
+    textClass: 'text-teal-600 dark:text-teal-400',
+  },
+  duplicate: {
+    labelTh: 'ซ้ำกับคลังห้องสมุด',
+    labelEn: 'Already in Library',
+    barClass: 'bg-orange-500',
+    textClass: 'text-orange-600 dark:text-orange-400',
+  },
+  rejected: {
+    labelTh: 'ไม่อนุมัติ',
+    labelEn: 'Not Approved',
+    barClass: 'bg-rose-500',
+    textClass: 'text-rose-600 dark:text-rose-400',
+  },
+};
+
+function formatSlashDateAD(raw: string | undefined | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '-';
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00` : s.replace(' ', 'T');
+  const dt = new Date(normalized);
+  if (Number.isNaN(dt.getTime())) return s.slice(0, 10);
+  const dd = String(dt.getDate()).padStart(2, '0');
+  const mm = String(dt.getMonth() + 1).padStart(2, '0');
+  const yyyy = dt.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function normalizePersonName(raw: string | undefined | null): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(เด็กชาย|เด็กหญิง|นาย|นางสาว|นาง|ด\.ช\.|ด\.ญ\.|ครู|อาจารย์|mr\.|mrs\.|ms\.)\s*/i, '')
+    .replace(/\s+/g, ' ');
+}
 
 function formatDisplayDate(raw: string | undefined | null, isEn: boolean, includeTime = false): string {
   const s = String(raw || '').trim();
@@ -296,6 +374,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   chatEnabled = true,
   memberChatUnreadCount = 0,
   onMemberChatUnreadCountChange,
+  onOpenBookSuggestionModal,
 }) => {
   const isEn = uiLang === 'en';
 
@@ -394,6 +473,37 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   const [overdueHistoryPageSize, setOverdueHistoryPageSize] = useState(10);
   const [usageHistoryPage, setUsageHistoryPage] = useState(1);
   const [usageHistoryPageSize, setUsageHistoryPageSize] = useState(10);
+  const [allSuggestions, setAllSuggestions] = useState<BookSuggestionItem[]>([]);
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsPage, setSuggestionsPage] = useState(1);
+  const [suggestionsPageSize, setSuggestionsPageSize] = useState(10);
+
+  const loadBookSuggestions = useCallback(async () => {
+    setSuggestionsLoading(true);
+    try {
+      const data = await loadLmData<BookSuggestionItem[]>(LM_CONFIG_KEYS.BOOK_SUGGESTIONS, []);
+      setAllSuggestions(Array.isArray(data) ? data : []);
+    } catch {
+      setAllSuggestions([]);
+    } finally {
+      setSuggestionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!memberSession?.token) {
+      setAllSuggestions([]);
+      return;
+    }
+    loadBookSuggestions();
+    const onUpdated = () => {
+      void loadBookSuggestions();
+    };
+    window.addEventListener(`iab_${LM_CONFIG_KEYS.BOOK_SUGGESTIONS}_updated`, onUpdated);
+    return () => {
+      window.removeEventListener(`iab_${LM_CONFIG_KEYS.BOOK_SUGGESTIONS}_updated`, onUpdated);
+    };
+  }, [memberSession?.token, loadBookSuggestions]);
 
   useEffect(() => {
     setBorrowingHistoryPage(1);
@@ -415,6 +525,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
     if (!memberSession?.token) return;
     setLoading(true);
     setLoadError(null);
+    void loadBookSuggestions();
     try {
       const res = await fetch('/api/auth/admin/member-library', {
         method: 'GET',
@@ -1098,6 +1209,33 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
   const activeEbookCount = (ebookLoans || []).filter((l) => l.status === 'active').length;
   const totalEbookHistoryCount = (ebookLoans || []).length;
 
+  const myBookSuggestions = useMemo(() => {
+    if (!member) return [];
+    const targetMbrid = String(member.mbrid || '').trim();
+    const targetBarcode = String(member.barcode_nmbr || '').trim();
+    const targetNameFull = normalizePersonName(member.fullName);
+    const targetNameParts = normalizePersonName(
+      [member.first_name, member.last_name].filter(Boolean).join(' ')
+    );
+
+    return allSuggestions
+      .filter((item) => {
+        if (targetMbrid && item.requesterMemberId && String(item.requesterMemberId).trim() === targetMbrid) {
+          return true;
+        }
+        if (targetBarcode && item.requesterBarcode && String(item.requesterBarcode).trim() === targetBarcode) {
+          return true;
+        }
+        const itemName = normalizePersonName(item.requesterName);
+        if (!itemName) return false;
+        return (
+          (Boolean(targetNameFull) && itemName === targetNameFull) ||
+          (Boolean(targetNameParts) && itemName === targetNameParts)
+        );
+      })
+      .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  }, [allSuggestions, member]);
+
   const tabItems: Array<{ id: MyLibraryTab; label: string; count: number; icon: React.ReactNode }> = [
     {
       id: 'active_loans',
@@ -1110,6 +1248,12 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
       label: isEn ? 'My Reservations' : 'รายการจองหนังสือของฉัน',
       count: summary.reservationsCount,
       icon: <BookMarked className="w-4 h-4" />,
+    },
+    {
+      id: 'book_suggestions',
+      label: isEn ? 'My Book Suggestions' : 'รายการเสนอซื้อของฉัน',
+      count: myBookSuggestions.length,
+      icon: <BookPlus className="w-4 h-4" />,
     },
     {
       id: 'borrowing_history',
@@ -1856,7 +2000,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
             <aside className="hidden md:block w-full lg:w-[272px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 sm:p-4">
               {/* Primary Services Group */}
               <nav className="space-y-1" aria-label={isEn ? 'Bookshelf navigation' : 'เมนูชั้นหนังสือ'}>
-                {tabItems.slice(0, 2).map((tab) => {
+                {tabItems.slice(0, 3).map((tab) => {
                   const active = activeTab === tab.id;
                   return (
                     <button
@@ -1916,7 +2060,7 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
               </div>
 
               <nav className="space-y-1" aria-label={isEn ? 'Library history navigation' : 'เมนูประวัติการใช้งาน'}>
-                {tabItems.slice(2).map((tab) => {
+                {tabItems.slice(3).map((tab) => {
                   const active = activeTab === tab.id;
                   return (
                     <button
@@ -3125,6 +3269,296 @@ export const OpacMemberMyLibrary: React.FC<OpacMemberMyLibraryProps> = ({
                     isEn={isEn}
                   />
                   </>
+                  );
+                })()}
+              </div>
+            )}
+
+            {/* TAB 5: MY BOOK SUGGESTIONS (Mobile cards styled like Overdue History + Desktop Table) */}
+            {activeTab === 'book_suggestions' && (
+              <div>
+                <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    {isEn
+                      ? `Track books you have recommended to the library (${myBookSuggestions.length} item(s))`
+                      : `ติดตามสถานะรายการหนังสือที่ท่านเสนอซื้อเข้าห้องสมุด (${myBookSuggestions.length} รายการ)`}
+                  </div>
+                  {onOpenBookSuggestionModal && (
+                    <button
+                      type="button"
+                      onClick={onOpenBookSuggestionModal}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white transition hover:opacity-95 cursor-pointer whitespace-nowrap"
+                      style={{ backgroundColor: resolvedAccent }}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{isEn ? 'Suggest a Book' : 'เสนอซื้อหนังสือเพิ่ม'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {suggestionsLoading ? (
+                  <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                    {isEn ? 'Loading your book suggestions...' : 'กำลังโหลดรายการเสนอซื้อของท่าน...'}
+                  </div>
+                ) : myBookSuggestions.length === 0 ? (
+                  <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2.5">
+                    <BookPlus className="w-9 h-9 mx-auto text-slate-300 dark:text-slate-700" />
+                    <p className="font-medium text-slate-800 dark:text-slate-200">
+                      {isEn
+                        ? 'You have not submitted any book purchase suggestions yet.'
+                        : 'ท่านยังไม่มีรายการเสนอซื้อหนังสือเข้าห้องสมุด'}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {isEn
+                        ? 'Recommend books you want to read and track their approval status right here.'
+                        : 'สามารถเสนอรายชื่อหนังสือที่ต้องการให้ห้องสมุดจัดซื้อ และติดตามผลการพิจารณาได้ที่หน้านี้'}
+                    </p>
+                    {onOpenBookSuggestionModal && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={onOpenBookSuggestionModal}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white transition hover:opacity-95 cursor-pointer"
+                          style={{ backgroundColor: resolvedAccent }}
+                        >
+                          <Plus className="w-4 h-4" />
+                          <span>{isEn ? 'Suggest a Book Now' : 'เสนอซื้อหนังสือเข้าห้องสมุด'}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (() => {
+                  const totalSugPages = Math.max(1, Math.ceil(myBookSuggestions.length / suggestionsPageSize));
+                  const safeSugPage = Math.min(suggestionsPage, totalSugPages);
+                  const sugStart = (safeSugPage - 1) * suggestionsPageSize;
+                  const paginatedSuggestions = myBookSuggestions.slice(sugStart, sugStart + suggestionsPageSize);
+
+                  return (
+                    <>
+                      {/* Mobile Card List (matching Overdue History / ประวัติค้างส่ง card layout) */}
+                      <div className="md:hidden bg-[#f5f6fa] dark:bg-slate-950/60 px-3.5 py-3.5 space-y-3">
+                        {paginatedSuggestions.map((item, idx) => {
+                          const st = SUGGESTION_STATUS_UI[item.status] || SUGGESTION_STATUS_UI.pending;
+                          return (
+                            <div
+                              key={item.id}
+                              className="w-full text-left relative overflow-hidden rounded-2xl bg-white dark:bg-slate-900 shadow-[0_2px_12px_rgba(15,23,42,0.06)] border border-slate-100/90 dark:border-slate-800 p-4 pl-5"
+                            >
+                              {/* Slim rounded left status bar matching ประวัติค้างส่ง */}
+                              <span
+                                aria-hidden="true"
+                                className={`absolute left-1.5 top-3.5 bottom-3.5 w-1.5 rounded-full ${st.barClass}`}
+                              />
+
+                              {/* Top Row: Book Title + Date & Status */}
+                              <div className="flex items-start justify-between gap-2.5">
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[15.5px] font-bold text-slate-900 dark:text-white leading-snug">
+                                    {item.title}
+                                  </p>
+                                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                    {isEn ? `#${sugStart + idx + 1}` : `ลำดับที่ ${sugStart + idx + 1}`}
+                                    {item.category ? ` · ${item.category}` : ''}
+                                  </p>
+                                </div>
+                                <div className="shrink-0 text-right leading-tight">
+                                  <p className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
+                                    {formatSlashDateAD(item.createdAt)}
+                                  </p>
+                                  <p className={`mt-1 text-[13px] font-semibold ${st.textClass}`}>
+                                    ({isEn ? st.labelEn : st.labelTh})
+                                  </p>
+                                </div>
+                              </div>
+
+                              {/* Detail Key-Value Lines */}
+                              <div className="mt-3 space-y-1.5 text-[13px] text-slate-600 dark:text-slate-300">
+                                <div className="flex items-start gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
+                                    {isEn ? 'Author' : 'ผู้แต่ง'}
+                                  </span>
+                                  <span className="font-medium text-slate-800 dark:text-slate-100 flex-1">
+                                    {item.author || '-'}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
+                                    ISBN
+                                  </span>
+                                  <span className="font-mono text-xs text-slate-800 dark:text-slate-200 tabular-nums">
+                                    {item.isbn || '-'}
+                                  </span>
+                                </div>
+
+                                {item.publisher && (
+                                  <div className="flex items-start gap-2">
+                                    <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
+                                      {isEn ? 'Publisher' : 'สำนักพิมพ์'}
+                                    </span>
+                                    <span className="text-slate-800 dark:text-slate-200 flex-1">
+                                      {item.publisher}
+                                    </span>
+                                  </div>
+                                )}
+
+                                <div className="flex items-center gap-2">
+                                  <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
+                                    {isEn ? 'Qty / Est.' : 'จำนวน / ราคา'}
+                                  </span>
+                                  <span className="font-medium text-slate-800 dark:text-slate-100 tabular-nums">
+                                    {item.quantity} {isEn ? 'copy(ies)' : 'เล่ม'}
+                                    {item.estimatedPrice > 0
+                                      ? ` · ${isEn ? 'Est.' : 'ประมาณ'} ฿${(item.estimatedPrice * item.quantity).toLocaleString('th-TH')}`
+                                      : ''}
+                                  </span>
+                                </div>
+
+                                {item.linkedPoNumber && (
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
+                                      {isEn ? 'PO Number' : 'เลขใบสั่งซื้อ'}
+                                    </span>
+                                    <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                                      {item.linkedPoNumber}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {item.reason && (
+                                  <div className="flex items-start gap-2">
+                                    <span className="text-slate-500 dark:text-slate-400 shrink-0 min-w-[96px]">
+                                      {isEn ? 'Reason' : 'เหตุผลที่แนะนำ'}
+                                    </span>
+                                    <span className="text-slate-700 dark:text-slate-300 flex-1 leading-snug">
+                                      {item.reason}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {(item.staffNote || item.duplicateMatchTitle) && (
+                                  <div className="mt-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 px-3 py-2 text-[12px] text-slate-600 dark:text-slate-300 space-y-0.5">
+                                    {item.duplicateMatchTitle && (
+                                      <div className="text-orange-600 dark:text-orange-400 font-medium">
+                                        {isEn ? 'In library catalog: ' : 'พบในคลังห้องสมุด: '}
+                                        {item.duplicateMatchTitle}
+                                      </div>
+                                    )}
+                                    {item.staffNote && (
+                                      <div>
+                                        <span className="text-slate-500 dark:text-slate-400">
+                                          {isEn ? 'Library note: ' : 'หมายเหตุเจ้าหน้าที่: '}
+                                        </span>
+                                        <span>{item.staffNote}</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Desktop / Tablet Table */}
+                      <div className="hidden md:block overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-900/60">
+                              <th className="py-3 px-3 text-center w-12">{isEn ? '#' : 'ลำดับ'}</th>
+                              <th className="py-3 px-3 whitespace-nowrap">{isEn ? 'Date' : 'วันที่เสนอ'}</th>
+                              <th className="py-3 px-3 min-w-[200px]">{isEn ? 'Book Title / Author' : 'ชื่อหนังสือ / ผู้แต่ง'}</th>
+                              <th className="py-3 px-3 whitespace-nowrap">ISBN</th>
+                              <th className="py-3 px-3 text-right whitespace-nowrap">{isEn ? 'Qty / Price' : 'จำนวน / ราคาประมาณ'}</th>
+                              <th className="py-3 px-3">{isEn ? 'Note / PO' : 'หมายเหตุ / ใบสั่งซื้อ'}</th>
+                              <th className="py-3 px-3 text-center whitespace-nowrap">{isEn ? 'Status' : 'สถานะ'}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                            {paginatedSuggestions.map((item, idx) => {
+                              const st = SUGGESTION_STATUS_UI[item.status] || SUGGESTION_STATUS_UI.pending;
+                              return (
+                                <tr
+                                  key={item.id}
+                                  className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                                >
+                                  <td className="py-3 px-3 text-xs text-center text-slate-500 dark:text-slate-400 tabular-nums align-top">
+                                    {sugStart + idx + 1}
+                                  </td>
+                                  <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums align-top">
+                                    {formatDisplayDate(item.createdAt, isEn)}
+                                  </td>
+                                  <td className="py-3 px-3 align-top">
+                                    <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                      {item.title}
+                                    </div>
+                                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                      {item.author || (isEn ? 'Unknown author' : 'ไม่ระบุผู้แต่ง')}
+                                      {item.publisher ? ` · ${item.publisher}` : ''}
+                                    </div>
+                                    {item.reason && (
+                                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                        {isEn ? 'Reason: ' : 'เหตุผล: '}
+                                        {item.reason}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-3 text-xs font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap tabular-nums align-top">
+                                    {item.isbn || '-'}
+                                  </td>
+                                  <td className="py-3 px-3 text-xs text-right tabular-nums align-top whitespace-nowrap">
+                                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                                      {item.quantity} {isEn ? 'copy(ies)' : 'เล่ม'}
+                                    </div>
+                                    {item.estimatedPrice > 0 && (
+                                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                        ฿{(item.estimatedPrice * item.quantity).toLocaleString('th-TH')}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-3 text-xs align-top space-y-0.5">
+                                    {item.linkedPoNumber && (
+                                      <div className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+                                        PO: {item.linkedPoNumber}
+                                      </div>
+                                    )}
+                                    {item.duplicateMatchTitle && (
+                                      <div className="text-orange-600 dark:text-orange-400">
+                                        {item.duplicateMatchTitle}
+                                      </div>
+                                    )}
+                                    {item.staffNote && (
+                                      <div className="text-slate-600 dark:text-slate-300">{item.staffNote}</div>
+                                    )}
+                                    {!item.linkedPoNumber && !item.duplicateMatchTitle && !item.staffNote && (
+                                      <span className="text-slate-400">-</span>
+                                    )}
+                                  </td>
+                                  <td className="py-3 px-3 text-xs text-center whitespace-nowrap align-top">
+                                    <span className={`font-semibold ${st.textClass}`}>
+                                      {isEn ? st.labelEn : st.labelTh}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <RoundedPagination
+                        currentPage={safeSugPage}
+                        totalItems={myBookSuggestions.length}
+                        pageSize={suggestionsPageSize}
+                        onPageChange={setSuggestionsPage}
+                        onPageSizeChange={(size) => {
+                          setSuggestionsPageSize(size);
+                          setSuggestionsPage(1);
+                        }}
+                        accentColor={resolvedAccent}
+                        isEn={isEn}
+                      />
+                    </>
                   );
                 })()}
               </div>

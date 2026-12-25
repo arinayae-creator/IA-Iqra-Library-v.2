@@ -64,7 +64,15 @@ import {
   Ban,
   Home,
   MessageSquare,
-  QrCode
+  QrCode,
+  Wrench,
+  Palette,
+  ClipboardCheck,
+  Trophy,
+  Boxes,
+  FileArchive,
+  BookPlus,
+  DoorOpen
 } from 'lucide-react';
 import { SystemAdminSubTab } from './SystemAdminPanel';
 import { SystemScreenConfig } from '../types/systemAdminPortal';
@@ -678,17 +686,25 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
   },
   {
     id: 'acquisition',
-    label: 'งานจัดหาทรัพยากรสารสนเทศ',
-    shortBrand: 'งานจัดหาทรัพยากร',
-    subtitle: 'จัดซื้อ ควบคุมงบประมาณ & สารบรรณ',
+    label: 'บริหารงานห้องสมุด',
+    shortBrand: 'บริหารงานห้องสมุด',
+    subtitle: 'จัดหา เทคนิค งานพิมพ์ ส่งเสริมการอ่าน บริการ & สารบรรณ',
     groups: [
       {
-        id: 'acq_grp_procurement',
-        label: 'จัดซื้อ / จัดหาทรัพยากร',
+        id: 'lm_grp_procurement',
+        label: '1. งานจัดหา บริหารงบและแผน',
         items: [
           {
+            id: 'acq_suggestions',
+            label: 'เสนอซื้อและคัดเลือก',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'SUGGESTIONS',
+            iconName: 'book_plus'
+          },
+          {
             id: 'fin_budgets',
-            label: 'ควบคุมวงเงินงบประมาณประจำปี',
+            label: 'งบประมาณ',
             mainTab: 'acquisition',
             actionType: 'acquisition_view',
             payload: 'BUDGETS',
@@ -696,7 +712,7 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
           },
           {
             id: 'acq_po',
-            label: 'จัดซื้อและใบสั่งซื้อ (PO)',
+            label: 'จัดซื้อและใบสั่งซื้อ',
             mainTab: 'acquisition',
             actionType: 'acquisition_view',
             payload: 'PO',
@@ -704,11 +720,19 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
           },
           {
             id: 'acq_receipt_invoice',
-            label: 'ใบส่งของ Invoice & หลักฐานจ่าย',
+            label: 'ตรวจรับและหลักฐานการจ่าย',
             mainTab: 'acquisition',
             actionType: 'acquisition_view',
             payload: 'RECEIPT_INVOICE',
             iconName: 'package_check'
+          },
+          {
+            id: 'acq_project_management',
+            label: 'โครงการ และผลการดำเนินงาน',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'PROJECT_MGMT',
+            iconName: 'award'
           },
           {
             id: 'acq_reports',
@@ -717,22 +741,187 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
             actionType: 'acquisition_view',
             payload: 'REPORTS',
             iconName: 'file_clock'
-          },
+          }
+        ]
+      },
+      {
+        id: 'lm_grp_technical',
+        label: '2. งานเทคนิคและซ่อมบำรุง',
+        items: [
           {
-            id: 'acq_project_management',
-            label: 'บริหารโครงการและรายงานผลการดำเนินงาน',
+            id: 'tech_repair_weeding',
+            label: 'จัดการหนังสือชำรุด/ซ่อมบำรุง',
             mainTab: 'acquisition',
             actionType: 'acquisition_view',
-            payload: 'PROJECT_MGMT',
+            payload: 'TECH_REPAIR',
+            iconName: 'wrench'
+          },
+          {
+            id: 'tech_cover_design',
+            label: 'ออกแบบปกและซ่อมแซมสื่อ (Canva)',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'TECH_COVER',
+            iconName: 'palette'
+          },
+          {
+            id: 'tech_stocktaking',
+            label: 'สำรวจและตรวจนับทรัพยากร',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'TECH_STOCK',
+            iconName: 'clipboard_check'
+          }
+        ]
+      },
+      {
+        id: 'lm_grp_printing',
+        label: '3. งานพิมพ์และสนับสนุน',
+        items: [
+          {
+            id: 'prt_spine_barcodes',
+            label: 'พิมพ์สันหนังสือและบาร์โค้ด',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            iconName: 'barcode',
+            children: [
+              { id: 'rpt_bcd_horizontal', label: 'พิมพ์บาร์โค๊ดแนวนอน', mainTab: 'acquisition', actionType: 'acquisition_view', payload: 'rpt_bcd_horizontal' },
+              { id: 'rpt_bcd_qr_4col', label: 'พิมพ์ QRcode 4col.', mainTab: 'acquisition', actionType: 'acquisition_view', payload: 'rpt_bcd_qr_4col' },
+              { id: 'rpt_bcd_qr_5col', label: 'พิมพ์ QRcode 5col.', mainTab: 'acquisition', actionType: 'acquisition_view', payload: 'rpt_bcd_qr_5col' },
+              { id: 'rpt_bcd_vertical', label: 'พิมพ์บาร์โค๊ดแนวตั้ง', mainTab: 'acquisition', actionType: 'acquisition_view', payload: 'rpt_bcd_vertical' },
+              { id: 'rpt_bcd_callno', label: 'พิมพ์เลขเรียกหนังสือ', mainTab: 'acquisition', actionType: 'acquisition_view', payload: 'rpt_bcd_callno' },
+              { id: 'rpt_bcd_callno_color', label: 'พิมพ์เลขเรียกหนังสือ (แถบสี)', mainTab: 'acquisition', actionType: 'acquisition_view', payload: 'rpt_bcd_callno_color' }
+            ]
+          },
+          {
+            id: 'prt_member_cards',
+            label: 'พิมพ์บัตรสมาชิก',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'PRT_MEMBER_CARDS',
+            iconName: 'credit_card'
+          },
+          {
+            id: 'prt_shelf_guides',
+            label: 'พิมพ์ป้ายหมวดหมู่และชั้นวาง',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'PRT_SHELF_GUIDES',
+            iconName: 'tag'
+          }
+        ]
+      },
+      {
+        id: 'lm_grp_promotion',
+        label: '4. งานส่งเสริมการอ่าน',
+        items: [
+          {
+            id: 'promo_activities',
+            label: 'ปฏิทินและจัดการกิจกรรม',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'PROMO_ACTIVITIES',
+            iconName: 'calendar'
+          },
+          {
+            id: 'promo_reading_points',
+            label: 'บันทึกแต้มสะสมการอ่าน',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'PROMO_POINTS',
+            iconName: 'sparkles'
+          },
+          {
+            id: 'promo_leaderboard',
+            label: 'จัดอันดับสะสมแต้มยอดนักอ่าน',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'PROMO_LEADERBOARD',
+            iconName: 'trophy'
+          },
+          {
+            id: 'promo_certificates',
+            label: 'เกียรติบัตร',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'PROMO_CERTIFICATES',
             iconName: 'award'
-          },
+          }
+        ]
+      },
+      {
+        id: 'lm_grp_services',
+        label: '5. งานบริการ',
+        items: [
           {
-            id: 'acq_budget_docs',
-            label: 'เอกสารและสารบรรณงบประมาณ',
+            id: 'svc_opac_cms',
+            label: 'จัดการข้อมูลแท็บเมนูบริการหน้าเว็บ',
             mainTab: 'acquisition',
             actionType: 'acquisition_view',
-            payload: 'BUDGET_DOCS',
+            payload: 'SVC_OPAC_CMS',
+            iconName: 'globe'
+          },
+          {
+            id: 'svc_room_booking',
+            label: 'จองใช้ห้องสมุดและคาบเรียน',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'SVC_ROOM_BOOKING',
+            iconName: 'door_open'
+          },
+          {
+            id: 'svc_book_suggestions',
+            label: 'เสนอซื้อหนังสือเข้าห้องสมุด',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'SVC_SUGGESTIONS',
+            iconName: 'book_plus'
+          },
+          {
+            id: 'svc_pc_logs',
+            label: 'จัดการระบบคอมพิวเตอร์และอินเทอร์เน็ต',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'SVC_PC_LOGS',
+            iconName: 'monitor'
+          },
+          {
+            id: 'svc_gate_counter',
+            label: 'สถิติผู้เข้าใช้บริการ',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'SVC_GATE_COUNTER',
+            iconName: 'user_check'
+          }
+        ]
+      },
+      {
+        id: 'lm_grp_documents',
+        label: '6. งานเอกสารและสารบรรณ',
+        items: [
+          {
+            id: 'doc_registry',
+            label: 'ทะเบียนหนังสือรับ-ส่ง',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'DOC_REGISTRY',
+            iconName: 'file_archive'
+          },
+          {
+            id: 'doc_templates',
+            label: 'คลังแบบฟอร์มและเอกสารดาวน์โหลด',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'DOC_TEMPLATES',
             iconName: 'folder'
+          },
+          {
+            id: 'doc_inventory',
+            label: 'บัญชีคุมวัสดุและครุภัณฑ์',
+            mainTab: 'acquisition',
+            actionType: 'acquisition_view',
+            payload: 'DOC_INVENTORY',
+            iconName: 'boxes'
           }
         ]
       }
@@ -918,7 +1107,7 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
     id: 'reports',
     label: 'รายงาน',
     shortBrand: 'ระบบรายงาน',
-    subtitle: 'สถิติ สารสนเทศ การเงิน & บาร์โค้ด',
+    subtitle: 'สถิติ สารสนเทศ & การเงิน',
     groups: [
       {
         id: 'rpt_grp_overview',
@@ -1040,21 +1229,6 @@ export const MULTI_LEVEL_MENU_TREE: MainMenuNode[] = [
               { id: 'rpt_cht_borrows_dept', label: 'กราฟสถิติการให้บริการยืมจำแนกตามหน่วยงาน', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_cht_borrows_dept' },
               { id: 'rpt_cht_by_type', label: 'กราฟสถิติการให้บริการจำแนกแยกตามประเภท', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_cht_by_type' },
               { id: 'rpt_cht_by_category', label: 'กราฟสถิติการให้บริการจำแนกแยกตามหมวดหมู่', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_cht_by_category' }
-            ]
-          },
-          {
-            id: 'rpt_grp_barcodes',
-            label: 'งานพิมพ์บาร์โค๊ด',
-            mainTab: 'reports',
-            actionType: 'reports_view',
-            iconName: 'barcode',
-            children: [
-              { id: 'rpt_bcd_horizontal', label: 'พิมพ์บาร์โค๊ดแนวนอน', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_bcd_horizontal' },
-              { id: 'rpt_bcd_qr_4col', label: 'พิมพ์ QRcode 4col.', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_bcd_qr_4col' },
-              { id: 'rpt_bcd_qr_5col', label: 'พิมพ์ QRcode 5col.', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_bcd_qr_5col' },
-              { id: 'rpt_bcd_vertical', label: 'พิมพ์บาร์โค๊ดแนวตั้ง', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_bcd_vertical' },
-              { id: 'rpt_bcd_callno', label: 'พิมพ์เลขเรียกหนังสือ', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_bcd_callno' },
-              { id: 'rpt_bcd_callno_color', label: 'พิมพ์เลขเรียกหนังสือ (แถบสี)', mainTab: 'reports', actionType: 'reports_view', payload: 'rpt_bcd_callno_color' }
             ]
           },
           {
@@ -1588,6 +1762,15 @@ export const MultiLevelSidebar: React.FC<MultiLevelSidebarProps> = ({
       case 'receipt': return <Receipt className={className} />;
       case 'ban': return <Ban className={className} />;
       case 'message_square': return <MessageSquare className={className} />;
+      case 'wrench': return <Wrench className={className} />;
+      case 'palette': return <Palette className={className} />;
+      case 'clipboard_check': return <ClipboardCheck className={className} />;
+      case 'trophy': return <Trophy className={className} />;
+      case 'boxes': return <Boxes className={className} />;
+      case 'file_archive': return <FileArchive className={className} />;
+      case 'book_plus': return <BookPlus className={className} />;
+      case 'door_open': return <DoorOpen className={className} />;
+      case 'user_check': return <UserCheck className={className} />;
       default: return <BookOpen className={className} />;
     }
   };

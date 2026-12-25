@@ -11,6 +11,7 @@ import {
   LogIn,
   LogOut,
   Mail,
+  Monitor,
   Moon,
   Power,
   Sun,
@@ -1039,14 +1040,30 @@ export const PageHeaderBanner: React.FC<PageHeaderBannerProps> = ({
 
                 <div className="flex items-center gap-2 shrink-0">
                   {onNavigateToPublicOpac && (
-                    <button
-                      type="button"
-                      onClick={onNavigateToPublicOpac}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-300/40 text-emerald-100 font-semibold text-xs shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
-                    >
-                      <Globe className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                      <span>{isEn ? 'Public OPAC' : 'หน้าบ้าน OPAC'}</span>
-                    </button>
+                    <>
+                      <a
+                        href="/student-display"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={
+                          isEn
+                            ? 'Open Second-Screen Student Checkout Confirmation Display'
+                            : 'เปิดหน้าจอเสริมฝั่งผู้ยืม (จอที่สองสำหรับให้นักเรียนตรวจและกดยืนยันการยืม)'
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-300/40 text-sky-100 font-semibold text-xs shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                      >
+                        <Monitor className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                        <span>{isEn ? 'Student Screen' : 'จอเสริมผู้ยืม'}</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={onNavigateToPublicOpac}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-300/40 text-emerald-100 font-semibold text-xs shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+                      >
+                        <Globe className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                        <span>{isEn ? 'Public OPAC' : 'หน้าบ้าน OPAC'}</span>
+                      </button>
+                    </>
                   )}
 
                   {loginButtonEnabled && !loggedInUser && (

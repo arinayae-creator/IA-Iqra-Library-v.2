@@ -82,6 +82,7 @@ export interface PurchaseOrderItem {
   unitPrice: number;
   discountPercent: number;
   lineTotal: number;
+  linkedSuggestionId?: string;
 }
 
 export interface PurchaseOrder {
@@ -114,6 +115,7 @@ export interface PurchaseOrder {
   vendorHeaderContact?: string;
   substituteReceiptId?: string;
   substituteReceiptNo?: string;
+  linkedSuggestionIds?: string[];
 }
 
 export interface GoodsReceipt {
